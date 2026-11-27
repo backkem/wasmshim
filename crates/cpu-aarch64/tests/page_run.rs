@@ -135,3 +135,60 @@ fn a_page_run_stops_at_a_page_change_and_at_a_marked_entry() {
     assert!(matches!(ev, Event::Syscall(_)));
     assert_eq!(calls, 1);
 }
+
+/// Counting page runs count each block start the way one interpreter call per block would see
+/// them, stop at the first block start past `stop_at` (before counting it), and retire what
+/// one run of the interpreter does.
+#[test]
+fn counting_page_runs_count_block_starts_and_stop_where_asked() {
+    // Block by block: every start (the pc each `run_block` begins at), counted per page.
+    let (mut c1, mut m1) = machine();
+    let mut want = [[0u16; 1024]; 2];
+    loop {
+        let pc = c1.pc();
+        want[usize::from(pc >= B)][((pc >> 2) & 1023) as usize] += 1;
+        if c1.run_block(&mut m1, 10_000).is_some() {
+            break;
+        }
+    }
+    // Counting page runs (no stop): the same counts, the same end.
+    let (mut c2, mut m2) = machine();
+    let mut got = [[0u16; 1024]; 2];
+    loop {
+        let page = usize::from(c2.pc() >= B);
+        if c2
+            .run_page_counting(&mut m2, 10_000, None, &mut got[page], u64::MAX)
+            .is_some()
+        {
+            break;
+        }
+    }
+    assert_eq!(got, want);
+    same(&c1, &c2, &m1, &m2);
+    // Stops: a run stops at the first block start after `stop_at` instructions, or sooner
+    // where a page run stops anyway (the call leaves A, the return leaves B).
+    let (mut c, mut m) = machine();
+    let mut counts = [0u16; 1024];
+    assert_eq!(
+        c.run_page_counting(&mut m, 10_000, None, &mut counts, 1),
+        None
+    );
+    assert_eq!(c.pc(), B, "the call left the page");
+    let mut b = [0u16; 1024];
+    assert_eq!(c.run_page_counting(&mut m, 10_000, None, &mut b, 1), None);
+    assert_eq!(c.pc(), A + 8, "the return left B");
+    assert_eq!(
+        c.run_page_counting(&mut m, 10_000, None, &mut counts, 2),
+        None
+    );
+    assert_eq!(
+        c.pc(),
+        A,
+        "stopped at the loop head, the first block start after 2"
+    );
+    assert_eq!(
+        counts[0], 1,
+        "counted once: at the first run's start, not where it stopped"
+    );
+    assert_eq!(counts[2], 1);
+}

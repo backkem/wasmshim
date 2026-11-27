@@ -312,23 +312,47 @@ impl Cpu {
         budget: u64,
         entries: &[u64; 16],
     ) -> Option<Event> {
-        self.page_loop::<true>(mem, budget, entries)
+        self.page_loop::<true, false>(mem, budget, entries, &mut [], 0)
     }
 
     /// [`Cpu::run_page`] for a page with no entry at all (no bit to test after a branch).
     pub fn run_page_plain(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Option<Event> {
-        self.page_loop::<false>(mem, budget, &[0; 16])
+        self.page_loop::<false, false>(mem, budget, &[0; 16], &mut [], 0)
+    }
+
+    /// [`Cpu::run_page`] (with `entries`, or [`Cpu::run_page_plain`] without) that also counts
+    /// the page's blocks: `counts[offset / 4]` goes up by one (saturating) for the instruction
+    /// it starts at and for every block start a branch reaches in the page. It also stops at
+    /// the first block start after `stop_at` instructions, before counting it: where an engine
+    /// counting one block at a time would look at the page next.
+    pub fn run_page_counting(
+        &mut self,
+        mem: &mut dyn GuestMemory,
+        budget: u64,
+        entries: Option<&[u64; 16]>,
+        counts: &mut [u16],
+        stop_at: u64,
+    ) -> Option<Event> {
+        match entries {
+            Some(e) => self.page_loop::<true, true>(mem, budget, e, counts, stop_at),
+            None => self.page_loop::<false, true>(mem, budget, &[0; 16], counts, stop_at),
+        }
     }
 
     #[inline(always)]
-    fn page_loop<const ENTRIES: bool>(
+    fn page_loop<const ENTRIES: bool, const COUNT: bool>(
         &mut self,
         mem: &mut dyn GuestMemory,
         budget: u64,
         entries: &[u64; 16],
+        counts: &mut [u16],
+        stop_at: u64,
     ) -> Option<Event> {
         let mut left = budget;
         let page = self.pc >> 12;
+        if COUNT && let Some(c) = counts.get_mut(((self.pc >> 2) & 1023) as usize) {
+            *c = c.saturating_add(1);
+        }
         self.normalize_flags();
         self.cache.sync(mem);
         while left > 0 {
@@ -368,10 +392,16 @@ impl Cpu {
                 if self.pc >> 12 != page {
                     break;
                 }
-                if ENTRIES {
-                    let i = ((self.pc >> 2) & 1023) as usize;
-                    if entries[i / 64] & (1 << (i % 64)) != 0 {
+                let i = ((self.pc >> 2) & 1023) as usize;
+                if ENTRIES && entries[i / 64] & (1 << (i % 64)) != 0 {
+                    break;
+                }
+                if COUNT && inst.is_control_flow() {
+                    if budget - left >= stop_at {
                         break;
+                    }
+                    if let Some(c) = counts.get_mut(i) {
+                        *c = c.saturating_add(1);
                     }
                 }
             }

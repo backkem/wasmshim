@@ -37,3 +37,4 @@ pub mod profile;
 #[cfg(feature = "core-module")]
 pub mod remote;
 mod state;
+mod window;

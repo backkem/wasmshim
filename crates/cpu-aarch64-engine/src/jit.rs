@@ -116,6 +116,7 @@ pub(crate) fn arm(tier: &mut crate::dispatch::Tier) {
     tier.threshold = p.map_or(0, |p| p.threshold);
     tier.page_insns = p.map_or(0, |p| p.page_insns);
     tier.probe = p.is_some_and(|p| p.probe);
+    tier.count_from = p.map_or(0, |p| p.rent_floor());
 }
 
 /// The block at `pc` of `mem` is hot: translate its page (or take it from the cache) and install
@@ -133,11 +134,13 @@ pub(crate) fn hot(mem: &mut EngineMem, pc: u64, retired: u64) {
         mem.uncount(pc);
         return;
     }
+    if !j.tier.affords(u64::from(mem.page_heat(pc))) {
+        return;
+    }
     let Some((id, bytes, warm)) = mem.hot_page(pc) else {
         return;
     };
     let off = (pc & 0xfff) as u16;
-    j.tier.heat = u64::from(mem.page_heat(pc));
     #[cfg(feature = "model")]
     let compiled = j.tier.stats.compiled;
     if let Some(installed) = j.tier.hot(&j.front, &mut *j.host, id, &bytes, off, &warm) {

@@ -106,6 +106,7 @@ impl Engine {
                 threshold: Policy::default().threshold,
                 page_insns: Policy::default().page_insns,
                 probe: Policy::default().probe,
+                count_from: Policy::default().rent_floor(),
                 ..Tier::default()
             },
             stats: Stats::default(),
@@ -404,9 +405,13 @@ impl Engine {
                 }
                 config::INCREMENTAL => self.jit.policy.incremental = at(1) != 0,
                 config::BUDGET => self.jit.policy.budget = at(1).min(u64::from(u32::MAX)) as u32,
-                config::RENT => self.jit.policy.rent = at(1).min(u64::from(u32::MAX)) as u32,
+                config::RENT => {
+                    self.jit.policy.rent = at(1).min(u64::from(u32::MAX)) as u32;
+                    self.tier.count_from = self.jit.policy.rent_floor();
+                }
                 config::RENT_BASE => {
                     self.jit.policy.rent_base = at(1).min(u64::from(u32::MAX)) as u32;
+                    self.tier.count_from = self.jit.policy.rent_floor();
                 }
                 config::PROBE => {
                     self.jit.policy.probe = at(1) != 0;
@@ -560,11 +565,13 @@ impl Engine {
                         m.uncount(pc);
                         continue;
                     }
+                    if !self.jit.affords(u64::from(m.page_heat(pc))) {
+                        continue;
+                    }
                     let Some((id, bytes, warm)) = m.hot_page(pc) else {
                         continue;
                     };
                     let off = (pc & 0xfff) as u16;
-                    self.jit.heat = u64::from(m.page_heat(pc));
                     self.pending = match self.jit.plan(&front, id, &bytes, off, &warm) {
                         Plan::None => {
                             if self.jit.take_deferred() {

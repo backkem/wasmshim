@@ -13,7 +13,7 @@ extern crate alloc;
 use wasmshim_aarch64::Cpu;
 use wasmshim_aarch64_translate::abi as jit;
 use wasmshim_aarch64_translate::abi::CTX_SIZE;
-use wasmshim_cpu::{Event, GuestCpu, SyscallFrame};
+use wasmshim_cpu::{Event, GuestCpu, GuestMemory, SyscallFrame};
 
 use crate::mem::{ChainState, EngineMem};
 use crate::state::instance_state;
@@ -69,6 +69,10 @@ pub struct Tier {
     pub page_insns: u32,
     /// Report the first interpreted block of each page version ([`Stop::Probe`]).
     pub probe: bool,
+    /// Heat below which no report of a page can pay its rent
+    /// (`wasmshim_translate::tier::Policy::rent_floor`): windows before such reports count no
+    /// blocks.
+    pub count_from: u32,
     pub stats: Stats,
 }
 
@@ -153,6 +157,10 @@ fn exec(_slot: u32, _cpu: usize, _tlb: usize, _ctx: usize) -> i32 {
     unreachable!("translated code only exists in a Wasm engine")
 }
 
+/// The dispatcher's handle on the block counts of the page it last ran in its counting
+/// window: by (page number, generation), the counts, and the page (`crate::window`).
+type Counting = ((u64, u32), *mut [u16; 1024], (u64, u64, u64));
+
 /// Runs `cpu` on `mem` for at most `*left` instructions (decremented as they retire).
 ///
 /// # Safety
@@ -175,6 +183,13 @@ pub unsafe fn dispatch(
     // (`EngineMem::page_run`): code running across a few pages asks it only when it changes
     // page. Translations are installed only between dispatches.
     let mut last: ((u64, u32), Option<Option<[u64; 16]>>) = ((u64::MAX, 0), None);
+    // The block counts of the page last run in its counting window, by (page number,
+    // generation), with the page they belong to (`crate::window`).
+    let mut counting: Counting = (
+        (u64::MAX, 0),
+        core::ptr::null_mut(),
+        (u64::MAX, u64::MAX, u64::MAX),
+    );
     // SAFETY: see the function contract; no reference to `*cpu`/`*mem` lives across `exec`.
     let stop = unsafe {
         loop {
@@ -274,16 +289,21 @@ pub unsafe fn dispatch(
                     }
                 }
             }
-            // Blocks are counted one at a time while the run-time tier counts them: always for
-            // a block trigger alone; with a page trigger only in the window before each of the
-            // page's reports (their counts choose what its translation takes), the page running
-            // in one call up to the window (`room` instructions).
-            let room = if tier.page_insns > 0 {
-                u64::from((*mem).page_window(pc, tier.page_insns))
+            // With a block trigger the tier counts blocks one at a time. With a page trigger a
+            // page runs in one call up to its counting window (`room` instructions); in the
+            // window its page runs also count its blocks (`window::counts`), whose counts choose
+            // what its translation takes, and stop where its report is due (`due`).
+            let blocks = tier.threshold > 0;
+            let (room, due) = if tier.page_insns > 0 && !blocks {
+                let (room, due) = (*mem).page_state(pc, tier.page_insns, tier.count_from);
+                (u64::from(room), u64::from(due))
             } else {
-                u64::MAX
+                (u64::MAX, u64::MAX)
             };
-            let blocks = (tier.threshold > 0 && tier.page_insns == 0) || room == 0;
+            // Due (where nothing may run, the interpreter faults below).
+            if due == 0 && (*mem).page_due(pc, tier.page_insns) && (*mem).executable(pc) {
+                break Stop::Hot(pc);
+            }
             if blocks {
                 let n = (*mem).bump(pc);
                 if n == tier.threshold
@@ -320,11 +340,34 @@ pub unsafe fn dispatch(
             }
             tier.stats.interp_blocks += 1;
             let before = (*cpu).retired();
-            let ev = match &last.1 {
+            // The page's block counts while it is in its window (kept apart from `*mem`).
+            let counts = if room == 0 {
+                let key = (pc >> 12, (*mem).generation());
+                if counting.0 != key || !crate::window::holds(counting.2) {
+                    let page = ((*mem).space(), pc >> 12, (*mem).paged().code_version(pc));
+                    counting = (key, crate::window::counts(page), page);
+                }
+                Some(counting.1)
+            } else {
+                None
+            };
+            let ev = match (&last.1, counts) {
                 _ if blocks => (*cpu).run_block(&mut *mem, *left),
-                None => (*cpu).run_block(&mut *mem, *left),
-                Some(None) => (*cpu).run_page_plain(&mut *mem, (*left).min(room)),
-                Some(Some(entries)) => (*cpu).run_page(&mut *mem, (*left).min(room), entries),
+                (None, counts) => {
+                    if let Some(c) = counts {
+                        let c = &mut *c;
+                        let i = ((pc >> 2) & 1023) as usize;
+                        c[i] = c[i].saturating_add(1);
+                    }
+                    (*cpu).run_block(&mut *mem, *left)
+                }
+                (Some(entries), Some(c)) => {
+                    (*cpu).run_page_counting(&mut *mem, *left, entries.as_ref(), &mut *c, due)
+                }
+                (Some(None), None) => (*cpu).run_page_plain(&mut *mem, (*left).min(room)),
+                (Some(Some(entries)), None) => {
+                    (*cpu).run_page(&mut *mem, (*left).min(room), entries)
+                }
             };
             let ran = (*cpu).retired() - before;
             tier.stats.insns_interp += ran;

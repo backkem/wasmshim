@@ -958,11 +958,12 @@ impl EngineMem {
     }
 
     /// Interpreted instructions `pc`'s page runs before its counting window, the last quarter
-    /// before its next report ([`EngineMem::page_due`] with floor `n`): 0 inside the window or
-    /// past it. Its blocks are counted one at a time only there, which is where their counts
-    /// choose what its translation takes; elsewhere the page runs in one call.
+    /// of the stretch before its next report ([`EngineMem::page_due`] with floor `n`), and
+    /// before that report: 0 inside the window, or once it is due. Its blocks are counted only
+    /// in the window, which is where their counts choose what its translation takes, and only
+    /// before a report at `count_from` interpreted instructions or more.
     #[inline]
-    pub fn page_window(&self, pc: u64, n: u32) -> u32 {
+    pub fn page_state(&self, pc: u64, n: u32, count_from: u32) -> (u32, u32) {
         let vpn = pc >> 12;
         let (count, next) = match self.page_counts.get((vpn as usize) & (PAGE_COUNTERS - 1)) {
             Some(&(at, count, next)) if at == vpn => (count, next),
@@ -970,12 +971,14 @@ impl EngineMem {
         };
         // The window is the last quarter of the stretch since the last report: of 0 to the
         // floor at first, then of half the next report to it (reports double).
-        let start = if next <= n {
-            n - n / 4
+        let (start, due) = if next <= n {
+            (n - n / 4, n)
         } else {
-            next - next / 8
+            (next - next / 8, next)
         };
-        start.saturating_sub(count)
+        // A report that cannot pay its rent (below `count_from`) needs no counts: no window.
+        let start = if due < count_from { due } else { start };
+        (start.saturating_sub(count), due.saturating_sub(count))
     }
 
     /// The instructions `pc`'s page interpreted since its last translation.
@@ -1037,13 +1040,17 @@ impl EngineMem {
         let page = pc & !PAGE_MASK;
         let bytes = self.mem.page_bytes(pc)?.to_vec();
         let version = self.mem.code_version(pc);
-        let warm = (0..PAGE_SIZE)
-            .step_by(4)
-            .filter_map(|o| {
-                let n = self.count(page + o);
-                (n > 0).then_some((o as u16, n))
-            })
-            .collect();
+        // A page in its counting window has its counts apart (`crate::window`); a block
+        // trigger counts here.
+        let warm = crate::window::warm(self.space(), pc, version).unwrap_or_else(|| {
+            (0..PAGE_SIZE)
+                .step_by(4)
+                .filter_map(|o| {
+                    let n = self.count(page + o);
+                    (n > 0).then_some((o as u16, n))
+                })
+                .collect()
+        });
         // The address is only a tag: the version is never reused by another address space
         // (`GuestMemory::code_version`), and when this address space goes the tier forgets
         // the tag (`Drop`), so one allocated where it was cannot inherit its page states.

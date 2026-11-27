@@ -158,6 +158,12 @@ impl Policy {
         }
     }
 
+    /// The heat a page needs before any translation of it can pay its rent: [`Policy::rent`]
+    /// times [`Policy::rent_base`] (saturating).
+    pub fn rent_floor(&self) -> u32 {
+        self.rent.saturating_mul(self.rent_base)
+    }
+
     /// `true` if the tier translates anything: a block trigger or a page trigger.
     pub fn on(&self) -> bool {
         self.threshold > 0 || self.page_insns > 0
@@ -514,6 +520,20 @@ impl Tier {
             hot.entries = entries;
             hot.translations = hot.translations.saturating_add(1);
         }
+    }
+
+    /// Before reading the page of a report, with the instructions it interpreted since its last
+    /// translation (`heat`): `false` (the report counts as renting) while that cannot pay the
+    /// rent of even the smallest translation ([`Policy::rent`] times [`Policy::rent_base`]),
+    /// so the engine skips the plan. Cheap: no page is read, hashed or decoded.
+    pub fn affords(&mut self, heat: u64) -> bool {
+        self.heat = heat;
+        if heat >= u64::from(self.policy.rent_floor()) {
+            return true;
+        }
+        self.stats.hot += 1;
+        self.stats.renting += 1;
+        false
     }
 
     /// Before [`Tier::plan`], with the instructions the machine retired so far: `false` (and
