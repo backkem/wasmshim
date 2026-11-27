@@ -1,6 +1,6 @@
 # wasmshim in the browser
 
-`wasmshim-linux-node` in a browser tab: the page does what [`wasmshim-run`](, exact-range release, slots handed out again, and 1000 instantiate/release cycles with the table not growing../crates/linux-run) does
+`wasmshim-linux-node` in a browser tab: the page does what [`wasmshim-run`](../crates/linux-run) does
 natively (a virtual clock, seeded entropy, the root filesystem as a blob, stdio, the exit
 status) and runs [toybox](https://landley.net/toybox/), an unmodified static AArch64 binary,
 from a small image ([`images/toybox.toml`](../images/toybox.toml)). Live at
