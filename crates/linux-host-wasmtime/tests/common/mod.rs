@@ -23,7 +23,7 @@ use wasmshim_cpu::{
     Access, CpuContext, Event, Fault, GuestCpu, GuestMemory, MemFault, MemFaultKind, PAGE_SIZE,
     PagedMemory, Perms, SharedMemory, SharedPages,
 };
-use wasmshim_cpu_remote::{Remote, RemoteCpu, RemoteMemory, config};
+use wasmshim_cpu_remote::{Remote, RemoteCpu, config};
 use wasmshim_wasmtime::{EngineInstance, engine_config};
 use wasmtime::{Engine, Module};
 
@@ -211,9 +211,11 @@ pub enum Tier {
 /// The interpreter and the engine, driven with the same operations.
 pub struct Pair {
     remote: Remote<EngineInstance>,
-    emem: RemoteMemory<EngineInstance>,
+    emem: Box<dyn GuestMemory>,
     ecpu: RemoteCpu<EngineInstance>,
-    imem: PagedMemory,
+    imem: Box<dyn GuestMemory>,
+    /// The address spaces forked from, most recent last (the interpreter's, the engine's).
+    parents: Vec<(Box<dyn GuestMemory>, Box<dyn GuestMemory>)>,
     pub icpu: Cpu,
     /// Memory objects: the interpreter's and the engine's.
     objects: Vec<(Rc<SharedPages>, Rc<dyn SharedMemory>)>,
@@ -234,10 +236,11 @@ impl Pair {
         };
         remote.configure(config::THRESHOLD, threshold);
         Self {
-            emem: remote.new_memory(),
+            emem: Box::new(remote.new_memory()),
             ecpu: remote.new_cpu(),
             remote,
-            imem: PagedMemory::new(),
+            imem: Box::new(PagedMemory::new()),
+            parents: Vec::new(),
             icpu: Cpu::new(),
             objects: Vec::new(),
             view: Vec::new(),
@@ -286,6 +289,22 @@ impl Pair {
         self.emem.protect(addr, PAGE_SIZE, perms).unwrap();
     }
 
+    /// Forks: the address spaces become copy-on-write copies of the current ones, which are
+    /// kept ([`Pair::swap_parent`]). The registers carry on.
+    pub fn fork(&mut self) {
+        let (i, e) = (self.imem.duplicate(), self.emem.duplicate());
+        let i = std::mem::replace(&mut self.imem, i);
+        let e = std::mem::replace(&mut self.emem, e);
+        self.parents.push((i, e));
+    }
+
+    /// Swaps the current address spaces with those last forked from.
+    pub fn swap_parent(&mut self) {
+        let (i, e) = self.parents.last_mut().expect("a fork");
+        std::mem::swap(&mut self.imem, i);
+        std::mem::swap(&mut self.emem, e);
+    }
+
     /// Sets general register `r` on both.
     pub fn set_x(&mut self, r: usize, value: u64) {
         let CpuContext::A64(mut ctx) = self.icpu.context();
@@ -326,8 +345,8 @@ impl Pair {
             assert!(self.imem.set_watch(&self.view));
             assert!(self.emem.set_watch(&self.view));
         }
-        let want = self.icpu.run_until_event(&mut self.imem, BUDGET);
-        let got = self.ecpu.run_until_event(&mut self.emem, BUDGET);
+        let want = self.icpu.run_until_event(&mut *self.imem, BUDGET);
+        let got = self.ecpu.run_until_event(&mut *self.emem, BUDGET);
         if viewing {
             self.imem.set_watch(&[]);
             self.emem.set_watch(&[]);

@@ -156,10 +156,7 @@ impl Engine {
                 self.values.push(id);
             }
             service::DUP_MEM => {
-                let src = self.mem(at(0));
-                // The pages become shared: no direct writes through the source's TLB.
-                src.drop_write_entries();
-                let copy = EngineMem::new(src.mem.clone());
+                let copy = self.mem(at(0)).fork();
                 let id = Self::put(&mut self.mems, Box::new(copy));
                 self.values.push(id);
             }

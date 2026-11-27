@@ -132,7 +132,12 @@ that the engine instance builds once. So a new address space (every `fork` and `
 pays per page it enters and per entry it runs, not for every block of every page: toybox's
 pages hold about 300 entries each, of which a short-lived process runs a few. Entries looked
 up before their page was found are looked up again, and nothing resolved under an older code
-version is used.
+version is used. A forked address space (`EngineMem::fork`) inherits the page records that
+are still current, at its own code versions: a record holds exactly while the page's version
+is unchanged (it was made while the page was executable, and any store into it, change of its
+execute permission or remapping moves the version), and copy-on-write gives the copy the same
+bytes and permissions. Its entries are resolved again, each still checked for execute
+permission and version.
 
 **Run-time tier.** With a host that can instantiate modules, a block whose interpreted
 executions reach `Policy::threshold` gets its page translated (with the page's other warm

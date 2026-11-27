@@ -108,6 +108,8 @@ pub struct MemStats {
     pub aot_regions: u64,
     /// Entries of those pages resolved (dispatched to at least once per code version).
     pub aot_entries: u64,
+    /// Of `aot_regions`, the pages inherited from the address space this one was forked from.
+    pub aot_inherited: u64,
     /// Regions installed by the run-time tier.
     pub jit_regions: u64,
     pub killed: u64,
@@ -214,6 +216,41 @@ impl EngineMem {
             chain_pages: vec![0; (CHAIN_PAGE_BITS / 64) as usize].into_boxed_slice(),
             stats: MemStats::default(),
         }
+    }
+
+    /// A copy-on-write copy of this address space (`fork`), which inherits the pages the
+    /// directory found here, so the copy does not look them up again.
+    ///
+    /// Sound because a page record holds exactly while the page's code version is the one it
+    /// was made at: it was made while the page was executable and its bytes were the directory
+    /// page's, and any later store into it, change of its execute permission or remapping
+    /// moves the version (shared pages, whose bytes change elsewhere, are never recorded).
+    /// The copy shares those bytes and permissions, so a record still current here holds there
+    /// at the copy's version of the page. Nothing else carries over: entries are resolved
+    /// again, each still checked for execute permission and code version when it is.
+    pub fn fork(&self) -> Self {
+        // The pages become shared: no direct writes through this TLB any more.
+        self.drop_write_entries();
+        let mut copy = Self::new(self.mem.clone());
+        for (&vpn, st) in &self.aot_pages {
+            let Some((page, _)) = st.page else { continue };
+            if st.version != self.mem.code_version(vpn << 12) {
+                continue;
+            }
+            let version = copy.mem.code_version(vpn << 12);
+            let region = copy.record_page(vpn, version);
+            copy.stats.aot_inherited += 1;
+            copy.aot_pages.insert(
+                vpn,
+                PageAot {
+                    version,
+                    probes: AOT_PROBES,
+                    done: true,
+                    page: Some((page, region)),
+                },
+            );
+        }
+        copy
     }
 
     /// Address of the chain table, and the epoch its entries must carry.
@@ -821,9 +858,7 @@ impl GuestMemory for EngineMem {
     }
 
     fn duplicate(&self) -> Box<dyn GuestMemory> {
-        // The pages become shared: no direct writes through this TLB any more.
-        self.drop_write_entries();
-        Box::new(EngineMem::new(self.mem.clone()))
+        Box::new(self.fork())
     }
 
     fn as_any(&self) -> Option<&dyn core::any::Any> {
