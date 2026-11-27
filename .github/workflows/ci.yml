@@ -62,3 +62,7 @@ jobs:
           test "$out" = hello
           # The engine prints this line with translated=0 too: require that translated code ran.
           grep -Eq "engine: translated=[1-9]" stats
+      # Five real programs on both nodes: output, exit status, retired count and virtual time
+      # must agree (wall time is not measured here). Uses the nodes and runner built above.
+      - name: interpreted and translated agree on real programs
+        run: cargo xtask bench --check --no-build

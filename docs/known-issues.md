@@ -56,11 +56,16 @@ message queue sizes (`msgctl(IPC_SET)`) are not counted against it.
 
 ## Tests
 
-- **No `cargo test` runs a real program end to end.** CI's smoke job does (toybox, interpreted
-  and translated); the unit and differential tests cover the layers.
+- **No `cargo test` runs a real program end to end.** CI's smoke job does: toybox `echo
+  hello` interpreted and translated, and `cargo xtask bench --check`
+  ([benchmarks.md](benchmarks.md)), five toybox workloads whose output, exit status, retired
+  count and virtual time must agree between the interpreter and translated code. The unit and
+  differential tests cover the layers.
 - **The engine's translated path** (dispatcher, memory fills, block chaining) is exercised only
   in WebAssembly builds: by that smoke job, the page's test, and
   [`execute_permission.rs`](../crates/linux-host-wasmtime/tests/execute_permission.rs), which
   builds the engine module under `cargo test` and checks dispatch and chaining against the
   interpreter for execute permission only (its code does no memory accesses).
+- **Nothing tracks wall time.** `cargo xtask bench` measures it on request; no job records it
+  or compares it with an earlier run.
 - **[syscalls.md](syscalls.md) is kept by hand**: no test compares it with the dispatch table.
