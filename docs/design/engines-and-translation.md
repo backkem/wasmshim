@@ -258,10 +258,10 @@ cleared between runs).
 
   | node | pages | blocks | Wasm | node size | translated | run (one host) |
   |---|---|---|---|---|---|---|
-  | interpreter | | | | 19.4 MB | 0% | 28.8 s |
-  | sweep | 195 | 41,834 | 17,724 KiB | 38.7 MB | 99.5% | 4.8 s |
-  | profile | 45 | 1,836 | 833 KiB | 20.5 MB | 99.8% | 4.0 s |
-  | profile, `--max-pages 11` (90.1% of the heat) | 11 | 867 | 395 KiB | 19.9 MB | 87.7% | 11.9 s |
+  | interpreter | | | | 19.4 MB | 0% | 21.6 s |
+  | sweep | 195 | 41,834 | 18,149 KiB | 39.2 MB | 99.7% | 3.8 s |
+  | profile | 45 | 1,836 | 856 KiB | 20.5 MB | 99.98% | 3.0 s |
+  | profile, `--max-pages 11` (90.1% of the heat) | 11 | 867 | 406 KiB | 19.9 MB | 87.8% | 8.2 s |
 
   The profile node runs slightly more of this workload translated than the sweep node: a profile
   names every block entry the run took, indirect branch targets included, which a linear sweep
