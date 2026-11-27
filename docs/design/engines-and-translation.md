@@ -120,6 +120,18 @@ page's permissions (`map`, `unmap`, `protect`, `set_watch`, set and cleared arou
 thread's runs while a debugger watches) drops both of its entries. The translation format is
 not involved: translated code does not know why a check misses.
 
+**Stores outside translated code.** A store by the interpreter or the personality may make
+its page resident or private (copy-on-write), so the page's read entry may point at the old
+host page. A successful store within one page keeps that entry, derived again as a fill would
+derive it (the page's current host address, or no entry if the page may not be read now); a
+failed store, or one that crosses a page boundary (the personality's copies into guest memory,
+an unaligned store), drops the entries of the pages it touched. Dropping the entry on every
+store made an in-place loop miss on every iteration: inside a loop, a miss leaves the region
+(`EXIT_MEM`), the interpreter runs the rest of that block, its store into the page the loop
+reads dropped the entry, and the next iteration's load missed again. AES-GCM over a TLS
+record, whose loop body is one block of about 200 instructions, ran a third of its time in
+the interpreter that way.
+
 **Execute permission.** Translations are found by content, but a page gets them only while it
 is executable (the ahead-of-time lookup, `install_page` and the run-time tier's `hot_page`
 check), and they run only while the page's code version is the one they were installed at.

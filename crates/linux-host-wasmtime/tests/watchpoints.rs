@@ -160,3 +160,32 @@ fn a_read_and_write_watch_stops_every_access_aot() {
 fn a_read_and_write_watch_stops_every_access_jit() {
     read_write_watch(Tier::Jit);
 }
+
+/// A store the interpreter executes into a page whose reads the view denies, then a
+/// translated load of that page: the store keeps no read entry the view would deny, so the
+/// load stops where the interpreter stops. The load's entry was filled before the view.
+fn interpreted_store_then_translated_load(tier: Tier) {
+    let mut t = setup(tier);
+    warm(&mut t);
+    let load = MEM_CODE + MEM_LOAD;
+    for round in 0..3 {
+        // A fresh copy of the store page each round, so its first run is interpreted in both
+        // tiers (it is never translated ahead of time).
+        t.map(MEM_STORE, Perms::RX, &page_store_then_load());
+        t.set_x(2, 0x1000 + round);
+        t.watch(&[(MEM_DATA, Perms::R)]);
+        t.faults_on(MEM_STORE, load, MEM_DATA + 48, Access::Read);
+        t.watch(&[]);
+        unwatched(&mut t);
+    }
+}
+
+#[test]
+fn an_interpreted_store_opens_no_read_watched_page_to_translated_loads_aot() {
+    interpreted_store_then_translated_load(Tier::Aot);
+}
+
+#[test]
+fn an_interpreted_store_opens_no_read_watched_page_to_translated_loads_jit() {
+    interpreted_store_then_translated_load(Tier::Jit);
+}

@@ -1103,15 +1103,28 @@ impl GuestMemory for EngineMem {
 }
 
 impl EngineMem {
-    /// After a write through the interpreter or the personality: the page may have become
-    /// resident or private (a new host address), so its read entry is stale. While translated
-    /// code's slow path runs, refill both entries.
+    /// After a write through the interpreter or the personality. The page may have become
+    /// resident or private (a new host address), so its read entry may be stale.
+    ///
+    /// * A successful write within one page keeps that page's read entry, if it has one,
+    ///   derived again from the page as a fill derives it (the new host address, or no entry if
+    ///   the page may not be read now). Dropping it instead made a loop miss on every
+    ///   iteration when the interpreter ran part of it: a load misses in translated code, which
+    ///   leaves the region (a memory side exit), the interpreter runs the rest of that block,
+    ///   its store into the page drops the entry, and the next iteration's load misses again.
+    /// * A failed write, or one that crosses a page boundary (the personality's copies into
+    ///   guest memory, an unaligned store), drops the read entries of the pages it touched.
+    ///
+    /// While translated code's slow path runs, refill both entries.
     #[inline]
     fn after_write(&mut self, addr: u64, len: u64, ok: bool) {
-        if len <= 16 && (addr & PAGE_MASK) + len <= PAGE_SIZE {
+        if (addr & PAGE_MASK) + len <= PAGE_SIZE {
             let i = vpn_index(addr);
             if self.tlb[i].get().tag == addr & !PAGE_MASK {
-                self.tlb[i].set(EMPTY);
+                match self.mem.host_read_page(addr) {
+                    Some(host) if ok => self.set_entry(false, addr, host),
+                    _ => self.tlb[i].set(EMPTY),
+                }
             }
         } else {
             self.invalidate(addr, len, false);
@@ -1177,5 +1190,115 @@ mod tests {
         for p in 0..pages {
             assert!(holds(&m, false, start + p * PAGE_SIZE), "page {p}");
         }
+    }
+
+    /// The host address (low 32 bits) the read entry of `addr`'s page stands for, if any.
+    fn read_entry(m: &EngineMem, addr: u64) -> Option<u32> {
+        let e = m.tlb[vpn_index(addr)].get();
+        (e.tag == addr & !PAGE_MASK).then(|| e.addend.wrapping_add(e.tag as u32))
+    }
+
+    /// The low 32 bits of the host address a fill would give `addr`'s page for reading now.
+    fn fill_host(m: &EngineMem, addr: u64) -> Option<u32> {
+        m.mem.host_read_page(addr).map(|h| h as u32)
+    }
+
+    const DATA: u64 = 0x4000_0000;
+
+    fn one_page(perms: Perms) -> EngineMem {
+        let mut paged = PagedMemory::new();
+        paged.map(DATA, PAGE_SIZE, perms).unwrap();
+        EngineMem::new(paged)
+    }
+
+    #[test]
+    fn a_store_keeps_the_read_entry_of_its_page_where_the_page_now_is() {
+        // A page never written reads as the shared zero page; the first store makes it
+        // resident, at a new host address: the entry follows it.
+        let mut m = one_page(Perms::RW);
+        assert!(m.fill_for_jit(DATA + 8, false).is_some());
+        let before = read_entry(&m, DATA).unwrap();
+        m.write_u64(DATA + 8, 0x1234).unwrap();
+        let after = read_entry(&m, DATA).expect("the read entry stays");
+        assert_eq!(Some(after), fill_host(&m, DATA));
+        assert_ne!(
+            after, before,
+            "the zero page was replaced by the resident page"
+        );
+        // Stores within the page, of any size, keep it.
+        m.write(DATA + 0x100, &[7; 64]).unwrap();
+        m.write_u8(DATA + 0xfff, 1).unwrap();
+        assert_eq!(read_entry(&m, DATA), Some(after));
+    }
+
+    #[test]
+    fn after_a_fork_each_side_s_store_moves_only_its_own_entry() {
+        let mut parent = one_page(Perms::RW);
+        parent.write_u64(DATA, 1).unwrap();
+        let mut child = parent.fork();
+        for m in [&mut parent, &mut child] {
+            assert!(m.fill_for_jit(DATA, false).is_some());
+        }
+        let shared = read_entry(&parent, DATA).unwrap();
+        assert_eq!(read_entry(&child, DATA), Some(shared));
+        // The child's store copies the page: its entry follows the copy, the parent's stays.
+        child.write_u64(DATA, 2).unwrap();
+        assert_eq!(read_entry(&child, DATA), fill_host(&child, DATA));
+        assert_ne!(read_entry(&child, DATA), Some(shared));
+        assert_eq!(read_entry(&parent, DATA), Some(shared));
+        // And the other way round.
+        parent.write_u64(DATA, 3).unwrap();
+        assert_eq!(read_entry(&parent, DATA), fill_host(&parent, DATA));
+        assert_eq!(parent.read_u64(DATA), Ok(3));
+        assert_eq!(child.read_u64(DATA), Ok(2));
+    }
+
+    #[test]
+    fn a_store_never_makes_a_read_entry_for_a_page_that_may_not_be_read() {
+        // A debugger's view that denies reads (writes allowed): setting it drops the entry,
+        // and a store under it does not bring one back.
+        let mut m = one_page(Perms::RW);
+        assert!(m.fill_for_jit(DATA, false).is_some());
+        assert!(m.set_watch(&[(DATA, Perms::R)]));
+        assert_eq!(read_entry(&m, DATA), None);
+        m.write_u64(DATA, 5).unwrap();
+        assert_eq!(read_entry(&m, DATA), None);
+        assert!(!holds(&m, true, DATA));
+        m.set_watch(&[]);
+        assert_eq!(read_entry(&m, DATA), None);
+    }
+
+    #[test]
+    fn a_failed_store_or_one_across_pages_drops_the_read_entries() {
+        // Read-only: the store fails, the entry goes (as before).
+        let mut m = one_page(Perms::R);
+        assert!(m.fill_for_jit(DATA, false).is_some());
+        assert!(m.write_u64(DATA, 5).is_err());
+        assert_eq!(read_entry(&m, DATA), None);
+        // Across a page boundary: both pages' entries go.
+        let mut paged = PagedMemory::new();
+        paged.map(DATA, 2 * PAGE_SIZE, Perms::RW).unwrap();
+        let mut m = EngineMem::new(paged);
+        for page in [DATA, DATA + PAGE_SIZE] {
+            assert!(m.fill_for_jit(page, false).is_some());
+        }
+        m.write(DATA + PAGE_SIZE - 4, &[1; 8]).unwrap();
+        assert_eq!(read_entry(&m, DATA), None);
+        assert_eq!(read_entry(&m, DATA + PAGE_SIZE), None);
+    }
+
+    #[test]
+    fn a_store_into_code_still_moves_the_code_version_and_gets_no_write_entry() {
+        let mut m = one_page(Perms::RWX);
+        assert!(m.fill_for_jit(DATA, false).is_some());
+        assert!(
+            m.fill_for_jit(DATA, true).is_none(),
+            "no write entry for code"
+        );
+        let version = m.mem.code_version(DATA);
+        m.write_u32(DATA, 0xd503_201f).unwrap();
+        assert_ne!(m.mem.code_version(DATA), version);
+        assert_eq!(read_entry(&m, DATA), fill_host(&m, DATA));
+        assert!(!holds(&m, true, DATA));
     }
 }

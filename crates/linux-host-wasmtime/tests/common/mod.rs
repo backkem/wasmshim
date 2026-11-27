@@ -150,6 +150,32 @@ pub fn page_lse() -> Vec<u8> {
 pub const LSE_ENTRIES: [u64; 7] = [0, 8, 0x10, 0x18, 0x20, 0x30, 0x38];
 pub const LSE_LOOP: u64 = 0x20;
 
+/// A loop at offset 0 that loads at `x3`, adds one, stores at `x5 + 8` (the same page when
+/// `x5 == x3`: an in-place loop) and counts `x2` down; then a system call at [`INPLACE_EXIT`].
+pub fn page_inplace() -> Vec<u8> {
+    let w = |v: u32| format!(".word {v:#x}");
+    page_at(
+        0,
+        &[
+            w(0xf940_0064), // ldr x4, [x3]
+            w(0x9100_0484), // add x4, x4, #1
+            w(0xf900_04a4), // str x4, [x5, #8]
+            w(0xf100_0442), // subs x2, x2, #1
+            w(0x54ff_ff81), // b.ne .-16
+            "svc #0".into(),
+        ]
+        .join(";"),
+    )
+}
+pub const INPLACE_EXIT: u64 = 0x14;
+
+/// Code at [`MEM_STORE`] (never translated ahead of time) that stores `x2` at `x3 + 64` and
+/// branches to the lone load of [`page_m`].
+pub fn page_store_then_load() -> Vec<u8> {
+    let load = MEM_CODE + MEM_LOAD;
+    page_at(MEM_STORE, &format!(".word 0xf9002062; b {load:#x}"))
+}
+
 fn page_at(at: u64, text: &str) -> Vec<u8> {
     let mut page = assemble_bytes(text, at).unwrap();
     page.resize(PAGE, 0);
@@ -166,8 +192,11 @@ pub const SHARED_W: u64 = 0x60_0000;
 pub const MEM_CODE: u64 = 0x70_0000;
 pub const MEM_CHAIN: u64 = 0x70_2000;
 pub const MEM_DATA: u64 = 0x80_0000;
+pub const MEM_STORE: u64 = 0x70_4000;
 pub const LSE_CODE: u64 = 0x90_0000;
 pub const LSE_DATA: u64 = 0xa0_0000;
+pub const INPLACE_CODE: u64 = 0xb0_0000;
+pub const INPLACE_DATA: u64 = 0xc0_0000;
 
 /// The pages linked into the engine as ahead-of-time translations (a page is found by its
 /// content wherever it is mapped).
@@ -185,6 +214,7 @@ fn aot_object() -> Vec<u8> {
         profile(page_s(), &S_ENTRIES),
         // The loop's exit (0x2c) is a block entry too.
         profile(page_lse(), &[0, 8, 0x10, 0x18, 0x20, 0x2c, 0x30, 0x38]),
+        profile(page_inplace(), &[0, INPLACE_EXIT]),
     ];
     let translated: Vec<_> = pages.iter().map(translate_page).collect();
     object(&translated).0
@@ -457,6 +487,12 @@ impl Pair {
     /// Runs from `pc`, which must reach a system call.
     pub fn syscall(&mut self, pc: u64) {
         let ev = self.run(pc);
+        assert!(matches!(ev, Event::Syscall(_)), "{pc:#x}: {ev:?}");
+    }
+
+    /// [`Pair::syscall`] with a budget of `budget` instructions.
+    pub fn syscall_with(&mut self, pc: u64, budget: u64) {
+        let ev = self.run_with(pc, budget);
         assert!(matches!(ev, Event::Syscall(_)), "{pc:#x}: {ev:?}");
     }
 
