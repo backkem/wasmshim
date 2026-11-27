@@ -496,6 +496,16 @@ impl Cpu {
                 };
                 self.set(rd, r);
             }
+            Inst::Crc32 {
+                castagnoli,
+                bytes,
+                rd,
+                rn,
+                rm,
+            } => {
+                let crc = crc32(self.get(rn) as u32, self.get(rm), bytes, castagnoli);
+                self.set(rd, u64::from(crc));
+            }
             Inst::Dp3 {
                 sf,
                 op,
@@ -866,4 +876,38 @@ pub(crate) fn le_u128(bytes: &[u8]) -> u128 {
     let mut buf = [0u8; 16];
     buf[..bytes.len()].copy_from_slice(bytes);
     u128::from_le_bytes(buf)
+}
+
+/// The byte-at-a-time table of a bit-reflected CRC-32 with polynomial `poly` (reflected).
+const fn crc_table(poly: u32) -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ poly } else { c >> 1 };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+/// CRC-32 (IEEE 802.3, polynomial 0x04C11DB7) and CRC-32C (Castagnoli, 0x1EDC6F41), reflected.
+static CRC32_TABLE: [u32; 256] = crc_table(0xEDB8_8320);
+static CRC32C_TABLE: [u32; 256] = crc_table(0x82F6_3B78);
+
+/// `CRC32*`/`CRC32C*`: `acc` updated with the low `bytes` bytes of `data`, low byte first.
+pub(crate) fn crc32(acc: u32, data: u64, bytes: u8, castagnoli: bool) -> u32 {
+    let table = if castagnoli {
+        &CRC32C_TABLE
+    } else {
+        &CRC32_TABLE
+    };
+    (0..u32::from(bytes)).fold(acc, |crc, i| {
+        let byte = (data >> (8 * i)) as u8;
+        (crc >> 8) ^ table[usize::from(crc as u8 ^ byte)]
+    })
 }

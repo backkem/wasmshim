@@ -40,7 +40,8 @@ Implemented:
 - **Register:** logical (shifted, with inversion), `ADD`/`SUB` shifted and extended,
   `ADC`/`SBC`(`S`), `CCMP`/`CCMN` (register and immediate), `CSEL`/`CSINC`/`CSINV`/`CSNEG`,
   `RBIT`, `REV16`, `REV32`, `REV`, `CLZ`, `CLS`, `UDIV`, `SDIV`, `LSLV`, `LSRV`, `ASRV`, `RORV`,
-  `MADD`, `MSUB`, `SMADDL`, `SMSUBL`, `UMADDL`, `UMSUBL`, `SMULH`, `UMULH`.
+  `MADD`, `MSUB`, `SMADDL`, `SMSUBL`, `UMADDL`, `UMSUBL`, `SMULH`, `UMULH`, `CRC32B/H/W/X` and
+  `CRC32CB/H/W/X` (not advertised in `AT_HWCAP` yet).
 - **Branches:** `B`, `BL`, `B.cond` (and `BC.cond`), `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, and the plain
   `BR`, `BLR`, `RET`.
 - **Loads and stores:** all sizes, signed and unsigned; unsigned offset, unscaled, unprivileged
@@ -56,7 +57,7 @@ Implemented:
   `DSB`/`DMB`/`ISB`/`SB` as `NOP`, `CLREX`, `DC ZVA`, and `DC CVAC`/`CVAU`/`CVAP`/`CVADP`/
   `CIVAC` and `IC IVAU` as `NOP` (memory is coherent).
 
-`Undefined`: `CRC32*`/`CRC32C*`, `PACGA`, the non-hint pointer-authentication instructions
+`Undefined`: `PACGA`, the non-hint pointer-authentication instructions
 (`BRAA`, `RETAA`, `LDRAA`, `PACIA` with a register, ...), CSSC (`ABS`, `CNT`, `CTZ`,
 `SMAX` ...), `RMIF`/`SETF8`/`SETF16`, MTE (`ADDG`, `SUBG`, `STGP`, ...), `MSR` (immediate)
 including `SMSTART`, `LDAPUR`/`STLUR`, LSE atomics on SIMD&FP registers, memory copy and set

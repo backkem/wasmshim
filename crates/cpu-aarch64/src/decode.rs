@@ -530,6 +530,20 @@ fn dp_register(i: u32) -> Inst {
                 Inst::Dp1 { sf, op, rd, rn }
             } else {
                 let op = match bits(i, 15, 10) {
+                    // CRC32{C}{B,H,W,X}: only the X form takes a 64-bit operand.
+                    op @ 0b010000..=0b010111 => {
+                        let sz = op & 3;
+                        if (sz == 3) != sf {
+                            return Inst::Undefined;
+                        }
+                        return Inst::Crc32 {
+                            castagnoli: op & 4 != 0,
+                            bytes: 1 << sz,
+                            rd,
+                            rn,
+                            rm,
+                        };
+                    }
                     0b000010 => Dp2Op::Udiv,
                     0b000011 => Dp2Op::Sdiv,
                     0b001000 => Dp2Op::Lslv,

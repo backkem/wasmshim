@@ -219,6 +219,70 @@ fn multiply_and_divide() {
     assert_eq!(m.x(8), 0x8000_0000);
 }
 
+/// `CRC32{C}{B,H,W,X} Wd, Wn, Rm` from the Arm ARM's field layout (sf, C, sz, Rm, Rn, Rd);
+/// spot-checked against LLVM's encodings in `crc32_instructions`.
+fn crc(c: bool, sz: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    u32::from(sz == 3) << 31 | 0x1ac0_4000 | rm << 16 | u32::from(c) << 12 | sz << 10 | rn << 5 | rd
+}
+
+#[test]
+fn crc32_instructions() {
+    // crc32b w5, w7, w20 ; crc32cx w15, w16, xzr (LLVM's encodings)
+    assert_eq!(crc(false, 0, 5, 7, 20), 0x1ad4_40e5);
+    assert_eq!(crc(true, 3, 15, 16, 31), 0x9adf_5e0f);
+    // The standard check values: "123456789", from all-ones, inverted at the end.
+    let msg = *b"123456789";
+    let word = |at: usize, n: usize| {
+        msg[at..at + n]
+            .iter()
+            .rev()
+            .fold(0u64, |v, &b| v << 8 | u64::from(b))
+    };
+    for (c, check) in [(false, 0xcbf4_3926u32), (true, 0xe306_9283)] {
+        // Every operand size: X+B, W+W+B, H x4+B, B x9; each piece in x1..x9, the
+        // accumulator in w0.
+        for (sz, n) in [(3u32, 8usize), (2, 4), (1, 2), (0, 1)] {
+            let mut code = Vec::new();
+            let mut regs = vec![(0u8, 0xdead_beef_ffff_ffffu64)];
+            let mut at = 0;
+            let mut r = 1u8;
+            while at < msg.len() {
+                let (sz, n) = if at + n <= msg.len() { (sz, n) } else { (0, 1) };
+                code.push(crc(c, sz, 0, 0, u32::from(r)));
+                // W, H and B forms read only the low bits of Rm.
+                let high = if sz == 3 { 0 } else { 0xa5a5_a5a5_0000_0000 };
+                regs.push((r, word(at, n) | high & !(u64::MAX >> (64 - 8 * n as u32))));
+                at += n;
+                r += 1;
+            }
+            let m = run(&code, &regs);
+            assert_eq!(
+                m.x(0),
+                u64::from(!check),
+                "C={c}, size {n}: zero-extended into x0"
+            );
+        }
+    }
+    // No inversion inside the instruction: a zero byte into a zero accumulator stays zero.
+    let m = run(&[crc(true, 0, 0, 1, 2)], &[(1, 0), (2, 0)]);
+    assert_eq!(m.x(0), 0);
+    // The reserved combinations: a 64-bit register form with a byte to word size, and the
+    // X size in a 32-bit form.
+    for word in [
+        crc(false, 0, 0, 1, 2) | 1 << 31,
+        crc(true, 3, 0, 1, 2) & !(1 << 31),
+    ] {
+        let mut m = M::new(&[word]);
+        assert_eq!(
+            m.cpu.run_until_event(&mut m.mem, 10),
+            Event::Fault(Fault::Undefined {
+                pc: CODE,
+                insn: word
+            })
+        );
+    }
+}
+
 #[test]
 fn one_source_ops() {
     // clz x0, x1 ; cls w2, w1 ; rbit w3, w1 ; rev x4, x1 ; rev16 w5, w1 ; rev32 x6, x1

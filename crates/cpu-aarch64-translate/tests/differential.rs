@@ -924,6 +924,33 @@ fn lse_atomics_after_a_fill() {
     JIT_OPTS.with(|o| o.set(None));
 }
 
+/// `CRC32{C}{B,H,W,X}`: the interpreter executes them for translated code (stepped); mixed
+/// with adds that run inline, so values cross the step both ways.
+#[test]
+fn crc32_steps_exactly() {
+    class_with(
+        "crc32",
+        26,
+        |_| 0,
+        |r| {
+            if r.below(3) == 0 {
+                // add xd, xn, #imm (no SP)
+                let (d, n) = (r.below(31) as u32, r.below(31) as u32);
+                return 0x9100_0000 | (r.below(4096) as u32) << 10 | n << 5 | d;
+            }
+            let sz = r.below(4) as u32;
+            let c = r.below(2) as u32;
+            u32::from(sz == 3) << 31
+                | 0x1ac0_4000
+                | rd(r) << 16
+                | c << 12
+                | sz << 10
+                | rd(r) << 5
+                | rd(r)
+        },
+    );
+}
+
 fn vr(r: &mut Rng) -> u32 {
     r.below(32) as u32
 }

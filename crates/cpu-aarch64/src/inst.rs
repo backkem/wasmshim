@@ -365,6 +365,16 @@ pub enum Inst {
         rn: Reg,
         rm: Reg,
     },
+    /// `CRC32B/H/W/X` and `CRC32CB/H/W/X`: `Wd` is the accumulator `Wn` updated with the low
+    /// `bytes` bytes of `Rm`, for CRC-32 (IEEE 802.3) or, with `castagnoli`, CRC-32C; the
+    /// bit-reflected form, with no inversion before or after.
+    Crc32 {
+        castagnoli: bool,
+        bytes: u8,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
     /// Three-source ops.
     Dp3 {
         sf: bool,

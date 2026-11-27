@@ -2095,6 +2095,11 @@ fn effects(inst: &Inst) -> Effects {
             gpr_writes: bit(*rd),
             ..none
         },
+        Inst::Crc32 { rd, rn, rm, .. } => Effects {
+            gpr_reads: bit(*rn) | bit(*rm),
+            gpr_writes: bit(*rd),
+            ..none
+        },
         Inst::Dp3 { rd, rn, rm, ra, .. } => Effects {
             gpr_reads: bit(*rn) | bit(*rm) | bit(*ra),
             gpr_writes: bit(*rd),
