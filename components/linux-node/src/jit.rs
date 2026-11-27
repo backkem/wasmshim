@@ -26,7 +26,8 @@ impl wasmshim_aarch64_engine::jit::Instantiate for HostJit {
                 self.off = true;
                 None
             }
-            Err(Error::Invalid(_)) => None,
+            // This module only: the engine keeps going.
+            Err(Error::Invalid(_) | Error::Declined(_)) => None,
         }
     }
 
