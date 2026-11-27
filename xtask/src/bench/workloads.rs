@@ -30,6 +30,9 @@ pub struct Workload {
     /// The guest's command line.
     pub argv: &'static [&'static str],
     pub expect: Expect,
+    /// The least share of its instructions the ahead-of-time node must run translated (the
+    /// share is deterministic for a build; this is about two points below what it measures).
+    pub min_translated: f64,
 }
 
 const SH: &str = "/bin/toybox";
@@ -42,6 +45,7 @@ pub const WORKLOADS: &[Workload] = &[
         what: "toybox true: the cost of starting a program, paid by every workload",
         argv: &[SH, "true"],
         expect: Expect::Stdout(""),
+        min_translated: 0.97,
     },
     Workload {
         name: "shell-loop",
@@ -55,6 +59,7 @@ pub const WORKLOADS: &[Workload] = &[
         ],
         // `tests::the_shell_loop_s_result`.
         expect: Expect::Stdout("729977\n"),
+        min_translated: 0.97,
     },
     Workload {
         name: "sort",
@@ -69,6 +74,7 @@ pub const WORKLOADS: &[Workload] = &[
         expect: Expect::Stdout(
             "3e2943fd5d7e1f31433fd1f7c34011cbcccd82df046419fa80f93069bc416670  -\n",
         ),
+        min_translated: 0.97,
     },
     Workload {
         name: "sha256sum",
@@ -78,6 +84,7 @@ pub const WORKLOADS: &[Workload] = &[
             path: "/bin/toybox",
             times: 3,
         },
+        min_translated: 0.97,
     },
     Workload {
         name: "fork-wait",
@@ -89,6 +96,7 @@ pub const WORKLOADS: &[Workload] = &[
             "i=0; while [ $i -lt 1000 ]; do toybox true; i=$((i + 1)); done; echo $i",
         ],
         expect: Expect::Stdout("1000\n"),
+        min_translated: 0.97,
     },
 ];
 

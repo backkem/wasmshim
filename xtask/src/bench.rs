@@ -6,7 +6,10 @@
 //! measures that wall-clock time on the workloads of [`workloads`] (programs of the toybox
 //! image, run through `wasmshim-run`), and fails when two variants (or two runs of one
 //! variant) disagree on standard output or error, exit status, retired instructions or
-//! virtual time. It never fails on a timing.
+//! virtual time. It also fails when the ahead-of-time variant runs less of a workload
+//! translated than the workload's floor ([`Workload::min_translated`]): the share is
+//! deterministic for a build, and a drop means translated code stopped covering or keeps
+//! leaving a hot loop. It never fails on a timing.
 //!
 //! A **variant** is a node file and the node options it runs with ([`Variant`]): by default
 //! the plain node interpreting (`--engine interp`) and the node with the image's code
@@ -54,6 +57,9 @@ pub struct Variant {
     pub node: PathBuf,
     /// Node options before the guest's command line (`--stats` is always added).
     pub args: Vec<String>,
+    /// Held to each workload's [`Workload::min_translated`] (a node built to run translated
+    /// code from this tree).
+    pub floor: bool,
 }
 
 impl Variant {
@@ -62,8 +68,26 @@ impl Variant {
             name: name.to_owned(),
             node,
             args: args.iter().map(|s| (*s).to_owned()).collect(),
+            floor: false,
         }
     }
+}
+
+/// Why `engine` (the translated and interpreted instruction counts of a run) is below `w`'s
+/// floor on the translated share, if it is.
+fn below_floor(w: &Workload, engine: Option<(u64, u64)>) -> Option<String> {
+    let Some((translated, interpreted)) = engine else {
+        return Some("printed no engine counters: it does not run the two-tier engine".into());
+    };
+    let share = translated as f64 / (translated + interpreted).max(1) as f64;
+    (share < w.min_translated).then(|| {
+        format!(
+            "ran {:.1}% of its instructions translated, below the floor of {:.1}%: translated \
+             code is missing or keeps leaving to the interpreter (docs/benchmarks.md)",
+            share * 100.0,
+            w.min_translated * 100.0
+        )
+    })
 }
 
 /// Where things are.
@@ -110,7 +134,10 @@ impl Paths {
 fn default_variants(paths: &Paths) -> Vec<Variant> {
     vec![
         Variant::new("interp", paths.plain_node.clone(), &["--engine", "interp"]),
-        Variant::new("aot", paths.aot_node.clone(), &[]),
+        Variant {
+            floor: true,
+            ..Variant::new("aot", paths.aot_node.clone(), &[])
+        },
     ]
 }
 
@@ -301,6 +328,11 @@ fn assert_exact(results: &Results<'_>, image: &[u8]) -> Result<()> {
                     w.name, s.outcome.exit, v.name
                 ));
             }
+            if v.floor
+                && let Some(problem) = below_floor(w, s.engine)
+            {
+                failures.push(format!("{}: {} {problem}", w.name, v.name));
+            }
             if s.outcome.stdout != want.as_bytes() {
                 failures.push(format!(
                     "{}: stdout on {} is {:?}, expected {want:?}",
@@ -328,7 +360,7 @@ fn assert_exact(results: &Results<'_>, image: &[u8]) -> Result<()> {
         }
     }
     bail!(
-        "the variants do not agree exactly ({} problem(s); the first run's output of each \
+        "the deterministic checks failed ({} problem(s); the first run's output of each \
          variant is in {}):\n  {}",
         failures.len(),
         dir.display(),
@@ -463,7 +495,10 @@ pub fn bench(args: &[String]) -> Result<()> {
     std::fs::write(&json, report::json(&results, &paths.root, exact.is_ok()))?;
     println!("xtask bench: {}", json.display());
     exact?;
-    println!("xtask bench: every variant agrees exactly on every workload");
+    println!(
+        "xtask bench: every variant agrees exactly on every workload, and every translated \
+         share is at or above its floor"
+    );
     Ok(())
 }
 
@@ -512,5 +547,36 @@ mod tests {
         ] {
             assert!(parse_args(&s(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_share_below_the_floor_is_a_failure() {
+        let w = workloads::select(&["sha256sum".into()]).unwrap()[0];
+        assert_eq!(w.min_translated, 0.97);
+        // At and above the floor: nothing to report.
+        assert_eq!(below_floor(w, Some((97, 3))), None);
+        assert_eq!(below_floor(w, Some((146_413_004, 1_464_933))), None);
+        // The share this workload ran at before the TLB index change.
+        let e = below_floor(w, Some((49_369_095, 98_508_842))).unwrap();
+        assert!(
+            e.starts_with("ran 33.4% of its instructions translated, below the floor of 97.0%"),
+            "{e}"
+        );
+        // A node without the two-tier engine prints no counters.
+        assert!(below_floor(w, None).unwrap().contains("no engine counters"));
+    }
+
+    #[test]
+    fn only_the_ahead_of_time_variant_is_held_to_the_floor() {
+        let paths = Paths::new(Path::new("root"));
+        let held: Vec<_> = default_variants(&paths)
+            .into_iter()
+            .map(|v| (v.name, v.floor))
+            .collect();
+        assert_eq!(
+            held,
+            [("interp".to_owned(), false), ("aot".to_owned(), true)]
+        );
+        assert!(!Variant::new("extra", PathBuf::from("x.wasm"), &[]).floor);
     }
 }

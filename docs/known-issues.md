@@ -56,7 +56,8 @@ message queue sizes (`msgctl(IPC_SET)`) are not counted against it.
 - **No `cargo test` runs a real program end to end.** CI's smoke job does: toybox `echo
   hello` interpreted and translated, and `cargo xtask bench --check`
   ([benchmarks.md](benchmarks.md)), five toybox workloads whose output, exit status, retired
-  count and virtual time must agree between the interpreter and translated code. The unit and
+  count and virtual time must agree between the interpreter and translated code, and that
+  must each run at least a floor share of their instructions translated. The unit and
   differential tests cover the layers.
 - **The engine's translated path** (dispatcher, memory fills, block chaining) runs only in
   WebAssembly builds. Under `cargo test`, the suites in

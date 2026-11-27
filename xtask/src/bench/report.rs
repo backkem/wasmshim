@@ -156,12 +156,21 @@ pub fn table(r: &Results<'_>) -> String {
         "(translations: the node's size minus the plain node's, the bytes the translated code adds)"
     );
 
-    let _ = writeln!(t, "\nShare of instructions that ran translated");
+    let _ = writeln!(
+        t,
+        "\nShare of instructions that ran translated (asserted: at least the floor for {})",
+        r.variants
+            .iter()
+            .filter(|v| v.floor)
+            .map(|v| v.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let _ = write!(t, "{:name_w$}", "workload");
     for v in &r.variants {
         let _ = write!(t, "  {:>8}", v.name);
     }
-    let _ = writeln!(t);
+    let _ = writeln!(t, "  {:>8}", "floor");
     for (w, row) in r.workloads.iter().zip(&r.cells) {
         let _ = write!(t, "{:name_w$}", w.name);
         for c in row {
@@ -172,7 +181,8 @@ pub fn table(r: &Results<'_>) -> String {
                 .map_or_else(|| "-".to_owned(), |e| format!("{:.1}%", share(e) * 100.0));
             let _ = write!(t, "  {cell:>8}");
         }
-        let _ = writeln!(t);
+        let floor = format!("{:.1}%", w.min_translated * 100.0);
+        let _ = writeln!(t, "  {floor:>8}");
     }
 
     if r.check {
@@ -254,6 +264,7 @@ pub fn json(r: &Results<'_>, root: &Path, exact: bool) -> String {
                 ("args", strs(&v.args)),
                 ("node_bytes", Json::Int(bytes)),
                 ("translation_bytes", Json::opt(added, Json::Int)),
+                ("held_to_floor", Json::Bool(v.floor)),
             ])
         })
         .collect();
@@ -300,6 +311,7 @@ pub fn json(r: &Results<'_>, root: &Path, exact: bool) -> String {
                 ("what", Json::str(w.what)),
                 ("argv", strs(w.argv)),
                 ("result", Json::opt(result, |j| j)),
+                ("min_translated_share", Json::Num(w.min_translated)),
                 ("engine", Json::Obj(engine)),
             ])
         })

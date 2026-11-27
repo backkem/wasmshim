@@ -5,7 +5,8 @@ translated code retire the same instructions and give the same output and virtua
 ([design/engines-and-translation.md](design/engines-and-translation.md)). `cargo xtask bench`
 measures the one thing that does differ, wall-clock time, on a few real programs. It also
 checks the promise on those programs: it **fails if two runs disagree** on anything
-deterministic, and it **never fails on a timing**.
+deterministic, or if translated code covers less of a workload than that workload's floor.
+It **never fails on a timing**.
 
 The code is in [`xtask/src/bench.rs`](../xtask/src/bench.rs) and
 [`xtask/src/bench/`](../xtask/src/bench/).
@@ -61,7 +62,9 @@ A variant is a node file plus the node options it runs with:
 | `aot` | the node with every code page of the image translated ahead of time (`cargo xtask aot toybox`) | default (`auto`, which is the two-tier engine) |
 
 The list is data (`default_variants` in `bench.rs`). Another kind of node is one more entry
-there, or `--node NAME=PATH` on the command line, with no other change.
+there, or `--node NAME=PATH` on the command line, with no other change. Only `aot` is held
+to the floors on the translated share (`floor: true` on its entry); a `--node` variant is
+not.
 
 **A node built from a profile** is a `--node` variant, not a default one: it needs a
 profiling node, a profiling run per workload and two more node builds, and `cargo xtask aot`
@@ -104,7 +107,16 @@ interpreted on that node, by design.
   virtual time. Each workload must also exit 0 with its expected stdout.
 - **Translated share.** The two-tier engine's counters (`engine: translated=…
   interpreted=…`) give the share of instructions that ran inside translated code. The
-  interpreter has no such line (`-`).
+  interpreter has no such line (`-`). The share is deterministic for a given build, so it is
+  checked like the exact results: each workload has a floor (`min_translated` in
+  `workloads.rs`, about two points below what it measures), and the `aot` variant fails
+  below it, with `--check` too. A failure means a hot loop of that workload no longer runs as
+  translated code. Either the translations do not cover it (a change to the sweep or to what
+  the translator accepts), or translated code keeps leaving it for the interpreter: a
+  memory check that misses every time, an instruction the translator hands to the
+  interpreter. The engine's `step-stats` feature
+  ([design/node.md](design/node.md)) shows which. Lower a floor only together with the
+  change that explains it.
 - **Node size.** The bytes of each node's `.wasm`. The *translations* column is the node's
   size minus the plain node's, the bytes the linked translated code adds.
 
@@ -115,7 +127,8 @@ The table has four parts. The first three are deterministic for a given tree and
 1. **Exact results**: per workload, the exit status, retired instructions, virtual
    nanoseconds and stdout digest that every run reproduced.
 2. **Nodes**: per variant, the node's size, what its translations add, and its options.
-3. **Share of instructions that ran translated**, per workload and variant.
+3. **Share of instructions that ran translated**, per workload and variant, and the
+   workload's floor.
 4. **Wall time in seconds, measured on this machine**: first runs, then later runs, then the
    later runs' `run` median as a speed-up over the first variant (`interp`).
 
@@ -124,10 +137,11 @@ high translated share with no speed-up means the time goes somewhere other than 
 instructions (system calls, fork, ELF loading). A low share means the ahead-of-time sweep
 did not find the hot blocks.
 
-The JSON file has the same parts in the same order: `variants` and `workloads` (with
-`result` and `engine`) are deterministic, and `measurements` holds the timings with the host
-(`os`, `arch`, `cpus`) and the time they were taken (`unix_time`). `measurements` is `null`
-with `--check`. `exact` is `false` when the runs disagreed.
+The JSON file has the same parts in the same order. `variants` (with `held_to_floor`) and
+`workloads` (with `result`, `min_translated_share` and `engine`) are deterministic, and
+`measurements` holds the timings with the host (`os`, `arch`, `cpus`) and the time they
+were taken (`unix_time`). `measurements` is `null` with `--check`. `exact` is `false` when a
+deterministic check failed.
 
 ## What it does not show
 
