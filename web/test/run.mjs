@@ -6,8 +6,11 @@
 //
 // LINUX_RUN=<path>: the native runner (default: ../target/release/wasmshim-run if it is there; build
 // it with `cargo build --release -p wasmshim-run`). Without one, the outputs are compared with the
-// values below, recorded from it. DEMO_URL=<url>: test a deployed site instead of the local
-// build. CHROMIUM=<path>: the browser (default: /usr/bin/chromium if present, else Playwright's).
+// values below, recorded from it. WASMSHIM_NODE=<path>: the node the page was built from, when it
+// is not the plain one (`cargo xtask web` sets it to the node translated from a profile of the
+// page's examples); with it set, every example must run translated code. DEMO_URL=<url>: test a
+// deployed site instead of the local build. CHROMIUM=<path>: the browser (default:
+// /usr/bin/chromium if present, else Playwright's).
 
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -28,7 +31,8 @@ if (!deployed && !fs.existsSync(path.join(site, 'main.js'))) {
 
 // The native side: wasmshim-run with the node and image the page was built from.
 const linuxRun = process.env.LINUX_RUN ?? path.join(target, 'release', 'wasmshim-run');
-const nodeWasm = path.join(target, 'wasm32-wasip2', 'release', 'wasmshim_linux_node.wasm');
+const nodeWasm = process.env.WASMSHIM_NODE ? path.resolve(process.env.WASMSHIM_NODE) : path.join(target, 'wasm32-wasip2', 'release', 'wasmshim_linux_node.wasm');
+const translatedNode = process.env.WASMSHIM_NODE !== undefined;
 const imageTar = path.join(target, 'images', 'toybox.tar');
 const haveNative = [linuxRun, nodeWasm, imageTar].every((p) => fs.existsSync(p));
 
@@ -189,6 +193,30 @@ await step('a program that does not exist: non-zero exit status', async () => {
   const exit3 = await compare("/bin/toybox sh -c 'exit 3'", 'exit 3');
   if (exit3.b.exitCode !== 3) throw new Error(`exit 3: ${exit3.b.exitCode}`);
   return { '/bin/nope': [missing.b.exitCode, missing.b.stderr.trim()], 'toybox nope': [unknown.b.exitCode, unknown.b.stderr.trim()], 'exit 3': exit3.b.exitCode, status: missing.b.status };
+});
+
+// Every example button, as the page lists it (the list `cargo xtask web` profiles), with the
+// page at `?stats`: the node prints its `--stats` lines, the native run gets `--stats` too, and
+// both must agree on everything including those lines. A translated node must run translated
+// code in every example.
+await step('every example runs as wasmshim-run runs it, translated', async () => {
+  if (!haveNative) return { skipped: 'needs wasmshim-run (LINUX_RUN) and the node' };
+  await page.goto(`${url}?stats`);
+  await page.waitForFunction(() => document.body.dataset.state === 'ready', null, { timeout: 120_000 });
+  const commands = await page.$$eval('[data-command]', (buttons) => buttons.map((b) => b.dataset.command));
+  const translated = {};
+  for (const command of commands) {
+    const b = await run(command);
+    const n = native(['--stats', ...(await argsOf(command))]);
+    for (const field of ['stdout', 'stderr', 'exitCode', 'virtualNs']) {
+      if (String(b[field]) !== String(n[field])) throw new Error(`${command}: ${field} differs:\n browser ${JSON.stringify(b[field])}\n native  ${JSON.stringify(n[field])}`);
+    }
+    translated[command] = Number(/\[linux\] engine: translated=(\d+)/.exec(b.stderr)?.[1] ?? 0);
+    if (translatedNode && translated[command] === 0) throw new Error(`${command}: no translated code ran`);
+  }
+  await page.goto(url);
+  await page.waitForFunction(() => document.body.dataset.state === 'ready', null, { timeout: 120_000 });
+  return { translated };
 });
 
 await step('the shell: lines typed on a console', async () => {

@@ -197,7 +197,10 @@ async function main(): Promise<void> {
     delete (window as { lastRun?: unknown }).lastRun;
     const record: RunRecord = { args, seed, stdout: '', stderr: '', exitCode: null, virtualNs: null, wallMs: null, outcome: 'running' };
     setStatus(interactive ? 'Starting the shell…' : 'Running…', 'running');
-    const nodeArgs = interactive ? ['--console', ...args] : args;
+    // `?stats` in the page's URL: the node prints its `--stats` lines on stderr at exit (the
+    // page's test reads the engine's line from them).
+    const stats = new URLSearchParams(location.search).has('stats') ? ['--stats'] : [];
+    const nodeArgs = [...stats, ...(interactive ? ['--console'] : []), ...args];
     current = runInWorker<Init, Done>(new URL('worker.js', import.meta.url), {
       // The image is copied into the Worker (structured clone); the page keeps its own.
       init: { node: loaded.node, image: loaded.image, args: nodeArgs, seed, interactive },
@@ -266,7 +269,8 @@ async function main(): Promise<void> {
       runCommand();
     });
   }
-  shellButton.addEventListener('click', () => void start(['/bin/toybox', 'sh', '-i'], true));
+  // The shell's command line is the button's `data-shell` (one list with the examples).
+  shellButton.addEventListener('click', () => void start(splitArgs(shellButton.dataset.shell!), true));
   stopButton.addEventListener('click', () => current?.stop());
 
   const send = (input: Input) => current?.post(input);

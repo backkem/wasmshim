@@ -13,6 +13,8 @@
 // Every URL in the page is relative, so the site works under any base path (GitHub Pages serves
 // it from /wasmshim/). The Rust inputs come from the workspace's target directory
 // ($CARGO_TARGET_DIR, else ../target): `cargo xtask build` and `cargo xtask image toybox`.
+// WASMSHIM_NODE=<path> ships another node: `cargo xtask web` passes the one it translated from
+// a profile of the page's examples (target/aot/web/wasmshim_linux_node.wasm).
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -29,7 +31,7 @@ import { collect, noticesHtml, shipped } from './notices.mjs';
 const web = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const out = join(web, 'dist');
 const target = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(web, '..', 'target');
-const nodeWasm = join(target, 'wasm32-wasip2', 'release', 'wasmshim_linux_node.wasm');
+const nodeWasm = process.env.WASMSHIM_NODE ? resolve(process.env.WASMSHIM_NODE) : join(target, 'wasm32-wasip2', 'release', 'wasmshim_linux_node.wasm');
 const IMAGE = 'toybox';
 const imageTar = join(target, 'images', `${IMAGE}.tar`);
 
@@ -110,7 +112,7 @@ const coreModules = manifest.coreModules.map((file) => {
   return { file, bytes: stripped.length, debugBytes: before - stripped.length };
 });
 const patches = manifest.patches.map((p) => `${p.name}x${p.count}`).join(' ');
-console.log(`  wasmshim-linux-node: ${manifest.coreModules.length} core modules, ${Math.round(performance.now() - t0)} ms; patches: ${patches || '(none)'}`);
+console.log(`  wasmshim-linux-node (${relative(web, nodeWasm)}): ${manifest.coreModules.length} core modules, ${Math.round(performance.now() - t0)} ms; patches: ${patches || '(none)'}`);
 
 // The image, gzipped: about half the bytes over the wire; the page inflates it with
 // DecompressionStream.
