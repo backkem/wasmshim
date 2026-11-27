@@ -46,6 +46,15 @@ The node waits between scheduling quanta and in `nanosleep` through WASI 0.3's
 moves the clock to it. `sleep 10` therefore takes ten virtual seconds and a few milliseconds of
 wall time.
 
+**The first run of a command in a tab is slower than the later ones** (measured with
+`cargo xtask web --bench`, provisional). The first command pays about 45 ms more on every node,
+and the first command that reaches the profile's translated code for the shell (`echo hello;
+ls /`) pays 100 to 170 ms more on the nodes with translated code (one sample each; later runs
+take 27 ms). The likely cause is that Chromium compiles the node's WebAssembly functions on their
+first call: the page is ready about 70 ms after navigation, too soon to have compiled a 4.6 MB
+node. Later runs in the same tab reuse what was compiled. The bench's `--eager-compile` run
+turns lazy compilation off to confirm it.
+
 **The shell.** With `--console`, the node reads raw keystrokes from `wasi:cli/stdin@0.3` with a
 pump task that always has a read pending. Under a virtual world, a read that waits for the user
 would leave the component idle with nothing to wake it, and the loop would report a deadlock. The
@@ -94,8 +103,13 @@ node's):
 24 keeps every example at least 88.6% translated (`sha256sum` 98.6%, the shell session 94.5%)
 for about 180 KB more gzipped download; the last 18 pages cost another 75 KB for two or three
 points.
-In a browser, `cargo xtask web --bench --caps 8,42` measures what each cap buys at load and
-per example, against the run-time tier alone ([benchmarks.md](../benchmarks.md)).
+In a browser (`cargo xtask web --bench --caps 8,42`, [benchmarks.md](../benchmarks.md);
+measured on one machine, provisional), 24 is right for these examples. Cap 42 runs every
+example within 2 ms of cap 24 for 77 KB more gzipped. Cap 8 is slower on every short example,
+because the run-time tier makes up the missing pages at its start-up cost (below): the shell
+loop takes 112 ms against 28, `echo hello; ls /` 90 against 28. On a server on the same host,
+no cap changes the load time measurably; the bytes count on a real connection, and the
+translated code's compile cost moves into the first runs (see [The run](#the-run)).
 
 ## The run-time tier
 
@@ -125,6 +139,28 @@ One host per run (each run is a new node instance with a new table). `?jit=off` 
 decline every module, for a run without the tier; with `?stats` the status line shows the host's
 counters (modules, functions, modules released, live slots, bytes, compile milliseconds,
 refusals by kind).
+
+`?jit-threshold=N` passes the node `--jit-threshold N`: the interpreted executions of a block
+before its page is translated (0: never). Like `?jit=off`, it is a measurement switch for
+`cargo xtask web --bench`.
+
+**Start-up cost.** On its own, without the profile's pages, the tier makes short programs slower
+than the interpreter (measured with `cargo xtask web --bench`, provisional). The shell loop takes
+146 ms against 35, `echo hello; ls /` 93 against 27, `toybox` 37 against 16. Long ones get faster:
+`md5sum /bin/toybox` takes 130 ms against 654 interpreted, from its first run on.
+- **The host's compile is small:** 0.016 ms per KB of Wasm (measured).
+- **The cost is the translation inside the node:** the extra time tracks the bytes of Wasm the
+  tier makes, about 0.2 ms per KB across commands from 32 to 518 KB (inferred). The shell loop
+  makes 518 KB in 24 page translations for 0.7 million instructions.
+- **Why:** a page is translated once one of its blocks has run 128 times (`Policy::threshold`),
+  with every block that ran twice (`Policy::warm`), and again when more of its blocks get hot.
+  Short blocks in shell code get there quickly, and their pages rarely run long enough afterwards
+  to repay about 4 to 5 ms of translation each.
+- **Break-even:** roughly 350 thousand of the page's instructions run translated (inferred,
+  at about 12 ns saved per instruction).
+
+With the profile's pages, the tier only makes up what the profile missed, and the page's node
+(`profile+tier`) is as fast as the profile alone on every example.
 
 ## Size
 
