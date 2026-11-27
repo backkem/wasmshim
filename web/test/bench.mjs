@@ -134,12 +134,12 @@ function shareOf(stderr) {
   return t + i === 0 ? 0 : t / (t + i);
 }
 
-/** The engine's `[linux] jit:` line (the run-time tier's own counters) as numbers, or null. */
+/** The engine's `[linux] jit:` line (the run-time tier's own counters) as numbers by field name (`live-funcs` too), or null. */
 function engineJitOf(stderr) {
   const line = stderr.split('\n').find((l) => l.startsWith('[linux] jit: '));
   if (line === undefined) return null;
   const out = {};
-  for (const [, key, value] of line.matchAll(/(\w+)=(\d+)/g)) out[key] = Number(value);
+  for (const [, key, value] of line.matchAll(/([\w-]+)=(\d+)/g)) out[key] = Number(value);
   return out;
 }
 
