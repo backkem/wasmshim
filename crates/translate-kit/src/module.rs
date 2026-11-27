@@ -157,6 +157,7 @@ fn build<A: Isa>(
     };
     let mut code = CodeSection::new();
     let mut hints = Vec::new();
+    let mut called = alloc::vec![false; link.helpers.len()];
     for (i, r) in regions.iter().enumerate() {
         let mut body = back(r, callees, &peers[i]);
         // Resolve every recorded call site (relocations, in an object).
@@ -164,7 +165,10 @@ fn build<A: Isa>(
             let index = match callee {
                 Callee::Step => 0,
                 Callee::Fill => 1,
-                Callee::Helper(n) => f_helper0 + u32::from(n),
+                Callee::Helper(n) => {
+                    called[usize::from(n)] = true;
+                    f_helper0 + u32::from(n)
+                }
                 Callee::EntryType => 0,
                 Callee::Region(n) => f_region0 + n,
             };
@@ -175,8 +179,14 @@ fn build<A: Isa>(
         }
         code.raw(&body.body);
     }
-    for h in link.helpers {
-        code.raw(&h.body);
+    // A helper no region calls keeps its index but gets the smallest body (no locals,
+    // `unreachable`), so a module pays only for the helpers it uses.
+    for (h, &used) in link.helpers.iter().zip(&called) {
+        if used {
+            code.raw(&h.body);
+        } else {
+            code.raw(&[0x00, 0x00, 0x0b]);
+        }
     }
     let mut m = Module::new();
     m.section(&types)
