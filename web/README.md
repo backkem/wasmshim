@@ -1,6 +1,6 @@
 # wasmshim in the browser
 
-`wasmshim-linux-node` in a browser tab: the page does what [`wasmshim-run`](../crates/linux-run) does
+`wasmshim-linux-node` in a browser tab: the page does what [`wasmshim-run`](, exact-range release, slots handed out again, and 1000 instantiate/release cycles with the table not growing../crates/linux-run) does
 natively (a virtual clock, seeded entropy, the root filesystem as a blob, stdio, the exit
 status) and runs [toybox](https://landley.net/toybox/), an unmodified static AArch64 binary,
 from a small image ([`images/toybox.toml`](../images/toybox.toml)). Live at
@@ -19,14 +19,14 @@ end and the wall time of the run.
 | Path | What |
 |---|---|
 | `src/node.ts` | The binding: `runNode({ node, blobs, args, seed, stdout, stderr, stdin })` instantiates the transpiled node with the [codelib-web](https://github.com/backkem/codelib/tree/main/web) kit, gives it the kit's WASI over `virtualWorld({ seed })`, serves `linux:host/blob` (and `blob-words`) from memory, calls `wasi:cli/run` and returns the exit status and the times. |
-| `src/jit-host.ts` | A host for `translate:jit` (the run-time tier's "instantiate this module against my memory"): `createJitHost()` returns a core-instantiation hook that composes with another (`wrap`), the import object (`imports`), counters and a switch that declines every module. No imports and no global state; one host per node instance. See below for taking it into another page. |
+| `src/jit-host.ts` | A host for `translate:jit` (the run-time tier's "instantiate this module against my memory"): `createJitHost()` returns a core-instantiation hook that composes with another (`wrap`), the import object (`imports`: `instantiate`, and `release`, which nulls a module's slots and hands them out again), counters and a switch that declines every module. No imports and no global state; one host per node instance. See below for taking it into another page. |
 | `src/worker.ts`, `src/main.ts`, `page/` | The page: the node and the image are downloaded and compiled once, each run gets its own Worker (the kit's `runInWorker`/`serveRun`) with a wall-clock deadline. |
 | `scripts/build.mjs` | Assembles `dist/`: tsc, the kit's browser modules, `wasmshim_linux_node.wasm` transpiled with the kit (its DWARF left out: 16.5 of its 19.4 MB), the image gzipped, the notices. |
 | `scripts/notices.mjs`, `licenses/` | `NOTICES.html`: every artifact of the image recipe, checked against its SHA-256, with its licence, version and sources, and upstream's licence texts. |
 | `scripts/third-party.mjs` | The rest of `NOTICES.html`: the licence files of the Rust crates linked into the node (from `cargo metadata` and the crates' sources) and of the npm packages whose code runs in the tab. |
 | `test/run.mjs` | The page end to end in headless Chromium, every run compared with `wasmshim-run`. |
 | `test/bench.mjs` | The page measured per node variant in headless Chromium (`cargo xtask web --bench`): bytes, cold and warm loads, every example's wall time, each run compared with `wasmshim-run`. |
-| `test/jit-host.mjs` | The `translate:jit` host's checks, in Node: slots in order, every failure an `err` and never a throw, no slots left behind, its caps and its decline switch. |
+| `test/jit-host.mjs` | The `translate:jit` host's checks, in Node: slots in order, every failure an `err` and never a throw, no slots left behind, its caps and its decline switch, exact-range release with the slots handed out again, and 1000 instantiate/release cycles with the table not growing. |
 | `vendor/` | The kit, as a tarball with its source and hash ([vendor/README.md](vendor/README.md)). |
 
 ```js

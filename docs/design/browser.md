@@ -113,12 +113,18 @@ code a guest generates) is translated in the tab once it is hot, through the imp
   the engine's memory, table and step and fill functions, and only then grows the table and
   appends the functions. Every failure is returned as `unsupported`, `invalid` or `declined`,
   never thrown (a thrown `Error` would trap the node).
+- `release(first, funcs)` takes back exactly one module it placed (anything else is `invalid`
+  and changes nothing): its slots become null, so the module's instance can be collected,
+  and the run goes to a free list that `instantiate` takes from before the table grows (a
+  browser table never shrinks). The engine releases only from its dispatcher, between blocks,
+  after removing every way its code could reach those slots.
 - The kit transpiles the node with only WASI imports async, so this import is synchronous: the
   virtual clock cannot move while a module compiles, and the guest sees nothing of it.
 
 One host per run (each run is a new node instance with a new table). `?jit=off` makes the host
 decline every module, for a run without the tier; with `?stats` the status line shows the host's
-counters (modules, functions, bytes, compile milliseconds, refusals by kind).
+counters (modules, functions, modules released, live slots, bytes, compile milliseconds,
+refusals by kind).
 
 ## Size
 
@@ -135,8 +141,9 @@ node, and `jit` adds the import's glue, about 5 KB (2.4 KB gzipped).
 - The run-time tier compiles in the Worker, between two guest instructions: a run that meets
   much new hot code pauses for each compile (wall time only). Nothing it compiled outlives the
   run, so every run of a program compiles its hot pages again.
-- The tier reclaims nothing within a run: past its caps (`max_funcs`, `max_records`, see
-  [engines-and-translation.md](engines-and-translation.md)) new code runs interpreted.
+- Within a run the tier keeps at most its caps (`--jit-max-funcs`, `--jit-max-records`, see
+  [engines-and-translation.md](engines-and-translation.md)) and evicts idle translations to
+  stay under them; only while every translation is in use does new code run interpreted.
 - No memory cap and no instruction budget: a run ends at its exit or its wall-clock deadline.
 - No network: the plain node is built without `net`.
 - The shell gets a line at a time from an input field; its output has terminal control

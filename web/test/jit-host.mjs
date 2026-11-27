@@ -42,7 +42,8 @@ async function setup(engines = ['engine'], options = {}) {
   const hook = host.wrap();
   const exports = [];
   for (const e of engines) exports.push((await hook(new WebAssembly.Module(bytes[e]), {})).exports);
-  return { host, call: host.imports['translate:jit/jit@0.2.0'].instantiate, exports };
+  const jit = host.imports['translate:jit/jit@0.2.0'];
+  return { host, call: jit.instantiate, release: jit.release, exports };
 }
 
 /** Calls the import, catching what it must never throw. */
@@ -82,6 +83,54 @@ function attempt(call, module, funcs) {
   const odd = attempt(call, null, 1);
   check('never throws, even on a wrong argument', odd.threw === undefined && odd.tag === 'err', JSON.stringify(odd));
   check('the host still serves after invalid modules', attempt(call, bytes.good, 2).tag === 'ok');
+}
+
+{
+  // Release: exactly one live module, its slots null and handed out again; anything else is
+  // `invalid` and changes nothing; never a throw.
+  const { host, call, release, exports } = await setup();
+  const table = exports[0].__indirect_function_table;
+  const a = attempt(call, bytes.good, 2);
+  const b = attempt(call, bytes.good, 2);
+  const length = table.length;
+  for (const [name, first, funcs] of [
+    ['a partial range', a.val, 1],
+    ['an unknown range', 999, 2],
+    ['a range across two modules', a.val + 1, 2],
+  ]) {
+    const r = attempt(release, first, funcs);
+    check(`release: ${name} is invalid`, r.threw === undefined && r.tag === 'err' && r.val.tag === 'invalid', JSON.stringify(r));
+  }
+  check('nothing changed', table.get(a.val) !== null && host.counters.liveSlots === 4, JSON.stringify(host.counters));
+  const r = attempt(release, a.val, 2);
+  check('a live module is released', r.tag === 'ok' && table.get(a.val) === null && table.get(a.val + 1) === null, JSON.stringify(r));
+  check('its slots are no longer live', host.counters.liveSlots === 2 && host.counters.released === 1, JSON.stringify(host.counters));
+  check('released twice: invalid', attempt(release, a.val, 2).val?.tag === 'invalid');
+  const c = attempt(call, bytes.good, 2);
+  check('a released run is handed out again', c.tag === 'ok' && c.val === a.val && table.length === length, JSON.stringify(c));
+  check('and holds the new module', exports[0].call(c.val) === 107 && exports[0].call(b.val + 1) === 207);
+  check('a wrong argument does not throw', attempt(release, 'x', null).threw === undefined);
+
+  // Churn: modules come and go; the table stays as long as the most ever live at once.
+  const live = [b.val, c.val];
+  for (let i = 0; i < 1000; i++) {
+    const first = live.shift();
+    if (attempt(release, first, 2).tag !== 'ok') break;
+    const n = attempt(call, bytes.good, 2);
+    if (n.tag !== 'ok') break;
+    live.push(n.val);
+  }
+  check('1000 instantiate/release cycles: the table does not grow', table.length === length && host.counters.liveSlots === 4, `${table.length} vs ${length}, ${JSON.stringify(host.counters)}`);
+  check('every cycle released and placed a module', host.counters.released === 1001 && host.counters.modules === 1003, JSON.stringify(host.counters));
+}
+
+{
+  // The function cap counts live slots: a release makes room again.
+  const { call, release } = await setup(['engine'], { maxFunctions: 4 });
+  const a = attempt(call, bytes.good, 2);
+  attempt(call, bytes.good, 2);
+  attempt(release, a.val, 2);
+  check('released slots make room under the cap', attempt(call, bytes.good, 2).tag === 'ok');
 }
 
 {
