@@ -223,7 +223,7 @@ impl EngineMem {
     /// A copy-on-write copy of this address space (`fork`), which inherits the pages the
     /// directory found here, so the copy does not look them up again.
     ///
-    /// Sound because a page record holds exactly while the page's code version is the one it
+    /// Correct because a page record holds exactly while the page's code version is the one it
     /// was made at: it was made while the page was executable and its bytes were the directory
     /// page's, and any later store into it, change of its execute permission or remapping
     /// moves the version (shared pages, whose bytes change elsewhere, are never recorded).
