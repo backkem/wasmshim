@@ -176,6 +176,33 @@ pub fn page_store_then_load() -> Vec<u8> {
     page_at(MEM_STORE, &format!(".word 0xf9002062; b {load:#x}"))
 }
 
+/// A page translated only in part: an interpreted loop at 0 (`x2` rounds) that branches to a
+/// translated loop at [`HALF_ENTRY`] (`x3` rounds), then a system call; the directory has only
+/// [`H_ENTRIES`].
+pub fn page_h() -> Vec<u8> {
+    let w = |v: u32| format!(".word {v:#x}");
+    page_at(
+        0,
+        &[
+            w(0x9100_0400), // 0x00: add x0, x0, #1
+            w(0xf100_0442), // subs x2, x2, #1
+            w(0x54ff_ffc1), // b.ne 0x00
+            w(0x1400_0005), // 0x0c: b 0x20
+            w(0xd503_201f), // nop
+            w(0xd503_201f),
+            w(0xd503_201f),
+            w(0xd503_201f),
+            w(0x9100_0821),  // 0x20: add x1, x1, #2
+            w(0xf100_0463),  // subs x3, x3, #1
+            w(0x54ff_ffc1),  // b.ne 0x20
+            "svc #0".into(), // 0x2c
+        ]
+        .join(";"),
+    )
+}
+pub const HALF_ENTRY: u64 = 0x20;
+pub const H_ENTRIES: [u64; 2] = [HALF_ENTRY, 0x2c];
+
 fn page_at(at: u64, text: &str) -> Vec<u8> {
     let mut page = assemble_bytes(text, at).unwrap();
     page.resize(PAGE, 0);
@@ -215,6 +242,7 @@ fn aot_object() -> Vec<u8> {
         // The loop's exit (0x2c) is a block entry too.
         profile(page_lse(), &[0, 8, 0x10, 0x18, 0x20, 0x2c, 0x30, 0x38]),
         profile(page_inplace(), &[0, INPLACE_EXIT]),
+        profile(page_h(), &H_ENTRIES),
     ];
     let translated: Vec<_> = pages.iter().map(translate_page).collect();
     object(&translated).0
@@ -533,6 +561,12 @@ impl Pair {
     }
 
     /// Runs `f` and returns how many instructions it retired in translated code.
+    /// Engine statistics: the dispatcher's interpreted runs (a block, or a page's blocks in one
+    /// call).
+    pub fn dispatches(&self) -> u64 {
+        self.remote.stats()[2]
+    }
+
     pub fn translated_insns(&mut self, f: impl FnOnce(&mut Self)) -> u64 {
         let before = self.translated().1;
         f(self);

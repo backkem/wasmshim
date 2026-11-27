@@ -834,6 +834,41 @@ impl EngineMem {
         }
     }
 
+    /// The instructions of `pc`'s page where translated code may be entered at its current code
+    /// version, one bit per instruction (page offset / 4): the pcs of its installed regions and
+    /// the ahead-of-time directory's entries for the page. `None` while the page's directory
+    /// lookup has not happened yet (the dispatcher's lookups of its blocks drive it) or the
+    /// page may not run. The dispatcher interprets the page in one call until control reaches
+    /// one of these (`Cpu::run_page`). Valid after a `lookup` (which syncs).
+    pub(crate) fn entry_bits(&self, pc: u64) -> Option<[u64; 16]> {
+        if !self.executable(pc) {
+            return None;
+        }
+        let vpn = pc >> 12;
+        let mut bits = [0u64; 16];
+        let mut set = |at: u64| {
+            let i = ((at & PAGE_MASK) >> 2) as usize;
+            bits[i / 64] |= 1 << (i % 64);
+        };
+        for &r in self.page_regions.get(&vpn).into_iter().flatten() {
+            for &at in self.regions[r as usize].iter().flat_map(|rec| &rec.pcs) {
+                set(at);
+            }
+        }
+        if let Some(dir) = crate::aot::directory() {
+            let st = self.aot_pages.get(&vpn)?;
+            if !st.done || st.version != self.mem.code_version(pc) {
+                return None;
+            }
+            if let Some((page, _)) = st.page {
+                for e in dir.page_entries(page as usize) {
+                    set(u64::from(e.offset));
+                }
+            }
+        }
+        Some(bits)
+    }
+
     /// Counts `ran` interpreted instructions of the block at `pc` for its page.
     #[inline]
     pub fn page_add(&mut self, pc: u64, ran: u64) {

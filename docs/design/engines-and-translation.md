@@ -99,9 +99,31 @@ guest pages, the TLBs, installed translations, execution counters). The
 
 ```text
 pc has a translation?  yes -> call the region; handle its exit code
-                       no  -> interpreter, one basic block (count its executions)
+                       no  -> the run-time tier counts blocks here?
+                                yes -> interpreter, one basic block (count its executions)
+                                no  -> interpreter, the page's blocks in one call
 until the budget is used up or an event happens
 ```
+
+**Untranslated pages run a page at a time.** Looking every block up and setting the
+interpreter up for it cost untranslated code 30 to 60 % over the plain interpreter (`md5sum`
+in a node with translations and the tier declined: 0.488 s against 0.352 s under
+`wasmshim-run`; toybox's shell loop 2.19 s against 1.37 s). Translated code can only start at
+an entry: an installed region's pc or an entry of the directory's record of the page. So where
+the tier does not count blocks, the dispatcher hands the interpreter the page and a bitmap of
+its entries (`EngineMem::entry_bits`, kept per page and generation), and `Cpu::run_page` runs
+until control leaves the page, a branch reaches a marked entry, a store changes code anywhere,
+an event or fault, or the budget (`run_page_plain` when the page has no entry). Exactness does
+not rest on where it stops: everything it runs is the interpreter, which is exact; stopping at
+entries keeps translated code running where it exists, and stopping after a code change lets
+the dispatcher read the new entries. A page whose directory lookup has not happened yet runs a
+block at a time (its lookups drive that lookup), as does every page while the tier counts
+blocks: always with a block trigger, and with a page trigger only in pages past its floor
+(their block counts choose the translation; other pages count their interpreted instructions
+from the retired count of each page run).
+[`page_runs.rs`](../../crates/linux-host-wasmtime/tests/page_runs.rs) checks each stop against
+the interpreter, and `crates/cpu-aarch64/tests/page_run.rs` that page runs retire what one
+interpreter run does, for any budget.
 
 Exit codes: `EXIT_JUMP` (continue at the new PC), `EXIT_SYSCALL`, `EXIT_BUDGET` (finish the
 budget in the interpreter), `EXIT_MEM` (run that one memory instruction in the interpreter,

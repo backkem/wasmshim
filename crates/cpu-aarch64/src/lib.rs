@@ -295,6 +295,90 @@ impl Cpu {
         None
     }
 
+    /// Runs the blocks of one code page in one call, for an engine whose translated code can be
+    /// entered in that page only at the instructions marked in `entries` (one bit per
+    /// instruction, by page offset / 4). It stops where a sequence of [`Cpu::run_block`] calls
+    /// with the engine looking at each block start would stop running interpreted:
+    ///
+    /// * `budget` instructions retired, an event, or a fault (as `run_block`);
+    /// * after a store that changed code (in this page or any other): the engine looks again;
+    /// * when the next instruction is in another page (a branch, or falling through the end);
+    /// * after a branch to a marked instruction.
+    ///
+    /// `None` as for `run_block`. Keeps the exclusive monitor.
+    pub fn run_page(
+        &mut self,
+        mem: &mut dyn GuestMemory,
+        budget: u64,
+        entries: &[u64; 16],
+    ) -> Option<Event> {
+        self.page_loop::<true>(mem, budget, entries)
+    }
+
+    /// [`Cpu::run_page`] for a page with no entry at all (no bit to test after a branch).
+    pub fn run_page_plain(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Option<Event> {
+        self.page_loop::<false>(mem, budget, &[0; 16])
+    }
+
+    #[inline(always)]
+    fn page_loop<const ENTRIES: bool>(
+        &mut self,
+        mem: &mut dyn GuestMemory,
+        budget: u64,
+        entries: &[u64; 16],
+    ) -> Option<Event> {
+        let mut left = budget;
+        let page = self.pc >> 12;
+        self.normalize_flags();
+        self.cache.sync(mem);
+        while left > 0 {
+            let pc = self.pc;
+            if pc & 3 != 0 {
+                return Some(Event::Fault(Fault::Alignment { pc, addr: pc }));
+            }
+            let inst = match self.cache.get(mem, pc) {
+                Ok(inst) => inst,
+                Err(fault) => return Some(Event::Fault(fault)),
+            };
+            match self.execute(mem, inst, pc) {
+                Ok(None) => {
+                    if inst.may_write_memory() {
+                        let before = self.cache.epoch();
+                        self.cache.sync(mem);
+                        if self.cache.epoch() != before {
+                            // Code changed somewhere: the engine looks again.
+                            self.retired += 1;
+                            return None;
+                        }
+                    }
+                }
+                Ok(Some(event)) => {
+                    self.retired += 1;
+                    return Some(event);
+                }
+                Err(fault) => {
+                    self.pc = pc;
+                    return Some(Event::Fault(fault));
+                }
+            }
+            self.retired += 1;
+            left -= 1;
+            // A branch, or a fall through the page's end (the next pc's offset is then 0).
+            if inst.is_control_flow() || self.pc & 0xfff == 0 {
+                if self.pc >> 12 != page {
+                    break;
+                }
+                if ENTRIES {
+                    let i = ((self.pc >> 2) & 1023) as usize;
+                    if entries[i / 64] & (1 << (i % 64)) != 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Clears the exclusive monitor (see [`Cpu::run_raw`]).
     pub fn clear_monitor(&mut self) {
         self.monitor = NO_MONITOR;
