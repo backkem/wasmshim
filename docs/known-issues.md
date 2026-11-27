@@ -8,12 +8,8 @@ that, see [syscalls.md](syscalls.md)) and the documented limits of each layer
 ## Exactness of translated code
 
 The promise is that speed is invisible: a program retires the same instructions and sees the
-same results interpreted and translated. Three known holes:
+same results interpreted and translated. Two known holes:
 
-- **Translated code ignores execute permission.** A page that is not executable, and whose
-  bytes match a page that was translated, runs translated where the interpreter raises a fault
-  (`crates/cpu-aarch64-engine/src/mem.rs`). A program that jumps into its own data on purpose
-  can tell the two apart.
 - **Read watchpoints are bypassed in translated code.** The fill for a write also installs the
   read entry, and a merged check uses the write check for its loads. This is embedder surface
   (debugging), not something a guest sees.
@@ -63,5 +59,8 @@ message queue sizes (`msgctl(IPC_SET)`) are not counted against it.
 - **No `cargo test` runs a real program end to end.** CI's smoke job does (toybox, interpreted
   and translated); the unit and differential tests cover the layers.
 - **The engine's translated path** (dispatcher, memory fills, block chaining) is exercised only
-  in WebAssembly builds, by that smoke job and the page's test.
+  in WebAssembly builds: by that smoke job, the page's test, and
+  [`execute_permission.rs`](../crates/linux-host-wasmtime/tests/execute_permission.rs), which
+  builds the engine module under `cargo test` and checks dispatch and chaining against the
+  interpreter for execute permission only (its code does no memory accesses).
 - **[syscalls.md](syscalls.md) is kept by hand**: no test compares it with the dispatch table.

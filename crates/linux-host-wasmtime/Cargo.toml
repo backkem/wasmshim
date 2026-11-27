@@ -12,5 +12,11 @@ wasmshim-cpu-remote.workspace = true
 wasmtime = { version = "=50.0.1", default-features = false, features = ["cranelift", "runtime", "std", "component-model", "parallel-compilation"] }
 thiserror.workspace = true
 
+# The hosted engine against the interpreter (`tests/execute_permission.rs`).
+[dev-dependencies]
+wasmshim-cpu.workspace = true
+wasmshim-aarch64.workspace = true
+wasmshim-aarch64-translate.workspace = true
+
 [lints]
 workspace = true

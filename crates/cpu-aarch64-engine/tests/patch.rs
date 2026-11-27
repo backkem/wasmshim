@@ -104,6 +104,29 @@ fn a_new_address_space_never_shares_a_page_identity_with_a_freed_one() {
 }
 
 #[test]
+fn translations_need_an_executable_page() {
+    // The bookkeeping behind `linux-host-wasmtime/tests/execute_permission.rs`, which runs
+    // the translated code: a page that loses execute permission loses its translations and
+    // their chain entries, and gets none while it may not run.
+    let mut m = engine_mem();
+    assert_eq!(m.lookup(CODE), Some((5, 0)));
+    assert_eq!(m.chain_state(CODE), ChainState::Current);
+    m.protect(CODE, PAGE_SIZE, Perms::RW).unwrap();
+    assert_eq!(m.lookup(CODE), None);
+    assert_ne!(m.chain_state(CODE), ChainState::Current);
+    assert!(m.hot_page(CODE).is_none(), "nothing to translate");
+    // An install for the page's current version is refused too.
+    let version = m.code_version(CODE);
+    m.install_page(CODE, version, &[(0, 7, 0)]);
+    assert_eq!(m.lookup(CODE), None);
+    assert_eq!(m.lookup(OTHER), Some((6, 0)), "other pages keep theirs");
+    // Executable again: translations of the new version are valid.
+    m.protect(CODE, PAGE_SIZE, Perms::RX).unwrap();
+    install(&mut m, CODE, 8);
+    assert_eq!(m.lookup(CODE), Some((8, 0)));
+}
+
+#[test]
 fn a_branch_to_the_last_address_finds_no_translation() {
     // Empty fast-lookup slots are keyed by pc `u64::MAX`, which a guest can branch to: the
     // lookup must answer "interpret" (where the fetch faults), not an empty slot's contents.

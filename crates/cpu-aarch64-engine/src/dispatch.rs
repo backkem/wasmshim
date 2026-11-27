@@ -236,7 +236,12 @@ pub unsafe fn dispatch(
                 }
             }
             if tier.threshold > 0 && (*mem).bump(pc) == tier.threshold {
-                break Stop::Hot(pc);
+                if (*mem).executable(pc) {
+                    break Stop::Hot(pc);
+                }
+                // Nothing to translate where nothing may run (the interpreter faults below);
+                // the block counts again from zero once it may.
+                (*mem).uncount(pc);
             }
             tier.stats.interp_blocks += 1;
             let before = (*cpu).retired();

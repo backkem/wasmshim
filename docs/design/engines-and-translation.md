@@ -96,6 +96,19 @@ to have the interpreter execute one instruction and `linux_jit_fill` to fill a T
 write TLB never holds an executable page, so a store into code always reaches the interpreter,
 which moves the page's code version; translations of the old version are not run again.
 
+**Execute permission.** Translations are found by content, but a page gets them only while it
+is executable (the ahead-of-time lookup, `install_page` and the run-time tier's `hot_page`
+check), and they run only while the page's code version is the one they were installed at.
+Gaining or losing execute permission (`map`, `unmap`, `protect`) moves the page's code version
+and the code epoch (the `GuestMemory::code_epoch` contract), so the dispatcher's next lookup
+drops them and the chain table loses its entries into the page before any translated code runs
+again. Bytes that match translated code in a page that may not run are entered by the
+interpreter, which raises the fault. Nothing is checked per entry: the check happens when
+translations are installed. A lookup miss in such a page is not cached and a block that reaches
+the run-time threshold there counts again from zero, so the page is translated once it becomes
+executable. Shared pages get no translations at all (their bytes can change
+through another address space, so `PagedMemory::page_bytes` gives no key for them).
+
 **Ahead-of-time directory.** The object linked into the module defines
 `linux_aot_directory`. After two distinct untranslated entries into a page, the engine hashes
 the page and installs the directory's entries for it, whatever address the page is mapped at.
@@ -129,12 +142,21 @@ Translated code retires exactly what the interpreter would:
 - loops unrolled for speed check the budget once for all their copies; the checked loop stays
   the exact slow path;
 - the dispatcher derives the retired count from the budget consumed, so `retired()` agrees;
+- translated code runs only in a page that is executable now, whatever entered it (the
+  dispatcher, a chained tail call from another region, a fall-through from the page before):
+  elsewhere the interpreter runs and raises the same fault, at the same PC, with the same
+  retired count (see "Execute permission" above);
 - with debugger breakpoints armed, `DbtCpu::run_debug` interprets one instruction at a time,
   because a region is never stopped mid-way at an arbitrary address.
 
 [`differential.rs`](../../crates/cpu-aarch64-translate/tests/differential.rs) runs random
 encodings per instruction class through the interpreter and as translated regions in wasmtime
 and requires identical registers, flags, PC, memory and budget.
+[`execute_permission.rs`](../../crates/linux-host-wasmtime/tests/execute_permission.rs) builds
+the engine module (with ahead-of-time translations of its own pages) and runs it in wasmtime
+through `EngineInstance`, against the interpreter, for both tiers: pages that never were or
+stopped being executable, entered by the dispatcher, by chaining and by falling through, and
+shared views of one object with different permissions.
 
 ## What this tree can build today
 

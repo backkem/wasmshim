@@ -364,6 +364,21 @@ impl EngineMem {
     }
 
     // ---- translations ----
+    //
+    // Translations are found by content, but run only where the interpreter could fetch: a
+    // page gets translations only while it is executable ([`Self::executable`], checked when
+    // they are installed), and they run only while the page's code version is the one they
+    // were installed at. Gaining or losing execute permission moves the page's code version
+    // and the code epoch ([`GuestMemory::code_epoch`]), so every entry (the dispatcher's
+    // lookup, and the chain table, whose entries only a lookup fills and an epoch move
+    // clears) finds an executable page or no translation, and the interpreter raises the
+    // fault.
+
+    /// `true` if the page holding `addr` may be executed now (as the interpreter's fetch sees
+    /// it: a debugger's watch view never denies execution).
+    pub(crate) fn executable(&self, addr: u64) -> bool {
+        self.mem.perms(addr).is_some_and(Perms::exec)
+    }
 
     fn sync(&mut self) {
         let w = wasmshim_cpu::SharedPages::write_epoch();
@@ -427,6 +442,9 @@ impl EngineMem {
             // Cache misses too: most dispatches of cold code find nothing.
             let tr = match self.map.get(&pc).copied() {
                 Some(tr) => tr,
+                // Not executable: nothing may run translated, and the miss is not cached (the
+                // page may become executable, and its entries be probed then).
+                None if !self.executable(pc) => return None,
                 None if self.try_aot(pc) => self.map.get(&pc).copied().unwrap_or(NONE),
                 None => NONE,
             };
@@ -468,7 +486,8 @@ impl EngineMem {
     }
 
     /// Installs the ahead-of-time translations of `pc`'s page, if the directory has its
-    /// content. `true` if anything was installed.
+    /// content. `true` if anything was installed. Only for an executable page (`lookup`
+    /// checked): bytes that match a translated page are still data where they may not run.
     fn try_aot(&mut self, pc: u64) -> bool {
         let Some(dir) = crate::aot::directory() else {
             return false;
@@ -567,6 +586,15 @@ impl EngineMem {
         e.1
     }
 
+    /// Forgets the executions counted for the block at `pc` (it reached the threshold where it
+    /// may not run translated: it counts again from zero once it may).
+    pub(crate) fn uncount(&mut self, pc: u64) {
+        let e = &mut self.counts[((pc >> 2) as usize) & (COUNTERS - 1)];
+        if e.0 == pc {
+            e.1 = 0;
+        }
+    }
+
     fn count(&self, pc: u64) -> u32 {
         let e = self.counts[((pc >> 2) as usize) & (COUNTERS - 1)];
         if e.0 == pc { e.1 } else { 0 }
@@ -575,8 +603,11 @@ impl EngineMem {
     /// The run-time tier's view of `pc`'s page: its identity (this address
     /// space, the page address, its code version), a copy of its bytes, and the interpreted
     /// executions of its blocks (page offset, count; blocks that ran at least once). `None` if
-    /// the page is not readable.
+    /// the page is not executable (nothing may run translated there) or not readable.
     pub fn hot_page(&self, pc: u64) -> Option<HotPage> {
+        if !self.executable(pc) {
+            return None;
+        }
         let page = pc & !PAGE_MASK;
         let bytes = self.mem.page_bytes(pc)?.to_vec();
         let version = self.mem.code_version(pc);
@@ -597,10 +628,10 @@ impl EngineMem {
     /// Installs run-time translations of the page at `page` for code version `version`: each
     /// entry is (page offset, table slot of its region function, block index), grouped by
     /// function (`wasmshim_translate::tier::Install`). Nothing is installed if the page's code
-    /// changed since `version` was read.
+    /// changed since `version` was read, or if the page is not executable.
     pub fn install_page(&mut self, page: u64, version: u64, entries: &[(u16, u32, u16)]) {
         self.sync();
-        if self.mem.code_version(page) != version {
+        if self.mem.code_version(page) != version || !self.executable(page) {
             return;
         }
         let mut func = u32::MAX;

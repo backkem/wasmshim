@@ -1635,6 +1635,9 @@ name = "wasmshim-wasmtime"
 version = "0.0.0"
 dependencies = [
  "thiserror",
+ "wasmshim-aarch64",
+ "wasmshim-aarch64-translate",
+ "wasmshim-cpu",
  "wasmshim-cpu-remote",
  "wasmtime",
 ]
