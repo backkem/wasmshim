@@ -105,8 +105,9 @@ this and deploys `dist/`.
 
 **The page's URL switches**, for measurement: `?stats` passes the node `--stats` and shows the
 run-time tier host's counters in the status line; `?jit=off` makes the host decline every module
-(the run without the tier); `?jit-threshold=N` passes the node `--jit-threshold N`.
-`cargo xtask web --bench` uses all three ([docs/benchmarks.md](../docs/benchmarks.md)).
+(the run without the tier); `?jit-threshold=N` passes the node `--jit-threshold N` and
+`?jit-policy=KEY=N,...` passes it `--jit-policy KEY=N,...` (a value the node would refuse is
+ignored). `cargo xtask web --bench` uses them all ([docs/benchmarks.md](../docs/benchmarks.md)).
 
 ## Limits
 

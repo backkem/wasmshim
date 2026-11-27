@@ -155,8 +155,12 @@ counters (modules, functions, modules released, live slots, bytes, compile milli
 refusals by kind).
 
 `?jit-threshold=N` passes the node `--jit-threshold N`: the interpreted executions of a block
-before its page is translated (0: never). Like `?jit=off`, it is a measurement switch for
-`cargo xtask web --bench`.
+before its page is translated (0: never). `?jit-policy=KEY=N,...` passes it
+`--jit-policy KEY=N,...`, the rest of the tier's policy ([node.md](node.md)). Like `?jit=off`,
+both are measurement switches for `cargo xtask web --bench`. The page passes only what the node
+accepts (`tierArgs` in [`src/main.ts`](../../web/src/main.ts)): a threshold of digits up to
+2^32 - 1, and a policy of the node's keys, each once, with digits in each key's range; anything
+else drops that switch whole, so a mistyped policy never runs as half of one.
 
 **Start-up cost.** On its own, without the profile's pages, the tier makes short programs slower
 than the interpreter (measured with `cargo xtask web --bench`, later runs). The shell loop takes

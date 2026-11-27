@@ -4,8 +4,10 @@
 // keystrokes sent line by line. `?stats` in the URL passes `--stats` to the node and shows the
 // run-time tier host's counters in the status line; `?jit=off` makes that host decline every
 // module (the run without the tier); `?jit-threshold=N` passes the node `--jit-threshold N`
-// (the interpreted executions of a block before the tier translates its page). The last two
-// are measurement switches (`cargo xtask web --bench`).
+// (the interpreted executions of a block before the tier translates its page) and
+// `?jit-policy=KEY=N,...` passes it `--jit-policy KEY=N,...` (the rest of the tier's policy).
+// The last three are measurement switches (`cargo xtask web --bench`); a value the node would
+// refuse is ignored (`tierArgs`).
 
 import { hasJspi, JSPI_MISSING } from './codelib-web/dist/jspi.js';
 import { runInWorker, type WorkerRun } from './codelib-web/dist/worker/index.js';
@@ -22,6 +24,8 @@ interface Assets {
 /** The last run, as plain values (for tests and the console). */
 interface RunRecord {
   args: string[];
+  /** The node's own switches before `args` (`--stats`, the tier's, `--console`). */
+  switches: string[];
   seed: string;
   stdout: string;
   stderr: string;
@@ -100,6 +104,53 @@ export function splitArgs(line: string): string[] {
   }
   if (word) args.push(cur);
   return args;
+}
+
+/**
+ * The node's `--jit-policy` keys (`parse_policy` in components/linux-node/src/lib.rs) and the
+ * largest value of each (1: a flag).
+ */
+const POLICY_KEYS = new Map<string, number>([
+  ['warm', 0xffff_ffff],
+  ['retranslations', 255],
+  ['page-insns', 0xffff_ffff],
+  ['rent', 0xffff_ffff],
+  ['incremental', 1],
+  ['budget', 0xffff_ffff],
+  ['probe', 1],
+]);
+
+/** `s` if it is digits only and at most `max` (the node reads a u32), else null. */
+function wholeUpTo(s: string, max: number): string | null {
+  return /^\d{1,10}$/.test(s) && Number(s) <= max ? s : null;
+}
+
+/**
+ * The run-time tier's measurement switches as node arguments: `?jit-threshold=N` as
+ * `--jit-threshold N`, `?jit-policy=KEY=N,...` as `--jit-policy KEY=N,...`. Only values the
+ * node accepts pass: a threshold of digits up to 2^32 - 1; a policy of known keys, each once,
+ * with digits up to the key's largest value. Anything else drops that switch whole, so a
+ * mistyped policy never runs as half of one.
+ */
+export function tierArgs(query: URLSearchParams): string[] {
+  const out: string[] = [];
+  const threshold = query.get('jit-threshold');
+  if (threshold !== null && wholeUpTo(threshold, 0xffff_ffff) !== null) out.push('--jit-threshold', threshold);
+  const policy = query.get('jit-policy');
+  if (policy !== null) {
+    const seen = new Set<string>();
+    const valid = policy.split(',').every((pair) => {
+      const eq = pair.indexOf('=');
+      if (eq <= 0) return false;
+      const key = pair.slice(0, eq);
+      const max = POLICY_KEYS.get(key);
+      if (max === undefined || seen.has(key)) return false;
+      seen.add(key);
+      return wholeUpTo(pair.slice(eq + 1), max) !== null;
+    });
+    if (valid) out.push('--jit-policy', policy);
+  }
+  return out;
 }
 
 /** Appends guest output; a console's output is cleaned of terminal control sequences. */
@@ -202,18 +253,17 @@ async function main(): Promise<void> {
     idle(false);
     screen.clear(interactive);
     delete (window as { lastRun?: unknown }).lastRun;
-    const record: RunRecord = { args, seed, stdout: '', stderr: '', exitCode: null, virtualNs: null, wallMs: null, outcome: 'running' };
     setStatus(interactive ? 'Starting the shell…' : 'Running…', 'running');
     // `?stats` in the page's URL: the node prints its `--stats` lines on stderr at exit (the
     // page's test reads the engine's line from them).
     const query = new URLSearchParams(location.search);
     const stats = query.has('stats') ? ['--stats'] : [];
     const declineJit = query.get('jit') === 'off';
-    // `?jit-threshold=N` (measurement only): the run-time tier's threshold, as the node's
-    // `--jit-threshold N` (0: the tier never translates).
-    const threshold = query.get('jit-threshold');
-    const tierArgs: string[] = threshold !== null && /^\d+$/.test(threshold) ? ['--jit-threshold', threshold] : [];
-    const nodeArgs = [...stats, ...tierArgs, ...(interactive ? ['--console'] : []), ...args];
+    // `?jit-threshold=N`, `?jit-policy=KEY=N,...` (measurement only): the run-time tier's
+    // policy, as the node's `--jit-threshold` and `--jit-policy`.
+    const switches = [...stats, ...tierArgs(query), ...(interactive ? ['--console'] : [])];
+    const nodeArgs = [...switches, ...args];
+    const record: RunRecord = { args, switches, seed, stdout: '', stderr: '', exitCode: null, virtualNs: null, wallMs: null, outcome: 'running' };
     current = runInWorker<Init, Done>(new URL('worker.js', import.meta.url), {
       // The image is copied into the Worker (structured clone); the page keeps its own.
       init: { node: loaded.node, image: loaded.image, args: nodeArgs, seed, interactive, declineJit },
