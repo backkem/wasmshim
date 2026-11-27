@@ -533,6 +533,15 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
             ));
         }
     }
+    // `--jit-log`: what the tier compiled, to time the translator with natively.
+    #[cfg(feature = "jit-model")]
+    if opts.jit_log {
+        for (bytes, entries) in wasmshim_aarch64_engine::model::take_compiles() {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let entries: Vec<String> = entries.iter().map(u16::to_string).collect();
+            host.diag(&format!("jit-page {hex} {}", entries.join(",")));
+        }
+    }
     // The guest is done: what it ran is the whole profile. After `--stats`, so the run's own
     // numbers never include it.
     #[cfg(all(feature = "profile-out", target_family = "wasm"))]

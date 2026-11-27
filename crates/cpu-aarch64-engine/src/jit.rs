@@ -138,7 +138,15 @@ pub(crate) fn hot(mem: &mut EngineMem, pc: u64, retired: u64) {
     };
     let off = (pc & 0xfff) as u16;
     j.tier.heat = u64::from(mem.page_heat(pc));
+    #[cfg(feature = "model")]
+    let compiled = j.tier.stats.compiled;
     if let Some(installed) = j.tier.hot(&j.front, &mut *j.host, id, &bytes, off, &warm) {
+        #[cfg(feature = "model")]
+        if j.tier.stats.compiled > compiled
+            && let Some(entries) = j.tier.entries(installed.id)
+        {
+            crate::model::compiled(&bytes, entries);
+        }
         install(&mut j.tier, mem, id, &installed);
         mem.page_translated(pc);
     } else if j.tier.take_deferred() {

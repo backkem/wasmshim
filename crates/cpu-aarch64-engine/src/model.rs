@@ -52,6 +52,24 @@ impl crate::jit::Instantiate for Host {
 }
 
 instance_state! {
+    /// What the tier compiled, in order: each page's bytes and the entries translated.
+    fn compiles_cell() -> *mut Vec<(Vec<u8>, Vec<u16>)> = Vec::new();
+}
+
+/// The tier compiled the page `bytes` with block entries at `entries`.
+pub(crate) fn compiled(bytes: &[u8], entries: &[u16]) {
+    // SAFETY: as in `covered`.
+    unsafe { (*compiles_cell()).push((bytes.to_vec(), entries.to_vec())) }
+}
+
+/// What the tier compiled so far (each page's bytes and its entries), in order: the input to
+/// time the translator with elsewhere. The list is left empty.
+pub fn take_compiles() -> Vec<(Vec<u8>, Vec<u16>)> {
+    // SAFETY: as in `covered`.
+    unsafe { core::mem::take(&mut *compiles_cell()) }
+}
+
+instance_state! {
     /// The blocks the installed translations of each page version have: by (address space,
     /// page address), the code version and the page offsets.
     fn covered_cell() -> *mut BTreeMap<(u64, u64), (u64, Vec<u16>)> = BTreeMap::new();

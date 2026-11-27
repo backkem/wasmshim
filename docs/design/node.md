@@ -37,6 +37,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--jit-max-records N` | 65536 | the run-time tier's live records (page states and cached translations) in the node's memory, about 165 bytes each; past it, idle translations are evicted (at least 2; `jit` builds only) |
 | `--jit-max-funcs N` | 1048576 | live translated functions in the host's table (with a host that honours `release`, also its compiled code); past it, idle translations are evicted (at least 2; `jit` builds only) |
 | `--jit-policy KEY=N,...` | none | the rest of the run-time tier's policy, for experiments: `warm`, `retranslations`, `page-insns`, `rent`, `incremental`, `budget`, `probe` (see "What the tier costs, counted" in [engines-and-translation.md](engines-and-translation.md); `jit` builds only) |
+| `--jit-log` | off | at exit, one `jit-page` line per page the run-time tier compiled (bytes in hex, entries), the input of `translate_speed` in `wasmshim-aarch64-translate` (`jit-model` builds only) |
 | `--quantum N` | 100000 | instructions per scheduling slice (positive) |
 | `--ns-per-insn N` | 1 | virtual nanoseconds per retired instruction |
 | `--console`, `--console-size COLSxROWS` | off, 80x24 | stdio is a terminal; stdin is raw keystrokes |

@@ -58,6 +58,10 @@ pub struct Options {
     /// `--jit-policy KEY=N,...`: the rest of the run-time tier's policy (experiments; see
     /// [`parse_policy`]). Its threshold and caps come from the options above.
     pub jit_policy: wasmshim_aarch64_engine::jit::Policy,
+    /// `--jit-log`: at exit, one `jit-page` diagnostic line per page the tier compiled (its
+    /// bytes in hex, then its entries), the input to time the translator with. Only a build with
+    /// the `jit-model` feature accepts it.
+    pub jit_log: bool,
     /// `--profile-out PATH`: when the guest exits, write the profile of this `--engine
     /// profile` run there (a WASI path), as a profile file
     /// (`wasmshim_aarch64_engine::profile::format`). Only a build with the `profile-out`
@@ -146,6 +150,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         jit_max_records: DEFAULT_JIT_MAX_RECORDS,
         jit_max_funcs: DEFAULT_JIT_MAX_FUNCS,
         jit_policy: wasmshim_aarch64_engine::jit::Policy::default(),
+        jit_log: false,
         profile_out: None,
         console: None,
         console_hints: false,
@@ -217,6 +222,14 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 }
             }
             "--jit-policy" => parse_policy(&value("--jit-policy")?, &mut o.jit_policy)?,
+            "--jit-log" => {
+                if !cfg!(feature = "jit-model") {
+                    return Err(
+                        "--jit-log: this node is built without the `jit-model` feature".into(),
+                    );
+                }
+                o.jit_log = true;
+            }
             "--ns-per-insn" => {
                 o.config.ns_per_insn = value("--ns-per-insn")?
                     .parse()
