@@ -78,8 +78,9 @@ inline. A float result that is a NaN, a saturating lane that saturated, or an FM
 exact range hands the instruction to the interpreter. An atomic reads and writes through one
 check of the write TLB, which holds only pages that may also be read and are not code; a
 misaligned address, a page that may not be read or written (read-only, or watched), or a store
-into code is executed by the interpreter. Still stepped: half precision, pair exclusives and
-the rest of what is not listed. The back half ([`emit.rs`](../../crates/cpu-aarch64-translate/src/emit.rs)) writes the A64 code shape;
+into code is executed by the interpreter. Still stepped: half precision, pair exclusives, the
+cryptographic instructions (AES, SHA, 64-bit `PMULL`) and the rest of what is not listed. The
+back half ([`emit.rs`](../../crates/cpu-aarch64-translate/src/emit.rs)) writes the A64 code shape;
 `emit::Options` holds its switches, and the defaults are what ships. `TRANSLATOR_VERSION`
 names the format; translations of another version are ignored at run time.
 

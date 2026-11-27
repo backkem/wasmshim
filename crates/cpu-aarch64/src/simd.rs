@@ -22,9 +22,60 @@ pub enum ModImmOp {
     Bic,
 }
 
+/// The cryptographic instructions (FEAT_AES, FEAT_SHA1, FEAT_SHA256, FEAT_SHA512).
+///
+/// Each reads `Vd`, `Vn` and `Vm` (whichever it names) as whole 128-bit registers and writes
+/// a whole `Vd`; the scalar `SHA1H` clears the bits above its 32-bit result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CryptoOp {
+    /// `AESE Vd.16B, Vn.16B`: `SubBytes(ShiftRows(Vd ^ Vn))`.
+    Aese,
+    /// `AESD Vd.16B, Vn.16B`: `InvSubBytes(InvShiftRows(Vd ^ Vn))`.
+    Aesd,
+    /// `AESMC Vd.16B, Vn.16B`: `MixColumns(Vn)`.
+    Aesmc,
+    /// `AESIMC Vd.16B, Vn.16B`: `InvMixColumns(Vn)`.
+    Aesimc,
+    /// `SHA1C Qd, Sn, Vm.4S`: four rounds with the choose function.
+    Sha1c,
+    /// `SHA1P Qd, Sn, Vm.4S`: four rounds with the parity function.
+    Sha1p,
+    /// `SHA1M Qd, Sn, Vm.4S`: four rounds with the majority function.
+    Sha1m,
+    /// `SHA1H Sd, Sn`: `ROL(Sn, 30)`.
+    Sha1h,
+    /// `SHA1SU0 Vd.4S, Vn.4S, Vm.4S`: first half of the message schedule update.
+    Sha1su0,
+    /// `SHA1SU1 Vd.4S, Vn.4S`: second half of the message schedule update.
+    Sha1su1,
+    /// `SHA256H Qd, Qn, Vm.4S`: four rounds, the `a`-`d` half of the state.
+    Sha256h,
+    /// `SHA256H2 Qd, Qn, Vm.4S`: four rounds, the `e`-`h` half of the state.
+    Sha256h2,
+    /// `SHA256SU0 Vd.4S, Vn.4S`: first half of the message schedule update.
+    Sha256su0,
+    /// `SHA256SU1 Vd.4S, Vn.4S, Vm.4S`: second half of the message schedule update.
+    Sha256su1,
+    /// `SHA512H Qd, Qn, Vm.2D`: the first part of two rounds.
+    Sha512h,
+    /// `SHA512H2 Qd, Qn, Vm.2D`: the second part of two rounds.
+    Sha512h2,
+    /// `SHA512SU0 Vd.2D, Vn.2D`: first half of the message schedule update.
+    Sha512su0,
+    /// `SHA512SU1 Vd.2D, Vn.2D, Vm.2D`: second half of the message schedule update.
+    Sha512su1,
+}
+
 /// A decoded SIMD&FP instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimdInst {
+    /// A cryptographic instruction; `rm` is 0 for the forms without one.
+    Crypto {
+        op: CryptoOp,
+        rd: VReg,
+        rn: VReg,
+        rm: VReg,
+    },
     /// Advanced SIMD three same (vector) or, with `scalar`, its scalar form.
     ThreeSame {
         scalar: bool,
@@ -419,6 +470,11 @@ pub(crate) fn decode(i: u32) -> Inst {
         };
     }
 
+    if let Some((op, three)) = crypto(i) {
+        let rm = if three { rm } else { 0 };
+        return s(SimdInst::Crypto { op, rd, rn, rm });
+    }
+
     // ---- Advanced SIMD: bit 31 = 0 ----
     if bit(i, 31) {
         return Inst::Undefined;
@@ -586,6 +642,45 @@ pub(crate) fn decode(i: u32) -> Inst {
         }
         _ => Inst::Undefined,
     }
+}
+
+/// The cryptographic groups (Arm ARM C4.1.9x: "Cryptographic AES", "... three-register SHA",
+/// "... two-register SHA", "... three-register SHA512", "... two-register SHA512"), with
+/// whether the instruction has an `Rm`. Every field other than the registers is fixed, so a
+/// reserved `size` or `opcode` does not match and stays undefined, as do SHA-3 (`EOR3`,
+/// `RAX1`, `XAR`, `BCAX`), SM3 and SM4 in the same groups.
+fn crypto(i: u32) -> Option<(CryptoOp, bool)> {
+    use CryptoOp::*;
+    // Two-register forms: bits 31:10 fixed.
+    let two = match i & 0xffff_fc00 {
+        0x4e28_4800 => Some(Aese),
+        0x4e28_5800 => Some(Aesd),
+        0x4e28_6800 => Some(Aesmc),
+        0x4e28_7800 => Some(Aesimc),
+        0x5e28_0800 => Some(Sha1h),
+        0x5e28_1800 => Some(Sha1su1),
+        0x5e28_2800 => Some(Sha256su0),
+        0xcec0_8000 => Some(Sha512su0),
+        _ => None,
+    };
+    if let Some(op) = two {
+        return Some((op, false));
+    }
+    // Three-register forms: Rm (bits 20:16) is free as well.
+    let three = match i & 0xffe0_fc00 {
+        0x5e00_0000 => Sha1c,
+        0x5e00_1000 => Sha1p,
+        0x5e00_2000 => Sha1m,
+        0x5e00_3000 => Sha1su0,
+        0x5e00_4000 => Sha256h,
+        0x5e00_5000 => Sha256h2,
+        0x5e00_6000 => Sha256su1,
+        0xce60_8000 => Sha512h,
+        0xce60_8400 => Sha512h2,
+        0xce60_8800 => Sha512su1,
+        _ => return None,
+    };
+    Some((three, true))
 }
 
 /// Decodes "Advanced SIMD load/store multiple structures" and "... single structure" (and

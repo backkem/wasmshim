@@ -24,6 +24,7 @@ use wasmshim_cpu::{
 
 pub mod asm;
 mod code_cache;
+mod crypto;
 mod decode;
 mod exec;
 mod fp;

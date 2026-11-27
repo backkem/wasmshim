@@ -74,12 +74,19 @@ same, three different, two-register miscellaneous, across lanes, scalar pairwise
 replicate). Within those groups, selector combinations the interpreter does not handle are
 `Undefined` when executed.
 
+The cryptographic instructions are implemented: `AESE`, `AESD`, `AESMC`, `AESIMC`; `SHA1C`,
+`SHA1P`, `SHA1M`, `SHA1H`, `SHA1SU0`, `SHA1SU1`; `SHA256H`, `SHA256H2`, `SHA256SU0`,
+`SHA256SU1`; `SHA512H`, `SHA512H2`, `SHA512SU0`, `SHA512SU1`; and `PMULL`/`PMULL2` on 64-bit
+lanes as well as bytes ([`crypto.rs`](../../crates/cpu-aarch64/src/crypto.rs)). Their reserved
+`size` and `opcode` values stay `Undefined`, as on hardware. Like the LSE atomics they are not
+advertised yet: `AT_HWCAP` has no `AES`, `PMULL`, `SHA1`, `SHA2` or `SHA512` bit, so libraries
+that select code from it use their scalar paths.
+
 `Undefined`:
 
 - **Half precision** everywhere: scalar FP with `ftype` = half, the FP16 vector forms, and
   `FCVT`, `FCVTL`, `FCVTN` to or from half. No BFloat16.
-- **Crypto:** `AES*`, `SHA1*`, `SHA256*`, `SHA512*`, SHA-3, SM3, SM4, and `PMULL` on 64-bit
-  lanes (`PMULL` on bytes is implemented).
+- **Crypto:** SHA-3 (`EOR3`, `RAX1`, `XAR`, `BCAX`), SM3 and SM4.
 - **Estimates:** `FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX`, `URECPE`, `URSQRTE`.
 - Dot products (`SDOT`, `UDOT`, `USDOT`), `SQRDMLAH`/`SQRDMLSH`, `FCMLA`/`FCADD`, I8MM,
   `SQDMULL`/`SQDMLAL`/`SQDMLSL`, `SUQADD`/`USQADD`, `FCVTXN`, `FRINT32*`/`FRINT64*`,

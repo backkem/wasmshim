@@ -96,6 +96,11 @@ impl Cpu {
 
     pub(crate) fn execute_simd(&mut self, mem: &mut dyn GuestMemory, inst: SimdInst, pc: u64) -> R {
         match inst {
+            SimdInst::Crypto { op, rd, rn, rm } => {
+                let r = crate::crypto::apply(op, self.v(rd), self.v(rn), self.v(rm));
+                self.set_v(rd, r, true);
+                Ok(())
+            }
             SimdInst::ThreeSame {
                 scalar,
                 q,
@@ -865,7 +870,14 @@ impl Cpu {
         pc: u64,
     ) -> R {
         if size == 3 {
-            return Err(self.undef(pc));
+            // PMULL/PMULL2 Vd.1Q, Vn.1D/2D, Vm.1D/2D (FEAT_PMULL).
+            if opcode != 0b1110 || u {
+                return Err(self.undef(pc));
+            }
+            let lane = |v: u128| if q { (v >> 64) as u64 } else { v as u64 };
+            let r = crate::crypto::clmul64(lane(self.v(rn)), lane(self.v(rm)));
+            self.set_v(rd, r, true);
+            return Ok(());
         }
         let esize = 8u32 << size;
         let wide = 2 * esize;
@@ -927,6 +939,7 @@ impl Cpu {
                 0b1000 => i128::from(acc) + xe * ye,
                 0b1010 => i128::from(acc) - xe * ye,
                 0b1100 => xe * ye,
+                // PMULL/PMULL2 on bytes; sizes 01 and 10 are reserved.
                 0b1110 if !u && size == 0 => {
                     let mut p = 0u64;
                     for bit in 0..8 {
