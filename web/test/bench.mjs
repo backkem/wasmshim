@@ -4,8 +4,10 @@
 //   WEB_BENCH=../target/web-bench/manifest.json node test/bench.mjs
 //
 // The manifest (xtask/src/web_bench.rs) names the runner, the image, the sites (one page build
-// per node, with the node it was built from), the variants (a site and the page's query) and
-// the commands (the page's example buttons, then md5sum). For each variant:
+// per node, with the node it was built from), the variants (a site and the page's query; a named
+// policy's variants carry `&jit-threshold=N` and `&jit-policy=KEY=N,...`), the policies and the
+// commands (the page's example buttons, then md5sum, then with `--more-commands` a repeated
+// command and a longer loop). For each variant:
 //
 // - loads: `loads` cold loads (a fresh browser context: empty HTTP and code caches) and as many
 //   warm ones (the same page loaded again in that context), each timed from navigation start
@@ -18,8 +20,11 @@
 //
 // Each run is a fresh Worker and a fresh node instance, as the page always runs. A run records
 // its own wall time (the Worker's, from instantiation to exit), the time the page took from the
-// click to the result, the run-time tier host's counters and the engine's `[linux] jit:` line
-// (blocks found hot, pages compiled, bytes of Wasm). With `eager` in the manifest, the loads and
+// click to the result, the run-time tier host's counters, the engine's `[linux] engine:` line
+// (instructions run translated and interpreted) and its `[linux] jit:` line (blocks found hot,
+// pages compiled, retranslations, deferred translations, pages renting, cache probes, bytes of
+// Wasm), and the page must have passed the node the switches its query asks for (a value the
+// page drops would measure another policy). With `eager` in the manifest, the loads and
 // the first runs are measured again in a browser with V8's lazy WebAssembly compilation off
 // (`--js-flags=--no-wasm-lazy-compilation`): the node's functions are then all compiled at load.
 //
@@ -134,12 +139,37 @@ function shareOf(stderr) {
   return t + i === 0 ? 0 : t / (t + i);
 }
 
-/** The engine's `[linux] jit:` line (the run-time tier's own counters) as numbers by field name (`live-funcs` too), or null. */
+/** Instructions the engine ran translated and interpreted (`[linux] engine:`), or null (the plain node prints no such line). */
+function engineOf(stderr) {
+  const e = /\[linux\] engine: translated=(\d+) interpreted=(\d+)/.exec(stderr);
+  return e ? { translated: Number(e[1]), interpreted: Number(e[2]) } : null;
+}
+
+/**
+ * The engine's `[linux] jit:` line (the run-time tier's own counters) as numbers by field name
+ * (`live-funcs` too; `probed=a/b` as `probed` and `probes`), or null.
+ */
 function engineJitOf(stderr) {
   const line = stderr.split('\n').find((l) => l.startsWith('[linux] jit: '));
   if (line === undefined) return null;
   const out = {};
   for (const [, key, value] of line.matchAll(/([\w-]+)=(\d+)/g)) out[key] = Number(value);
+  const probed = /\bprobed=(\d+)\/(\d+)/.exec(line);
+  if (probed) {
+    out.probed = Number(probed[1]);
+    out.probes = Number(probed[2]);
+  }
+  return out;
+}
+
+/** The node switches the page passes for `query` (`tierArgs` in src/main.ts, for the values the bench writes). */
+function switchesOf(query) {
+  const q = new URLSearchParams(query);
+  const out = q.has('stats') ? ['--stats'] : [];
+  const threshold = q.get('jit-threshold');
+  if (threshold !== null) out.push('--jit-threshold', threshold);
+  const policy = q.get('jit-policy');
+  if (policy !== null) out.push('--jit-policy', policy);
   return out;
 }
 
@@ -239,6 +269,9 @@ async function runOn(page, v, command, round) {
   const b = await page.evaluate(() => window.lastRun);
   const served = site.take();
   if (b.outcome !== 'ok') throw new Error(`${command}: the run ended ${b.outcome}: ${await page.textContent('#status')}`);
+  // The page passes only switches the node accepts: one it dropped would measure the wrong policy.
+  const want = switchesOf(v.query);
+  if (JSON.stringify(b.switches ?? null) !== JSON.stringify(want)) problems.push(`${v.name}: ${command}: the page passed the node ${JSON.stringify(b.switches ?? null)}, not ${JSON.stringify(want)}`);
   check(v, command, b);
   return {
     round,
@@ -248,6 +281,7 @@ async function runOn(page, v, command, round) {
     servedBytes: served.bytes,
     retired: retiredOf(b.stderr),
     translatedShare: shareOf(b.stderr),
+    engine: engineOf(b.stderr),
     jit: b.jit ?? null,
     engineJit: engineJitOf(b.stderr),
   };
@@ -367,6 +401,7 @@ const runSummary = (first, later) => {
     later: { ...spread(later), jitCompileMs: ms(median(later.map((s) => s.jit?.compileMs))) },
     retired: any?.retired ?? null,
     translatedShare: any?.translatedShare ?? null,
+    engine: any?.engine ?? null,
     jit: any?.jit ?? null,
     engineJit: any?.engineJit ?? null,
   };
@@ -377,7 +412,7 @@ const result = {
   exact: problems.length === 0,
   problems,
   pageErrors,
-  manifest: { runs: m.runs, firsts: FIRSTS, loads: m.loads, eager: Boolean(m.eager), jitThreshold: m.jitThreshold ?? null, seed: SEED, commands: m.commands },
+  manifest: { runs: m.runs, firsts: FIRSTS, loads: m.loads, eager: Boolean(m.eager), jitThreshold: m.jitThreshold ?? null, policies: m.policies ?? [], seed: SEED, commands: m.commands },
   sites: m.sites.map((s) => {
     const site = sites[s.name];
     return {
@@ -420,11 +455,26 @@ fs.writeFileSync(m.out, `${JSON.stringify(result, null, 2)}\n`);
 const pad = (s, n) => String(s ?? '-').padStart(n);
 const padEnd = (s, n) => String(s ?? '-').padEnd(n);
 const kb = (b) => (b === null || b === undefined ? '-' : (b / 1000).toFixed(0));
+/** An instruction count in a few characters: 950, 38.7k, 38.67M. */
+const count = (n) => {
+  if (n === null || n === undefined) return '-';
+  if (n < 10_000) return String(n);
+  if (n < 1_000_000) return `${(n / 1e3).toFixed(1)}k`;
+  return `${(n / 1e6).toFixed(2)}M`;
+};
 const width = Math.max(...m.variants.map((v) => v.name.length), 7);
-const threshold = m.jitThreshold === null || m.jitThreshold === undefined ? '' : `, ?jit-threshold=${m.jitThreshold} on every node with the tier`;
+const threshold = m.jitThreshold === null || m.jitThreshold === undefined ? '' : `, ?jit-threshold=${m.jitThreshold} on every node with the tier but the policies'`;
 console.log(`\nSites (one page build per node): bytes as served (no compression) and gzip -9, in kB${threshold}`);
 console.log(`${padEnd('site', 9)} ${pad('node', 9)} ${pad('site', 9)} ${pad('gzip', 9)}  what`);
 for (const s of result.sites) console.log(`${padEnd(s.name, 9)} ${pad(kb(s.nodeBytes), 9)} ${pad(kb(s.bytes), 9)} ${pad(kb(s.gzip), 9)}  ${s.about}`);
+const policies = m.policies ?? [];
+if (policies.length > 0) {
+  console.log('\nPolicies (variants tier[NAME] and profile+tier[NAME]: the same page builds, the page query differs)');
+  for (const p of policies) {
+    const keys = [p.threshold === null || p.threshold === undefined ? null : `threshold=${p.threshold}`, p.policy || null].filter((x) => x !== null);
+    console.log(`  ${padEnd(p.name, 16)} ${keys.length > 0 ? keys.join(',') : "the node's defaults"}`);
+  }
+}
 
 const loadTable = (title, pick) => {
   console.log(`\n${title}`);
@@ -443,8 +493,9 @@ if (eager) loadTable(`Loads with lazy WebAssembly compilation off (${EAGER_ARGS.
 console.log(
   `\nRuns, ms (measured on this machine): the run's own wall time (instantiation to exit). First: median [min-max] of ${FIRSTS + 1} first runs, each in a fresh page; later: median of ${m.runs - 1}${eager ? '; eager: first runs with lazy compilation off' : ''}`,
 );
+const nameWidth = Math.max(32, ...m.variants.map((v) => v.name.length));
 console.log(
-  `${padEnd('command / variant', 34)} | ${pad('first', 6)} ${pad('[min-max]', 11)} ${pad('later', 7)} ${pad('overhead', 8)}${eager ? ` ${pad('eager', 6)}` : ''} | ${pad('transl.', 7)} ${pad('hot', 4)} ${pad('pages', 5)} ${pad('kB', 5)} ${pad('compile', 7)}`,
+  `${padEnd('command / variant', nameWidth + 2)} | ${pad('first', 6)} ${pad('[min-max]', 11)} ${pad('later', 7)} ${pad('overhead', 8)}${eager ? ` ${pad('eager', 6)}` : ''} | ${pad('transl.', 7)} ${pad('insns t', 8)} ${pad('insns i', 8)} | ${pad('hot', 4)} ${pad('pages', 5)} ${pad('retr', 4)} ${pad('defer', 5)} ${pad('rent', 4)} ${pad('probed', 7)} ${pad('kB', 5)} ${pad('compile', 7)}`,
 );
 for (const c of result.commands) {
   console.log(c.command.length > 78 ? `${c.command.slice(0, 75)}...` : c.command);
@@ -452,13 +503,16 @@ for (const c of result.commands) {
     const r = c.variants[v.name];
     const share = r.translatedShare === null ? '-' : `${(r.translatedShare * 100).toFixed(1)}%`;
     const e = r.engineJit ?? {};
+    const probed = e.probes === undefined ? '-' : `${e.probed}/${e.probes}`;
     const range = r.first.n > 0 ? `[${r.first.minWallMs}-${r.first.maxWallMs}]` : '-';
     console.log(
-      `  ${padEnd(v.name, 32)} | ${pad(r.first.wallMs, 6)} ${pad(range, 11)} ${pad(r.later.wallMs, 7)} ${pad(r.later.overheadMs, 8)}${eager ? ` ${pad(r.eagerFirst?.wallMs, 6)}` : ''} | ${pad(share, 7)} ${pad(e.hot, 4)} ${pad(e.compiled, 5)} ${pad(kb(e.wasm), 5)} ${pad(ms(r.jit?.compileMs), 7)}`,
+      `  ${padEnd(v.name, nameWidth)} | ${pad(r.first.wallMs, 6)} ${pad(range, 11)} ${pad(r.later.wallMs, 7)} ${pad(r.later.overheadMs, 8)}${eager ? ` ${pad(r.eagerFirst?.wallMs, 6)}` : ''} | ${pad(share, 7)} ${pad(count(r.engine?.translated), 8)} ${pad(count(r.engine?.interpreted), 8)} | ${pad(e.hot, 4)} ${pad(e.compiled, 5)} ${pad(e.retranslated, 4)} ${pad(e.deferred, 5)} ${pad(e.renting, 4)} ${pad(probed, 7)} ${pad(kb(e.wasm), 5)} ${pad(ms(r.jit?.compileMs), 7)}`,
     );
   }
 }
-console.log('(hot, pages, kB: the engine\'s `[linux] jit:` line: blocks found hot, pages it translated, bytes of Wasm it made; compile: the host\'s milliseconds compiling them)');
+console.log(
+  "(insns t, i: instructions the engine ran translated and interpreted, its `[linux] engine:` line; hot, pages, retr, defer, rent, probed, kB: its `[linux] jit:` line's hot, compiled, retranslated, deferred, renting, probed and wasm (blocks found hot; pages translated; translations of a page version translated before; compiles put off by the budget; pages not translated yet for their rent; a/b: of b cache probes at a page's first execution, a found a translation; bytes of Wasm made); compile: the host's milliseconds compiling them)",
+);
 
 console.log(`\nweb bench: ${m.out}`);
 if (pageErrors.length > 0) console.log(`page errors:\n  ${pageErrors.join('\n  ')}`);

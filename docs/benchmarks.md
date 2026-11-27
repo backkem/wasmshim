@@ -256,6 +256,8 @@ npm and a Chromium.
 cargo xtask web --bench                  # build the nodes and three page builds, then measure
 cargo xtask web --bench --caps 8,42      # also the page's node at other caps
 cargo xtask web --bench --eager-compile  # also loads and first runs with lazy compilation off
+cargo xtask web --bench --more-commands --policy next=page-insns=16000,rent=2000
+                                         # also a named tier policy, on more commands
 cargo xtask web --bench --dry-run        # the nodes and the manifest only (no Node.js needed)
 ```
 
@@ -266,7 +268,9 @@ cargo xtask web --bench --dry-run        # the nodes and the manifest only (no N
 | `--loads N` | 3 | cold loads per variant, and as many warm ones |
 | `--caps N,N...` | none | more variants: the page's node built with at most `N` profile pages (one more node and page build each) |
 | `--eager-compile` | off | measure the loads and the first runs again with V8's lazy WebAssembly compilation off (`--js-flags=--no-wasm-lazy-compilation`) |
-| `--jit-threshold N` | none | `&jit-threshold=N` on every variant whose node has the run-time tier: the node's `--jit-threshold`, a measurement switch for the tier's policy |
+| `--jit-threshold N` | none | `&jit-threshold=N` on every variant whose node has the run-time tier, but a named policy's: the node's `--jit-threshold`, a measurement switch for the tier's policy |
+| `--policy NAME=KEY=N,...` | none | repeatable: two more variants, `tier[NAME]` and `profile+tier[NAME]`, with that run-time tier policy (below); no more page builds |
+| `--more-commands` | off | also measure the commands where tier policies differ (below) |
 | `--no-build` | off | reuse the nodes in `target/web-bench/nodes/` |
 | `--dry-run` | off | stop before npm |
 
@@ -280,8 +284,28 @@ rest):
 | `profile+tier` | the page's node, as the page ships it | `?stats` |
 | `tier` | the run-time tier alone (`cargo xtask build --jit`), no profile pages | `?stats` |
 
+**Tier policies.** `--policy NAME=KEY=N,...` adds `tier[NAME]` (the `tier` node) and
+`profile+tier[NAME]` (the page's node) with the run-time tier's policy set by the page's query:
+the key `threshold` becomes `&jit-threshold=N`, the node's `--jit-threshold`, and the node's
+`--jit-policy` keys (`warm`, `retranslations`, `page-insns`, `rent`, `incremental`, `budget`,
+`probe`; see [design/node.md](design/node.md)) become `&jit-policy=KEY=N,...`, its
+`--jit-policy`. A key the node does not take, a value out of its range or a key given twice
+fails at the command line, so the page never drops what was asked for; the bench also checks that
+the page passed each run exactly the switches its query asks for. A policy's variants take only
+its own keys, never `--jit-threshold`; a policy with no keys (`--policy today=`) measures the
+node's defaults under a name. For example, to compare the tier's policy today with another one
+and that one with a budget:
+
+```sh
+cargo xtask web --bench --more-commands \
+  --policy next=threshold=4294967295,page-insns=16000,rent=2000,warm=64,incremental=1,probe=1 \
+  --policy next-b8000=threshold=4294967295,page-insns=16000,rent=2000,warm=64,incremental=1,probe=1,budget=8000
+```
+
 **The commands** are the page's example buttons (`data-command` in `web/page/index.html`)
-and `md5sum /bin/toybox`, which no example runs, so no profile covers it.
+and `md5sum /bin/toybox`, which no example runs, so no profile covers it. `--more-commands`
+adds two where tier policies differ: one shell running the same short command twice
+(`sh -c 'ls /; ls /'`) and a shell loop of 200 iterations.
 
 **What it measures** (`web/test/bench.mjs`), per variant:
 
@@ -304,10 +328,12 @@ and `md5sum /bin/toybox`, which no example runs, so no profile covers it.
   order that rotates per round. Each run is a fresh Worker and node instance, as on the page, so
   the run-time tier starts over every run.
 - **Per run:** the run's own wall time (the Worker's, from instantiation to exit), the page's
-  time from the click to the result (its overhead: the Worker, instantiation), the share of
-  instructions that ran translated, the tier host's counters (modules, functions, bytes,
-  compile milliseconds) and the engine's `[linux] jit:` line (blocks found hot, pages
-  translated, bytes of Wasm made).
+  time from the click to the result (its overhead: the Worker, instantiation), the
+  instructions that ran translated and interpreted (the engine's `[linux] engine:` line), the
+  tier host's counters (modules, functions, bytes, compile milliseconds) and the engine's
+  `[linux] jit:` line: blocks found hot, pages translated, retranslations, compiles the budget
+  put off (`deferred`), pages not yet translated for their rent (`renting`), cache probes at a
+  page's first execution and how many found a translation (`probed`), bytes of Wasm made.
 - **Eager compilation** (`--eager-compile`). Chromium compiles WebAssembly functions on their
   first call; the loads and first runs are measured again with that off, so the cost moves
   from the first runs into the load.
