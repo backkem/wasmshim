@@ -50,6 +50,12 @@ message queue sizes (`msgctl(IPC_SET)`) are not counted against it.
 - **`images/alpine-busybox.toml` names packages in a repository that is updated in place**: the
   recipe stops building when a package is replaced. `images/toybox.toml` names a release file
   and keeps working.
+- **toybox's shell (0.8.15) leaves a pipeline stage's `2>&1` in place while it forks the next
+  stage**, so in `x 2>&1 | y` the reader `y` holds its own pipe's write end and never sees the
+  end of its input: `toybox sh -c 'echo hi 2>&1 | tail -1'` ends in a guest deadlock. The
+  shell's own system calls show it (it restores standard error only after the `clone`); every
+  call returns what Linux would, so this is inferred to be toybox's, not checked on hardware.
+  The Debian image runs its scripts with dash.
 
 ## Tests
 

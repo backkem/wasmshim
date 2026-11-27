@@ -62,6 +62,10 @@ Artifact kinds: `tar-gz`, `apk` (Alpine package; metadata members dropped), `deb
 unknown keys and kinds are errors.
 Decoding uses pure-Rust gzip, xz and zstd.
 
+`deb` artifacts pinned at snapshot.debian.org stay downloadable: the snapshot archive keeps
+every package at a fixed URL, while the regular mirrors drop superseded versions.
+[`images/debian-openssl.toml`](../../images/debian-openssl.toml) builds a glibc image that
+way (merged-`/usr`: `bin`, `sbin` and `lib` are `[[symlink]]`s into `usr`).
 Artifacts merge in recipe order and later paths replace earlier ones; then symlinks,
 directories, trees and files are added. The output is written in path order with a fixed
 mtime (2026-01-01T00:00:00Z) and owner 0:0, so it is byte-for-byte reproducible.

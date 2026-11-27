@@ -19,7 +19,9 @@ Not here yet: a host for the run-time tier ([details](design/engines-and-transla
 
 `images/alpine-busybox.toml` is a second recipe, for a dynamically linked busybox on Alpine's
 root filesystem. It pins packages in Alpine's repository, which drops old package versions, so
-it can stop building; the toybox recipe names a release file that stays.
+it can stop building; the toybox recipe names a release file that stays. `images/debian-openssl.toml`
+builds glibc, OpenSSL and xz from Debian packages pinned at snapshot.debian.org, whose URLs
+do not change, for the bench's OpenSSL set ([benchmarks.md](benchmarks.md)).
 
 ## Embedder surface, unstable
 

@@ -1,0 +1,123 @@
+# Debian 13 (trixie) arm64: glibc with its dynamic loader, the stock `openssl` command with
+# libssl and libcrypto, and xz (liblzma's threaded compressor); toybox for a shell.
+#
+# Every package comes from snapshot.debian.org at one fixed timestamp, so the URLs never change
+# or disappear (the regular mirrors drop superseded versions). The SHA-256 of each .deb is the
+# one Debian's `Packages` index lists for it in that snapshot
+# (dists/trixie/main/binary-arm64/Packages.xz, itself listed with SHA-256 140d3ed7... in the
+# snapshot's `Release` file for Debian 13.1). The recipe needs only what the programs load:
+# the packages' documentation, locales and character-set modules are left out.
+#
+# Debian 13 is merged-/usr: packages install into usr/, and `bin`, `sbin` and `lib` are links
+# into it (the ELF interpreter path is /lib/ld-linux-aarch64.so.1).
+
+description = "Debian 13 arm64: glibc 2.41, OpenSSL 3.5.1 (openssl, libssl, libcrypto), xz 5.8.1; toybox at /bin/toybox"
+
+[[artifact]]
+url = "https://snapshot.debian.org/archive/debian/20251115T000000Z/pool/main/g/glibc/libc6_2.41-12_arm64.deb"
+sha256 = "a301d59205ca21fb1c35c33d563e76a3d1d5398157f10a0edcb89dd649a0f59f"
+kind = "deb"
+exclude = ["usr/share", "usr/lib/aarch64-linux-gnu/gconv"]
+
+[[artifact]]
+url = "https://snapshot.debian.org/archive/debian/20251115T000000Z/pool/main/g/gcc-14/libgcc-s1_14.2.0-19_arm64.deb"
+sha256 = "1108bc87879833d6d9a145f22a4a15cddb34e065b4b5f4b97bee586adbac2851"
+kind = "deb"
+exclude = ["usr/share"]
+
+[[artifact]]
+url = "https://snapshot.debian.org/archive/debian/20251115T000000Z/pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1+b1_arm64.deb"
+sha256 = "209aa5cf671e97b9eb0410844fa6df4cae2e75b0c72e7802ab6c8ece13e6ddef"
+kind = "deb"
+exclude = ["usr/share"]
+
+[[artifact]]
+url = "https://snapshot.debian.org/archive/debian/20251115T000000Z/pool/main/libz/libzstd/libzstd1_1.5.7+dfsg-1_arm64.deb"
+sha256 = "924540bd59fdbfa77a0604360efdaca54411a43daf11c7e002a3c64791b67448"
+kind = "deb"
+exclude = ["usr/share"]
+
+[[artifact]]
+url = "https://snapshot.debian.org/archive/debian/20251115T000000Z/pool/main/o/openssl/libssl3t64_3.5.1-1_arm64.deb"
+sha256 = "eb3fc61773c174345d6985f0d66a9353a25926266b2b574ae024de89b730f178"
+kind = "deb"
+exclude = ["usr/share"]
+
+[[artifact]]
+url = "https://snapshot.debian.org/archive/debian/20251115T000000Z/pool/main/o/openssl/openssl-provider-legacy_3.5.1-1_arm64.deb"
+sha256 = "5b85084b9ca5fa440ed830a81da902cc3a0a106e520c4fd3b267881fa3d232d0"
+kind = "deb"
+exclude = ["usr/share"]
+
+[[artifact]]
+url = "https://snapshot.debian.org/archive/debian/20251115T000000Z/pool/main/o/openssl/openssl_3.5.1-1_arm64.deb"
+sha256 = "e4726ad8c37a7520e99bf1c1a14dcb6acd5951c7ecbb1f988120ed09abfbd966"
+kind = "deb"
+exclude = ["usr/share"]
+
+[[artifact]]
+url = "https://snapshot.debian.org/archive/debian/20251115T000000Z/pool/main/x/xz-utils/liblzma5_5.8.1-1_arm64.deb"
+sha256 = "cf6dcb3a8ee0b86c4f021c7dc07458fe6db6686c1d4e7b12217cecd2a80a40b9"
+kind = "deb"
+exclude = ["usr/share"]
+
+[[artifact]]
+url = "https://snapshot.debian.org/archive/debian/20251115T000000Z/pool/main/x/xz-utils/xz-utils_5.8.1-1_arm64.deb"
+sha256 = "8967d05fee233800d915221d78fcc3905dececb420d0f704d2255632c5083f59"
+kind = "deb"
+exclude = ["usr/share"]
+
+# dash: /bin/sh for the workload scripts (/usr/bin/dash; the `sh` link is a symlink below, as
+# Debian's maintainer script would make it). debianutils, which dash depends on, is not needed
+# to run it.
+[[artifact]]
+url = "https://snapshot.debian.org/archive/debian/20251115T000000Z/pool/main/d/dash/dash_0.5.12-12_arm64.deb"
+sha256 = "ce4c8688a1a3ea510186ba95aba74d4c49863094e47e1effc0b602839e840c04"
+kind = "deb"
+exclude = ["usr/share"]
+
+# The same toybox release binary as images/toybox.toml: the shell and the small tools.
+[[artifact]]
+url = "https://landley.net/toybox/downloads/binaries/0.8.15/toybox-aarch64"
+sha256 = "be360e78774c9ad599f2c0a606a2a7579840f9957ffccdc9898b0dd8e3f87e88"
+kind = "file"
+path = "usr/bin/toybox"
+
+[[symlink]]
+path = "bin"
+target = "usr/bin"
+
+[[symlink]]
+path = "sbin"
+target = "usr/sbin"
+
+[[symlink]]
+path = "lib"
+target = "usr/lib"
+
+[[symlink]]
+path = "usr/bin/sh"
+target = "dash"
+
+[[dir]]
+path = "etc"
+
+[[dir]]
+path = "root"
+mode = "700"
+
+[[dir]]
+path = "tmp"
+mode = "1777"
+
+[[file]]
+path = "etc/passwd"
+content = "root:x:0:0:root:/root:/bin/toybox\n"
+
+[[file]]
+path = "etc/group"
+content = "root:x:0:\n"
+
+[[file]]
+path = "etc/hostname"
+content = "linux\n"
