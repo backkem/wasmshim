@@ -118,6 +118,9 @@ impl A64 {
                     self.fp_three(k, pc, inst, scalar, q, u, size, opcode, rd, rn, rm)
                 } else if !scalar {
                     self.int_three(k, pc, inst, q, u, size, opcode, rd, rn, rm)
+                } else if size == 3 && opcode == 0b10000 {
+                    self.scalar_add_sub(u, rd, rn, rm);
+                    true
                 } else {
                     false
                 }
@@ -819,6 +822,27 @@ impl A64 {
             }
         }
         true
+    }
+
+    /// Scalar `ADD Dd, Dn, Dm` (`sub`: `SUB`): the 64-bit sum or difference, the rest of `Vd`
+    /// cleared.
+    fn scalar_add_sub(&mut self, sub: bool, rd: VReg, rn: VReg, rm: VReg) {
+        self.s()
+            .local_get(P_CPU)
+            .local_get(P_CPU)
+            .i64_load(mem(voff(rn), 3))
+            .local_get(P_CPU)
+            .i64_load(mem(voff(rm), 3));
+        if sub {
+            self.s().i64_sub();
+        } else {
+            self.s().i64_add();
+        }
+        self.s()
+            .i64_store(mem(voff(rd), 3))
+            .local_get(P_CPU)
+            .i64_const(0)
+            .i64_store(mem(voff(rd) + 8, 3));
     }
 
     #[allow(clippy::too_many_arguments)]

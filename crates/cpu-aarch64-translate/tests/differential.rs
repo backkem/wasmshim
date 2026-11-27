@@ -2400,6 +2400,14 @@ fn crypto_instructions_run_inline() {
 }
 
 #[test]
+fn scalar_add_and_sub_of_doublewords_run_inline() {
+    // ADD/SUB Dd, Dn, Dm: 01 U 11110 11 1 Rm 10000 1 Rn Rd.
+    class("scalar add/sub d", 103, |r| {
+        0x5ee0_8400 | bit(r) << 29 | vr(r) << 16 | vr(r) << 5 | vr(r)
+    });
+}
+
+#[test]
 fn vector_structure_loads_and_stores() {
     // Bases x1-x3 (into the data page) or SP; post-index by the size (rm = 31) or by x5
     // (set small here), or none.

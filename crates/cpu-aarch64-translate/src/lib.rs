@@ -103,7 +103,7 @@ pub type Region = wasmshim_translate::Region<A64>;
 
 /// Bumped whenever generated code or the directory format changes meaning: translations made
 /// by another version are ignored at run time.
-pub const TRANSLATOR_VERSION: u32 = 18;
+pub const TRANSLATOR_VERSION: u32 = 19;
 
 /// How A64 translations are linked: the engine's symbols are `linux_*` (the
 /// `wasmshim-aarch64-engine` defines them), the helpers of [`helpers`].
