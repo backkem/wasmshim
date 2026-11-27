@@ -63,6 +63,27 @@ A variant is a node file plus the node options it runs with:
 The list is data (`default_variants` in `bench.rs`). Another kind of node is one more entry
 there, or `--node NAME=PATH` on the command line, with no other change.
 
+**A node built from a profile** is a `--node` variant, not a default one: it needs a
+profiling node, a profiling run per workload and two more node builds, and `cargo xtask aot`
+writes it where the bench's own `aot` variant lives (`target/aot/toybox/`), so it is copied out
+before the bench rebuilds that. Profile the workloads you measure (here two of them), build,
+keep the node, then bench it beside the others:
+
+```sh
+cargo xtask build --profiler
+run() { cargo run --release -p wasmshim-run -- --image target/images/toybox.tar \
+    --profile-out "$1" target/profiler/wasmshim_linux_node.wasm --engine profile \
+    /bin/toybox sh -c "$2"; }
+run target/loop.profile 'i=0; s=0; while [ $i -lt 1000 ]; do s=$(( (s * 31 + i) % 1000003 )); i=$((i + 1)); done; echo $s'
+run target/sort.profile 'toybox seq 10000 | toybox rev | toybox sort | toybox sha256sum'
+cargo xtask aot toybox --profile target/loop.profile target/sort.profile
+cp target/aot/toybox/wasmshim_linux_node.wasm target/profile-node.wasm
+cargo xtask bench --node profile=target/profile-node.wasm   # rebuilds the swept `aot` node
+```
+
+A profile only covers what its runs executed: a workload that was not profiled runs mostly
+interpreted on that node, by design.
+
 ## Method
 
 - **Rounds.** First runs come before later runs. In each round, every workload runs once on
