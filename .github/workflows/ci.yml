@@ -28,6 +28,13 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test
+      # The hosted-engine suites again, with the run-time tier's page mechanics (the page
+      # trigger and its counting window, incremental retranslation, cache probes) instead of
+      # the block trigger: the two take different paths through the dispatcher and the tier.
+      - name: Hosted engine, page mechanics
+        run: cargo test -p wasmshim-wasmtime
+        env:
+          WASMSHIM_TIER_MECHANICS: pages
       - name: Layer dependency rules
         run: cargo xtask check-deps
       - name: Build and validate the node

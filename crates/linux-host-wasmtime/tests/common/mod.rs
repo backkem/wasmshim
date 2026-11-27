@@ -296,8 +296,40 @@ fn engine_module() -> &'static Module {
 pub enum Tier {
     /// The linked directory only (installed after two untranslated entries into a page).
     Aot,
-    /// The run-time tier, at a block's first interpreted execution.
+    /// The run-time tier, as soon as code runs: with the block trigger at a block's first
+    /// interpreted execution, or (`WASMSHIM_TIER_MECHANICS=pages`) with the page trigger, rent
+    /// and the rest of the default policy's mechanics at their smallest settings (no rent:
+    /// when to translate never changes what runs; `generated_code.rs` runs the default policy).
     Jit,
+}
+
+/// The engine settings ([`config`]) of `tier`. The run-time tier's mechanics come from
+/// `WASMSHIM_TIER_MECHANICS`: `blocks` (the default here: the block trigger, every warm block
+/// retranslated) or `pages` (the page trigger with its counting window, rent, incremental
+/// retranslation, cache probes). CI runs the suites under both.
+pub fn tier_settings(tier: Tier) -> Vec<(u64, u64)> {
+    let pages = std::env::var("WASMSHIM_TIER_MECHANICS").is_ok_and(|m| m == "pages");
+    match tier {
+        Tier::Aot => vec![(config::THRESHOLD, 0), (config::PAGE_INSNS, 0)],
+        Tier::Jit if pages => vec![
+            (config::THRESHOLD, 0),
+            (config::PAGE_INSNS, 1),
+            (config::RENT, 0),
+            (config::RENT_BASE, 0),
+            (config::WARM, 1),
+            (config::INCREMENTAL, 1),
+            (config::PROBE, 1),
+        ],
+        Tier::Jit => vec![
+            (config::THRESHOLD, 1),
+            (config::PAGE_INSNS, 0),
+            (config::RENT, 0),
+            (config::RENT_BASE, 0),
+            (config::WARM, 2),
+            (config::INCREMENTAL, 0),
+            (config::PROBE, 0),
+        ],
+    }
 }
 
 /// The interpreter and the engine, driven with the same operations.
@@ -324,11 +356,9 @@ impl Pair {
     pub fn new(tier: Tier) -> Self {
         let instance = EngineInstance::from_module(engine_module()).unwrap();
         let remote = Remote::new(instance);
-        let threshold = match tier {
-            Tier::Aot => 0,
-            Tier::Jit => 1,
-        };
-        remote.configure(config::THRESHOLD, threshold);
+        for (key, value) in tier_settings(tier) {
+            remote.configure(key, value);
+        }
         Self {
             emem: Box::new(remote.new_memory()),
             ecpu: remote.new_cpu(),

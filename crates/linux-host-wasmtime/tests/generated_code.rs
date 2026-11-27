@@ -456,46 +456,34 @@ fn churn_policies() {
 #[test]
 fn churn_under_trigger_policies() {
     const N: u32 = 40;
-    let policies: [(&str, &[(u64, u64)]); 4] = [
+    // Every setting given, whatever `WASMSHIM_TIER_MECHANICS` set up.
+    let all = |threshold, page, rent, base, warm, incremental, probe| {
+        vec![
+            (config::THRESHOLD, threshold),
+            (config::PAGE_INSNS, page),
+            (config::RENT, rent),
+            (config::RENT_BASE, base),
+            (config::WARM, warm),
+            (config::INCREMENTAL, incremental),
+            (config::PROBE, probe),
+            (config::BUDGET, 0),
+        ]
+    };
+    let policies = [
+        ("blocks (block 128, warm 2)", all(128, 0, 0, 0, 2, 0, 0)),
         (
-            "today (block 128 in the page, warm 2)",
-            &[(config::THRESHOLD, 128)],
+            "page 200k, warm 64, no rent",
+            all(0, 200_000, 0, 0, 64, 0, 0),
         ),
         (
-            "page 200k, warm 64",
-            &[
-                (config::THRESHOLD, u64::from(u32::MAX)),
-                (config::PAGE_INSNS, 200_000),
-                (config::WARM, 64),
-            ],
-        ),
-        (
-            "page 200k, warm 64, incremental, probe",
-            &[
-                (config::THRESHOLD, u64::from(u32::MAX)),
-                (config::PAGE_INSNS, 200_000),
-                (config::WARM, 64),
-                (config::INCREMENTAL, 1),
-                (config::PROBE, 1),
-            ],
-        ),
-        (
-            "page 16k, rent 1000, warm 64, incremental, probe, budget 2000",
-            &[
-                (config::THRESHOLD, u64::from(u32::MAX)),
-                (config::PAGE_INSNS, 16_000),
-                (config::RENT, 1000),
-                (config::WARM, 64),
-                (config::INCREMENTAL, 1),
-                (config::PROBE, 1),
-                (config::BUDGET, 2000),
-            ],
+            "the default (page 16k, rent 1000 + 64, warm 64, incremental, probe)",
+            all(0, 16_000, 1000, 64, 64, 1, 1),
         ),
     ];
     for runs in [2u32, 2000] {
-        for (label, settings) in policies {
+        for (label, settings) in &policies {
             let mut p = machine(Perms::RW);
-            for &(k, v) in settings {
+            for &(k, v) in settings.iter() {
                 p.configure(k, v);
             }
             let t0 = p.tier();

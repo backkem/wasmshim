@@ -33,10 +33,10 @@ The first argument that is not an option starts the guest's `argv`.
 | `--stats` | off | retired instructions, elapsed time, MIPS and blob traffic at exit |
 | `--engine auto\|interp\|dbt\|profile` | `auto` | `auto` is `dbt` when translations are linked or the run-time tier is on |
 | `--profile-out PATH` | none | with `--engine profile`: write the profile file there when the guest exits (`profile-out` builds only) |
-| `--jit-threshold N` | 128 | interpreted executions before the run-time tier translates (0: never; `jit` builds only) |
+| `--jit-threshold N` | none | a block trigger besides the policy's page trigger: interpreted executions of a block before its page is translated; 0 turns the run-time tier off (`jit` builds only) |
 | `--jit-max-records N` | 65536 | the run-time tier's live records (page states and cached translations) in the node's memory, about 165 bytes each; past it, idle translations are evicted (at least 2; `jit` builds only) |
 | `--jit-max-funcs N` | 1048576 | live translated functions in the host's table (with a host that honours `release`, also its compiled code); past it, idle translations are evicted (at least 2; `jit` builds only) |
-| `--jit-policy KEY=N,...` | none | the rest of the run-time tier's policy, for experiments: `warm`, `retranslations`, `page-insns`, `rent`, `incremental`, `budget`, `probe` (see "What the tier costs, counted" in [engines-and-translation.md](engines-and-translation.md); `jit` builds only) |
+| `--jit-policy KEY=N,...` | the default policy | the run-time tier's policy, each key with its default: `page-insns` 16000 (interpreted instructions that make a page hot; 0: no page trigger), `rent` 1000 and `rent-base` 64 (a page is translated once it has interpreted `rent` times the instructions its translation takes plus `rent-base`; `rent` 0: at once), `warm` 64 (executions in the counting window that take a block into the translation), `retranslations` 8, `incremental` 1, `probe` 1, `budget` 0 (see "What the tier costs, counted" in [engines-and-translation.md](engines-and-translation.md); `jit` builds only) |
 | `--jit-log` | off | at exit, one `jit-page` line per page the run-time tier compiled (bytes in hex, entries), the input of `translate_speed` in `wasmshim-aarch64-translate` (`jit-model` builds only) |
 | `--quantum N` | 100000 | instructions per scheduling slice (positive) |
 | `--ns-per-insn N` | 1 | virtual nanoseconds per retired instruction |

@@ -68,6 +68,7 @@ pub const POLICY_KEYS: &[(&str, u32)] = &[
     ("retranslations", 255),
     ("page-insns", u32::MAX),
     ("rent", u32::MAX),
+    ("rent-base", u32::MAX),
     ("incremental", 1),
     ("budget", u32::MAX),
     ("probe", 1),

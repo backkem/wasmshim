@@ -110,22 +110,57 @@ pub struct Policy {
     /// interpreting it has cost about what translating it will ([`Tier::heat`]; the engine
     /// counts with [`Policy::page_insns`]). Rent until the rent paid equals the price, then buy.
     pub rent: u32,
+    /// Guest instructions charged to every translation besides those it translates, in
+    /// [`Policy::rent`]: what a module costs whatever its size (a compile, an instantiation),
+    /// so a page with a few hot instructions does not pay its rent at once.
+    pub rent_base: u32,
 }
 
 impl Default for Policy {
+    /// The policy a node runs by default: see `docs/design/engines-and-translation.md`, "What
+    /// the tier costs, counted".
     fn default() -> Self {
         Self {
             threshold: 0,
-            warm: 2,
+            warm: 64,
             retranslations: 8,
             max_funcs: 1 << 20,
             max_records: 1 << 16,
+            page_insns: 16_000,
+            incremental: true,
+            budget: 0,
+            probe: true,
+            rent: RENT,
+            rent_base: RENT_BASE,
+        }
+    }
+}
+
+/// [`Policy::rent`] by default.
+pub const RENT: u32 = 1000;
+/// [`Policy::rent_base`] by default.
+pub const RENT_BASE: u32 = 64;
+
+impl Policy {
+    /// The block trigger alone, as the tier ran before it paid rent: a block's page is
+    /// translated when the block has run `threshold` times interpreted (`0`: never), with
+    /// every block of the page that ran twice, and translated again, whole, as more get hot.
+    pub fn blocks(threshold: u32) -> Self {
+        Self {
+            threshold,
+            warm: 2,
             page_insns: 0,
             incremental: false,
-            budget: 0,
             probe: false,
             rent: 0,
+            rent_base: 0,
+            ..Self::default()
         }
+    }
+
+    /// `true` if the tier translates anything: a block trigger or a page trigger.
+    pub fn on(&self) -> bool {
+        self.threshold > 0 || self.page_insns > 0
     }
 }
 
@@ -290,7 +325,7 @@ impl Tier {
 
     /// `true` if the engine should count blocks and report hot ones.
     pub fn enabled(&self) -> bool {
-        self.policy.threshold > 0
+        self.policy.on()
     }
 
     fn records_now(&self) -> usize {
@@ -412,7 +447,11 @@ impl Tier {
         } else {
             0
         };
-        if self.policy.rent > 0 && self.heat < size.saturating_mul(u64::from(self.policy.rent)) {
+        if self.policy.rent > 0
+            && self.heat
+                < (size + u64::from(self.policy.rent_base))
+                    .saturating_mul(u64::from(self.policy.rent))
+        {
             self.stats.renting += 1;
             return Plan::None;
         }
@@ -663,6 +702,7 @@ impl Tier {
                 if host.stopped() {
                     // Off for good: no more counting, no more translations to throw away.
                     self.policy.threshold = 0;
+                    self.policy.page_insns = 0;
                 }
                 self.compiled(req, first)
             }
@@ -747,7 +787,7 @@ mod tests {
     fn hot_pages_translate_with_warm_neighbours_and_hit_the_cache() {
         let mut t = Tier::new(Policy {
             threshold: 4,
-            ..Policy::default()
+            ..Policy::blocks(0)
         });
         let mut host = Host::default();
         let page = [7u8; 4096];
@@ -785,7 +825,7 @@ mod tests {
         let mut t = Tier::new(Policy {
             threshold: 1,
             retranslations: 1,
-            ..Policy::default()
+            ..Policy::blocks(0)
         });
         struct No;
         impl Instantiate for No {
@@ -815,7 +855,7 @@ mod tests {
         }
         let mut t = Tier::new(Policy {
             threshold: 3,
-            ..Policy::default()
+            ..Policy::blocks(0)
         });
         assert!(t.enabled());
         assert!(
@@ -830,7 +870,7 @@ mod tests {
     fn rewritten_code_keeps_one_page_state_and_its_translations_go_idle() {
         let mut t = Tier::new(Policy {
             threshold: 1,
-            ..Policy::default()
+            ..Policy::blocks(0)
         });
         let mut host = Host::default();
         for v in 0..3u64 {
@@ -858,7 +898,7 @@ mod tests {
         let mut t = Tier::new(Policy {
             threshold: 1,
             max_funcs: 3,
-            ..Policy::default()
+            ..Policy::blocks(0)
         });
         let mut host = Host::default();
         // Rewritten many times: at most three live functions, the oldest idle one goes.
@@ -883,7 +923,7 @@ mod tests {
     fn a_page_whose_code_changed_loses_its_states() {
         let mut t = Tier::new(Policy {
             threshold: 1,
-            ..Policy::default()
+            ..Policy::blocks(0)
         });
         let mut host = Host::default();
         hot(&mut t, &mut host, (1, 0x1000, 0), &[1; 4096], 0).unwrap();
@@ -898,7 +938,7 @@ mod tests {
         let mut t = Tier::new(Policy {
             threshold: 1,
             max_funcs: 2,
-            ..Policy::default()
+            ..Policy::blocks(0)
         });
         let mut host = Host::default();
         // Two pages in use: no room for a third, and nothing evicted.
@@ -918,7 +958,7 @@ mod tests {
         let mut t = Tier::new(Policy {
             threshold: 1,
             max_records: 4,
-            ..Policy::default()
+            ..Policy::blocks(0)
         });
         let mut host = Host::default();
         for v in 0..20u64 {
@@ -934,7 +974,7 @@ mod tests {
         let mut t = Tier::new(Policy {
             threshold: 1,
             incremental: true,
-            ..Policy::default()
+            ..Policy::blocks(0)
         });
         let mut host = Host::default();
         let page = [5u8; 4096];
@@ -961,7 +1001,7 @@ mod tests {
             threshold: 1,
             rent: 100,
             budget: 1000,
-            ..Policy::default()
+            ..Policy::blocks(0)
         });
         let mut host = Host::default();
         let page = [6u8; 4096];
@@ -998,7 +1038,7 @@ mod tests {
         let mut t = Tier::new(Policy {
             threshold: 1,
             probe: true,
-            ..Policy::default()
+            ..Policy::blocks(0)
         });
         let mut host = Host::default();
         let page = [7u8; 4096];
@@ -1018,7 +1058,7 @@ mod tests {
             let mut t = Tier::new(Policy {
                 threshold: 1,
                 max_funcs: 4,
-                ..Policy::default()
+                ..Policy::blocks(0)
             });
             let mut host = Host::default();
             for v in 0..30u64 {

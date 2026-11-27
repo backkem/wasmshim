@@ -199,10 +199,9 @@ execute permission or remapping moves the version), and copy-on-write gives the 
 bytes and permissions. Its entries are resolved again, each still checked for execute
 permission and version.
 
-**Run-time tier.** With a host that can instantiate modules, a block whose interpreted
-executions reach `Policy::threshold` gets its page translated (with the page's other warm
-blocks) into
-the same code an ahead-of-time build would link, and installed. The capability is the WIT
+**Run-time tier.** With a host that can instantiate modules, a page that has interpreted
+enough to pay for its translation (below) gets its warm blocks translated into the same code an
+ahead-of-time build would link, and installed. The capability is the WIT
 interface `translate:jit` ([`jit.wit`](../../crates/translate-kit/wit/jit.wit)): "instantiate
 this module against my memory and table". A host that answers `unsupported` turns the tier off
 and the engine keeps interpreting. Translations are cached by page content.
@@ -264,22 +263,64 @@ bytes, instructions translated and run translated, retranslations. On the page's
 reproduces what the page measures (the five-iteration shell loop: 24 modules, 517,329 bytes;
 `sleep 10`: 32,398 bytes).
 
-Fitted to the page's timings, the tier costs about 0.22 µs per byte of Wasm (translating in the
-node, compiling and instantiating in the host; about 120 bytes per instruction translated, so
-about 26 µs per instruction), and an instruction run translated saves about 12 ns. A translated
-instruction repays itself after about 2,000 executions. The default policy (`threshold` 128,
-`warm` 2) also translates blocks that ran twice, which is why short programs lose: the shell
-loop's translated code ran 124 times per instruction translated.
+In the page, translating costs about 0.22 µs per byte of Wasm (the translator in the node,
+about 0.20; the host's compile and instantiation, the rest; natively the translator takes
+0.085 µs per byte, 10.3 µs per instruction translated, `translate_speed`), about 120 bytes per
+instruction translated, and an instruction run translated saves about 10 to 12 ns. So a
+translated instruction repays itself only after about 2,000 executions; translating every
+block of a page that ran twice once one block ran 128 times (the policy before this one) made
+short programs two to three times slower than interpreting them.
 
-The policy knobs, all off by default and set with the node's `--jit-policy KEY=N,...`:
-`page_insns` (a page is reported after this many interpreted instructions, then at twice as
-many, until translated), `rent` (a page is translated only once interpreting it has cost about
-what translating it will: its interpreted instructions per instruction to translate), `warm`,
-`retranslations`, `incremental` (a retranslation translates only new entries), `budget`
-(retired instructions per instruction translated: a bound on the tier's share of a run) and
-`probe` (a page's first execution in an address space installs a cached translation of the same
-bytes). `generated_code.rs` (`churn_under_trigger_policies`) runs rewritten code under them,
-exact against the interpreter.
+**The policy** (`wasmshim_translate::tier::Policy`, the node's `--jit-policy KEY=N,...`):
+- *Trigger:* a page is reported to the tier after `page_insns` (16,000) interpreted
+  instructions, then at twice as many, and so on, until translated. Its blocks are counted only
+  in a window before each report (the dispatcher above).
+- *Rent:* a page is translated only once it has interpreted `rent` (1,000) times the
+  instructions its translation would take plus `rent_base` (64, what any module costs): rent
+  until the rent paid equals the price, then buy. Most pages of a short program never pay, so
+  they cost nothing; a page that pays has already spent about what its translation costs.
+- *What is translated:* the blocks that ran `warm` (64) times in the window; a retranslation
+  (`retranslations`, 8 per page version) takes only the new ones (`incremental`).
+- *Reuse:* a page's first execution in an address space installs a cached translation of the
+  same bytes (`probe`): a program run again, or forked, starts translated where it was before.
+- *Off by default:* `budget` (retired instructions per instruction translated, a bound on the
+  tier's share of a run: it cost the long hashes 15 to 18 % in the page and bought nothing), and
+  `threshold`, the block trigger alone (`Policy::blocks`, the node's `--jit-threshold N`;
+  `--jit-threshold 0` turns the tier off).
+
+Counted on the counting node (toybox commands; "run transl." the share of instructions run
+translated; Wasm in kB), tier alone, the policy before against this one:
+
+| command | retired | before: run transl. / modules / Wasm | now: run transl. / modules / Wasm |
+|---|---|---|---|
+| `uname -a` | 30,582 | 12.6 % / 5 / 47 | 0 / 0 / 0 |
+| `sh -c 'echo hello; ls /'` | 298,108 | 50.0 % / 17 / 266 | 0 / 0 / 0 |
+| `cat /etc/os-release` | 26,009 | 8.8 % / 5 / 52 | 0 / 0 / 0 |
+| shell loop, 5 rounds | 699,087 | 75.4 % / 24 / 517 | 0 / 0 / 0 |
+| `sleep 10` | 23,491 | 8.2 % / 4 / 32 | 0 / 0 / 0 |
+| `toybox` | 177,180 | 74.2 % / 10 / 92 | 0 / 0 / 0 |
+| `sh -c 'ls /; ls /'` | 345,228 | 43.6 % / 17 / 265 | 0 / 0 / 0 |
+| `sha256sum` (0.9 MB) | 49,310,698 | 99.9 % / 12 / 314 | 98.3 % / 4 / 26 |
+| `md5sum` (0.9 MB) | 38,667,194 | 99.9 % / 12 / 102 | 98.2 % / 4 / 19 |
+| shell loop, 200 rounds with `echo` | 17,974,720 | 98.0 % / 51 / 1,212 | 67.8 % / 13 / 227 |
+
+With the page's profile linked (its 24 pages), the policy before translated 32 more modules
+(485 kB) on the 200-round loop, for code the profile already covers 93.8 %; this one
+translates nothing there, nor on any short command, and only `md5sum` (no profile covers it:
+1.4 % to 99.0 %, 2 modules, 13 kB) and `sha256sum` (one module of 701 bytes).
+`generated_code.rs` (`churn_under_trigger_policies`) runs rewritten code under the policy
+before, a page trigger without rent and this one, exact against the interpreter; the hosted
+suites run under the block trigger and, in CI, again under the page mechanics
+(`WASMSHIM_TIER_MECHANICS=pages`).
+
+*Room for heat kept across processes* (not built): a program run many times, each process too
+short to pay its rent, never runs translated. The tier would keep heat by page content
+(`PageKey`) next to its translation cache: an address space that goes would report each page
+that interpreted at least a quarter of the floor, with its content key and its warm blocks (the
+engine hashes only those pages), and the tier would add the heat to the key. A key whose summed
+heat pays its rent would be translated at a point a run decides, never a time: the exit that
+crosses the line, or the next exec that maps that content (where `probe` already looks the
+content up and installs what the cache has).
 
 **Profiling.** `profile::ProfCpu` is the interpreter one block at a time, counting block
 entries; hot blocks are recorded as `PageProfile`s keyed by content, the input of

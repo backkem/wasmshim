@@ -20,9 +20,6 @@ use std::collections::BTreeMap;
 
 use wasmshim_linux::{Blob, BlobError, Config, Frontend};
 
-/// The run-time tier's default threshold (`--jit-threshold`).
-pub const DEFAULT_JIT_THRESHOLD: u32 = 128;
-
 /// The run-time tier's default caps (`--jit-max-records`, `--jit-max-funcs`): the engine's.
 pub const DEFAULT_JIT_MAX_RECORDS: u32 = 1 << 16;
 pub const DEFAULT_JIT_MAX_FUNCS: u32 = 1 << 20;
@@ -45,10 +42,11 @@ pub struct Options {
     pub stats: bool,
     /// The execution engine (`--engine`).
     pub engine: EngineChoice,
-    /// `--jit-threshold N`: interpreted executions of a block before the run-time tier
-    /// translates its page (`0`: never). Only a build with the `jit` feature has the tier;
-    /// others ignore it.
-    pub jit_threshold: u32,
+    /// `--jit-threshold N`: a block trigger besides the policy's, the interpreted executions
+    /// of a block before the run-time tier translates its page; `0` turns the tier off. None
+    /// by default (the default policy triggers on a page's interpreted instructions). Only a
+    /// build with the `jit` feature has the tier; others ignore it.
+    pub jit_threshold: Option<u32>,
     /// `--jit-max-records N`, `--jit-max-funcs N`: the run-time tier keeps at most this many
     /// live records in the node's memory (page states and cached translations) and live
     /// functions in its host's table; past them it evicts idle translations, and while every
@@ -146,7 +144,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         image: "rootfs".into(),
         stats: false,
         engine: EngineChoice::Auto,
-        jit_threshold: DEFAULT_JIT_THRESHOLD,
+        jit_threshold: None,
         jit_max_records: DEFAULT_JIT_MAX_RECORDS,
         jit_max_funcs: DEFAULT_JIT_MAX_FUNCS,
         jit_policy: wasmshim_aarch64_engine::jit::Policy::default(),
@@ -205,9 +203,11 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 o.profile_out = Some(value("--profile-out")?);
             }
             "--jit-threshold" => {
-                o.jit_threshold = value("--jit-threshold")?
-                    .parse()
-                    .map_err(|e| format!("--jit-threshold: {e}"))?
+                o.jit_threshold = Some(
+                    value("--jit-threshold")?
+                        .parse()
+                        .map_err(|e| format!("--jit-threshold: {e}"))?,
+                );
             }
             "--jit-max-records" | "--jit-max-funcs" => {
                 let n: u32 = value(a)?.parse().map_err(|e| format!("{a}: {e}"))?;
@@ -267,14 +267,16 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     Ok(o)
 }
 
-/// `--jit-policy`: comma-separated `KEY=N` into `p` (`wasmshim_translate::tier::Policy`):
-/// `warm` (executions that make a block of a hot page part of its translation),
-/// `retranslations` (translations of one page version, at most 255), `page-insns`
-/// (interpreted instructions that make a page hot; 0: blocks only), `incremental` (1: a
-/// retranslation translates only new entries), `budget` (retired instructions per instruction
-/// translated; 0: none), `probe` (1: a page's first execution looks for a cached translation),
-/// `rent` (interpreted instructions in a page per instruction its translation would translate,
-/// before it is translated; 0: off; counted with `page-insns`).
+/// `--jit-policy`: comma-separated `KEY=N` into `p` (`wasmshim_translate::tier::Policy`;
+/// each with its default): `page-insns` (interpreted instructions that make a page hot; 0: no
+/// page trigger; 16000), `rent` (interpreted instructions in a page per instruction its
+/// translation would translate, before it is translated; 0: off; 1000), `rent-base`
+/// (instructions charged to every translation besides those; 64), `warm` (executions in the
+/// counting window that make a block of a hot page part of its translation; 64),
+/// `retranslations` (translations of one page version, at most 255; 8), `incremental` (1: a
+/// retranslation translates only new entries; 1), `probe` (1: a page's first execution looks
+/// for a cached translation; 1), `budget` (retired instructions per instruction translated;
+/// 0: none; 0).
 pub fn parse_policy(s: &str, p: &mut wasmshim_aarch64_engine::jit::Policy) -> Result<(), String> {
     for kv in s.split(',').filter(|kv| !kv.is_empty()) {
         let (k, v) = kv
@@ -297,6 +299,7 @@ pub fn parse_policy(s: &str, p: &mut wasmshim_aarch64_engine::jit::Policy) -> Re
             "budget" => p.budget = n,
             "probe" => p.probe = flag()?,
             "rent" => p.rent = n,
+            "rent-base" => p.rent_base = n,
             _ => return Err(format!("--jit-policy: unknown key {k}")),
         }
     }

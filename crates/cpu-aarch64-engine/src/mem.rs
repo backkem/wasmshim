@@ -660,6 +660,12 @@ impl EngineMem {
             }
             rec.checked = generation;
         }
+        // Feature `model`: a counted region is no function; translated code reaches it only
+        // through the dispatcher.
+        #[cfg(feature = "model")]
+        if tr.slot >= crate::model::BASE {
+            return Some((tr.slot, tr.idx));
+        }
         // Validated for this epoch: translated code may chain straight to it.
         // Into its set: over its own entry, else in front (the older one moves to way 1).
         let entry = ChainEntry {

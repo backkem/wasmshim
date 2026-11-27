@@ -115,6 +115,7 @@ const POLICY_KEYS = new Map<string, number>([
   ['retranslations', 255],
   ['page-insns', 0xffff_ffff],
   ['rent', 0xffff_ffff],
+  ['rent-base', 0xffff_ffff],
   ['incremental', 1],
   ['budget', 0xffff_ffff],
   ['probe', 1],

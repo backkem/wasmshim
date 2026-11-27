@@ -154,8 +154,9 @@ decline every module, for a run without the tier; with `?stats` the status line 
 counters (modules, functions, modules released, live slots, bytes, compile milliseconds,
 refusals by kind).
 
-`?jit-threshold=N` passes the node `--jit-threshold N`: the interpreted executions of a block
-before its page is translated (0: never). `?jit-policy=KEY=N,...` passes it
+`?jit-threshold=N` passes the node `--jit-threshold N`: a block trigger besides the
+policy's, the interpreted executions of a block before its page is translated (0: the tier is
+off). `?jit-policy=KEY=N,...` passes it
 `--jit-policy KEY=N,...`, the rest of the tier's policy ([node.md](node.md)). Like `?jit=off`,
 both are measurement switches for `cargo xtask web --bench`. The page passes only what the node
 accepts (`tierArgs` in [`src/main.ts`](../../web/src/main.ts)): a threshold of digits up to

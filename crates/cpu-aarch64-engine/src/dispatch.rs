@@ -60,11 +60,12 @@ pub struct Stats {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tier {
     /// Interpreted executions of a block before the dispatcher reports it hot ([`Stop::Hot`])
-    /// for the run-time tier (`0`: never; translated code then comes only from the AOT
-    /// directory).
+    /// for the run-time tier (`0`: no block trigger). With neither trigger the tier is off and
+    /// translated code comes only from the AOT directory.
     pub threshold: u32,
-    /// Interpreted instructions in a page that make it hot (`0`: blocks only); counted only
-    /// while `threshold` is not 0 (`wasmshim_translate::tier::Policy::page_insns`).
+    /// Interpreted instructions in a page that make it hot (`0`: no page trigger;
+    /// `wasmshim_translate::tier::Policy::page_insns`). With it, blocks are counted (and a
+    /// block trigger applies) only in the window before each of a page's reports.
     pub page_insns: u32,
     /// Report the first interpreted block of each page version ([`Stop::Probe`]).
     pub probe: bool,
@@ -277,12 +278,12 @@ pub unsafe fn dispatch(
             // a block trigger alone; with a page trigger only in the window before each of the
             // page's reports (their counts choose what its translation takes), the page running
             // in one call up to the window (`room` instructions).
-            let room = if tier.threshold > 0 && tier.page_insns > 0 {
+            let room = if tier.page_insns > 0 {
                 u64::from((*mem).page_window(pc, tier.page_insns))
             } else {
                 u64::MAX
             };
-            let blocks = tier.threshold > 0 && (tier.page_insns == 0 || room == 0);
+            let blocks = (tier.threshold > 0 && tier.page_insns == 0) || room == 0;
             if blocks {
                 let n = (*mem).bump(pc);
                 if n == tier.threshold
@@ -307,7 +308,11 @@ pub unsafe fn dispatch(
                 let key = (pc >> 12, (*mem).generation());
                 if last.0 != key || last.1.is_none() {
                     let (run, first) = (*mem).page_run(pc);
-                    if first && tier.threshold > 0 && tier.probe && (*mem).probe_due(pc) {
+                    if first
+                        && (tier.threshold > 0 || tier.page_insns > 0)
+                        && tier.probe
+                        && (*mem).probe_due(pc)
+                    {
                         break Stop::Probe(pc);
                     }
                     last = (key, run);

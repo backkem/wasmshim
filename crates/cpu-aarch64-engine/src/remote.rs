@@ -77,10 +77,6 @@ pub struct Engine {
     stats: Stats,
 }
 
-/// Default executions before a block's region is translated (tiering is invisible to the
-/// guest: only wall-clock time depends on it).
-const DEFAULT_THRESHOLD: u32 = 1000;
-
 impl Default for Engine {
     fn default() -> Self {
         Self::new()
@@ -97,10 +93,9 @@ impl Engine {
             output: Vec::new(),
             values: Vec::new(),
             run: None,
-            jit: RunTier::new(Policy {
-                threshold: DEFAULT_THRESHOLD,
-                ..Policy::default()
-            }),
+            // The run-time tier's default policy (tiering is invisible to the guest: only
+            // wall-clock time depends on it).
+            jit: RunTier::new(Policy::default()),
             compile: None,
             req: Vec::new(),
             req_funcs: 0,
@@ -108,7 +103,9 @@ impl Engine {
             pending: None,
             release: (0, 0),
             tier: Tier {
-                threshold: DEFAULT_THRESHOLD,
+                threshold: Policy::default().threshold,
+                page_insns: Policy::default().page_insns,
+                probe: Policy::default().probe,
                 ..Tier::default()
             },
             stats: Stats::default(),
@@ -408,6 +405,9 @@ impl Engine {
                 config::INCREMENTAL => self.jit.policy.incremental = at(1) != 0,
                 config::BUDGET => self.jit.policy.budget = at(1).min(u64::from(u32::MAX)) as u32,
                 config::RENT => self.jit.policy.rent = at(1).min(u64::from(u32::MAX)) as u32,
+                config::RENT_BASE => {
+                    self.jit.policy.rent_base = at(1).min(u64::from(u32::MAX)) as u32;
+                }
                 config::PROBE => {
                     self.jit.policy.probe = at(1) != 0;
                     self.tier.probe = at(1) != 0;

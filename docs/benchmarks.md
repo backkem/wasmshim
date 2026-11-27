@@ -287,7 +287,7 @@ rest):
 **Tier policies.** `--policy NAME=KEY=N,...` adds `tier[NAME]` (the `tier` node) and
 `profile+tier[NAME]` (the page's node) with the run-time tier's policy set by the page's query:
 the key `threshold` becomes `&jit-threshold=N`, the node's `--jit-threshold`, and the node's
-`--jit-policy` keys (`warm`, `retranslations`, `page-insns`, `rent`, `incremental`, `budget`,
+`--jit-policy` keys (`warm`, `retranslations`, `page-insns`, `rent`, `rent-base`, `incremental`, `budget`,
 `probe`; see [design/node.md](design/node.md)) become `&jit-policy=KEY=N,...`, its
 `--jit-policy`. A key the node does not take, a value out of its range or a key given twice
 fails at the command line, so the page never drops what was asked for; the bench also checks that

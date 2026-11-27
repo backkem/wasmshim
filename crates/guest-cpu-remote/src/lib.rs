@@ -212,7 +212,8 @@ pub mod service {
 
 /// [`service::CONFIG`] keys.
 pub mod config {
-    /// Executions of a block before its region is translated (`0`: never translate).
+    /// Executions of a block before its page is translated (`0`: no block trigger; with no
+    /// page trigger either, [`PAGE_INSNS`], the tier is off).
     pub const THRESHOLD: u64 = 1;
     /// Maximum blocks per region.
     pub const REGION_BLOCKS: u64 = 2;
@@ -222,7 +223,7 @@ pub mod config {
     pub const MAX_RECORDS: u64 = 4;
     /// The run-time tier's policy (`wasmshim_translate::tier::Policy`): `warm`,
     /// `retranslations`, `page_insns`, `incremental` (0 or 1), `budget`, `probe` (0 or 1),
-    /// `rent`.
+    /// `rent`, `rent_base`.
     pub const WARM: u64 = 5;
     pub const RETRANSLATIONS: u64 = 6;
     pub const PAGE_INSNS: u64 = 7;
@@ -230,6 +231,7 @@ pub mod config {
     pub const BUDGET: u64 = 9;
     pub const PROBE: u64 = 10;
     pub const RENT: u64 = 11;
+    pub const RENT_BASE: u64 = 12;
 }
 
 /// `RUN` reply kinds.
