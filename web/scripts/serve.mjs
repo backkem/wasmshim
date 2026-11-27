@@ -19,8 +19,14 @@ const TYPES = {
   '.gz': 'application/gzip',
 };
 
-/** Starts a server for `dir` under `base`; resolves to it once listening. */
-export function serve(dir, { port = 8080, base = '/wasmshim/', host = '127.0.0.1' } = {}) {
+/**
+ * Starts a server for `dir` under `base`; resolves to it once listening. With `cache`, files carry
+ * the validators and freshness GitHub Pages sends (`cache-control: max-age=600`, an ETag,
+ * `last-modified`) and a matching `if-none-match` gets a 304, so a browser can keep them (the
+ * page benchmark's warm loads); without it, none (a browser fetches every file again).
+ * `onServe(file, bytes, status)` is called for every file served.
+ */
+export function serve(dir, { port = 8080, base = '/wasmshim/', host = '127.0.0.1', cache = false, onServe } = {}) {
   const root = resolve(dir);
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');
@@ -38,7 +44,19 @@ export function serve(dir, { port = 8080, base = '/wasmshim/', host = '127.0.0.1
       res.writeHead(404).end();
       return;
     }
-    res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'content-length': statSync(file).size });
+    const stat = statSync(file);
+    const headers = { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'content-length': stat.size };
+    if (cache) {
+      const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+      Object.assign(headers, { 'cache-control': 'max-age=600', etag, 'last-modified': stat.mtime.toUTCString() });
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, { etag, 'cache-control': 'max-age=600' }).end();
+        onServe?.(file, 0, 304);
+        return;
+      }
+    }
+    res.writeHead(200, headers);
+    onServe?.(file, stat.size, 200);
     createReadStream(file).pipe(res);
   });
   return new Promise((r) => server.listen(port, host, () => r(server)));
