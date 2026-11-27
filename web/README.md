@@ -112,8 +112,8 @@ ignored). `cargo xtask web --bench` uses them all ([docs/benchmarks.md](../docs/
 ## Limits
 
 - What the examples and the stand-in shell session run hot is translated ahead of time; the
-  run-time tier translates other hot code in the tab (after 128 interpreted executions of a
-  block), and the rest runs in the interpreter, with the same result.
+  run-time tier translates other hot code in the tab (a page, once interpreting it has cost
+  about what translating it will), and the rest runs in the interpreter, with the same result.
 - The shell's input is a line at a time from an input field, not a full terminal: no cursor
   keys or tab completion. Its output is shown with terminal control sequences removed.
 - A run's random bytes differ from `wasmshim-run`'s for the same seed (the two hosts use different

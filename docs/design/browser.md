@@ -48,26 +48,28 @@ wall time.
 
 **The first run of a command in a tab is slower than the later ones**, because Chromium
 compiles the node's WebAssembly functions on their first call (measured with
-`cargo xtask web --bench --eager-compile`, [benchmarks.md](../benchmarks.md)). On the page's
-node, the first command (`uname -a`) takes 53 ms against 11.5 in later runs, and the first that
-reaches the profile's translated code for the shell (`echo hello; ls /`) 80.5 against 24; on
-the plain node the same two pay 23.5 and 7 ms more than later. The page is ready about 70 ms
-after navigation, too soon to have compiled a 4.6 MB node; later runs in the tab, each in a new
-Worker, reuse what was compiled.
+`cargo xtask web --bench`, [benchmarks.md](../benchmarks.md)). On the page's node, the first
+command (`uname -a`) takes 58 ms against 11 in later runs, and the first that reaches the
+profile's translated code for the shell (`echo hello; ls /`) 71 against 22; on the plain node
+the same two pay 22 and 6.5 ms more than later, and on the run-time tier's node without the
+profile 26 and 7. The extra follows the profile's translated code. The page is ready about
+70 ms after navigation, too soon to have compiled a 4.6 MB node; later runs in the tab, each in
+a new Worker, reuse what was compiled.
 
-With lazy compilation off, the page's node runs the first `uname -a` in 19 ms and the first
-`echo hello; ls /` in 57: 58 of the 98 ms the two commands pay go. What is left (33 ms on the
-shell command) is likely Chromium optimizing the translated code's hot functions after their
-first calls (inferred, not measured). The cost moves into the load: the page's node is ready
-141 ms after navigation instead of 72 (the plain node 105 instead of 66), whether or not the
-visitor runs anything; loading the page again changes by 5 ms or less. So the page leaves
-compilation lazy: a visitor pays only for what they run, after the page is up, and over the
-first two commands no more than eagerly (98 ms in the commands, against 69 at load and 40 in the
-commands). A page has no standard switch for
-eager compilation anyway. What a page could do is warm up: run a short command out of sight
-once it is ready, so the first click finds the common code compiled. That would save the first
-click up to about 40 ms for a Worker and a node instance right after load; it is not built, and
-these numbers do not ask for it.
+With lazy compilation off (an earlier run with `--eager-compile`, before the tier's policy and
+the page runs changed; [benchmarks.md](../benchmarks.md)), the page's node ran the first
+`uname -a` in 19 ms against 53 lazily and the first `echo hello; ls /` in 57 against 80.5: 58 of
+the 98 ms the two commands paid went. What was left (33 ms on the shell command) is likely
+Chromium optimizing the translated code's hot functions after their first calls (inferred, not
+measured). The cost moved into the load: the page's node was ready 141 ms after navigation
+instead of 72 (the plain node 105 instead of 66), whether or not the visitor ran anything;
+loading the page again changed by 5 ms or less. So the page leaves compilation lazy: a visitor
+pays only for what they run, after the page is up, and over the first two commands no more than
+eagerly (98 ms in the commands then, against 69 at load and 40 in the commands). A page has no
+standard switch for eager compilation anyway. What a page could do is warm up: run a short
+command out of sight once it is ready, so the first click finds the common code compiled. That
+would save the first click up to about 45 ms for a Worker and a node instance right after load;
+it is not built, and these numbers do not ask for it.
 
 **The shell.** With `--console`, the node reads raw keystrokes from `wasi:cli/stdin@0.3` with a
 pump task that always has a read pending. Under a virtual world, a read that waits for the user
@@ -118,17 +120,20 @@ node's):
 for about 180 KB more gzipped download; the last 18 pages cost another 75 KB for two or three
 points.
 In a browser (`cargo xtask web --bench --caps 8,42`, [benchmarks.md](../benchmarks.md);
-measured on one machine), 24 is right for these examples. Cap 42 runs every example within
-2.5 ms of cap 24 in later runs, for 76 KB more gzipped. Cap 8 is slower on every short example,
-because the run-time tier makes up the missing pages at its start-up cost (below): the shell
-loop takes 110 ms against 27, `echo hello; ls /` 55 against 24. On a server on the same host,
-no cap changes the load time measurably; the bytes count on a real connection, and the
-translated code's compile cost moves into the first runs (see [The run](#the-run)).
+measured on one machine before the run-time tier's default policy became rent, below), cap 42
+ran every example within 2.5 ms of cap 24 in later runs, for 76 KB more gzipped, and cap 8 was
+slower on every short example (the shell loop 110 ms against 27, `echo hello; ls /` 55 against
+24), because the tier's policy then made up the missing pages expensively. Under rent the tier
+translates nothing on the short examples, so that cost is mostly gone; the comparison predates
+the policy and has not been measured again. On a server on the same host, no cap changed the
+load time measurably; the bytes count on a real connection, and the translated code's compile
+cost moves into the first runs (see [The run](#the-run)).
 
 ## The run-time tier
 
 The page's node is built with `jit`: code that no profile covered (a program a visitor types,
-code a guest generates) is translated in the tab once it is hot, through the import
+code a guest generates) is translated in the tab once interpreting it has cost about what
+translating it will (the policy, below), through the import
 `translate:jit` ([`jit.wit`](../../crates/translate-kit/wit/jit.wit)), which the page serves with
 [`src/jit-host.ts`](../../web/src/jit-host.ts):
 
@@ -163,24 +168,32 @@ accepts (`tierArgs` in [`src/main.ts`](../../web/src/main.ts)): a threshold of d
 2^32 - 1, and a policy of the node's keys, each once, with digits in each key's range; anything
 else drops that switch whole, so a mistyped policy never runs as half of one.
 
-**Start-up cost.** On its own, without the profile's pages, the tier makes short programs slower
-than the interpreter (measured with `cargo xtask web --bench`, later runs). The shell loop takes
-143.5 ms against 32.5, `echo hello; ls /` 81 against 24, `toybox` 35.5 against 15. Long ones get
-faster: `md5sum /bin/toybox` takes 121 ms against 502.5 interpreted, from its first run on.
-- **The host's compile is small:** 0.016 ms per KB of Wasm (measured: 8.4 ms for the shell
-  loop's 518 KB).
-- **The cost is the translation inside the node:** the extra time tracks the bytes of Wasm the
-  tier makes, about 0.2 ms per KB across commands from 32 to 518 KB (inferred). The shell loop
-  makes 518 KB in 24 page translations for 0.7 million instructions.
-- **Why:** a page is translated once one of its blocks has run 128 times (`Policy::threshold`),
-  with every block that ran twice (`Policy::warm`), and again when more of its blocks get hot.
-  Short blocks in shell code get there quickly, and their pages rarely run long enough afterwards
-  to repay about 4 to 5 ms of translation each.
-- **Break-even:** roughly 350 thousand of the page's instructions run translated (inferred,
-  at about 12 ns saved per instruction).
+**What the tier costs** (measured with `cargo xtask web --bench --more-commands` and named
+policies, later runs; [benchmarks.md](../benchmarks.md)). The policy and its counts are in
+[engines-and-translation.md](engines-and-translation.md); here is what it does in the tab.
 
-With the profile's pages, the tier only makes up what the profile missed, and the page's node
-(`profile+tier`) is as fast as the profile alone on every example.
+- **Under the policy before** (a page translated once one of its blocks ran 128 times, with
+  every block that ran twice; `--policy before=threshold=128,page-insns=0,rent=0,rent-base=0,warm=2,incremental=0,probe=0`),
+  the tier alone made short programs slower than the interpreter: the 5-round shell loop took
+  142.5 ms against 32, `echo hello; ls /` 80.5 against 24, `toybox` 35 against 15.5, and even
+  the 200-round loop 429.5 against 330. With the profile it still translated what the profile
+  covered: the 200-round loop took 248.5 ms on the page's node against 166.5 with the profile
+  alone. The time went into translating in the node, about 0.2 ms per KB of Wasm (inferred
+  from those runs; the host's compile is 0.016 ms per KB, measured), for pages whose short
+  blocks never ran long enough to repay it.
+- **The default now is rent**: a page is translated only once interpreting it has cost about
+  what translating it will. The tier alone translates nothing on the short commands and is 0 to
+  13% above the interpreter there, at the table's 1 ms resolution (`toybox` 17 ms against 15,
+  `echo hello; ls /` 25.5 against 24, the 5-round loop 34 against 32, `uname -a` and `cat` equal).
+  Long programs get faster: `md5sum /bin/toybox` 114 ms against 486.5, `sha256sum` 144 against
+  745, the 200-round loop 303 against 333. With the profile's pages, the page's node translates
+  nothing on any example but one page for `sha256sum`, and runs the 200-round loop at the
+  profile's speed (164.5 ms, the same as with the tier declined).
+- **What is left is counting.** With every compile put off (`--policy count=budget=4294967295`)
+  the tier still counts and decides: the 200-round loop takes 404 ms against 331.5 with the tier
+  off (`--policy off=threshold=0`), and on the short commands it takes what the default does,
+  so their 0 to 13% is counting. With the tier off, its node is at parity with the plain node
+  (331.5 against 333 on the 200-round loop).
 
 ## Size
 
