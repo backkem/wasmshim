@@ -104,3 +104,16 @@ fn undefined_simd_instructions_report_their_word() {
     );
     assert_eq!((cpu.pc(), cpu.retired()), (CODE, 0));
 }
+
+#[test]
+fn rbit_vector_reverses_the_bits_of_every_byte() {
+    // RBIT Vd.<T>, Vn.<T>: 0 Q 1 01110 01 10000 00101 10 Rn Rd (size 01 means bytes).
+    let bytes: [u8; 16] = [
+        0x01, 0x80, 0x03, 0xc0, 0x0f, 0xf0, 0x12, 0x48, 0xff, 0x00, 0xa5, 0x5a, 0x10, 0x08, 0x37,
+        0xec,
+    ];
+    let a = u128::from_le_bytes(bytes);
+    let reversed = u128::from_le_bytes(bytes.map(u8::reverse_bits));
+    assert_eq!(one(0x6e60_5820, a, 0), (reversed, 0)); // rbit v0.16b, v1.16b
+    assert_eq!(one(0x2e60_5820, a, 0), (reversed & ONES, 0)); // rbit v0.8b, v1.8b
+}

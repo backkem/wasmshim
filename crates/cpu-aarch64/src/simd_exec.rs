@@ -1077,7 +1077,8 @@ impl Cpu {
                 (0b00100, true) => u64::from(x.leading_zeros() - (64 - esize)),
                 (0b00101, false) if size == 0 => u64::from(x.count_ones()),
                 (0b00101, true) if size == 0 => !x & all,
-                (0b00101, true) if size == 1 => u64::from((x as u8).reverse_bits()),
+                // RBIT: size 01 encodes byte elements; reverse both bytes of the halfword.
+                (0b00101, true) if size == 1 => u64::from((x as u16).reverse_bits().swap_bytes()),
                 (0b01000, false) => {
                     if s > 0 {
                         all
