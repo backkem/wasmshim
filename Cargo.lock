@@ -2070,6 +2070,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "flate2",
+ "sha2",
  "wasmshim-aarch64-engine",
  "wasmshim-aarch64-translate",
  "wasmshim-image-pack",

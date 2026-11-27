@@ -45,7 +45,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 
 use method::Outcome;
 use parse::Load;
-use workloads::{RECIPE, Workload};
+use workloads::{Set, Translated, Workload};
 
 const USAGE: &str = "usage: cargo xtask bench [--check] [--no-build] [--first N] [--later N] \
                      [--node NAME=PATH]... [WORKLOAD...]";
@@ -102,20 +102,25 @@ struct Paths {
 }
 
 impl Paths {
-    fn new(root: &Path) -> Self {
+    fn new(root: &Path, set: &Set) -> Self {
         let target =
             std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
         Self {
             root: root.to_path_buf(),
-            image: root.join("target/images").join(format!("{RECIPE}.tar")),
+            image: root
+                .join("target/images")
+                .join(format!("{}.tar", set.recipe)),
             plain_node: target
                 .join(crate::TARGET)
                 .join("release")
                 .join("wasmshim_linux_node.wasm"),
-            // Where `cargo xtask aot` puts it.
+            // Where `cargo xtask aot` or `profile::node` puts it.
             aot_node: root
                 .join("target/aot")
-                .join(RECIPE)
+                .join(match set.translated {
+                    Translated::Sweep => set.recipe,
+                    Translated::Profile(dir) => dir,
+                })
                 .join("wasmshim_linux_node.wasm"),
             runner: target
                 .join("release")
@@ -144,6 +149,8 @@ fn default_variants(paths: &Paths) -> Vec<Variant> {
 /// The command line.
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
+    /// The workload set (`--set`; the first of [`workloads::SETS`] by default).
+    set: String,
     check: bool,
     build: bool,
     first: usize,
@@ -155,6 +162,7 @@ struct Args {
 
 fn parse_args(args: &[String]) -> Result<Args> {
     let mut a = Args {
+        set: workloads::SETS[0].name.to_owned(),
         check: false,
         build: true,
         first: 3,
@@ -171,6 +179,12 @@ fn parse_args(args: &[String]) -> Result<Args> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--check" => a.check = true,
+            "--set" => {
+                a.set = it
+                    .next()
+                    .ok_or_else(|| anyhow!("--set needs a name ({USAGE})"))?
+                    .clone()
+            }
             "--no-build" => a.build = false,
             "--first" => a.first = count(it.next(), "--first")?,
             "--later" => a.later = count(it.next(), "--later")?,
@@ -275,6 +289,7 @@ pub struct Cell {
 /// Everything a bench found.
 pub struct Results<'a> {
     pub check: bool,
+    pub set: &'static Set,
     pub image_sha256: String,
     pub variants: Vec<Variant>,
     pub node_bytes: Vec<u64>,
@@ -290,10 +305,31 @@ pub struct Results<'a> {
 }
 
 /// Makes sure the image, the nodes and `wasmshim-run` are built from this tree.
-fn build(paths: &Paths) -> Result<()> {
-    crate::image(&[RECIPE.to_owned()])?;
-    // The plain node too: `aot` rebuilds it after the translated one.
-    crate::aot(&[RECIPE.to_owned()])?;
+fn build(paths: &Paths, set: &Set) -> Result<()> {
+    match set.translated {
+        Translated::Sweep => {
+            crate::image(&[set.recipe.to_owned()])?;
+            // The plain node too: `aot` rebuilds it after the translated one.
+            crate::aot(&[set.recipe.to_owned()])?;
+        }
+        Translated::Profile(dir) => {
+            crate::build(&[])?;
+            // Builds the image, the profiling node and `wasmshim-run`, profiles every
+            // workload of the set (whichever are selected) and checks the node against the
+            // interpreter on each.
+            let runs = set
+                .workloads
+                .iter()
+                .map(|w| crate::profile::Run::new(w.name, w.argv))
+                .collect();
+            let profiled = crate::profile::Set {
+                name: dir,
+                recipe: set.recipe,
+                runs,
+            };
+            crate::profile::node(&paths.root, &profiled, None, true)?;
+        }
+    }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     crate::run(Command::new(cargo).current_dir(&paths.root).args([
         "build",
@@ -368,10 +404,22 @@ fn assert_exact(results: &Results<'_>, image: &[u8]) -> Result<()> {
     )
 }
 
+/// The JSON file's name: `bench.json` or `check.json` for the default set, with the set's
+/// name for another (`bench-openssl.json`).
+fn json_name(check: bool, set: &Set) -> String {
+    let mode = if check { "check" } else { "bench" };
+    if set.name == workloads::SETS[0].name {
+        format!("{mode}.json")
+    } else {
+        format!("{mode}-{}.json", set.name)
+    }
+}
+
 pub fn bench(args: &[String]) -> Result<()> {
     let a = parse_args(args)?;
-    let paths = Paths::new(&crate::root());
-    let workloads = workloads::select(&a.workloads)?;
+    let set = workloads::set(&a.set)?;
+    let paths = Paths::new(&crate::root(), set);
+    let workloads = set.select(&a.workloads)?;
     let mut variants = default_variants(&paths);
     for (name, path) in &a.extra {
         if variants.iter().any(|v| &v.name == name) {
@@ -385,7 +433,7 @@ pub fn bench(args: &[String]) -> Result<()> {
         variants.push(Variant::new(name, node, &[]));
     }
     if a.build {
-        build(&paths)?;
+        build(&paths, set)?;
     }
     let need = [&paths.image, &paths.runner]
         .into_iter()
@@ -428,7 +476,9 @@ pub fn bench(args: &[String]) -> Result<()> {
         .collect();
     let rounds = first + later;
     println!(
-        "xtask bench: {} workload(s) x {} variant(s) ({}), {}",
+        "xtask bench: set {} ({}), {} workload(s) x {} variant(s) ({}), {}",
+        set.name,
+        set.recipe,
         workloads.len(),
         variants.len(),
         variants
@@ -447,7 +497,7 @@ pub fn bench(args: &[String]) -> Result<()> {
         if round == first && !a.check {
             // Prime the emptied cache: one unmeasured run per variant compiles and stores it.
             for v in &variants {
-                run_once(&paths, v, workloads::start(), false)?;
+                run_once(&paths, v, set.start(), false)?;
             }
         }
         for (wi, w) in workloads.iter().enumerate() {
@@ -477,6 +527,7 @@ pub fn bench(args: &[String]) -> Result<()> {
     let plain_bytes = size(&paths.plain_node).ok();
     let results = Results {
         check: a.check,
+        set,
         image_sha256: wasmshim_image_pack::sha256_hex(&image),
         variants,
         node_bytes,
@@ -489,9 +540,7 @@ pub fn bench(args: &[String]) -> Result<()> {
     };
     let exact = assert_exact(&results, &image);
     print!("{}", report::table(&results));
-    let json = paths
-        .out
-        .join(if a.check { "check.json" } else { "bench.json" });
+    let json = paths.out.join(json_name(a.check, set));
     std::fs::write(&json, report::json(&results, &paths.root, exact.is_ok()))?;
     println!("xtask bench: {}", json.display());
     exact?;
@@ -515,6 +564,8 @@ mod tests {
         let a = parse_args(&s(&[])).unwrap();
         assert_eq!((a.check, a.build, a.first, a.later), (false, true, 3, 5));
         let a = parse_args(&s(&[
+            "--set",
+            "openssl",
             "--check",
             "--no-build",
             "--node",
@@ -529,6 +580,7 @@ mod tests {
         assert_eq!(
             a,
             Args {
+                set: "openssl".into(),
                 check: true,
                 build: false,
                 first: 2,
@@ -551,7 +603,7 @@ mod tests {
 
     #[test]
     fn a_share_below_the_floor_is_a_failure() {
-        let w = workloads::select(&["sha256sum".into()]).unwrap()[0];
+        let w = workloads::SETS[0].select(&["sha256sum".into()]).unwrap()[0];
         assert_eq!(w.min_translated, 0.97);
         // At and above the floor: nothing to report.
         assert_eq!(below_floor(w, Some((97, 3))), None);
@@ -568,7 +620,7 @@ mod tests {
 
     #[test]
     fn only_the_ahead_of_time_variant_is_held_to_the_floor() {
-        let paths = Paths::new(Path::new("root"));
+        let paths = Paths::new(Path::new("root"), &workloads::SETS[0]);
         let held: Vec<_> = default_variants(&paths)
             .into_iter()
             .map(|v| (v.name, v.floor))

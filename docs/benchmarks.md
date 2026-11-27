@@ -18,10 +18,12 @@ cargo xtask bench                      # build everything, then measure (a few m
 cargo xtask bench --check              # exactness only: one run per variant, no timing
 cargo xtask bench sort fork-wait       # only these workloads
 cargo xtask bench --node mine=path/to/wasmshim_linux_node.wasm   # one more variant
+cargo xtask bench --set openssl        # the OpenSSL set, on a Debian image (see below)
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
+| `--set NAME` | `toybox` | the workload set: `toybox`, or `openssl` |
 | `--check` | off | one run per workload and variant, with the compile cache; prints and writes no timings |
 | `--no-build` | off | use the image, nodes and `wasmshim-run` already built (fails if one is missing) |
 | `--first N` | 3 | first runs per workload and variant |
@@ -29,15 +31,18 @@ cargo xtask bench --node mine=path/to/wasmshim_linux_node.wasm   # one more vari
 | `--node NAME=PATH` | none | one more variant: the node at `PATH`, run with its default engine (repeatable) |
 | `WORKLOAD...` | all | the workloads to run, by name |
 
-Without `--no-build` it first runs `cargo xtask image toybox` and `cargo xtask aot toybox`
-(which also rebuilds the plain node), then builds `wasmshim-run`, so every node comes from
-the current tree. A node built from an older tree can legitimately retire a different count.
+Without `--no-build` it first builds the set's image (`cargo xtask image <recipe>`) and its
+ahead-of-time node: for the toybox set `cargo xtask aot toybox` (which also rebuilds the plain
+node), for the OpenSSL set a node from a profile of the set's own workloads (below). Then it
+builds `wasmshim-run`, so every node comes from the current tree. A node built from an older
+tree can legitimately retire a different count.
 
 The table goes to stdout. The same data goes to `target/bench/bench.json`
-(`target/bench/check.json` with `--check`). When runs disagree, each variant's stdout and
-stderr are written to `target/bench/output/`.
+(`target/bench/check.json` with `--check`; `bench-openssl.json` and `check-openssl.json` for
+the OpenSSL set). When runs disagree, each variant's stdout and stderr are written to
+`target/bench/output/`.
 
-## Workloads
+## Workloads: the toybox set
 
 All of them run on the toybox image (`images/toybox.toml`). Each is deterministic by
 construction (no randomness, no clock, no input), runs for roughly 1 to 2 seconds
@@ -51,6 +56,54 @@ in the source and checked by a unit test, or, for `sha256sum`, computed from the
 | `sort` | `seq 10000 \| rev \| sort \| sha256sum` | a four-process pipeline: fork, exec, pipes, sorting |
 | `sha256sum` | `sha256sum` of `/bin/toybox` three times | a compute loop over a file read from the image |
 | `fork-wait` | a shell loop that runs `toybox true` 1000 times | fork, exec and wait, with very little guest work per process |
+
+## Workloads: the OpenSSL set
+
+`cargo xtask bench --set openssl` runs stock, dynamically linked Debian programs: glibc 2.41
+with its loader, OpenSSL 3.5.1 (`openssl`, libssl, libcrypto) and xz 5.8.1, from
+`images/debian-openssl.toml` (Debian 13 packages pinned at snapshot.debian.org). Unlike
+static toybox, these programs detect the CPU at run time: OpenSSL reads `AT_HWCAP` and picks
+its SHA, AES and GHASH code from it, and glibc runs its threads' atomics.
+
+The guest's random stream is seeded (`wasmshim-run --seed`, default 1), so key generation and
+encryption are deterministic too. What depends on it (keys, ciphertext, compressed bytes) is
+printed to standard error, which is compared across engines but not pinned; standard output
+holds digests the host computes, checked by unit tests.
+
+| Name | What runs | What it exercises |
+|---|---|---|
+| `start` | `openssl info -cpusettings` | the floor: loading glibc, libssl and libcrypto; prints which code OpenSSL picked |
+| `sha512` | `openssl dgst -sha512` of 8 MiB | SHA-512 |
+| `sha256` | `openssl dgst -sha256` of 4 MiB | SHA-256 |
+| `aes-gcm` | `openssl cms` encrypting 512 KiB with AES-256-GCM to a P-256 key, then decrypting | AES-GCM, ECDH, HKDF |
+| `tls` | `openssl s_server -WWW` and `s_client` on loopback: a TLS 1.3 handshake (`TLS_AES_256_GCM_SHA384`) and 512 KiB transferred | sockets, two processes, the TLS stack |
+| `xz-threads` | `xz -T4` compressing 48 KiB in 16 KiB blocks, then decompressing | four threads: glibc's mutexes, condition variables and atomics |
+
+The key and certificate in `aes-gcm` and `tls` are made by each run (`openssl req`, subject
+`CN=test-only`) and thrown away: test material only.
+
+**Which code OpenSSL picked.** One command shows it, as a check rather than a guess:
+
+```sh
+wasmshim-run --image target/images/debian-openssl.tar NODE.wasm /usr/bin/openssl info -cpusettings
+```
+
+It prints `OPENSSL_armcap=0x...`, OpenSSL's capability bits (`include/crypto/arm_arch.h`):
+`0x1` NEON, `0x4` AES, `0x8` SHA-1, `0x10` SHA-256, `0x20` PMULL, `0x40` SHA-512. Today it is
+`0x1`: the node reports FP and Advanced SIMD in `AT_HWCAP` and nothing else, so OpenSSL runs
+its NEON and plain code. The `start` workload pins that line, so a change to `AT_HWCAP`
+changes its expected output in the same commit.
+
+**The translated node** of this set comes from a profile, not a sweep. Sweeping the image's
+34 files would translate 3200 code pages into 250 MiB of Wasm (a 300 MB node, minutes to
+compile). Without `--no-build`, the bench profiles every workload of the set and builds the
+node from the profiles into `target/aot/bench-openssl/` (`profile::node`, the code behind
+`cargo xtask profile`), checking it against the interpreter on each run. That node is the
+`aot` variant here.
+
+**Not in CI.** The image is about 8 MB to download, from snapshot.debian.org, and profiling
+the set adds minutes. CI's `bench --check` stays on the toybox set; run this set by hand, or
+in a job of its own.
 
 ## Variants
 

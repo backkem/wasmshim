@@ -18,5 +18,9 @@ wasmshim-translate.workspace = true
 # What translations add to a node, gzipped (`profile`).
 flate2 = "1"
 
+[dev-dependencies]
+# SHA-512, to check the OpenSSL workloads' expected digests.
+sha2 = "0.10"
+
 [lints]
 workspace = true

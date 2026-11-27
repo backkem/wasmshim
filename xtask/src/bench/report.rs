@@ -363,7 +363,8 @@ pub fn json(r: &Results<'_>, root: &Path, exact: bool) -> String {
         (
             "image",
             Json::obj([
-                ("recipe", Json::str(super::RECIPE)),
+                ("set", Json::str(r.set.name)),
+                ("recipe", Json::str(r.set.recipe)),
                 ("sha256", Json::str(&r.image_sha256)),
             ]),
         ),
