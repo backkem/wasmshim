@@ -25,6 +25,7 @@ end and the wall time of the run.
 | `scripts/notices.mjs`, `licenses/` | `NOTICES.html`: every artifact of the image recipe, checked against its SHA-256, with its licence, version and sources, and upstream's licence texts. |
 | `scripts/third-party.mjs` | The rest of `NOTICES.html`: the licence files of the Rust crates linked into the node (from `cargo metadata` and the crates' sources) and of the npm packages whose code runs in the tab. |
 | `test/run.mjs` | The page end to end in headless Chromium, every run compared with `wasmshim-run`. |
+| `test/bench.mjs` | The page measured per node variant in headless Chromium (`cargo xtask web --bench`): bytes, cold and warm loads, every example's wall time, each run compared with `wasmshim-run`. |
 | `test/jit-host.mjs` | The `translate:jit` host's checks, in Node: slots in order, every failure an `err` and never a throw, no slots left behind, its caps and its decline switch. |
 | `vendor/` | The kit, as a tarball with its source and hash ([vendor/README.md](vendor/README.md)). |
 
@@ -64,6 +65,7 @@ anyway. From the workspace root:
 cargo xtask web            # the image, the page's node (below), `npm ci`, `npm run build` -> web/dist
 cargo xtask web --test     # also `npm test` (headless Chromium)
 cargo xtask profile --web  # the page's node alone, checked natively (no Node.js needed)
+cargo xtask web --bench    # the page measured per node variant (docs/benchmarks.md)
 ```
 
 **The page's node** has translated code for what the page runs: `cargo xtask web` profiles

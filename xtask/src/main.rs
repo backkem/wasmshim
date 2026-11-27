@@ -33,6 +33,11 @@
 //!                              with that node; --no-build skips the Rust steps, --test also runs
 //!                              `npm test` (headless Chromium, compared with wasmshim-run on the
 //!                              same node). Needs Node 24 and npm, and a Chromium for --test
+//! cargo xtask web --bench [--runs N] [--loads N] [--caps N,N...] [--no-build] [--dry-run]
+//!                              the page measured in headless Chromium per node variant (plain,
+//!                              profile, profile and tier, tier alone): bytes, cold and warm loads,
+//!                              every example's wall time, each run compared with wasmshim-run;
+//!                              target/bench/web.json (see `web_bench.rs`). --dry-run stops before npm
 //! ```
 //!
 //! A built node runs an image with `wasmshim-run`:
@@ -44,6 +49,7 @@ mod bench;
 mod deps;
 mod profile;
 mod web;
+mod web_bench;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -213,10 +219,32 @@ fn run(cmd: &mut Command) -> Result<()> {
 /// The image the page ships (`images/<WEB_IMAGE>.toml`).
 const WEB_IMAGE: &str = "toybox";
 
+/// `npm ci` in `web` when there is no install, or when the lockfile changed since the last one.
+fn npm_ci_if_stale(web: &Path) -> Result<()> {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let stale = match (
+        modified(&web.join("node_modules").join(".package-lock.json")),
+        modified(&web.join("package-lock.json")),
+    ) {
+        (Some(installed), Some(lock)) => lock > installed,
+        _ => true,
+    };
+    if stale {
+        run(npm().current_dir(web).arg("ci"))?;
+    }
+    Ok(())
+}
+
 /// The browser page: the image and the page's node (`cargo xtask profile --web`: translated
 /// from a profile of the page's examples, checked against the interpreter), then
 /// web/package.json's scripts with that node.
 fn web(args: &[String]) -> Result<()> {
+    // `--bench` (anywhere): the page measured per node variant (`web_bench.rs`).
+    if let Some(at) = args.iter().position(|a| a == "--bench") {
+        let mut rest = args.to_vec();
+        rest.remove(at);
+        return web_bench::bench(&rest);
+    }
     const USAGE: &str = "usage: cargo xtask web [--no-build] [--test] [--max-pages N]";
     let mut no_build = false;
     let mut test = false;
@@ -245,18 +273,7 @@ fn web(args: &[String]) -> Result<()> {
     if !node.is_file() {
         bail!("{}: missing (run without --no-build)", node.display());
     }
-    // A fresh install when there is none, or when the lockfile changed since the last one.
-    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let stale = match (
-        modified(&web.join("node_modules").join(".package-lock.json")),
-        modified(&web.join("package-lock.json")),
-    ) {
-        (Some(installed), Some(lock)) => lock > installed,
-        _ => true,
-    };
-    if stale {
-        run(npm().current_dir(&web).arg("ci"))?;
-    }
+    npm_ci_if_stale(&web)?;
     // The page ships, and its test compares the browser with, the page's node.
     run(npm()
         .current_dir(&web)
@@ -288,7 +305,7 @@ fn main() -> ExitCode {
              cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build] | \
              cargo xtask bench [--check] [--no-build] [--first N] [--later N] \
              [--node NAME=PATH]... [WORKLOAD...] | cargo xtask check-deps | \
-             cargo xtask web [--no-build] [--test] [--max-pages N]"
+             cargo xtask web [--no-build] [--test] [--max-pages N] | \n             cargo xtask web --bench [--runs N] [--loads N] [--caps N,N...] [--no-build] [--dry-run]"
         )),
     };
     match result {

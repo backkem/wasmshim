@@ -31,7 +31,7 @@
 //! `target/bench/bench.json` (`check.json` with `--check`); on a disagreement, each
 //! variant's output goes to `target/bench/output/`. See `docs/benchmarks.md`.
 
-mod json;
+pub(crate) mod json;
 pub(crate) mod method;
 pub(crate) mod parse;
 mod report;

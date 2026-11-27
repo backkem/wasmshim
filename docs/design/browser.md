@@ -94,6 +94,8 @@ node's):
 24 keeps every example at least 88.6% translated (`sha256sum` 98.6%, the shell session 94.5%)
 for about 180 KB more gzipped download; the last 18 pages cost another 75 KB for two or three
 points.
+In a browser, `cargo xtask web --bench --caps 8,42` measures what each cap buys at load and
+per example, against the run-time tier alone ([benchmarks.md](../benchmarks.md)).
 
 ## The run-time tier
 

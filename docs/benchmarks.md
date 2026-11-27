@@ -211,7 +211,71 @@ deterministic check failed.
 - **Not a model of Linux performance.** Virtual time is a function of retired instructions
   (one nanosecond each by default), not of what the same program costs on hardware.
 - **Not every engine.** `wasmshim-run` serves no run-time translation (`translate:jit`), so
-  that tier is not measured.
+  that tier is not measured here; the page benchmark below measures it in a browser.
+
+## The page benchmark (`cargo xtask web --bench`)
+
+The browser page ([design/browser.md](design/browser.md)) measured in headless Chromium,
+through the page's own Playwright setup. It needs what `cargo xtask web --test` needs: Node 24,
+npm and a Chromium.
+
+```sh
+cargo xtask web --bench                  # build the nodes and three page builds, then measure
+cargo xtask web --bench --caps 8,42      # also the page's node at other caps
+cargo xtask web --bench --dry-run        # the nodes and the manifest only (no Node.js needed)
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--runs N` | 5 | runs of each command per variant: the first and `N - 1` later ones |
+| `--loads N` | 3 | cold loads per variant, and as many warm ones |
+| `--caps N,N...` | none | more variants: the page's node built with at most `N` profile pages (one more node and page build each) |
+| `--no-build` | off | reuse the nodes in `target/web-bench/nodes/` |
+| `--dry-run` | off | stop before npm |
+
+**The variants.** Four, from three page builds (one per node; the page's query selects the
+rest):
+
+| Variant | Node | Page |
+|---|---|---|
+| `interp` | the plain node: no translations, no run-time tier | `?stats` |
+| `profile` | the page's node (its profile's 24 hottest pages, `web::MAX_PAGES`), tier declined | `?stats&jit=off` |
+| `profile+tier` | the page's node, as the page ships it | `?stats` |
+| `tier` | the run-time tier alone (`cargo xtask build --jit`), no profile pages | `?stats` |
+
+**The commands** are the page's example buttons (`data-command` in `web/page/index.html`)
+and `md5sum /bin/toybox`, which no example runs, so no profile covers it.
+
+**What it measures** (`web/test/bench.mjs`), per variant:
+
+- **Bytes.** The server is the page's own (`scripts/serve.mjs`), on the same host. It does not
+  compress: what it sends is the files as they are. The bench reports those bytes and, per
+  file, `gzip -9` sizes it computes itself, for a server that does compress. It sends the
+  cache headers GitHub Pages sends (`max-age=600`, an ETag), so a browser may keep files.
+- **Loads.** A cold load is a fresh browser context: empty HTTP and code caches. A warm load
+  is the same page loaded again in that context. Each is timed from navigation start to the
+  page's `ready` state, with when the node's core modules and the image finished downloading
+  (Resource Timing). The page compiles the modules while they stream in, so download and
+  compile overlap: compiling is at most the time from the last module's download to `ready`.
+  The page instantiates the node per run, not at load.
+- **Runs.** Every command `--runs` times in one loaded page per variant, in an order that
+  rotates per round. Each run is a fresh Worker and node instance, as on the page, so the
+  run-time tier starts over every run. Reported: the run's own wall time (the Worker's, from
+  instantiation to exit), the first run apart from the median of the later ones, the page's
+  time from the click to the result (its overhead: the Worker, instantiation), the share of
+  instructions that ran translated, and the tier host's counters (modules, functions, bytes,
+  compile milliseconds).
+- **Exactness.** Every run gives `wasmshim-run`'s stdout, stderr (but for the `engine:` and
+  `jit:` lines, which say which code ran translated), exit status and virtual time on the
+  same node, and every variant gives the same as every other. A difference fails the bench.
+  Wall time is never asserted.
+
+The table goes to stdout; the same data, and every sample, goes to `target/bench/web.json`.
+
+**What it does not show.** One machine, one headless Chromium; the server is on the same host,
+so there is no network latency and no bandwidth limit: on a real connection the bytes matter
+more than these load times say. Wall time varies between runs. The first run of a page also
+pays for the browser compiling the node's hot functions better; later runs do not.
 
 ## An example
 
