@@ -1,0 +1,124 @@
+# Benchmarks (`cargo xtask bench`)
+
+The engines promise that speed is invisible: the interpreter and the two-tier engine with
+translated code retire the same instructions and give the same output and virtual time
+([design/engines-and-translation.md](design/engines-and-translation.md)). `cargo xtask bench`
+measures the one thing that does differ, wall-clock time, on a few real programs. It also
+checks the promise on those programs: it **fails if two runs disagree** on anything
+deterministic, and it **never fails on a timing**.
+
+The code is in [`xtask/src/bench.rs`](../xtask/src/bench.rs) and
+[`xtask/src/bench/`](../xtask/src/bench/).
+
+## Running it
+
+```sh
+cargo xtask bench                      # build everything, then measure (a few minutes)
+cargo xtask bench --check              # exactness only: one run per variant, no timing
+cargo xtask bench sort fork-wait       # only these workloads
+cargo xtask bench --node mine=path/to/wasmshim_linux_node.wasm   # one more variant
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--check` | off | one run per workload and variant, with the compile cache; prints and writes no timings |
+| `--no-build` | off | use the image, nodes and `wasmshim-run` already built (fails if one is missing) |
+| `--first N` | 3 | first runs per workload and variant |
+| `--later N` | 5 | later runs per workload and variant |
+| `--node NAME=PATH` | none | one more variant: the node at `PATH`, run with its default engine (repeatable) |
+| `WORKLOAD...` | all | the workloads to run, by name |
+
+Without `--no-build` it first runs `cargo xtask image toybox` and `cargo xtask aot toybox`
+(which also rebuilds the plain node), then builds `wasmshim-run`, so every node comes from
+the current tree. A node built from an older tree can legitimately retire a different count.
+
+The table goes to stdout. The same data goes to `target/bench/bench.json`
+(`target/bench/check.json` with `--check`). When runs disagree, each variant's stdout and
+stderr are written to `target/bench/output/`.
+
+## Workloads
+
+All of them run on the toybox image (`images/toybox.toml`). Each is deterministic by
+construction (no randomness, no clock, no input), runs for roughly 1 to 2 seconds
+interpreted on a current desktop, and checks its own output. The expected output is fixed
+in the source and checked by a unit test, or, for `sha256sum`, computed from the image.
+
+| Name | What runs | What it exercises |
+|---|---|---|
+| `start` | `toybox true` | the floor: booting the node, mounting the image, loading a program. Every other workload pays it too |
+| `shell-loop` | a 1000-round `while` loop of `$(( ))` arithmetic and `[` in `toybox sh` | the shell interpreter, without fork |
+| `sort` | `seq 10000 \| rev \| sort \| sha256sum` | a four-process pipeline: fork, exec, pipes, sorting |
+| `sha256sum` | `sha256sum` of `/bin/toybox` three times | a compute loop over a file read from the image |
+| `fork-wait` | a shell loop that runs `toybox true` 1000 times | fork, exec and wait, with very little guest work per process |
+
+## Variants
+
+A variant is a node file plus the node options it runs with:
+
+| Name | Node | Options |
+|---|---|---|
+| `interp` | the plain node (`cargo xtask build`) | `--engine interp` |
+| `aot` | the node with every code page of the image translated ahead of time (`cargo xtask aot toybox`) | default (`auto`, which is the two-tier engine) |
+
+The list is data (`default_variants` in `bench.rs`). Another kind of node is one more entry
+there, or `--node NAME=PATH` on the command line, with no other change.
+
+## Method
+
+- **Rounds.** First runs come before later runs. In each round, every workload runs once on
+  every variant, in an order that rotates by one per round and per workload, so no variant
+  always runs first or always runs right after another one.
+- **First run.** `wasmshim-run --no-cache`: the node is compiled from its bytes, which is
+  what the first run of a new node build costs.
+- **Later run.** The node is loaded from a compile cache, a directory of the bench's own
+  (`target/bench/run-cache`). The cache is emptied when a full bench starts and primed with
+  one unmeasured `start` run per variant before the later runs. A later run that does not
+  hit the cache prints a warning.
+- **Phases.** `wasmshim-run` reports `load` (reading the node, then compiling or
+  deserializing it), `instantiate` and `run` (instantiation to exit) on its timing line. The
+  bench adds `process`, the wall time of the whole `wasmshim-run` process. It reports
+  medians (and the minimum `run`) for first and later runs separately.
+- **Exactness.** Every run uses the node's `--stats`. For each workload, all runs of all
+  variants must give the same stdout, guest stderr, exit status, retired instructions and
+  virtual time. Each workload must also exit 0 with its expected stdout.
+- **Translated share.** The two-tier engine's counters (`engine: translated=…
+  interpreted=…`) give the share of instructions that ran inside translated code. The
+  interpreter has no such line (`-`).
+- **Node size.** The bytes of each node's `.wasm`. The *translations* column is the node's
+  size minus the plain node's, the bytes the linked translated code adds.
+
+## Reading the output
+
+The table has four parts. The first three are deterministic for a given tree and image:
+
+1. **Exact results**: per workload, the exit status, retired instructions, virtual
+   nanoseconds and stdout digest that every run reproduced.
+2. **Nodes**: per variant, the node's size, what its translations add, and its options.
+3. **Share of instructions that ran translated**, per workload and variant.
+4. **Wall time in seconds, measured on this machine**: first runs, then later runs, then the
+   later runs' `run` median as a speed-up over the first variant (`interp`).
+
+Subtract `start` from a workload's `run` to see the workload without the startup floor. A
+high translated share with no speed-up means the time goes somewhere other than guest
+instructions (system calls, fork, ELF loading). A low share means the ahead-of-time sweep
+did not find the hot blocks.
+
+The JSON file has the same parts in the same order: `variants` and `workloads` (with
+`result` and `engine`) are deterministic, and `measurements` holds the timings with the host
+(`os`, `arch`, `cpus`) and the time they were taken (`unix_time`). `measurements` is `null`
+with `--check`. `exact` is `false` when the runs disagreed.
+
+## What it does not show
+
+- **One machine, one image.** The timings describe the machine, the load on it and this
+  toybox build. Another CPU, operating system, wasmtime version or image moves them.
+- **Wall time varies.** The medians of a few runs smooth the noise but do not remove it. A
+  difference of a few percent between two benches is noise unless it holds up over
+  repeated runs. Treat every number as a measurement, never as a result.
+- **Cold is the compile cache, not the disk.** A first run compiles the node, but the
+  operating system's file cache is not dropped, so the node and image files are usually
+  already in memory.
+- **Not a model of Linux performance.** Virtual time is a function of retired instructions
+  (one nanosecond each by default), not of what the same program costs on hardware.
+- **Not every engine.** `wasmshim-run` serves no run-time translation (`translate:jit`), so
+  that tier is not measured.

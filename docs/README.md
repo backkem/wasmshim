@@ -16,6 +16,7 @@ right and the note is a bug.
 | [design/node.md](design/node.md) | `components/linux-node`: imports, command line, features, the run loop, `NodeExt`, and `wasmshim-run`. |
 | [design/browser.md](design/browser.md) | `web/`: the node in a browser tab, what the page serves in `wasmshim-run`'s place, the shell's input, and the limits. |
 | [syscalls.md](syscalls.md) | Every implemented system call, with notes where support is partial. |
+| [benchmarks.md](benchmarks.md) | `cargo xtask bench`: wall time of real programs on each node variant, the check that they agree exactly, how to read it and what it does not show. |
 | [stability.md](stability.md) | Which parts of the API are the core, and which are embedder surface that still moves. |
 | [known-issues.md](known-issues.md) | What is known to be wrong or missing today: exactness holes in translated code, Linux semantics, images, tests. |
 
@@ -26,7 +27,8 @@ right and the note is a bug.
    machine underneath a syscall.
 3. [syscalls.md](syscalls.md) and [cpu.md](design/cpu.md), when a program does not run: the two
    places a guest meets the edge of what is implemented.
-4. [engines-and-translation.md](design/engines-and-translation.md), for speed and exactness.
+4. [engines-and-translation.md](design/engines-and-translation.md), for speed and exactness,
+   and [benchmarks.md](benchmarks.md) to measure them.
 5. [image-format.md](design/image-format.md), [checkpoints.md](design/checkpoints.md),
    [debug-hooks.md](design/debug-hooks.md) and [browser.md](design/browser.md), as needed when
    embedding.

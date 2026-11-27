@@ -173,6 +173,8 @@ shared views of one object with different permissions.
   the sweep did not cover run in the interpreter. For toybox: 195 pages, 41,834 blocks, 17 MiB
   of Wasm; a shell loop plus a SHA-256 (1.38 billion instructions) runs 99.6% translated, in a
   fifth of the interpreter's time, with the same output, retired count and virtual time.
+  `cargo xtask bench` measures both nodes on a fixed set of toybox programs and checks that
+  they agree ([benchmarks.md](../benchmarks.md)).
 - Translating from a **profile** instead (only the blocks a run showed hot, which gives a
   smaller object for a large image) has no command here: `--engine profile` records one,
   `wasmshim_linux_node::profile()` reads it in an embedder, and the same two `aot` calls take it.
