@@ -122,3 +122,54 @@ with `--check`. `exact` is `false` when the runs disagreed.
   (one nanosecond each by default), not of what the same program costs on hardware.
 - **Not every engine.** `wasmshim-run` serves no run-time translation (`translate:jit`), so
   that tier is not measured.
+
+## An example
+
+One run on 2026-11-27, on a 24-core x86-64 desktop running Windows 11 that was also building
+other code at the time. It shows what the output looks like. It is not a reference to compare
+against (see above). The first three parts are deterministic for this tree and image; the
+last one is the machine's.
+
+```text
+Exact results (asserted: every variant and every run must give the same)
+workload    exit          retired       virtual ns  stdout
+start          0           21,897                0  0 bytes, sha256 e3b0c44298fc1c14
+shell-loop     0       97,678,978       97,600,000  7 bytes, sha256 8fb48a6a0a5e486d
+sort           0       87,993,322       87,905,691  68 bytes, sha256 cd17287750f7cca3
+sha256sum      0      147,877,937      147,800,000  234 bytes, sha256 90f8e48ac4c9c225
+fork-wait      0      126,217,958      126,089,831  5 bytes, sha256 83c02ac2d48c863d
+
+Nodes
+variant    node bytes  translations  options
+interp     19,294,514             -  --engine interp
+aot        38,612,189   +19,317,675  (default)
+
+Share of instructions that ran translated
+workload      interp       aot
+start              -     99.3%
+shell-loop         -     99.1%
+sort               -     97.8%
+sha256sum          -     33.4%
+fork-wait          -     99.3%
+
+Wall time in seconds, measured on this machine (it varies between runs and machines)
+                     | first run, compiled (median of 3)  | later runs, cached (median of 5)
+workload    variant  |    load     run process  |    load     run min run process  | run vs interp
+start       interp   |   0.251   0.001   0.265  |   0.015   0.002   0.001   0.024  | 1.00x
+start       aot      |   1.895   0.002   1.914  |   0.028   0.002   0.002   0.039  | 0.68x
+shell-loop  interp   |   0.247   1.475   1.741  |   0.015   1.425   1.412   1.449  | 1.00x
+shell-loop  aot      |   2.002   0.384   2.408  |   0.028   0.370   0.368   0.409  | 3.85x
+sort        interp   |   0.244   1.282   1.541  |   0.015   1.279   1.269   1.302  | 1.00x
+sort        aot      |   1.740   0.205   1.962  |   0.028   0.200   0.197   0.238  | 6.39x
+sha256sum   interp   |   0.254   2.039   2.313  |   0.015   1.981   1.978   2.004  | 1.00x
+sha256sum   aot      |   1.754   2.871   4.645  |   0.028   1.990   1.961   2.031  | 1.00x
+fork-wait   interp   |   0.254   2.175   2.439  |   0.015   2.161   2.135   2.188  | 1.00x
+fork-wait   aot      |   1.744   2.801   4.547  |   0.028   2.178   2.175   2.216  | 0.99x
+```
+
+Read with the notes above, this example shows two things. The `start` floor is milliseconds
+once the node is cached, but compiling the translated node costs about 1.8 s on every first
+run. And translated code pays off where the guest's instructions are the cost (`shell-loop`,
+`sort`). It does not pay off where a third of the instructions still run interpreted
+(`sha256sum`), or where the time goes to fork and exec rather than to instructions
+(`fork-wait`).
