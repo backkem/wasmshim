@@ -170,10 +170,10 @@ pub unsafe fn dispatch(
     tier.stats.last_cut_translated = 0;
     // The last region left with `EXIT_JUMP` to a target with no chain entry (statistics).
     let mut absent_jump = false;
-    // The entries of the page last run in one call (`EngineMem::entry_bits`), by (page number,
-    // generation): a page's entries change only with its code version or a new translation,
-    // and translations are installed only between dispatches.
-    let mut page: ((u64, u32), Option<[u64; 16]>) = ((u64::MAX, 0), None);
+    // The last page run in one call, by (page number, generation), and how
+    // (`EngineMem::page_run`): code running across a few pages asks it only when it changes
+    // page. Translations are installed only between dispatches.
+    let mut last: ((u64, u32), Option<Option<[u64; 16]>>) = ((u64::MAX, 0), None);
     // SAFETY: see the function contract; no reference to `*cpu`/`*mem` lives across `exec`.
     let stop = unsafe {
         loop {
@@ -294,25 +294,27 @@ pub unsafe fn dispatch(
                     (*mem).uncount(pc);
                     break Stop::Probe(pc);
                 }
-            } else {
-                // Otherwise the page runs in one call until control leaves it or reaches an
-                // entry of translated code: the dispatcher looks only where translated code can
-                // start (`Cpu::run_page`). The page's entries, by (page, generation).
+            }
+            // Otherwise the page runs in one call until control leaves it or reaches an entry
+            // of translated code: the dispatcher looks only where translated code can start
+            // (`Cpu::run_page`, with the page's entries kept by `EngineMem::page_run`).
+            if !blocks {
                 let key = (pc >> 12, (*mem).generation());
-                if page.0 != key || page.1.is_none() {
-                    page = (key, (*mem).entry_bits(pc));
-                    if tier.threshold > 0 && tier.probe && (*mem).probe_due(pc) {
+                if last.0 != key || last.1.is_none() {
+                    let (run, first) = (*mem).page_run(pc);
+                    if first && tier.threshold > 0 && tier.probe && (*mem).probe_due(pc) {
                         break Stop::Probe(pc);
                     }
+                    last = (key, run);
                 }
             }
             tier.stats.interp_blocks += 1;
             let before = (*cpu).retired();
-            let ev = match &page.1 {
+            let ev = match &last.1 {
                 _ if blocks => (*cpu).run_block(&mut *mem, *left),
-                Some(entries) if *entries == [0; 16] => (*cpu).run_page_plain(&mut *mem, *left),
-                Some(entries) => (*cpu).run_page(&mut *mem, *left, entries),
                 None => (*cpu).run_block(&mut *mem, *left),
+                Some(None) => (*cpu).run_page_plain(&mut *mem, *left),
+                Some(Some(entries)) => (*cpu).run_page(&mut *mem, *left, entries),
             };
             let ran = (*cpu).retired() - before;
             tier.stats.insns_interp += ran;

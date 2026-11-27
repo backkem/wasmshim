@@ -111,8 +111,10 @@ in a node with translations and the tier declined: 0.488 s against 0.352 s under
 `wasmshim-run`; toybox's shell loop 2.19 s against 1.37 s). Translated code can only start at
 an entry: an installed region's pc or an entry of the directory's record of the page. So where
 the tier does not count blocks, the dispatcher hands the interpreter the page and a bitmap of
-its entries (`EngineMem::entry_bits`, kept per page and generation), and `Cpu::run_page` runs
-until control leaves the page, a branch reaches a marked entry, a store changes code anywhere,
+its entries (`EngineMem::page_run`, kept for 256 pages, direct mapped, per code version, and
+forgotten when the page gains or loses a region or its directory lookup moves on: shell code
+changes page every 15 instructions, and a node with translations re-enters the interpreter
+after most system calls), and `Cpu::run_page` runs until control leaves the page, a branch reaches a marked entry, a store changes code anywhere,
 an event or fault, or the budget (`run_page_plain` when the page has no entry). Exactness does
 not rest on where it stops: everything it runs is the interpreter, which is exact; stopping at
 entries keeps translated code running where it exists, and stopping after a code change lets
@@ -123,7 +125,15 @@ blocks: always with a block trigger, and with a page trigger only in pages past 
 from the retired count of each page run).
 [`page_runs.rs`](../../crates/linux-host-wasmtime/tests/page_runs.rs) checks each stop against
 the interpreter, and `crates/cpu-aarch64/tests/page_run.rs` that page runs retire what one
-interpreter run does, for any budget.
+interpreter run does, for any budget. Measured (`wasmshim-run`, medians of 7, seconds; the
+plain node interpreting is 0.352 / 1.332 / 1.192 / 0.599):
+
+| workload | plain node, two-tier engine | page node, tier declined |
+|---|---|---|
+| `md5sum` (0.9 MB) | 0.503 to 0.398 | 0.479 to 0.404 |
+| shell loop, 1000 rounds | 2.286 to 1.818 | 0.412 to 0.405 |
+| sort pipeline | 1.921 to 1.573 | 0.187 to 0.192 |
+| fork and exec, 300 times | 0.984 to 0.818 | 0.296 to 0.295 |
 
 Exit codes: `EXIT_JUMP` (continue at the new PC), `EXIT_SYSCALL`, `EXIT_BUDGET` (finish the
 budget in the interpreter), `EXIT_MEM` (run that one memory instruction in the interpreter,

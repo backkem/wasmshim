@@ -23,6 +23,10 @@ const TLB: usize = TLB_ENTRIES as usize;
 const COUNTERS: usize = 1 << 14;
 /// Direct-mapped per-page instruction counters.
 const PAGE_COUNTERS: usize = 1 << 10;
+/// Direct-mapped per-page entry bitmaps (`EngineMem::page_run`).
+const ENTRY_PAGES: usize = 1 << 8;
+/// A slot of `EngineMem::page_entries`: page number, its code version, how it runs.
+type EntrySlot = (u64, u64, Option<Option<Box<[u64; 16]>>>);
 /// Direct-mapped translation lookup in front of the map.
 const FAST: usize = 1 << 12;
 
@@ -171,6 +175,10 @@ pub struct EngineMem {
     /// translation, and the count it is reported at next
     /// (`wasmshim_translate::tier::Policy::page_insns`): empty until used.
     page_counts: Box<[(u64, u32, u32)]>,
+    /// What the dispatcher runs a page with, by page (direct mapped; empty until used):
+    /// `(page number, its code version, how it runs)` ([`EngineMem::page_run`]). A page that
+    /// gains or loses a region, or moves on in its directory lookup, forgets its slot.
+    page_entries: Box<[EntrySlot]>,
     /// The code version of each page whose cached translations the tier was asked for
     /// (`wasmshim_translate::tier::Policy::probe`).
     probed: BTreeMap<u64, u64>,
@@ -244,6 +252,7 @@ impl EngineMem {
             generation: 0,
             counts: Box::new([]),
             page_counts: Box::new([]),
+            page_entries: Box::new([]),
             probed: BTreeMap::new(),
             aot_pages: BTreeMap::new(),
             chain: vec![CHAIN_EMPTY; (CHAIN * WAYS) as usize].into_boxed_slice(),
@@ -579,6 +588,7 @@ impl EngineMem {
             }
         };
         self.page_regions.entry(vpn).or_default().push(region);
+        self.forget_entries(vpn);
         self.stats.regions += 1;
         region
     }
@@ -719,6 +729,8 @@ impl EngineMem {
                 };
                 st.page = found;
                 self.aot_pages.insert(vpn, st);
+                // The page's directory lookup moved on: how it runs may change.
+                self.forget_entries(vpn);
                 match found {
                     Some(found) => found,
                     None => return NONE,
@@ -766,6 +778,7 @@ impl EngineMem {
         };
         self.stats.killed += 1;
         self.free_regions.push(region);
+        self.forget_entries(rec.vpn);
         if let Some(list) = self.page_regions.get_mut(&rec.vpn) {
             list.retain(|&r| r != region);
             if list.is_empty() {
@@ -831,6 +844,43 @@ impl EngineMem {
             && e.0 == pc
         {
             e.1 = 0;
+        }
+    }
+
+    /// How the dispatcher runs `pc`'s page now: `None` a block at a time (its directory lookup
+    /// is pending, or it may not run), `Some(None)` in one call with no entry to stop at,
+    /// `Some(Some(entries))` in one call that stops at those ([`EngineMem::entry_bits`]); and
+    /// whether this is the first time the page was asked at this code version. Kept per page.
+    /// Valid after a `lookup` (which syncs).
+    #[inline]
+    pub(crate) fn page_run(&mut self, pc: u64) -> (Option<Option<[u64; 16]>>, bool) {
+        let vpn = pc >> 12;
+        let i = (vpn as usize) & (ENTRY_PAGES - 1);
+        let version = self.mem.code_version(pc);
+        if let Some((at, v, run)) = self.page_entries.get(i)
+            && *at == vpn
+            && *v == version
+        {
+            return (run.as_ref().map(|e| e.as_deref().copied()), false);
+        }
+        let run = self
+            .entry_bits(pc)
+            .map(|bits| (bits != [0; 16]).then_some(bits));
+        if self.page_entries.is_empty() {
+            self.page_entries = (0..ENTRY_PAGES).map(|_| (u64::MAX, 0, None)).collect();
+        }
+        self.page_entries[i] = (vpn, version, run.map(|e| e.map(Box::new)));
+        (run, true)
+    }
+
+    /// Page `vpn` gained or lost a region: what [`EngineMem::page_run`] knew of it goes.
+    fn forget_entries(&mut self, vpn: u64) {
+        if let Some(e) = self
+            .page_entries
+            .get_mut((vpn as usize) & (ENTRY_PAGES - 1))
+            && e.0 == vpn
+        {
+            *e = (u64::MAX, 0, None);
         }
     }
 
