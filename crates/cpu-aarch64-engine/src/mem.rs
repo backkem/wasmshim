@@ -951,6 +951,27 @@ impl EngineMem {
         }
     }
 
+    /// Interpreted instructions `pc`'s page runs before its counting window, the last quarter
+    /// before its next report ([`EngineMem::page_due`] with floor `n`): 0 inside the window or
+    /// past it. Its blocks are counted one at a time only there, which is where their counts
+    /// choose what its translation takes; elsewhere the page runs in one call.
+    #[inline]
+    pub fn page_window(&self, pc: u64, n: u32) -> u32 {
+        let vpn = pc >> 12;
+        let (count, next) = match self.page_counts.get((vpn as usize) & (PAGE_COUNTERS - 1)) {
+            Some(&(at, count, next)) if at == vpn => (count, next),
+            _ => (0, 0),
+        };
+        // The window is the last quarter of the stretch since the last report: of 0 to the
+        // floor at first, then of half the next report to it (reports double).
+        let start = if next <= n {
+            n - n / 4
+        } else {
+            next - next / 8
+        };
+        start.saturating_sub(count)
+    }
+
     /// The instructions `pc`'s page interpreted since its last translation.
     pub fn page_heat(&self, pc: u64) -> u32 {
         let vpn = pc >> 12;

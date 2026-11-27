@@ -274,10 +274,15 @@ pub unsafe fn dispatch(
                 }
             }
             // Blocks are counted one at a time while the run-time tier counts them: always for
-            // a block trigger alone, and with a page trigger only in pages past its floor
-            // (their counts choose what the page's translation takes).
-            let blocks = tier.threshold > 0
-                && (tier.page_insns == 0 || (*mem).page_heat(pc) >= tier.page_insns);
+            // a block trigger alone; with a page trigger only in the window before each of the
+            // page's reports (their counts choose what its translation takes), the page running
+            // in one call up to the window (`room` instructions).
+            let room = if tier.threshold > 0 && tier.page_insns > 0 {
+                u64::from((*mem).page_window(pc, tier.page_insns))
+            } else {
+                u64::MAX
+            };
+            let blocks = tier.threshold > 0 && (tier.page_insns == 0 || room == 0);
             if blocks {
                 let n = (*mem).bump(pc);
                 if n == tier.threshold
@@ -313,8 +318,8 @@ pub unsafe fn dispatch(
             let ev = match &last.1 {
                 _ if blocks => (*cpu).run_block(&mut *mem, *left),
                 None => (*cpu).run_block(&mut *mem, *left),
-                Some(None) => (*cpu).run_page_plain(&mut *mem, *left),
-                Some(Some(entries)) => (*cpu).run_page(&mut *mem, *left, entries),
+                Some(None) => (*cpu).run_page_plain(&mut *mem, (*left).min(room)),
+                Some(Some(entries)) => (*cpu).run_page(&mut *mem, (*left).min(room), entries),
             };
             let ran = (*cpu).retired() - before;
             tier.stats.insns_interp += ran;

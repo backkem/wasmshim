@@ -120,9 +120,14 @@ not rest on where it stops: everything it runs is the interpreter, which is exac
 entries keeps translated code running where it exists, and stopping after a code change lets
 the dispatcher read the new entries. A page whose directory lookup has not happened yet runs a
 block at a time (its lookups drive that lookup), as does every page while the tier counts
-blocks: always with a block trigger, and with a page trigger only in pages past its floor
-(their block counts choose the translation; other pages count their interpreted instructions
-from the retired count of each page run).
+blocks: always with a block trigger; with a page trigger only in a window before each of the
+page's reports, the last quarter of the stretch since the previous one (from 12 k to 16 k
+interpreted instructions, then 28 k to 32 k, 56 k to 64 k, ...), where its block counts choose
+what its translation takes. Up to the window the page runs in one call, its interpreted
+instructions counted from the retired count of each page run (`EngineMem::page_window`). A
+page that waits to pay its rent so costs what an untranslated page costs three quarters of the
+time: with nothing ever paid, toybox's shell loop takes 1.94 s, against 2.35 s counting every
+block past the floor and 1.76 s with the tier off; the long hashes translate the same blocks.
 [`page_runs.rs`](../../crates/linux-host-wasmtime/tests/page_runs.rs) checks each stop against
 the interpreter, and `crates/cpu-aarch64/tests/page_run.rs` that page runs retire what one
 interpreter run does, for any budget. Measured (`wasmshim-run`, medians of 7, seconds; the
