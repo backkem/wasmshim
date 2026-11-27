@@ -10,6 +10,10 @@
 //!                              translate the code of the image's programs (all of them, or the
 //!                              files at PATH) ahead of time and build a node with the
 //!                              translations linked in: target/aot/<recipe>/ (see `aot.rs`)
+//! cargo xtask bench [--check] [--no-build] [--first N] [--later N] [--node NAME=PATH]...
+//!                   [WORKLOAD...]
+//!                              wall time of real programs (toybox) on each node variant, and a
+//!                              check that they agree exactly: target/bench/ (see `bench.rs`)
 //! cargo xtask check-deps       the dependency rules between the layers (see `deps.rs`)
 //! cargo xtask web [--no-build] [--test]
 //!                              the browser page in web/dist: `image toybox`, `build`, then
@@ -24,6 +28,7 @@
 //! target/wasm32-wasip2/release/wasmshim_linux_node.wasm /bin/busybox echo hello`.
 
 mod aot;
+mod bench;
 mod deps;
 
 use std::path::{Path, PathBuf};
@@ -239,12 +244,14 @@ fn main() -> ExitCode {
         Some("build") => build(&args[1..]),
         Some("image") => image(&args[1..]),
         Some("aot") => aot(&args[1..]),
+        Some("bench") => bench::bench(&args[1..]),
         Some("check-deps") => check_deps(&args[1..]),
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
             "usage: cargo xtask build | cargo xtask image <recipe> | \
-             cargo xtask aot <recipe> [PATH...] | cargo xtask check-deps | \
-             cargo xtask web [--no-build] [--test]"
+             cargo xtask aot <recipe> [PATH...] | cargo xtask bench [--check] [--no-build] \
+             [--first N] [--later N] [--node NAME=PATH]... [WORKLOAD...] | \
+             cargo xtask check-deps | cargo xtask web [--no-build] [--test]"
         )),
     };
     match result {

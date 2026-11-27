@@ -1,7 +1,7 @@
 [package]
 name = "xtask"
 version = "0.0.0"
-description = "Build orchestration for this workspace: build (the plain node), image, aot (a node with translated code), check-deps, web (the browser page)."
+description = "Build orchestration for this workspace: build (the plain node), image, aot (a node with translated code), bench (wall time and exactness across node variants), check-deps, web (the browser page)."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
