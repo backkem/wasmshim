@@ -349,10 +349,15 @@ impl EngineMem {
     /// For translated code's TLB-miss path: fills the entry (or, for a write, both entries) of
     /// `addr`'s page and returns the page's host address, if the access is allowed (a write
     /// never to code). Runs no instruction and changes no guest-visible state (a page may become
-    /// private or resident, as the store that follows would make it anyway). A write to a page
-    /// that may not be read is allowed and fills nothing (see `set_write_entries`).
+    /// private or resident, as the store that follows would make it anyway). A write fill, like
+    /// a write entry, also stands for "readable": translated atomics read and write through
+    /// it. A page that may be written but not read (a debugger's watch view) gets `None`, and
+    /// the interpreter executes the access.
     pub fn fill_for_jit(&mut self, addr: u64, write: bool) -> Option<usize> {
         if write {
+            if self.mem.check(addr, 1, Access::Read).is_err() {
+                return None;
+            }
             let host = self.mem.host_write_page(addr)?;
             self.set_write_entries(addr, host);
             Some(host)

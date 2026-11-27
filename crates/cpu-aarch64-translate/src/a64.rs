@@ -1293,6 +1293,15 @@ impl A64 {
                 rn,
                 ..
             } => self.exclusive(k, pc, op, bytes, rs, rt, rn),
+            Inst::Cas { bytes, rs, rt, rn } => self.cas(k, pc, bytes, rs, rt, rn),
+            Inst::Casp { bytes, rs, rt, rn } => self.casp(k, pc, bytes, rs, rt, rn),
+            Inst::Atomic {
+                op,
+                bytes,
+                rs,
+                rt,
+                rn,
+            } => self.atomic(k, pc, op, bytes, rs, rt, rn),
 
             _ => {
                 if !self.native_extra(k, pc, inst) {
@@ -1588,6 +1597,203 @@ impl A64 {
                     e.s().local_get(L_W0).i32_eqz().i64_extend_i32_u();
                     e.set(rs);
                 }
+            },
+        );
+    }
+
+    // LSE atomics, every ordering (one host thread: acquire and release are free; the
+    // exclusive monitor is not involved, as in the interpreter). The read and the write go
+    // through one check of the write TLB, which holds only pages that may also be read; a miss,
+    // a misaligned address, a store into code or a fault reaches the interpreter. Registers
+    // are read before any is written (`Rs == Rt` aliasing), and the zero register reads 0.
+
+    /// `Xs & mask` of an access of `bytes` (i64), on the stack.
+    fn get_sized(&mut self, r: Reg, bytes: u8) {
+        self.get(r);
+        if bytes < 8 {
+            self.s()
+                .i64_const(((1u64 << (8 * bytes)) - 1) as i64)
+                .i64_and();
+        }
+    }
+
+    /// The address check of an access of `n` bytes that must be aligned to `n`.
+    fn aligned(n: u64) -> Check {
+        if n > 1 {
+            Check::Aligned(n)
+        } else {
+            Check::None
+        }
+    }
+
+    /// `CAS`: if `[Xn] == Ws/Xs`, store `Wt/Xt`; `Rs` receives the old value either way.
+    fn cas(&mut self, k: u32, pc: u64, bytes: u8, rs: Reg, rt: Reg, rn: Reg) {
+        self.get(rn);
+        self.s().local_set(L_A);
+        let n = u64::from(bytes);
+        let inputs = bit(rn) | bit(rs) | bit(rt);
+        self.guarded(
+            k,
+            pc,
+            TLB_WRITE,
+            n,
+            Self::aligned(n),
+            inputs,
+            bit(rs),
+            |e| {
+                e.s().local_get(L_H);
+                e.load_int_at(MemOp::Load, bytes, 0);
+                e.s().local_tee(L_T0);
+                e.get_sized(rs, bytes);
+                e.s().i64_eq();
+                e.b.if_(None);
+                e.s().local_get(L_H);
+                e.get(rt);
+                e.store_int_at(bytes, 0);
+                e.b.end();
+                e.s().local_get(L_T0);
+                e.set(rs);
+            },
+        );
+    }
+
+    /// `CASP`: compare (`Rs`, `Rs+1`) with the pair at `[Xn]` and store (`Rt`, `Rt+1`) if both
+    /// match; `Rs`, `Rs+1` receive the old pair either way.
+    fn casp(&mut self, k: u32, pc: u64, bytes: u8, rs: Reg, rt: Reg, rn: Reg) {
+        self.get(rn);
+        self.s().local_set(L_A);
+        let n = u64::from(bytes);
+        let pair = bit(rs) | bit(rs + 1);
+        let inputs = bit(rn) | pair | bit(rt) | bit(rt + 1);
+        self.guarded(
+            k,
+            pc,
+            TLB_WRITE,
+            2 * n,
+            Self::aligned(2 * n),
+            inputs,
+            pair,
+            |e| {
+                e.s().local_get(L_H);
+                e.load_int_at(MemOp::Load, bytes, 0);
+                e.s().local_set(L_T0).local_get(L_H);
+                e.load_int_at(MemOp::Load, bytes, n);
+                e.s().local_set(L_T1).local_get(L_T0);
+                e.get_sized(rs, bytes);
+                e.s().i64_eq().local_get(L_T1);
+                e.get_sized(rs + 1, bytes);
+                e.s().i64_eq().i32_and();
+                e.b.if_(None);
+                e.s().local_get(L_H);
+                e.get(rt);
+                e.store_int_at(bytes, 0);
+                e.s().local_get(L_H);
+                e.get(rt + 1);
+                e.store_int_at(bytes, n);
+                e.b.end();
+                e.s().local_get(L_T0);
+                e.set(rs);
+                e.s().local_get(L_T1);
+                e.set(rs + 1);
+            },
+        );
+    }
+
+    /// `LD<op>` and `SWP`: `[Xn] = op([Xn], Rs)`; `Rt` receives the old value.
+    #[allow(clippy::too_many_arguments)]
+    fn atomic(
+        &mut self,
+        k: u32,
+        pc: u64,
+        op: wasmshim_aarch64::AtomicOp,
+        bytes: u8,
+        rs: Reg,
+        rt: Reg,
+        rn: Reg,
+    ) {
+        use wasmshim_aarch64::AtomicOp as O;
+        self.get(rn);
+        self.s().local_set(L_A);
+        let n = u64::from(bytes);
+        let inputs = bit(rn) | bit(rs);
+        self.guarded(
+            k,
+            pc,
+            TLB_WRITE,
+            n,
+            Self::aligned(n),
+            inputs,
+            bit(rt),
+            |e| {
+                e.s().local_get(L_H);
+                e.load_int_at(MemOp::Load, bytes, 0);
+                e.s().local_set(L_T0);
+                e.get_sized(rs, bytes);
+                e.s().local_set(L_T1).local_get(L_H);
+                // The value to store, from the old one (T0) and the operand (T1).
+                let sext = |e: &mut Self| match bytes {
+                    1 => {
+                        e.s().i64_extend8_s();
+                    }
+                    2 => {
+                        e.s().i64_extend16_s();
+                    }
+                    4 => {
+                        e.s().i64_extend32_s();
+                    }
+                    _ => {}
+                };
+                // `T0` if `a >= b` (signed or not) else `T1`, where `a` and `b` are T0 and T1 in
+                // the order given.
+                let pick = |e: &mut Self, signed: bool, old_first: bool| {
+                    e.s().local_get(L_T0).local_get(L_T1);
+                    let (a, b) = if old_first {
+                        (L_T0, L_T1)
+                    } else {
+                        (L_T1, L_T0)
+                    };
+                    e.s().local_get(a);
+                    if signed {
+                        sext(e);
+                    }
+                    e.s().local_get(b);
+                    if signed {
+                        sext(e);
+                        e.s().i64_ge_s();
+                    } else {
+                        e.s().i64_ge_u();
+                    }
+                    e.s().select();
+                };
+                match op {
+                    O::Add => {
+                        e.s().local_get(L_T0).local_get(L_T1).i64_add();
+                    }
+                    O::Clr => {
+                        e.s()
+                            .local_get(L_T0)
+                            .local_get(L_T1)
+                            .i64_const(-1)
+                            .i64_xor()
+                            .i64_and();
+                    }
+                    O::Eor => {
+                        e.s().local_get(L_T0).local_get(L_T1).i64_xor();
+                    }
+                    O::Set => {
+                        e.s().local_get(L_T0).local_get(L_T1).i64_or();
+                    }
+                    O::Smax => pick(e, true, true),
+                    O::Smin => pick(e, true, false),
+                    O::Umax => pick(e, false, true),
+                    O::Umin => pick(e, false, false),
+                    O::Swp => {
+                        e.s().local_get(L_T1);
+                    }
+                }
+                e.store_int_at(bytes, 0);
+                e.s().local_get(L_T0);
+                e.set(rt);
             },
         );
     }

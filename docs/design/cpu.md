@@ -28,8 +28,8 @@ Linux personality delivers as `SIGILL` (`ILL_ILLOPC`). It is never executed appr
 `MRS` reads `NZCV`, `FPCR`, `FPSR`, `TPIDR_EL0`, `TPIDRRO_EL0`, `CNTVCT_EL0`, `CNTFRQ_EL0`,
 `CTR_EL0`, `DCZID_EL0` and `MIDR_EL1`. `MSR` writes `NZCV`, `FPCR`, `FPSR` and `TPIDR_EL0`.
 Every other system register is `Undefined`, including the `ID_AA64*` registers (`HWCAP_CPUID`
-is not advertised). LSE atomics are implemented but not advertised in `AT_HWCAP`, so libraries
-that check it use `LDXR`/`STXR`.
+is not advertised). LSE atomics are implemented (and translated inline) but not advertised in
+`AT_HWCAP`, so libraries that check it use `LDXR`/`STXR`.
 
 ## Integer instructions
 

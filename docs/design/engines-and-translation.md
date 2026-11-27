@@ -70,13 +70,16 @@ instruction, reporting whether it wrote into code). Coverage is in [cpu.md](cpu.
 
 [`wasmshim-aarch64-translate`](../../crates/cpu-aarch64-translate/src/lib.rs) decodes pages into
 blocks (a block ends at a branch or an `SVC`) and lowers A64 to the IR (`a64.rs`): registers
-as slots, NZCV as lazy flags, addressing modes, exclusives, the system registers it knows.
+as slots, NZCV as lazy flags, addressing modes, exclusives, the LSE atomics (`CAS`, `CASP`,
+`LD<op>`, `SWP`, every size and ordering), the system registers it knows.
 Scalar FP (`a64/fp.rs`), Advanced SIMD lanes (`a64/neon.rs`), fused multiply-add emulated
 exactly (`a64/fma.rs`) and common SIMD integer and move instructions (`a64/simd.rs`) run
 inline. A float result that is a NaN, a saturating lane that saturated, or an FMA outside its
-exact range hands the instruction to the interpreter. Still stepped: half precision, LSE
-atomics and compare-and-swap, pair exclusives and the rest of what is not listed. The back
-half ([`emit.rs`](../../crates/cpu-aarch64-translate/src/emit.rs)) writes the A64 code shape;
+exact range hands the instruction to the interpreter. An atomic reads and writes through one
+check of the write TLB, which holds only pages that may also be read and are not code; a
+misaligned address, a page that may not be read or written (read-only, or watched), or a store
+into code is executed by the interpreter. Still stepped: half precision, pair exclusives and
+the rest of what is not listed. The back half ([`emit.rs`](../../crates/cpu-aarch64-translate/src/emit.rs)) writes the A64 code shape;
 `emit::Options` holds its switches, and the defaults are what ships. `TRANSLATOR_VERSION`
 names the format; translations of another version are ignored at run time.
 
@@ -102,9 +105,10 @@ which moves the page's code version; translations of the old version are not run
 
 **Read and write permission.** A TLB entry exists only for an access the page allows now, as
 the interpreter sees it (a debugger's watch view included). A write entry also stands for
-"readable": translated code checks a merged group of loads and stores against the write TLB
-alone, so a page whose reads are denied gets no write entry (its stores fill nothing and take
-the slow path; its loads reach the interpreter, which raises the fault). Every change of a
+"readable", and so does a write fill (`linux_jit_fill` for a write): translated code checks a
+merged group of loads and stores, and an atomic's read and write, against the write TLB alone.
+So a page whose reads are denied gets no write entry and no write fill: its stores and atomics
+take the slow path, and its loads reach the interpreter, which raises the fault. Every change of a
 page's permissions (`map`, `unmap`, `protect`, `set_watch`, set and cleared around each of a
 thread's runs while a debugger watches) drops both of its entries. The translation format is
 not involved: translated code does not know why a check misses.
@@ -196,10 +200,11 @@ engine module (with ahead-of-time translations of their own pages) and run it in
 through `EngineInstance`, against the interpreter, for both tiers:
 [`execute_permission.rs`](../../crates/linux-host-wasmtime/tests/execute_permission.rs) (pages
 that never were or stopped being executable, entered by the dispatcher, by chaining and by
-falling through, and shared views of one object with different permissions) and
+falling through, and shared views of one object with different permissions),
 [`watchpoints.rs`](../../crates/linux-host-wasmtime/tests/watchpoints.rs) (loads and stores,
 merged and chained, under read, write and read-write watch views set on installed regions and
-cleared between runs).
+cleared between runs) and [`atomics.rs`](../../crates/linux-host-wasmtime/tests/atomics.rs)
+(LSE atomics inline, and under watch views, on a read-only page and on executable memory).
 
 ## What this tree can build today
 

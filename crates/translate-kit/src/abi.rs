@@ -17,7 +17,8 @@ pub const IMPORT_MEMORY: &str = "memory";
 pub const IMPORT_STEP: &str = "linux_jit_step";
 /// `jit_fill: (addr: i64, write: i32, size: i32) -> i32`: makes the page of `addr`
 /// accessible through the TLB (read, or `write`) and returns the host address of `addr`,
-/// or 0 if the access would fault, cross a page, or (for a write) reach code. It runs no
+/// or 0 if the access would fault, cross a page, or (for a write) reach code or a page that
+/// may not also be read (a write may be a read-modify-write). It runs no
 /// instruction; translated code then performs the access itself (or, on 0, `jit_step`s it).
 pub const IMPORT_FILL: &str = "linux_jit_fill";
 /// The exported entry of a region module:

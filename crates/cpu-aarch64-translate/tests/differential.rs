@@ -831,6 +831,99 @@ fn exclusives_and_acquire_release() {
     });
 }
 
+/// LSE operands: a base that is mostly a data pointer (`x1`..`x3`) or SP, sometimes another
+/// register (unmapped: the interpreter faults); `Rs`, `Rt` anything, the zero register
+/// included, and often the same register.
+fn lse_regs(r: &mut Rng) -> (u32, u32, u32) {
+    let rn = match r.below(8) {
+        0..=4 => 1 + r.below(3) as u32,
+        5 | 6 => 31,
+        _ => 4 + r.below(27) as u32,
+    };
+    let rs = rd(r);
+    let rt = if r.below(4) == 0 { rs } else { rd(r) };
+    (rs, rt, rn)
+}
+
+/// Words for LSE sequences: `make` gives an atomic and, for its succeeding form, the loads
+/// that put the memory's value in `Rs` first; the class takes them one at a time. An
+/// occasional `ADD Xn, Xn, #1..7` misaligns a base.
+fn lse_class(name: &str, seed: u64, make: impl Fn(&mut Rng) -> Vec<u32>) {
+    let queue = std::cell::RefCell::new(Vec::new());
+    class(name, seed, |r| {
+        let mut q = queue.borrow_mut();
+        if q.is_empty() {
+            if r.below(10) == 0 {
+                let rn = 1 + r.below(3) as u32;
+                return 0x9100_0000 | (1 + r.below(7) as u32) << 10 | rn << 5 | rn;
+            }
+            *q = make(r);
+            q.reverse();
+        }
+        q.pop().expect("a word")
+    });
+}
+
+#[test]
+fn lse_atomics() {
+    // CAS, CASB, CASH (every ordering); half of them after `LDR Rs, [Xn]`, so they succeed.
+    lse_class("cas", 23, |r| {
+        let s = r.below(4) as u32;
+        let (rs, rt, rn) = lse_regs(r);
+        let order = (r.below(2) as u32) << 22 | (r.below(2) as u32) << 15;
+        let cas = 0x08A0_7C00 | s << 30 | order | rs << 16 | rn << 5 | rt;
+        if r.below(2) == 0 {
+            vec![s << 30 | 0x3940_0000 | rn << 5 | rs, cas]
+        } else {
+            vec![cas]
+        }
+    });
+    // CASP (32- and 64-bit pairs, every ordering); half of them after `LDP Rs, Rs+1, [Xn]`.
+    lse_class("casp", 24, |r| {
+        let sz = r.below(2) as u32;
+        let (rs, rt, rn) = lse_regs(r);
+        let (rs, rt) = (rs & !1, rt & !1);
+        let order = (r.below(2) as u32) << 22 | (r.below(2) as u32) << 15;
+        let casp = 0x0820_7C00 | sz << 30 | order | rs << 16 | rn << 5 | rt;
+        if r.below(2) == 0 {
+            let ldp = (sz << 1) << 30 | 0x2940_0000 | (rs + 1) << 10 | rn << 5 | rs;
+            vec![ldp, casp]
+        } else {
+            vec![casp]
+        }
+    });
+    // LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN and SWP, every size and
+    // ordering.
+    lse_class("ldop/swp", 25, |r| {
+        let s = r.below(4) as u32;
+        let (rs, rt, rn) = lse_regs(r);
+        let order = (r.below(2) as u32) << 23 | (r.below(2) as u32) << 22;
+        let op = match r.below(9) as u32 {
+            8 => 1 << 15, // SWP
+            opc => opc << 12,
+        };
+        vec![0x3820_0000 | s << 30 | order | rs << 16 | op | rn << 5 | rt]
+    });
+}
+
+/// The same with an empty TLB: fills that succeed (inline after the fill, with and without
+/// compact miss paths), then fills that fail.
+#[test]
+fn lse_atomics_after_a_fill() {
+    FILLS.with(|f| f.set(true));
+    lse_atomics();
+    JIT_OPTS.with(|o| {
+        o.set(Some(Options {
+            compact_miss: true,
+            ..Options::default()
+        }))
+    });
+    lse_atomics();
+    FILLS.with(|f| f.set(false));
+    lse_atomics();
+    JIT_OPTS.with(|o| o.set(None));
+}
+
 fn vr(r: &mut Rng) -> u32 {
     r.below(32) as u32
 }

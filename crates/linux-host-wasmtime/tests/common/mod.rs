@@ -120,6 +120,36 @@ pub fn page_s() -> Vec<u8> {
 }
 pub const S_ENTRIES: [u64; 2] = [0, 8];
 
+/// LSE atomics off `x3` (the patch assembler has none): entries [`LSE_ENTRIES`], each to a system
+/// call, and at [`LSE_LOOP`] a loop of `LDADD` that `x10` counts down.
+pub fn page_lse() -> Vec<u8> {
+    let w = |v: u32| format!(".word {v:#x}");
+    page_at(
+        0,
+        &[
+            w(0xc8a2_7c64), // cas x2, x4, [x3]
+            "svc #0".into(),
+            w(0x4826_7c68), // casp x6, x7, x8, x9, [x3]
+            "svc #0".into(),
+            w(0xf825_0067), // ldadd x5, x7, [x3]
+            "svc #0".into(),
+            w(0xf825_8067), // swp x5, x7, [x3]
+            "svc #0".into(),
+            w(0xf825_0067), // ldadd x5, x7, [x3]
+            w(0xf100_054a), // subs x10, x10, #1
+            w(0x54ff_ffc1), // b.ne .-8
+            "svc #0".into(),
+            w(0xb825_5067), // ldsmin w5, w7, [x3]
+            "svc #0".into(),
+            w(0x08a2_7c64), // casb w2, w4, [x3]
+            "svc #0".into(),
+        ]
+        .join(";"),
+    )
+}
+pub const LSE_ENTRIES: [u64; 7] = [0, 8, 0x10, 0x18, 0x20, 0x30, 0x38];
+pub const LSE_LOOP: u64 = 0x20;
+
 fn page_at(at: u64, text: &str) -> Vec<u8> {
     let mut page = assemble_bytes(text, at).unwrap();
     page.resize(PAGE, 0);
@@ -136,6 +166,8 @@ pub const SHARED_W: u64 = 0x60_0000;
 pub const MEM_CODE: u64 = 0x70_0000;
 pub const MEM_CHAIN: u64 = 0x70_2000;
 pub const MEM_DATA: u64 = 0x80_0000;
+pub const LSE_CODE: u64 = 0x90_0000;
+pub const LSE_DATA: u64 = 0xa0_0000;
 
 /// The pages linked into the engine as ahead-of-time translations (a page is found by its
 /// content wherever it is mapped).
@@ -151,6 +183,8 @@ fn aot_object() -> Vec<u8> {
         profile(page_f(), &F_ENTRIES),
         profile(page_m(), &MEM_ENTRIES),
         profile(page_s(), &S_ENTRIES),
+        // The loop's exit (0x2c) is a block entry too.
+        profile(page_lse(), &[0, 8, 0x10, 0x18, 0x20, 0x2c, 0x30, 0x38]),
     ];
     let translated: Vec<_> = pages.iter().map(translate_page).collect();
     object(&translated).0
@@ -333,6 +367,12 @@ impl Pair {
     pub fn translated(&self) -> (u64, u64) {
         let s = self.remote.stats();
         (s[1], s[10])
+    }
+
+    /// Engine statistics: instructions translated code handed to the interpreter (`jit_step`
+    /// and memory side exits).
+    pub fn steps(&self) -> u64 {
+        self.remote.stats()[9]
     }
 
     /// Runs both from `pc` (under the watch view, if one is set); they must agree on the
