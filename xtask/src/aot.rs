@@ -60,6 +60,8 @@ pub struct Request {
     pub source: Source,
     /// `--out DIR`; otherwise [`Request::dir`]'s default.
     pub out: Option<PathBuf>,
+    /// Features of the node to build (`jit`: with the run-time tier).
+    pub features: Vec<String>,
 }
 
 impl Request {
@@ -100,6 +102,7 @@ impl Request {
             recipe: name.clone(),
             source,
             out,
+            features: Vec::new(),
         })
     }
 
@@ -143,7 +146,11 @@ pub fn build(root: &Path, request: &Request) -> Result<Built> {
         started.elapsed().as_secs_f64()
     );
     let node = dir.join("wasmshim_linux_node.wasm");
-    std::fs::copy(crate::build_node(root, Some(&object_path))?, &node)?;
+    let features: Vec<&str> = request.features.iter().map(String::as_str).collect();
+    std::fs::copy(
+        crate::build_node_with(root, Some(&object_path), &features)?,
+        &node,
+    )?;
     crate::build_node(root, None)?;
     println!("xtask aot: {} (valid)", node.display());
     Ok(Built { node, stats })

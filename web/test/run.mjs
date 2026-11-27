@@ -195,10 +195,37 @@ await step('a program that does not exist: non-zero exit status', async () => {
   return { '/bin/nope': [missing.b.exitCode, missing.b.stderr.trim()], 'toybox nope': [unknown.b.exitCode, unknown.b.stderr.trim()], 'exit 3': exit3.b.exitCode, status: missing.b.status };
 });
 
+/**
+ * Stderr without the lines that depend on which code ran translated (`[linux] engine:`,
+ * `[linux] jit:`): the page serves the run-time tier and wasmshim-run declines it, and nothing
+ * else may differ. The `[linux] stats:` line (retired instructions, virtual time) stays.
+ */
+const tierless = (stderr) =>
+  stderr
+    .split('\n')
+    .filter((l) => !l.startsWith('[linux] engine: ') && !l.startsWith('[linux] jit: '))
+    .join('\n');
+
+/** `command` at `query` in the page and natively with `--stats`: everything but the tier lines must agree. */
+async function compareStats(command, query = '?stats') {
+  if (page.url() !== `${url}${query}`) {
+    await page.goto(`${url}${query}`);
+    await page.waitForFunction(() => document.body.dataset.state === 'ready', null, { timeout: 120_000 });
+  }
+  const b = await run(command);
+  const n = native(['--stats', ...(await argsOf(command))]);
+  const pairs = { stdout: [b.stdout, n.stdout], stderr: [tierless(b.stderr), tierless(n.stderr)], exitCode: [b.exitCode, n.exitCode], virtualNs: [b.virtualNs, n.virtualNs] };
+  for (const [field, [x, y]] of Object.entries(pairs)) {
+    if (String(x) !== String(y)) throw new Error(`${command}: ${field} differs:\n browser ${JSON.stringify(x)}\n native  ${JSON.stringify(y)}`);
+  }
+  if (!/\[linux\] stats: retired=\d+/.test(b.stderr)) throw new Error(`${command}: no stats line`);
+  return b;
+}
+
 // Every example button, as the page lists it (the list `cargo xtask web` profiles), with the
 // page at `?stats`: the node prints its `--stats` lines, the native run gets `--stats` too, and
-// both must agree on everything including those lines. A translated node must run translated
-// code in every example.
+// both must agree on everything but the lines that say which code ran translated. A translated
+// node must run translated code in every example.
 await step('every example runs as wasmshim-run runs it, translated', async () => {
   if (!haveNative) return { skipped: 'needs wasmshim-run (LINUX_RUN) and the node' };
   await page.goto(`${url}?stats`);
@@ -206,17 +233,35 @@ await step('every example runs as wasmshim-run runs it, translated', async () =>
   const commands = await page.$$eval('[data-command]', (buttons) => buttons.map((b) => b.dataset.command));
   const translated = {};
   for (const command of commands) {
-    const b = await run(command);
-    const n = native(['--stats', ...(await argsOf(command))]);
-    for (const field of ['stdout', 'stderr', 'exitCode', 'virtualNs']) {
-      if (String(b[field]) !== String(n[field])) throw new Error(`${command}: ${field} differs:\n browser ${JSON.stringify(b[field])}\n native  ${JSON.stringify(n[field])}`);
-    }
+    const b = await compareStats(command);
     translated[command] = Number(/\[linux\] engine: translated=(\d+)/.exec(b.stderr)?.[1] ?? 0);
     if (translatedNode && translated[command] === 0) throw new Error(`${command}: no translated code ran`);
   }
   await page.goto(url);
   await page.waitForFunction(() => document.body.dataset.state === 'ready', null, { timeout: 120_000 });
   return { translated };
+});
+
+// A program no example runs (so nothing of it was translated ahead of time from the page's
+// profile): the run-time tier must translate it in the page, through the page's `translate:jit`
+// host, with wasmshim-run's results; with the host declining (`?jit=off`) the results are the
+// same again. A host that silently never translates fails here (`modules=0`, `compiled=0`).
+await step('a program the profile never saw runs translated at run time, exact', async () => {
+  if (!haveNative) return { skipped: 'needs wasmshim-run (LINUX_RUN) and the node' };
+  if (!translatedNode) return { skipped: 'the page ships the plain node (no WASMSHIM_NODE)' };
+  const command = '/bin/toybox md5sum /bin/toybox';
+  const on = await compareStats(command);
+  const compiled = Number(/\[linux\] jit: .*compiled=(\d+)/.exec(on.stderr)?.[1] ?? 0);
+  if (!on.jit || on.jit.modules === 0 || compiled === 0) throw new Error(`no run-time translation: host ${JSON.stringify(on.jit)}, engine compiled=${compiled}`);
+  if (on.jit.invalid > 0) throw new Error(`the host found invalid modules: ${JSON.stringify(on.jit)}`);
+  const off = await compareStats(command, '?stats&jit=off');
+  if (!off.jit || off.jit.modules !== 0 || off.jit.unsupported !== 1) throw new Error(`?jit=off: host ${JSON.stringify(off.jit)}`);
+  if (off.stdout !== on.stdout || off.virtualNs !== on.virtualNs || tierless(off.stderr) !== tierless(on.stderr)) throw new Error('the tier changed a result');
+  await page.goto(url);
+  await page.waitForFunction(() => document.body.dataset.state === 'ready', null, { timeout: 120_000 });
+  const share = (s) => /\[linux\] engine: translated=(\d+) interpreted=(\d+)/.exec(s);
+  const [, t, i] = share(on.stderr) ?? [0, 0, 1];
+  return { host: on.jit, compiled, translatedShare: `${((Number(t) * 100) / (Number(t) + Number(i))).toFixed(1)}%`, wallMs: { on: on.wallMs, off: off.wallMs } };
 });
 
 await step('the shell: lines typed on a console', async () => {

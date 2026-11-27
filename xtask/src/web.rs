@@ -174,6 +174,9 @@ pub fn set(root: &Path) -> Result<Set> {
     Ok(Set {
         name: "web",
         recipe: crate::WEB_IMAGE,
+        // The page serves the run-time tier: what the profile did not cover is translated in
+        // the tab. Natively (the check) `wasmshim-run` declines it.
+        features: &["jit"],
         runs: runs(&html).with_context(|| page.display().to_string())?,
     })
 }

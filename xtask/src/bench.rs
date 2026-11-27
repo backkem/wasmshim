@@ -326,6 +326,7 @@ fn build(paths: &Paths, set: &Set) -> Result<()> {
                 name: dir,
                 recipe: set.recipe,
                 runs,
+                features: &[],
             };
             crate::profile::node(&paths.root, &profiled, None, true)?;
         }

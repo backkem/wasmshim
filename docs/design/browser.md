@@ -3,8 +3,8 @@
 [`web/`](../../web) runs the node ([node.md](node.md)) in a browser tab, on the
 [codelib-web](https://github.com/backkem/codelib/tree/main/web) host kit: the page plays the part
 of [`wasmshim-run`](../../crates/linux-run/src/main.rs). Nothing in the node changes for it: it is
-the plain node with ahead-of-time translations of what the page's own examples run linked in
-(see [Translated code](#translated-code)), transpiled to JavaScript and core modules with the
+the node with ahead-of-time translations of what the page's own examples run linked in, and
+its run-time tier (`jit`) for the rest (see [Translated code](#translated-code)), transpiled to JavaScript and core modules with the
 kit's pinned jco.
 
 **Guarantee.** A browser run repeats itself: one command and one seed give the same output bytes
@@ -22,6 +22,7 @@ for the page's examples stdout, stderr, the exit status and the virtual time all
 | `wasi:cli` arguments, stdio, exit | `linux-node` plus the arguments; stdout and stderr written through as they are produced; `I32Exit` | the same arguments; stdout and stderr streamed to the page as they are written; `exit-with-code` recorded and the guest unwound |
 | `linux:host/blob` | the tar file, read at offsets | the image in memory: `size` and `read` slice an `Uint8Array` (`blob-words` too, for a node built with it) |
 | stdin | the process's stdin, one line at a time when nothing else can move | keystrokes posted by the page (`--console` only) |
+| `translate:jit` (the `jit` build) | declined: `unsupported` (the reference) | [`src/jit-host.ts`](../../web/src/jit-host.ts): modules instantiated against the node's own memory and table |
 
 The exit status is the guest's, or 0 when `run` returns, as natively; 125 when the node itself
 fails (a missing program, bad options).
@@ -70,10 +71,11 @@ node with `cargo xtask profile --web` ([`xtask/src/profile.rs`](../../xtask/src/
 - **The check**, before anything is shipped: every run through `wasmshim-run` on that node gives
   the plain node's interpreted stdout, stderr, exit status, retired count and virtual time, and
   runs translated code. In the tab, the page's test opens the page with `?stats` (the node then
-  prints its `--stats` lines), runs every button and requires the same, engine line included,
-  as `wasmshim-run --stats` on the same node.
+  prints its `--stats` lines), runs every button and requires the same as `wasmshim-run --stats`
+  on the same node, all but the `engine:` and `jit:` lines, which say which code ran translated.
 
 Code the page's runs did not show hot (a command a visitor types that no example runs) is
+the run-time tier's ([The run-time tier](#the-run-time-tier)); until it is hot, it is
 interpreted, with the same result.
 
 **The cap.** The page's runs touch 42 hot pages. Most of what they execute is `sha256sum` (49
@@ -93,6 +95,29 @@ node's):
 for about 180 KB more gzipped download; the last 18 pages cost another 75 KB for two or three
 points.
 
+## The run-time tier
+
+The page's node is built with `jit`: code that no profile covered (a program a visitor types,
+code a guest generates) is translated in the tab once it is hot, through the import
+`translate:jit` ([`jit.wit`](../../crates/translate-kit/wit/jit.wit)), which the page serves with
+[`src/jit-host.ts`](../../web/src/jit-host.ts):
+
+- jco instantiates the node's core modules through a hook the kit passes on
+  (`instantiateCore`); the host's `wrap()` keeps the exports of the core instance that exports
+  `__indirect_function_table`, the engine's.
+- `instantiate(module, funcs)` checks the module (imports only from `engine`, exports exactly
+  `f0`…, no start function, no data or element segments), compiles it with
+  `new WebAssembly.Module` (synchronously: the node runs in a Worker), instantiates it against
+  the engine's memory, table and step and fill functions, and only then grows the table and
+  appends the functions. Every failure is returned as `unsupported`, `invalid` or `declined`,
+  never thrown (a thrown `Error` would trap the node).
+- The kit transpiles the node with only WASI imports async, so this import is synchronous: the
+  virtual clock cannot move while a module compiles, and the guest sees nothing of it.
+
+One host per run (each run is a new node instance with a new table). `?jit=off` makes the host
+decline every module, for a run without the tier; with `?stats` the status line shows the host's
+counters (modules, functions, bytes, compile milliseconds, refusals by kind).
+
 ## Size
 
 The release node is 19.4 MB, 16.5 MB of it DWARF line tables: the build drops the core modules'
@@ -100,12 +125,16 @@ The release node is 19.4 MB, 16.5 MB of it DWARF line tables: the build drops th
 3.3 MB of node (core module and jco's glue) and the 0.6 MB gzipped image, plus 60 KB of the kit.
 The translations make the node 644 KB larger, 182 KB gzipped (measured on the whole node, as
 `cargo xtask web` prints it; the download is the transpiled core modules without DWARF, which a
-browser build will show).
+browser build will show). The run-time tier adds almost nothing: the translator is in every
+node, and `jit` adds the import's glue, about 5 KB (2.4 KB gzipped).
 
 ## Limits
 
-- Only what the page's examples and the stand-in shell session run hot is translated; anything
-  else runs in the interpreter.
+- The run-time tier compiles in the Worker, between two guest instructions: a run that meets
+  much new hot code pauses for each compile (wall time only). Nothing it compiled outlives the
+  run, so every run of a program compiles its hot pages again.
+- The tier reclaims nothing within a run: past its caps (`max_funcs`, `max_records`, see
+  [engines-and-translation.md](engines-and-translation.md)) new code runs interpreted.
 - No memory cap and no instruction budget: a run ends at its exit or its wall-clock deadline.
 - No network: the plain node is built without `net`.
 - The shell gets a line at a time from an input field; its output has terminal control

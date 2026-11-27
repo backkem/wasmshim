@@ -66,6 +66,8 @@ pub struct Set {
     pub name: &'static str,
     pub recipe: &'static str,
     pub runs: Vec<Run>,
+    /// Features of the node built from the profile (`jit` for the page).
+    pub features: &'static [&'static str],
 }
 
 /// The bench's workloads (`names`, or all of them when empty).
@@ -85,6 +87,7 @@ pub fn bench_set(names: &[String]) -> Result<Set> {
     Ok(Set {
         name: "bench",
         recipe: RECIPE,
+        features: &[],
         runs,
     })
 }
@@ -262,6 +265,7 @@ pub fn node(root: &Path, set: &Set, max_pages: Option<usize>, build: bool) -> Re
             recipe: set.recipe.to_owned(),
             source: Source::Profiles { files, max_pages },
             out: Some(dir),
+            features: set.features.iter().map(|f| (*f).to_owned()).collect(),
         },
     )?;
 
