@@ -8,11 +8,8 @@ that, see [syscalls.md](syscalls.md)) and the documented limits of each layer
 ## Exactness of translated code
 
 The promise is that speed is invisible: a program retires the same instructions and sees the
-same results interpreted and translated. Two known holes:
+same results interpreted and translated. One known hole:
 
-- **Read watchpoints are bypassed in translated code.** The fill for a write also installs the
-  read entry, and a merged check uses the write check for its loads. This is embedder surface
-  (debugging), not something a guest sees.
 - **Some reserved encodings execute** where a real CPU raises an undefined-instruction fault.
   Both tiers agree with each other here; they disagree with hardware.
 
@@ -61,11 +58,13 @@ message queue sizes (`msgctl(IPC_SET)`) are not counted against it.
   ([benchmarks.md](benchmarks.md)), five toybox workloads whose output, exit status, retired
   count and virtual time must agree between the interpreter and translated code. The unit and
   differential tests cover the layers.
-- **The engine's translated path** (dispatcher, memory fills, block chaining) is exercised only
-  in WebAssembly builds: by that smoke job, the page's test, and
-  [`execute_permission.rs`](../crates/linux-host-wasmtime/tests/execute_permission.rs), which
-  builds the engine module under `cargo test` and checks dispatch and chaining against the
-  interpreter for execute permission only (its code does no memory accesses).
+- **The engine's translated path** (dispatcher, memory fills, block chaining) runs only in
+  WebAssembly builds. Under `cargo test`, the suites in
+  [`crates/linux-host-wasmtime/tests/`](../crates/linux-host-wasmtime/tests/) build the engine
+  module and check it against the interpreter on small hand-assembled pages: execute
+  permission (dispatch, chaining, fall-through) and loads and stores under a debugger's watch
+  view (TLB fills, merged checks). Real programs on that path run only in the smoke job and the
+  page's test.
 - **Nothing tracks wall time.** `cargo xtask bench` measures it on request; no job records it
   or compares it with an earlier run.
 - **[syscalls.md](syscalls.md) is kept by hand**: no test compares it with the dispatch table.

@@ -96,6 +96,15 @@ to have the interpreter execute one instruction and `linux_jit_fill` to fill a T
 write TLB never holds an executable page, so a store into code always reaches the interpreter,
 which moves the page's code version; translations of the old version are not run again.
 
+**Read and write permission.** A TLB entry exists only for an access the page allows now, as
+the interpreter sees it (a debugger's watch view included). A write entry also stands for
+"readable": translated code checks a merged group of loads and stores against the write TLB
+alone, so a page whose reads are denied gets no write entry (its stores fill nothing and take
+the slow path; its loads reach the interpreter, which raises the fault). Every change of a
+page's permissions (`map`, `unmap`, `protect`, `set_watch`, set and cleared around each of a
+thread's runs while a debugger watches) drops both of its entries. The translation format is
+not involved: translated code does not know why a check misses.
+
 **Execute permission.** Translations are found by content, but a page gets them only while it
 is executable (the ahead-of-time lookup, `install_page` and the run-time tier's `hot_page`
 check), and they run only while the page's code version is the one they were installed at.
@@ -146,17 +155,23 @@ Translated code retires exactly what the interpreter would:
   dispatcher, a chained tail call from another region, a fall-through from the page before):
   elsewhere the interpreter runs and raises the same fault, at the same PC, with the same
   retired count (see "Execute permission" above);
+- a load or store the page (or a debugger's watch view) denies reaches the interpreter, which
+  raises the fault at that instruction (see "Read and write permission" above);
 - with debugger breakpoints armed, `DbtCpu::run_debug` interprets one instruction at a time,
   because a region is never stopped mid-way at an arbitrary address.
 
 [`differential.rs`](../../crates/cpu-aarch64-translate/tests/differential.rs) runs random
 encodings per instruction class through the interpreter and as translated regions in wasmtime
 and requires identical registers, flags, PC, memory and budget.
-[`execute_permission.rs`](../../crates/linux-host-wasmtime/tests/execute_permission.rs) builds
-the engine module (with ahead-of-time translations of its own pages) and runs it in wasmtime
-through `EngineInstance`, against the interpreter, for both tiers: pages that never were or
-stopped being executable, entered by the dispatcher, by chaining and by falling through, and
-shared views of one object with different permissions.
+The suites in [`linux-host-wasmtime/tests/`](../../crates/linux-host-wasmtime/tests/) build the
+engine module (with ahead-of-time translations of their own pages) and run it in wasmtime
+through `EngineInstance`, against the interpreter, for both tiers:
+[`execute_permission.rs`](../../crates/linux-host-wasmtime/tests/execute_permission.rs) (pages
+that never were or stopped being executable, entered by the dispatcher, by chaining and by
+falling through, and shared views of one object with different permissions) and
+[`watchpoints.rs`](../../crates/linux-host-wasmtime/tests/watchpoints.rs) (loads and stores,
+merged and chained, under read, write and read-write watch views set on installed regions and
+cleared between runs).
 
 ## What this tree can build today
 

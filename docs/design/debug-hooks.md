@@ -70,7 +70,10 @@ as another agent's store would. Watchpoints work by denying access to the watche
 the duration of the thread's run: a fault the view caused re-executes the instruction without
 it and compares the bytes before and after; syscalls are compared against a snapshot of the
 range. The two-tier engine interprets one instruction at a time while breakpoints are armed
-(a region is never stopped mid-way); only wall time differs.
+(a region is never stopped mid-way); only wall time differs. Watchpoints need no such mode:
+translated code keeps running, and its TLB never lets it past the view (a watched access
+misses and reaches the interpreter, which raises the same fault; see
+[engines-and-translation.md](engines-and-translation.md), "Read and write permission").
 
 ## The Linux view
 

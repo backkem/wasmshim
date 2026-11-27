@@ -1,0 +1,381 @@
+//! The harness of the hosted-engine tests: the engine, built as a core module with real
+//! translated code (ahead-of-time translations of the pages below linked in, and the run-time
+//! tier compiled by Cranelift), driven through [`EngineInstance`] next to the interpreter with
+//! the same memory operations and entries.
+//!
+//! The engine module is built for `wasm32-wasip2` by a nested `cargo build` (into its own
+//! target directory under `CARGO_TARGET_TMPDIR`, with every suite's pages as its ahead-of-time
+//! object, so the suites share one build): the engine's translated path exists only in
+//! WebAssembly.
+
+// Each suite uses part of the harness.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::OnceLock;
+
+use wasmshim_aarch64::Cpu;
+use wasmshim_aarch64::asm::assemble_bytes;
+use wasmshim_aarch64_translate::aot::{PageProfile, object, translate_page};
+use wasmshim_cpu::{
+    Access, CpuContext, Event, Fault, GuestCpu, GuestMemory, MemFault, MemFaultKind, PAGE_SIZE,
+    PagedMemory, Perms, SharedMemory, SharedPages,
+};
+use wasmshim_cpu_remote::{Remote, RemoteCpu, RemoteMemory, config};
+use wasmshim_wasmtime::{EngineInstance, engine_config};
+use wasmtime::{Engine, Module};
+
+pub const PAGE: usize = PAGE_SIZE as usize;
+
+/// `add x0, x0, #1` and `add x1, x1, #2` (the patch assembler has no `add`).
+const ADD_X0: &str = ".word 0x91000400";
+const ADD_X1: &str = ".word 0x91000821";
+
+/// A page of position-independent code with four block entries.
+pub fn page_p() -> Vec<u8> {
+    page_at(
+        0,
+        &format!("{ADD_X0}; {ADD_X0}; b .+8; {ADD_X0}; {ADD_X1}; svc #0; {ADD_X0}; svc #0"),
+    )
+}
+pub const P_ENTRIES: [u64; 4] = [0, 0xc, 0x10, 0x18];
+
+/// Another page of code (different bytes, also translated).
+pub fn page_q() -> Vec<u8> {
+    page_at(0, &format!("{ADD_X1}; {ADD_X1}; svc #0; {ADD_X0}; svc #0"))
+}
+pub const Q_ENTRIES: [u64; 2] = [0, 0xc];
+
+/// Code at [`CHAIN_A`] that branches to two entries of the page at [`CHAIN_B`].
+pub fn page_a() -> Vec<u8> {
+    let b = CHAIN_B;
+    page_at(
+        CHAIN_A,
+        &format!("{ADD_X0}; b {b:#x}; {ADD_X0}; {ADD_X0}; b {:#x}", b + 0x10),
+    )
+}
+pub const A_ENTRIES: [u64; 2] = [0, 0x8];
+
+/// Straight-line code in the last four words of the page: it falls through into the next one.
+pub fn page_f() -> Vec<u8> {
+    let mut page = vec![0; PAGE];
+    let code = assemble_bytes(&[ADD_X0; 4].join(";"), 0).unwrap();
+    page[PAGE - code.len()..].copy_from_slice(&code);
+    page
+}
+pub const F_ENTRIES: [u64; 2] = [0xff0, 0xff8];
+
+/// Loads and stores off `x3` (the patch assembler has none: `LDR`/`STR Xt, [Xn, #imm]`).
+fn ldr(t: u32, n: u32, off: u32) -> String {
+    format!(".word {:#x}", 0xf940_0000 | (off / 8) << 10 | n << 5 | t)
+}
+fn str_(t: u32, n: u32, off: u32) -> String {
+    format!(".word {:#x}", 0xf900_0000 | (off / 8) << 10 | n << 5 | t)
+}
+
+/// Code at [`MEM_CODE`] that loads and stores at `x3`: block entries [`MEM_ENTRIES`].
+///
+/// * `0x00`: a store, then a load (one merged check);
+/// * `0x0c`: a load, a store, a load (one merged check);
+/// * `0x20`: a lone load; `0x28`: a lone store.
+pub fn page_m() -> Vec<u8> {
+    let add_x5 = ".word 0x910004a5"; // add x5, x5, #1
+    page_at(
+        MEM_CODE,
+        &[
+            str_(2, 3, 8),
+            ldr(4, 3, 16),
+            "svc #0".into(),
+            ldr(5, 3, 24),
+            add_x5.into(),
+            str_(5, 3, 32),
+            ldr(6, 3, 40),
+            "svc #0".into(),
+            ldr(7, 3, 48),
+            "svc #0".into(),
+            str_(7, 3, 56),
+            "svc #0".into(),
+        ]
+        .join(";"),
+    )
+}
+pub const MEM_ENTRIES: [u64; 4] = [0, 0xc, 0x20, 0x28];
+/// The lone load of [`page_m`].
+pub const MEM_LOAD: u64 = 0x20;
+
+/// Code at [`MEM_CHAIN`] that stores at `x3` and branches to the lone load of [`page_m`]
+/// (another page: a chained tail call): entries `0` and `8`.
+pub fn page_s() -> Vec<u8> {
+    let load = MEM_CODE + MEM_LOAD;
+    page_at(
+        MEM_CHAIN,
+        &format!(
+            "{}; b {load:#x}; {}; b {load:#x}",
+            str_(2, 3, 64),
+            str_(2, 3, 72)
+        ),
+    )
+}
+pub const S_ENTRIES: [u64; 2] = [0, 8];
+
+fn page_at(at: u64, text: &str) -> Vec<u8> {
+    let mut page = assemble_bytes(text, at).unwrap();
+    page.resize(PAGE, 0);
+    page
+}
+
+pub const CODE: u64 = 0x10_0000;
+pub const DATA: u64 = 0x20_0000;
+pub const CHAIN_A: u64 = 0x30_0000;
+pub const CHAIN_B: u64 = 0x30_2000;
+pub const FALL: u64 = 0x40_0000;
+pub const SHARED_X: u64 = 0x50_0000;
+pub const SHARED_W: u64 = 0x60_0000;
+pub const MEM_CODE: u64 = 0x70_0000;
+pub const MEM_CHAIN: u64 = 0x70_2000;
+pub const MEM_DATA: u64 = 0x80_0000;
+
+/// The pages linked into the engine as ahead-of-time translations (a page is found by its
+/// content wherever it is mapped).
+fn aot_object() -> Vec<u8> {
+    let profile = |bytes: Vec<u8>, entries: &[u64]| PageProfile {
+        bytes,
+        entries: entries.iter().map(|&e| e as u16).collect(),
+    };
+    let pages = [
+        profile(page_p(), &P_ENTRIES),
+        profile(page_q(), &Q_ENTRIES),
+        profile(page_a(), &A_ENTRIES),
+        profile(page_f(), &F_ENTRIES),
+        profile(page_m(), &MEM_ENTRIES),
+        profile(page_s(), &S_ENTRIES),
+    ];
+    let translated: Vec<_> = pages.iter().map(translate_page).collect();
+    object(&translated).0
+}
+
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("the workspace root")
+        .to_path_buf()
+}
+
+/// Builds the engine core module with [`aot_object`] linked in, once per test process.
+fn engine_module() -> &'static Module {
+    static MODULE: OnceLock<Module> = OnceLock::new();
+    MODULE.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("engine-module");
+        std::fs::create_dir_all(&dir).unwrap();
+        let obj = dir.join("aot.o");
+        let bytes = aot_object();
+        // Rewritten only when it changed: the module's build script relinks when it does.
+        if std::fs::read(&obj).ok().as_deref() != Some(&bytes[..]) {
+            std::fs::write(&obj, &bytes).unwrap();
+        }
+        let target = dir.join("target");
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let status = Command::new(cargo)
+            .current_dir(workspace())
+            .args([
+                "build",
+                "--target",
+                "wasm32-wasip2",
+                "-p",
+                "wasmshim-aarch64-engine-module",
+            ])
+            .env("CARGO_TARGET_DIR", &target)
+            .env("LINUX_AOT_OBJ", &obj)
+            .status()
+            .expect("cargo runs");
+        assert!(status.success(), "building the engine module failed");
+        let wasm = target.join("wasm32-wasip2/debug/wasmshim_aarch64_engine_module.wasm");
+        let wasm = std::fs::read(&wasm).expect("the engine module");
+        let engine = Engine::new(&engine_config()).unwrap();
+        Module::new(&engine, &wasm).unwrap()
+    })
+}
+
+/// Where the engine's translations come from.
+#[derive(Clone, Copy, Debug)]
+pub enum Tier {
+    /// The linked directory only (installed after two untranslated entries into a page).
+    Aot,
+    /// The run-time tier, at a block's first interpreted execution.
+    Jit,
+}
+
+/// The interpreter and the engine, driven with the same operations.
+pub struct Pair {
+    remote: Remote<EngineInstance>,
+    emem: RemoteMemory<EngineInstance>,
+    ecpu: RemoteCpu<EngineInstance>,
+    imem: PagedMemory,
+    pub icpu: Cpu,
+    /// Memory objects: the interpreter's and the engine's.
+    objects: Vec<(Rc<SharedPages>, Rc<dyn SharedMemory>)>,
+    /// The debugger's watch view set around every run ([`Pair::watch`]).
+    view: Vec<(u64, Perms)>,
+}
+
+/// Budget of one run: far more than any run here retires.
+const BUDGET: u64 = 1000;
+
+impl Pair {
+    pub fn new(tier: Tier) -> Self {
+        let instance = EngineInstance::from_module(engine_module()).unwrap();
+        let remote = Remote::new(instance);
+        let threshold = match tier {
+            Tier::Aot => 0,
+            Tier::Jit => 1,
+        };
+        remote.configure(config::THRESHOLD, threshold);
+        Self {
+            emem: remote.new_memory(),
+            ecpu: remote.new_cpu(),
+            remote,
+            imem: PagedMemory::new(),
+            icpu: Cpu::new(),
+            objects: Vec::new(),
+            view: Vec::new(),
+        }
+    }
+
+    pub fn map(&mut self, addr: u64, perms: Perms, bytes: &[u8]) {
+        self.imem.map(addr, PAGE_SIZE, perms).unwrap();
+        self.emem.map(addr, PAGE_SIZE, perms).unwrap();
+        self.poke(addr, bytes);
+    }
+
+    /// A memory object holding `bytes` (one page); returns its index.
+    pub fn object(&mut self, bytes: &[u8]) -> usize {
+        let mine = Rc::new(SharedPages::new(None));
+        mine.write(0, bytes).unwrap();
+        let theirs = Rc::new(self.remote.new_shared(None).unwrap());
+        theirs.write(0, bytes).unwrap();
+        self.objects.push((mine, theirs));
+        self.objects.len() - 1
+    }
+
+    pub fn map_shared(&mut self, addr: u64, perms: Perms, object: usize) {
+        let (mine, theirs) = self.objects[object].clone();
+        self.imem
+            .map_shared(addr, PAGE_SIZE, perms, mine, 0)
+            .unwrap();
+        self.emem
+            .map_shared(addr, PAGE_SIZE, perms, theirs, 0)
+            .unwrap();
+    }
+
+    pub fn poke(&mut self, addr: u64, bytes: &[u8]) {
+        self.imem.poke(addr, bytes).unwrap();
+        self.emem.poke(addr, bytes).unwrap();
+    }
+
+    /// A permission-checked write (as the guest's own stores are).
+    pub fn write(&mut self, addr: u64, bytes: &[u8]) {
+        self.imem.write(addr, bytes).unwrap();
+        self.emem.write(addr, bytes).unwrap();
+    }
+
+    pub fn protect(&mut self, addr: u64, perms: Perms) {
+        self.imem.protect(addr, PAGE_SIZE, perms).unwrap();
+        self.emem.protect(addr, PAGE_SIZE, perms).unwrap();
+    }
+
+    /// Sets general register `r` on both.
+    pub fn set_x(&mut self, r: usize, value: u64) {
+        let CpuContext::A64(mut ctx) = self.icpu.context();
+        ctx.x[r] = value;
+        let ctx = CpuContext::A64(ctx);
+        self.icpu.set_context(&ctx);
+        self.ecpu.set_context(&ctx);
+    }
+
+    /// The watch view of the next runs (`deny` on each page; none: no view). As a debugger
+    /// does, it is set for the duration of each run and cleared after it.
+    pub fn watch(&mut self, view: &[(u64, Perms)]) {
+        self.view = view.to_vec();
+    }
+
+    /// Both have the same bytes in the page at `addr` (read without a watch view).
+    pub fn same_page(&self, addr: u64) {
+        let (mut a, mut b) = (vec![0; PAGE], vec![0; PAGE]);
+        self.imem.read(addr, &mut a).unwrap();
+        self.emem.read(addr, &mut b).unwrap();
+        assert!(a == b, "the page at {addr:#x} differs");
+    }
+
+    /// Engine statistics: (translated calls from the dispatcher, instructions retired in
+    /// translated code).
+    pub fn translated(&self) -> (u64, u64) {
+        let s = self.remote.stats();
+        (s[1], s[10])
+    }
+
+    /// Runs both from `pc` (under the watch view, if one is set); they must agree on the
+    /// event, every register and the retired count.
+    pub fn run(&mut self, pc: u64) -> Event {
+        self.icpu.set_pc(pc);
+        self.ecpu.set_pc(pc);
+        let viewing = !self.view.is_empty();
+        if viewing {
+            assert!(self.imem.set_watch(&self.view));
+            assert!(self.emem.set_watch(&self.view));
+        }
+        let want = self.icpu.run_until_event(&mut self.imem, BUDGET);
+        let got = self.ecpu.run_until_event(&mut self.emem, BUDGET);
+        if viewing {
+            self.imem.set_watch(&[]);
+            self.emem.set_watch(&[]);
+        }
+        assert_eq!(got, want, "the event of a run from {pc:#x}");
+        assert_eq!(
+            self.ecpu.context(),
+            self.icpu.context(),
+            "registers after a run from {pc:#x}"
+        );
+        assert_eq!(
+            self.ecpu.retired(),
+            self.icpu.retired(),
+            "retired count after a run from {pc:#x}"
+        );
+        want
+    }
+
+    /// Runs from `pc`, which must reach a system call.
+    pub fn syscall(&mut self, pc: u64) {
+        let ev = self.run(pc);
+        assert!(matches!(ev, Event::Syscall(_)), "{pc:#x}: {ev:?}");
+    }
+
+    /// Runs from `pc`, which must fault fetching from `at` (no execute permission there).
+    pub fn faults(&mut self, pc: u64, at: u64) {
+        self.faults_on(pc, at, at, Access::Execute);
+    }
+
+    /// Runs from `pc`, which must fault at the instruction at `at` on an `access` of `addr`
+    /// that the page's permissions (or the watch view) deny.
+    pub fn faults_on(&mut self, pc: u64, at: u64, addr: u64, access: Access) {
+        let ev = self.run(pc);
+        let want = Event::Fault(Fault::Memory {
+            pc: at,
+            fault: MemFault {
+                addr,
+                access,
+                kind: MemFaultKind::Protection,
+            },
+        });
+        assert_eq!(ev, want, "a run from {pc:#x}");
+    }
+
+    /// Runs `f` and returns how many instructions it retired in translated code.
+    pub fn translated_insns(&mut self, f: impl FnOnce(&mut Self)) -> u64 {
+        let before = self.translated().1;
+        f(self);
+        self.translated().1 - before
+    }
+}

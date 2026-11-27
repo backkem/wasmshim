@@ -269,6 +269,18 @@ impl EngineMem {
     /// A write entry, and the read entry for the same (now private, resident) page.
     fn fill_write(&mut self, addr: u64) {
         if let Some(host) = self.mem.host_write_page(addr) {
+            self.set_write_entries(addr, host);
+        }
+    }
+
+    /// The write entry and the read entry of a writable page, or neither. A write entry stands
+    /// for "readable and writable": translated code checks a merged group of loads and stores
+    /// against the write table alone. So a page whose reads are denied (a debugger's watch
+    /// view) gets no entry: its stores take the slow path, and its loads reach the interpreter,
+    /// which honours the view. Every change of read permission drops both entries (`protect`,
+    /// `map`, `unmap`, [`GuestMemory::set_watch`]).
+    fn set_write_entries(&self, addr: u64, host: usize) {
+        if self.mem.check(addr, 1, Access::Read).is_ok() {
             self.set_entry(true, addr, host);
             self.set_entry(false, addr, host);
         }
@@ -277,12 +289,12 @@ impl EngineMem {
     /// For translated code's TLB-miss path: fills the entry (or, for a write, both entries) of
     /// `addr`'s page and returns the page's host address, if the access is allowed (a write
     /// never to code). Runs no instruction and changes no guest-visible state (a page may become
-    /// private or resident, as the store that follows would make it anyway).
+    /// private or resident, as the store that follows would make it anyway). A write to a page
+    /// that may not be read is allowed and fills nothing (see `set_write_entries`).
     pub fn fill_for_jit(&mut self, addr: u64, write: bool) -> Option<usize> {
         if write {
             let host = self.mem.host_write_page(addr)?;
-            self.set_entry(true, addr, host);
-            self.set_entry(false, addr, host);
+            self.set_write_entries(addr, host);
             Some(host)
         } else {
             let host = self.mem.host_read_page(addr)?;

@@ -83,7 +83,8 @@ pub const TLB_ENTRY_SIZE: u64 = 16;
 /// Offset of the read TLB from the `tlb` argument (pages that may be read).
 pub const TLB_READ: u64 = 0;
 /// Offset of the write TLB from the `tlb` argument (pages that may be written: never
-/// executable ones, so stores into code always reach the interpreter).
+/// executable ones, so stores into code always reach the interpreter, and only ones that may
+/// also be read, so that one check of the write TLB covers a merged group of loads and stores).
 pub const TLB_WRITE: u64 = TLB_ENTRIES * TLB_ENTRY_SIZE;
 /// Total bytes of the two TLBs.
 pub const TLB_SIZE: usize = (2 * TLB_ENTRIES * TLB_ENTRY_SIZE) as usize;
