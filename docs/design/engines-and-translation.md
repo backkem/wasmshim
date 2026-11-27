@@ -200,11 +200,13 @@ cleared between runs).
   branch targets inside the page), translates them (`aot::translate_page`, `aot::object`) and
   builds the node with `LINUX_AOT_OBJ` set to the object, into `target/aot/<recipe>/`. A page
   is found at run time by its content, so the node also runs any other image; pages and entries
-  the sweep did not cover run in the interpreter. For toybox: 195 pages, 41,834 blocks, 17 MiB
-  of Wasm; a shell loop plus a SHA-256 (1.38 billion instructions) runs 99.6% translated, in a
-  fifth of the interpreter's time, with the same output, retired count and virtual time.
-  `cargo xtask bench` measures both nodes on a fixed set of toybox programs and checks that
-  they agree ([benchmarks.md](../benchmarks.md)).
+  the sweep did not cover run in the interpreter. For toybox: 195 pages, 41,834 blocks, about
+  18 MiB of Wasm. `cargo xtask bench` runs this node and the interpreter on a fixed set of
+  toybox programs (a shell loop, a sort pipeline, `sha256sum`, a fork-and-exec loop). It
+  checks that they agree exactly, and that this node runs nearly all of each program's
+  instructions translated, each above a floor. The speed-up depends on the program: loops of
+  guest instructions gain most, fork and exec little. The numbers, and how to read them, are
+  in [benchmarks.md](../benchmarks.md).
 - `cargo xtask aot <recipe> --profile FILE... [--max-pages N]` builds the node from
   **profiles** instead: only the pages and blocks profiled runs showed hot, which gives a
   smaller object than a sweep of a large image. The files are merged (`Profile::merge`);

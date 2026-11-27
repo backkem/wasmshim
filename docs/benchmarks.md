@@ -134,8 +134,13 @@ The table has four parts. The first three are deterministic for a given tree and
 
 Subtract `start` from a workload's `run` to see the workload without the startup floor. A
 high translated share with no speed-up means the time goes somewhere other than guest
-instructions (system calls, fork, ELF loading). A low share means the ahead-of-time sweep
-did not find the hot blocks.
+instructions (system calls, fork, ELF loading). A low share has two causes. Either the
+translations do not cover the hot blocks (the ahead-of-time sweep did not find them), or
+translated code keeps leaving them. Inside a loop, a memory access that misses the TLB
+leaves translated code, and the interpreter runs the rest of that block. An access that
+misses on every round turns most of the loop back into interpreted code. Before the TLB
+index folded in the high page bits, `sha256sum` ran a third translated for that reason: its
+loop read the top stack page and the top `mmap` page, and the two evicted each other.
 
 The JSON file has the same parts in the same order. `variants` (with `held_to_floor`) and
 `workloads` (with `result`, `min_translated_share` and `engine`) are deterministic, and
@@ -176,35 +181,35 @@ fork-wait      0      126,217,958      126,089,831  5 bytes, sha256 83c02ac2d48c
 
 Nodes
 variant    node bytes  translations  options
-interp     19,294,514             -  --engine interp
-aot        38,612,189   +19,317,675  (default)
+interp     19,295,932             -  --engine interp
+aot        39,048,675   +19,752,743  (default)
 
-Share of instructions that ran translated
-workload      interp       aot
-start              -     99.3%
-shell-loop         -     99.1%
-sort               -     97.8%
-sha256sum          -     33.4%
-fork-wait          -     99.3%
+Share of instructions that ran translated (asserted: at least the floor for aot)
+workload      interp       aot     floor
+start              -     99.3%     97.0%
+shell-loop         -     99.5%     97.0%
+sort               -     99.8%     97.0%
+sha256sum          -     99.0%     97.0%
+fork-wait          -     99.5%     97.0%
 
 Wall time in seconds, measured on this machine (it varies between runs and machines)
                      | first run, compiled (median of 3)  | later runs, cached (median of 5)
 workload    variant  |    load     run process  |    load     run min run process  | run vs interp
-start       interp   |   0.251   0.001   0.265  |   0.015   0.002   0.001   0.024  | 1.00x
-start       aot      |   1.895   0.002   1.914  |   0.028   0.002   0.002   0.039  | 0.68x
-shell-loop  interp   |   0.247   1.475   1.741  |   0.015   1.425   1.412   1.449  | 1.00x
-shell-loop  aot      |   2.002   0.384   2.408  |   0.028   0.370   0.368   0.409  | 3.85x
-sort        interp   |   0.244   1.282   1.541  |   0.015   1.279   1.269   1.302  | 1.00x
-sort        aot      |   1.740   0.205   1.962  |   0.028   0.200   0.197   0.238  | 6.39x
-sha256sum   interp   |   0.254   2.039   2.313  |   0.015   1.981   1.978   2.004  | 1.00x
-sha256sum   aot      |   1.754   2.871   4.645  |   0.028   1.990   1.961   2.031  | 1.00x
-fork-wait   interp   |   0.254   2.175   2.439  |   0.015   2.161   2.135   2.188  | 1.00x
-fork-wait   aot      |   1.744   2.801   4.547  |   0.028   2.178   2.175   2.216  | 0.99x
+start       interp   |   0.222   0.001   0.235  |   0.013   0.001   0.001   0.022  | 1.00x
+start       aot      |   1.616   0.002   1.633  |   0.027   0.002   0.002   0.036  | 0.66x
+shell-loop  interp   |   0.218   1.372   1.601  |   0.013   1.357   1.356   1.380  | 1.00x
+shell-loop  aot      |   1.651   0.271   1.935  |   0.026   0.271   0.268   0.308  | 5.00x
+sort        interp   |   0.211   1.241   1.460  |   0.014   1.231   1.225   1.252  | 1.00x
+sort        aot      |   1.634   0.141   1.792  |   0.026   0.139   0.139   0.174  | 8.88x
+sha256sum   interp   |   0.226   1.944   2.228  |   0.014   1.944   1.938   1.967  | 1.00x
+sha256sum   aot      |   1.574   0.106   1.694  |   0.026   0.105   0.105   0.140  | 18.58x
+fork-wait   interp   |   0.209   2.073   2.291  |   0.013   2.052   2.033   2.076  | 1.00x
+fork-wait   aot      |   1.567   1.976   3.559  |   0.027   1.935   1.934   1.970  | 1.06x
+(load: reading and compiling or deserializing the node; run: instantiation to exit; process: the whole wasmshim-run process)
 ```
 
-Read with the notes above, this example shows two things. The `start` floor is milliseconds
-once the node is cached, but compiling the translated node costs about 1.8 s on every first
-run. And translated code pays off where the guest's instructions are the cost (`shell-loop`,
-`sort`). It does not pay off where a third of the instructions still run interpreted
-(`sha256sum`), or where the time goes to fork and exec rather than to instructions
-(`fork-wait`).
+Read with the notes above, this example shows three things. The `start` floor is
+milliseconds once the node is cached, but compiling the translated node costs about 1.6 s on
+every first run. Translated code pays off where the guest's instructions are the cost
+(`shell-loop`, `sort`, `sha256sum`). It pays off little where the time goes to fork and exec
+rather than to instructions (`fork-wait`).
