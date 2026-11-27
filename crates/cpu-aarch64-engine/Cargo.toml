@@ -23,6 +23,8 @@ wasmshim-aarch64.workspace = true
 wasmshim-aarch64-translate.workspace = true
 wasmshim-translate.workspace = true
 wasmshim-cpu-remote.workspace = true
+# The profile file (`profile::format`).
+wasmshim-cbor.workspace = true
 
 [lints]
 workspace = true

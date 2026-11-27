@@ -6,8 +6,10 @@
 //! is captured and the block's page offset recorded. The result is a [`Profile`]: pages keyed by
 //! content ([`wasmshim_aarch64_translate::aot::page_key`]), each with its hot entries.
 //!
-//! A node runs it with `--engine profile` and hands the profile out through inspection
-//! (`engine:profile`), so translations can cover exactly what the profiled workloads run.
+//! A node runs it with `--engine profile`. A profile is saved as a profile file
+//! ([`Profile::encode`], [`Profile::decode`]; the layout is in [`format`]), which
+//! `cargo xtask aot --profile` translates, so translations cover what the profiled workloads
+//! run.
 
 extern crate alloc;
 
@@ -23,16 +25,22 @@ use wasmshim_cpu::{CpuContext, DebugCpu, Event, GuestCpu, GuestMemory};
 
 use crate::mem::EngineMem;
 
+pub mod format;
+
+pub use format::ProfileError;
+
 /// The default threshold: blocks executed this often are recorded.
 pub const DEFAULT_THRESHOLD: u32 = 16;
 
 /// Hot pages by key, in key order.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Profile {
+    /// The pages, each with its hot entries in increasing order ([`Profile::record`] keeps
+    /// them so; the order of discovery is not kept, so a profile has one file form).
     pub pages: BTreeMap<PageKey, PageProfile>,
     /// Per page: the block entries counted in it (in every instance of the page with this
     /// content that had a hot block), so a narrower translation can keep the hottest pages
-    /// (the browser's nodes).
+    /// (`cargo xtask aot --profile FILE --max-pages N`).
     pub heat: BTreeMap<PageKey, u64>,
 }
 
@@ -44,8 +52,8 @@ impl Profile {
             bytes: bytes.to_vec(),
             entries: Vec::new(),
         });
-        if !p.entries.contains(&offset) {
-            p.entries.push(offset);
+        if let Err(at) = p.entries.binary_search(&offset) {
+            p.entries.insert(at, offset);
         }
     }
 

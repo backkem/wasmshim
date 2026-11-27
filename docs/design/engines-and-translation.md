@@ -132,7 +132,18 @@ and the engine keeps interpreting. Translations are cached by page content.
 
 **Profiling.** `profile::ProfCpu` is the interpreter one block at a time, counting block
 entries; hot blocks are recorded as `PageProfile`s keyed by content, the input of
-`wasmshim_aarch64_translate::aot::translate_page` and `object`.
+`wasmshim_aarch64_translate::aot::translate_page` and `object`. A `Profile` also keeps each
+page's heat (the block entries counted in it), and `Profile::merge` adds profiles together
+(entries united, heat summed).
+
+**The profile file** ([`profile/format.rs`](../../crates/cpu-aarch64-engine/src/profile/format.rs)):
+one deterministic CBOR map, `{"format": "aarch64-profile", "version": 1, "pages": [...]}`,
+each page `{"key", "bytes", "entries", "heat"}` (the content key, the 4 KiB page, its hot
+offsets in increasing order, its heat), pages in key order. A profile has one byte form, so
+the same run gives the same file and merging in any order gives the same file.
+`Profile::decode` accepts exactly what `Profile::encode` writes: another format or version, a
+field missing, extra or misshapen, an offset that is not an instruction in the page, or a key
+that is not the SHA-256 prefix of its page is an error.
 
 A development-only variant, `wasmshim-aarch64-engine-module`, builds the engine as an import-free
 core module driven through the `wasmshim-cpu-remote` ABI; `wasmshim-wasmtime::EngineInstance`

@@ -1478,6 +1478,7 @@ version = "0.0.0"
 dependencies = [
  "wasmshim-aarch64",
  "wasmshim-aarch64-translate",
+ "wasmshim-cbor",
  "wasmshim-cpu",
  "wasmshim-cpu-remote",
  "wasmshim-translate",
