@@ -150,7 +150,13 @@ the timeout first ([`stdio.rs`](../../crates/linux-run/src/stdio.rs)).
 Compiled components are cached under `wasmshim/compiled` in the user's cache directory (or
 `$LINUX_RUN_CACHE`) and loaded back as trusted native code (wasmtime checks only the header and
 configuration): keep that directory private. Nothing prunes it; it is safe to delete.
-`wasmshim-run` does not serve `translate:jit`.
+
+`wasmshim-run` links `translate:jit` and declines every call (`unsupported`,
+[`jit.rs`](../../crates/linux-run/src/jit.rs)), so a node built with `jit` runs there with what
+was translated ahead of time and the interpreter for the rest. wasmtime gives a host no handle
+on a component's memory and table, which serving the import would need, and nothing a guest
+observes depends on the tier: `wasmshim-run` is the reference a host that serves it is
+compared with.
 
 ## Limits
 

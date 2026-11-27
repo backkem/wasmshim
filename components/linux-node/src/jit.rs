@@ -29,6 +29,10 @@ impl wasmshim_aarch64_engine::jit::Instantiate for HostJit {
             Err(Error::Invalid(_)) => None,
         }
     }
+
+    fn stopped(&self) -> bool {
+        self.off
+    }
 }
 
 /// Turns the tier on (`threshold` 0: off).

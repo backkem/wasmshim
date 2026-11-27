@@ -1,10 +1,12 @@
 //! `cargo xtask` for this workspace (run from its root).
 //!
 //! ```text
-//! cargo xtask build [--profiler]
+//! cargo xtask build [--profiler | --jit]
 //!                              build the plain node (components/linux-node, wasm32-wasip2,
 //!                              release) and `wasm-tools validate` it; --profiler builds the
-//!                              profiling node (feature `profile-out`) into target/profiler/
+//!                              profiling node (feature `profile-out`) into target/profiler/,
+//!                              --jit the node with the run-time tier (feature `jit`) into
+//!                              target/jit/ and prints what the tier adds, plain and gzipped
 //! cargo xtask image <recipe>   fetch, verify and assemble images/<recipe>.tar from
 //!                              images/<recipe>.toml into target/images/ (downloads cached in
 //!                              .cache/artifacts)
@@ -156,7 +158,24 @@ fn build(args: &[String]) -> Result<()> {
             build_node(&root, None)?;
             println!("xtask build: {} (valid)", node.display());
         }
-        _ => bail!("usage: cargo xtask build [--profiler]"),
+        // The node with the run-time tier (`jit`: the translator inside it, and the
+        // `translate:jit` import a host serves or declines), and what that adds to the node.
+        [flag] if flag == "--jit" => {
+            let dir = root.join("target/jit");
+            std::fs::create_dir_all(&dir)?;
+            let node = dir.join("wasmshim_linux_node.wasm");
+            std::fs::copy(build_node_with(&root, None, &["jit"])?, &node)?;
+            let plain = build_node(&root, None)?;
+            let ((a, ag), (b, bg)) = (profile::sizes(&node)?, profile::sizes(&plain)?);
+            println!(
+                "xtask build: {} (valid): {a} bytes, {ag} gzipped; the run-time tier adds {:+} \
+                 ({:+} gzipped) to the plain node",
+                node.display(),
+                a as i64 - b as i64,
+                ag as i64 - bg as i64
+            );
+        }
+        _ => bail!("usage: cargo xtask build [--profiler | --jit]"),
     }
     Ok(())
 }
@@ -264,7 +283,7 @@ fn main() -> ExitCode {
         Some("check-deps") => check_deps(&args[1..]),
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
-            "usage: cargo xtask build [--profiler] | cargo xtask image <recipe> | \
+            "usage: cargo xtask build [--profiler | --jit] | cargo xtask image <recipe> | \
              cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] | \
              cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build] | \
              cargo xtask bench [--check] [--no-build] [--first N] [--later N] \

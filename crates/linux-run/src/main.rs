@@ -36,6 +36,7 @@
 
 #![deny(unsafe_code)]
 
+mod jit;
 mod stdio;
 
 use std::cmp::Reverse;
@@ -52,7 +53,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use wasmshim_wasmtime::blob::FileBlobs;
-use wasmtime::component::{Accessor, Component, HasData, Linker, ResourceTable};
+use wasmtime::component::{Accessor, Component, HasData, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Result, Store, bail, format_err};
 use wasmtime_wasi::clocks::{HostMonotonicClock, HostWallClock};
 use wasmtime_wasi::p3::bindings::clocks::monotonic_clock as p3_mono;
@@ -236,6 +237,8 @@ struct State {
     table: ResourceTable,
     clock: Arc<VirtualClock>,
     blobs: FileBlobs,
+    /// `translate:jit` for a node built with `jit`: declined ([`jit`]).
+    jit: jit::Decline,
 }
 
 impl WasiView for State {
@@ -497,6 +500,8 @@ fn real_main() -> Result<u8> {
     p3_mono::add_to_linker::<_, Mono>(&mut linker, |s: &mut State| ClockView(&s.clock))?;
     linker.allow_shadowing(false);
     wasmshim_wasmtime::blob::add_to_linker(&mut linker, |s: &mut State| &mut s.blobs)?;
+    // Only a node built with `jit` imports it; the plain node never sees it.
+    jit::add_to_linker::<State, HasSelf<jit::Decline>>(&mut linker, |s: &mut State| &mut s.jit)?;
 
     let clock = Arc::new(VirtualClock::default());
     let stdin = HostInput::default();
@@ -538,6 +543,7 @@ fn real_main() -> Result<u8> {
         table: ResourceTable::new(),
         clock: clock.clone(),
         blobs,
+        jit: jit::Decline,
     };
     let mut store = Store::new(&engine, state);
     store.set_epoch_deadline(1 << 62);

@@ -281,8 +281,15 @@ cleared between runs) and [`atomics.rs`](../../crates/linux-host-wasmtime/tests/
   The profile node runs slightly more of this workload translated than the sweep node: a profile
   names every block entry the run took, indirect branch targets included, which a linear sweep
   can miss.
-- `wasmshim-linux-node`'s `jit` feature imports `translate:jit`, which no host in this tree serves;
-  `wasmshim-run` does not link it, so such a build does not instantiate there.
+- `wasmshim-linux-node`'s `jit` feature imports `translate:jit`; `cargo xtask build --jit`
+  builds it into `target/jit/`. The translator ships in every node (the engine links the tier's
+  code either way), so the feature adds only the import's glue: about 5 KB, 2.4 KB gzipped.
+  **Natively there is no host for the tier, by design.** `wasmshim-run` declines the import
+  (a node built with `jit` runs there on its ahead-of-time code and the interpreter), so it is
+  the reference that a host serving the tier is compared with; the tier itself is tested
+  engine-side, its modules compiled by `EngineInstance` (`crates/linux-host-wasmtime`, which
+  holds the engine as a core module in its own store). A host that answers `unsupported` turns
+  the tier off in the engine: no more counting and no translations made for nothing.
 
 ## Limits
 

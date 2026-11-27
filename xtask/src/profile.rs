@@ -278,15 +278,10 @@ pub fn node(root: &Path, set: &Set, max_pages: Option<usize>, build: bool) -> Re
         }
         runs.push((run.name.clone(), got.0.retired, translated));
     }
-    let len = |p: &Path| std::fs::metadata(p).map(|m| m.len());
-    let gz = |p: &Path| -> Result<u64> {
-        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-        e.write_all(&std::fs::read(p)?)?;
-        Ok(e.finish()?.len() as u64)
-    };
+    let (node_size, plain_size) = (sizes(&built.node)?, sizes(&paths.plain)?);
     let report = Report {
-        bytes: (len(&built.node)?, len(&paths.plain)?),
-        gzipped: (gz(&built.node)?, gz(&paths.plain)?),
+        bytes: (node_size.0, plain_size.0),
+        gzipped: (node_size.1, plain_size.1),
         node: built.node,
         runs,
         stats: built.stats,
@@ -326,6 +321,15 @@ fn print(set: &Set, r: &Report) {
         r.gzipped.0,
         added(r.gzipped)
     );
+}
+
+/// The bytes of the file at `path`, as they are and gzipped (`gzip -9`): what a page that ships
+/// it downloads.
+pub fn sizes(path: &Path) -> Result<(u64, u64)> {
+    let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    e.write_all(&bytes)?;
+    Ok((bytes.len() as u64, e.finish()?.len() as u64))
 }
 
 /// The last lines of a run's stderr, for an error.

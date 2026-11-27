@@ -63,7 +63,11 @@ impl DbtCpu {
             // SAFETY: `cpu` and `m` are exclusively ours for the call.
             match unsafe { dispatch(cpu, m, &mut left, &mut tier) } {
                 Stop::Event(e) => break e,
-                Stop::Hot(pc) => crate::jit::hot(m, pc),
+                Stop::Hot(pc) => {
+                    crate::jit::hot(m, pc);
+                    // A host that stopped turned the tier off: stop counting at once.
+                    tier.threshold = crate::jit::threshold();
+                }
             }
         };
         self.tier.borrow_mut().stats = tier.stats;

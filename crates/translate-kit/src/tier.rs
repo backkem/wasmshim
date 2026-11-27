@@ -42,6 +42,12 @@ pub trait Instantiate {
     /// `f1`, … to the engine's function table and returns the index of `f0`; `None` if it
     /// declines (no capability, a full table, an invalid module).
     fn instantiate(&mut self, module: &[u8], funcs: u32) -> Option<u32>;
+
+    /// `true` once the host will decline every module (it cannot instantiate any, or no
+    /// longer): the tier then turns itself off instead of translating pages for nothing.
+    fn stopped(&self) -> bool {
+        false
+    }
 }
 
 /// A front half's page translation as a module.
@@ -286,6 +292,10 @@ impl Tier {
             Plan::Install(i) => Some(i),
             Plan::Compile(req) => {
                 let first = host.instantiate(&req.module.bytes, req.module.funcs);
+                if host.stopped() {
+                    // Off for good: no more counting, no more translations to throw away.
+                    self.policy.threshold = 0;
+                }
                 self.compiled(req, first)
             }
         }
@@ -393,6 +403,30 @@ mod tests {
         assert_eq!(t.stats.refused, 1);
         assert!(covers(&[1, 2, 3], &[1, 3]));
         assert!(!covers(&[1, 3], &[2]));
+    }
+
+    #[test]
+    fn a_host_that_stops_turns_the_tier_off() {
+        struct Gone;
+        impl Instantiate for Gone {
+            fn instantiate(&mut self, _m: &[u8], _f: u32) -> Option<u32> {
+                None
+            }
+            fn stopped(&self) -> bool {
+                true
+            }
+        }
+        let mut t = Tier::new(Policy {
+            threshold: 3,
+            ..Policy::default()
+        });
+        assert!(t.enabled());
+        assert!(
+            t.hot(&Fake, &mut Gone, (1, 0, 0), &[0; 4096], 0, &[])
+                .is_none()
+        );
+        assert!(!t.enabled(), "no more counting");
+        assert_eq!(t.stats.declined, 1);
     }
 
     #[test]
