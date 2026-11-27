@@ -57,17 +57,19 @@ impl DbtCpu {
         let mut left = budget;
         let mut tier = *self.tier.borrow();
         // Run-time translation only with a host that instantiates it (`crate::jit`).
-        tier.threshold = crate::jit::threshold();
+        crate::jit::arm(&mut tier);
         let cpu: *mut Cpu = &mut *self.cpu;
         let event = loop {
             // SAFETY: `cpu` and `m` are exclusively ours for the call.
             match unsafe { dispatch(cpu, m, &mut left, &mut tier) } {
                 Stop::Event(e) => break e,
                 Stop::Hot(pc) => {
-                    crate::jit::hot(m, pc);
+                    let retired = tier.stats.insns_jit + tier.stats.insns_interp;
+                    crate::jit::hot(m, pc, retired);
                     // A host that stopped turned the tier off: stop counting at once.
-                    tier.threshold = crate::jit::threshold();
+                    crate::jit::arm(&mut tier);
                 }
+                Stop::Probe(pc) => crate::jit::probe(m, pc),
             }
         };
         self.tier.borrow_mut().stats = tier.stats;

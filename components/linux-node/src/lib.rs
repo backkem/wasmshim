@@ -55,6 +55,9 @@ pub struct Options {
     /// one is in use, new code runs interpreted.
     pub jit_max_records: u32,
     pub jit_max_funcs: u32,
+    /// `--jit-policy KEY=N,...`: the rest of the run-time tier's policy (experiments; see
+    /// [`parse_policy`]). Its threshold and caps come from the options above.
+    pub jit_policy: wasmshim_aarch64_engine::jit::Policy,
     /// `--profile-out PATH`: when the guest exits, write the profile of this `--engine
     /// profile` run there (a WASI path), as a profile file
     /// (`wasmshim_aarch64_engine::profile::format`). Only a build with the `profile-out`
@@ -142,6 +145,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         jit_threshold: DEFAULT_JIT_THRESHOLD,
         jit_max_records: DEFAULT_JIT_MAX_RECORDS,
         jit_max_funcs: DEFAULT_JIT_MAX_FUNCS,
+        jit_policy: wasmshim_aarch64_engine::jit::Policy::default(),
         profile_out: None,
         console: None,
         console_hints: false,
@@ -212,6 +216,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                     o.jit_max_funcs = n;
                 }
             }
+            "--jit-policy" => parse_policy(&value("--jit-policy")?, &mut o.jit_policy)?,
             "--ns-per-insn" => {
                 o.config.ns_per_insn = value("--ns-per-insn")?
                     .parse()
@@ -247,6 +252,42 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         o.env = DEFAULT_ENV.iter().map(|s| (*s).to_owned()).collect();
     }
     Ok(o)
+}
+
+/// `--jit-policy`: comma-separated `KEY=N` into `p` (`wasmshim_translate::tier::Policy`):
+/// `warm` (executions that make a block of a hot page part of its translation),
+/// `retranslations` (translations of one page version, at most 255), `page-insns`
+/// (interpreted instructions that make a page hot; 0: blocks only), `incremental` (1: a
+/// retranslation translates only new entries), `budget` (retired instructions per instruction
+/// translated; 0: none), `probe` (1: a page's first execution looks for a cached translation),
+/// `rent` (interpreted instructions in a page per instruction its translation would translate,
+/// before it is translated; 0: off; counted with `page-insns`).
+pub fn parse_policy(s: &str, p: &mut wasmshim_aarch64_engine::jit::Policy) -> Result<(), String> {
+    for kv in s.split(',').filter(|kv| !kv.is_empty()) {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or(format!("--jit-policy: expected KEY=N, got {kv}"))?;
+        let n: u32 = v.parse().map_err(|e| format!("--jit-policy {k}: {e}"))?;
+        let flag = || match n {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(format!("--jit-policy {k}: 0 or 1")),
+        };
+        match k {
+            "warm" => p.warm = n,
+            "retranslations" => {
+                p.retranslations =
+                    u8::try_from(n).map_err(|_| format!("--jit-policy {k}: at most 255"))?;
+            }
+            "page-insns" => p.page_insns = n,
+            "incremental" => p.incremental = flag()?,
+            "budget" => p.budget = n,
+            "probe" => p.probe = flag()?,
+            "rent" => p.rent = n,
+            _ => return Err(format!("--jit-policy: unknown key {k}")),
+        }
+    }
+    Ok(())
 }
 
 /// Which execution engine runs guest code. Every engine retires exactly the same
@@ -722,6 +763,35 @@ mod tests {
         );
         assert!(parse_args(&s(&["--jit-max-funcs", "1", "/bin/sh"])).is_err());
         assert!(parse_args(&s(&["--jit-max-records", "x", "/bin/sh"])).is_err());
+        let o = parse_args(&s(&[
+            "--jit-policy",
+            "page-insns=16000,rent=2000,warm=64,incremental=1,probe=1,budget=8000,retranslations=4",
+            "/bin/sh",
+        ]))
+        .unwrap();
+        let p = o.jit_policy;
+        assert_eq!(
+            (
+                p.page_insns,
+                p.rent,
+                p.warm,
+                p.incremental,
+                p.probe,
+                p.budget,
+                p.retranslations
+            ),
+            (16000, 2000, 64, true, true, 8000, 4)
+        );
+        assert_eq!(
+            parse_args(&s(&["/bin/sh"])).unwrap().jit_policy,
+            wasmshim_aarch64_engine::jit::Policy::default()
+        );
+        for bad in ["warm", "probe=2", "retranslations=256", "frob=1", "warm=x"] {
+            assert!(
+                parse_args(&s(&["--jit-policy", bad, "/bin/sh"])).is_err(),
+                "{bad}"
+            );
+        }
         assert_eq!(parse_args(&s(&["/bin/sh"])).unwrap().console, None);
         let o = parse_args(&s(&["--console", "/bin/sh"])).unwrap();
         assert_eq!(o.console, Some((80, 24)));

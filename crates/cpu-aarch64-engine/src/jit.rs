@@ -109,27 +109,70 @@ pub fn records() -> Option<Records> {
     jit().map(|j| j.tier.records())
 }
 
-/// The dispatcher's hot threshold (`0` when the tier is off).
-pub(crate) fn threshold() -> u32 {
-    jit().map_or(0, |j| j.tier.policy.threshold)
+/// Sets the dispatcher's side of the policy on `tier`: the threshold (`0` when the tier is
+/// off), the page trigger and the probes.
+pub(crate) fn arm(tier: &mut crate::dispatch::Tier) {
+    let p = jit().map(|j| j.tier.policy);
+    tier.threshold = p.map_or(0, |p| p.threshold);
+    tier.page_insns = p.map_or(0, |p| p.page_insns);
+    tier.probe = p.is_some_and(|p| p.probe);
 }
 
 /// The block at `pc` of `mem` is hot: translate its page (or take it from the cache) and install
-/// what the host instantiated. Called by the dispatcher's caller between runs of translated
-/// code, never from inside one: the one place the tier releases functions.
-pub(crate) fn hot(mem: &mut EngineMem, pc: u64) {
+/// what the host instantiated. `retired`: the instructions the machine retired so far. Called
+/// by the dispatcher's caller between runs of translated code, never from inside one: the one
+/// place the tier releases functions.
+pub(crate) fn hot(mem: &mut EngineMem, pc: u64, retired: u64) {
     debug_assert!(
         !crate::dispatch::in_translated(),
         "the tier runs only between blocks"
     );
     let Some(j) = jit() else { return };
     apply_gone(&mut j.tier);
+    if !j.tier.admits(retired) {
+        mem.uncount(pc);
+        return;
+    }
     let Some((id, bytes, warm)) = mem.hot_page(pc) else {
         return;
     };
     let off = (pc & 0xfff) as u16;
+    j.tier.heat = u64::from(mem.page_heat(pc));
     if let Some(installed) = j.tier.hot(&j.front, &mut *j.host, id, &bytes, off, &warm) {
-        let regions = mem.install_page(id.1, id.2, &installed.entries, installed.id);
-        j.tier.installed(installed.id, regions);
+        install(&mut j.tier, mem, id, &installed);
+        mem.page_translated(pc);
+    } else if j.tier.take_deferred() {
+        // Put off: the block counts from zero and is reported again when it is hot again.
+        mem.uncount(pc);
+    }
+}
+
+/// The first block of `pc`'s page version in `mem` is about to run interpreted: install a
+/// cached translation of the same content, if the tier has one (`Policy::probe`).
+pub(crate) fn probe(mem: &mut EngineMem, pc: u64) {
+    let Some(j) = jit() else { return };
+    apply_gone(&mut j.tier);
+    let Some((id, bytes)) = mem.tier_page(pc) else {
+        return;
+    };
+    if let Some(installed) = j.tier.probe(id, bytes) {
+        install(&mut j.tier, mem, id, &installed);
+    }
+}
+
+/// Installs `installed` for page version `id` of `mem` and tells the tier.
+pub(crate) fn install(
+    tier: &mut Tier,
+    mem: &mut EngineMem,
+    id: (u64, u64, u64),
+    installed: &wasmshim_translate::tier::Installed,
+) {
+    let regions = mem.install_page(id.1, id.2, &installed.entries, installed.id);
+    tier.installed(installed.id, regions);
+    #[cfg(feature = "model")]
+    if regions > 0
+        && let Some(entries) = tier.entries(installed.id)
+    {
+        crate::model::cover(id, entries);
     }
 }

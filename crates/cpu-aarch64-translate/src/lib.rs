@@ -245,6 +245,22 @@ impl wasmshim_translate::tier::FrontHalf for FrontHalf {
             emit::region_body_linked(r, r.page(), callees, opts, peers)
         })
     }
+
+    /// Decodes and groups the blocks, without emitting anything.
+    fn insns(&self, bytes: &[u8], entries: &[u16]) -> usize {
+        let page = aot::translate_page_with(
+            &aot::PageProfile {
+                bytes: bytes.to_vec(),
+                entries: entries.to_vec(),
+            },
+            self.opts,
+        );
+        page.regions
+            .iter()
+            .flat_map(|r| &r.blocks)
+            .map(|b| b.insts.len())
+            .sum()
+    }
 }
 
 /// `true` if `inst` ends a block when regions are formed: branches, and `SVC` (the engine

@@ -449,6 +449,80 @@ fn churn_policies() {
     }
 }
 
+/// The tier's work on rewritten code under candidate trigger policies (`--jit-policy`), for
+/// short-lived versions (each run twice, 304 instructions) and long-lived ones (each run 2 000
+/// times, 304 000 instructions): every run exact against the interpreter; prints compiles,
+/// Wasm bytes and instructions translated per rewrite, and the share run translated.
+#[test]
+fn churn_under_trigger_policies() {
+    const N: u32 = 40;
+    let policies: [(&str, &[(u64, u64)]); 4] = [
+        (
+            "today (block 128 in the page, warm 2)",
+            &[(config::THRESHOLD, 128)],
+        ),
+        (
+            "page 200k, warm 64",
+            &[
+                (config::THRESHOLD, u64::from(u32::MAX)),
+                (config::PAGE_INSNS, 200_000),
+                (config::WARM, 64),
+            ],
+        ),
+        (
+            "page 200k, warm 64, incremental, probe",
+            &[
+                (config::THRESHOLD, u64::from(u32::MAX)),
+                (config::PAGE_INSNS, 200_000),
+                (config::WARM, 64),
+                (config::INCREMENTAL, 1),
+                (config::PROBE, 1),
+            ],
+        ),
+        (
+            "page 16k, rent 1000, warm 64, incremental, probe, budget 2000",
+            &[
+                (config::THRESHOLD, u64::from(u32::MAX)),
+                (config::PAGE_INSNS, 16_000),
+                (config::RENT, 1000),
+                (config::WARM, 64),
+                (config::INCREMENTAL, 1),
+                (config::PROBE, 1),
+                (config::BUDGET, 2000),
+            ],
+        ),
+    ];
+    for runs in [2u32, 2000] {
+        for (label, settings) in policies {
+            let mut p = machine(Perms::RW);
+            for &(k, v) in settings {
+                p.configure(k, v);
+            }
+            let t0 = p.tier();
+            let (mut translated, mut retired) = (0, 0);
+            for k in 1..=N {
+                p.protect(GEN, Perms::RW);
+                emit(&mut p, k);
+                p.protect(GEN, Perms::RX);
+                for _ in 0..runs {
+                    translated += call(&mut p, k);
+                    retired += 152;
+                }
+            }
+            let t1 = p.tier();
+            let per = |i: usize| (t1[i] - t0[i]) as f64 / f64::from(N);
+            println!(
+                "churn, {runs} runs per version, {label}: {:.2} compiles, {:.0} Wasm bytes, \
+                 {:.0} instructions translated per rewrite; {:.1} % run translated",
+                per(COMPILED),
+                per(6),
+                per(14),
+                100.0 * translated as f64 / retired as f64
+            );
+        }
+    }
+}
+
 /// A host that ignores releases: exact, every version translated, the engine's records
 /// bounded; only the host's table grows.
 #[test]

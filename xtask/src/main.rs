@@ -1,12 +1,14 @@
 //! `cargo xtask` for this workspace (run from its root).
 //!
 //! ```text
-//! cargo xtask build [--profiler | --jit]
+//! cargo xtask build [--profiler | --jit | --jit-model]
 //!                              build the plain node (components/linux-node, wasm32-wasip2,
 //!                              release) and `wasm-tools validate` it; --profiler builds the
 //!                              profiling node (feature `profile-out`) into target/profiler/,
 //!                              --jit the node with the run-time tier (feature `jit`) into
-//!                              target/jit/ and prints what the tier adds, plain and gzipped
+//!                              target/jit/ and prints what the tier adds, plain and gzipped,
+//!                              --jit-model the tier that counts its work and runs nothing it
+//!                              translates (feature `jit-model`) into target/jit-model/
 //! cargo xtask image <recipe>   fetch, verify and assemble images/<recipe>.tar from
 //!                              images/<recipe>.toml into target/images/ (downloads cached in
 //!                              .cache/artifacts)
@@ -182,7 +184,18 @@ fn build(args: &[String]) -> Result<()> {
                 ag as i64 - bg as i64
             );
         }
-        _ => bail!("usage: cargo xtask build [--profiler | --jit]"),
+        // Measurement: the tier counts its work and runs nothing it translates
+        // (`wasmshim_aarch64_engine::model`), so `wasmshim-run` (which serves no
+        // `translate:jit`) still shows what a policy makes.
+        [flag] if flag == "--jit-model" => {
+            let dir = root.join("target/jit-model");
+            std::fs::create_dir_all(&dir)?;
+            let node = dir.join("wasmshim_linux_node.wasm");
+            std::fs::copy(build_node_with(&root, None, &["jit-model"])?, &node)?;
+            build_node(&root, None)?;
+            println!("xtask build: {} (valid)", node.display());
+        }
+        _ => bail!("usage: cargo xtask build [--profiler | --jit | --jit-model]"),
     }
     Ok(())
 }

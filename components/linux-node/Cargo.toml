@@ -47,6 +47,9 @@ blob-words = []
 # to instantiate what ahead-of-time translation did not cover; its engine core module exports
 # its function table and its step and fill functions for the host (build.rs).
 jit = []
+# Measurement: the run-time tier counts its work and runs nothing it translates (the
+# interpreter runs it instead; `wasmshim_aarch64_engine::model`). `cargo xtask build --jit-model`.
+jit-model = ["jit", "wasmshim-aarch64-engine/model"]
 # Dev diagnostics: `stat:engine` adds the slow-path steps by class and the most
 # frequent stepped shapes (slower: every step is classified).
 step-stats = ["wasmshim-aarch64-engine/step-stats"]

@@ -63,6 +63,11 @@ pub struct Tier {
     /// for the run-time tier (`0`: never; translated code then comes only from the AOT
     /// directory).
     pub threshold: u32,
+    /// Interpreted instructions in a page that make it hot (`0`: blocks only); counted only
+    /// while `threshold` is not 0 (`wasmshim_translate::tier::Policy::page_insns`).
+    pub page_insns: u32,
+    /// Report the first interpreted block of each page version ([`Stop::Probe`]).
+    pub probe: bool,
     pub stats: Stats,
 }
 
@@ -73,6 +78,10 @@ pub enum Stop {
     /// The block at this PC reached the run-time tier's threshold; nothing of it ran yet. The
     /// caller may translate its page ([`crate::jit`]) and dispatch again.
     Hot(u64),
+    /// The block at this PC is the first this address space interprets in its page's code
+    /// version; nothing of it ran yet. The caller may install a cached translation of the page
+    /// ([`crate::jit`]) and dispatch again.
+    Probe(u64),
 }
 
 /// What `linux_jit_step` works on while translated code runs.
@@ -179,6 +188,13 @@ pub unsafe fn dispatch(
             absent_jump = false;
             if let Some((slot, idx)) = found {
                 tier.stats.jit_calls += 1;
+                #[cfg(feature = "model")]
+                if slot >= crate::model::BASE {
+                    match crate::model::run(&mut *cpu, &mut *mem, left, tier, pc) {
+                        Some(stop) => break stop,
+                        None => continue,
+                    }
+                }
                 *ctx = *left;
                 *ctx.add(1) = u64::from(idx);
                 *ctx.add(2) = pc & !0xfff;
@@ -253,19 +269,31 @@ pub unsafe fn dispatch(
                     }
                 }
             }
-            if tier.threshold > 0 && (*mem).bump(pc) == tier.threshold {
-                if (*mem).executable(pc) {
-                    break Stop::Hot(pc);
+            if tier.threshold > 0 {
+                let n = (*mem).bump(pc);
+                if n == tier.threshold
+                    || (tier.page_insns > 0 && (*mem).page_due(pc, tier.page_insns))
+                {
+                    if (*mem).executable(pc) {
+                        break Stop::Hot(pc);
+                    }
+                    // Nothing to translate where nothing may run (the interpreter faults
+                    // below); the block counts again from zero once it may.
+                    (*mem).uncount(pc);
+                } else if n == 1 && tier.probe && (*mem).probe_due(pc) {
+                    // Counted when it runs, after the probe.
+                    (*mem).uncount(pc);
+                    break Stop::Probe(pc);
                 }
-                // Nothing to translate where nothing may run (the interpreter faults below);
-                // the block counts again from zero once it may.
-                (*mem).uncount(pc);
             }
             tier.stats.interp_blocks += 1;
             let before = (*cpu).retired();
             let ev = (*cpu).run_block(&mut *mem, *left);
             let ran = (*cpu).retired() - before;
             tier.stats.insns_interp += ran;
+            if tier.page_insns > 0 {
+                (*mem).page_add(pc, ran);
+            }
             #[cfg(feature = "step-stats")]
             interp_page(&*mem, pc, ran);
             *left -= ran;

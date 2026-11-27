@@ -372,7 +372,12 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     // The run-time tier before the engine is chosen: `auto` takes the two-tier engine when it
     // is on.
     #[cfg(feature = "jit")]
-    crate::jit::enable(opts.jit_threshold, opts.jit_max_records, opts.jit_max_funcs);
+    crate::jit::enable(
+        opts.jit_threshold,
+        opts.jit_max_records,
+        opts.jit_max_funcs,
+        opts.jit_policy,
+    );
 
     let image = opts.image.clone();
     let size = blob_size(&image).unwrap_or_else(|e| fail(&format!("image {image:?}: {e}")));
@@ -521,9 +526,10 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
             wasmshim_aarch64_engine::jit::records(),
         ) {
             host.diag(&format!(
-                "jit: hot={} compiled={} cached={} declined={} refused={} funcs={} insns={} wasm={}B evicted={} live-funcs={} records={}",
+                "jit: hot={} compiled={} cached={} declined={} refused={} funcs={} insns={} wasm={}B evicted={} live-funcs={} records={} retranslated={} deferred={} renting={} probed={}/{}",
                 j.hot, j.compiled, j.cache_hits, j.declined, j.refused, j.funcs, j.insns,
-                j.wasm_bytes, j.evicted, r.funcs, r.pages + r.translations
+                j.wasm_bytes, j.evicted, r.funcs, r.pages + r.translations, j.retranslated,
+                j.deferred, j.renting, j.probed, j.probes
             ));
         }
     }

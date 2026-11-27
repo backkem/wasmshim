@@ -21,6 +21,8 @@ const PAGE_MASK: u64 = PAGE_SIZE - 1;
 const TLB: usize = TLB_ENTRIES as usize;
 /// Direct-mapped execution counters.
 const COUNTERS: usize = 1 << 14;
+/// Direct-mapped per-page instruction counters.
+const PAGE_COUNTERS: usize = 1 << 10;
 /// Direct-mapped translation lookup in front of the map.
 const FAST: usize = 1 << 12;
 
@@ -106,7 +108,10 @@ const AOT: u32 = u32::MAX;
 
 /// A page as the run-time tier sees it ([`EngineMem::hot_page`]): (address space, page address,
 /// code version), its bytes, and the interpreted executions of its blocks (page offset, count).
-pub type HotPage = ((u64, u64, u64), Vec<u8>, Vec<(u16, u32)>);
+pub type HotPage = (PageId, Vec<u8>, Vec<(u16, u32)>);
+
+/// A page version as the run-time tier names it: (address space, page address, code version).
+pub type PageId = (u64, u64, u64);
 
 /// Engine statistics (never guest-visible).
 #[derive(Default)]
@@ -162,6 +167,13 @@ pub struct EngineMem {
     /// Interpreted executions per block (direct mapped), for the run-time tier: empty until
     /// its first count, so an address space that never counts never allocates them.
     counts: Box<[(u64, u32)]>,
+    /// Interpreted instructions per code page (direct mapped by page number) since its last
+    /// translation, and the count it is reported at next
+    /// (`wasmshim_translate::tier::Policy::page_insns`): empty until used.
+    page_counts: Box<[(u64, u32, u32)]>,
+    /// The code version of each page whose cached translations the tier was asked for
+    /// (`wasmshim_translate::tier::Policy::probe`).
+    probed: BTreeMap<u64, u64>,
     /// Ahead-of-time translation state per code page (vpn).
     aot_pages: BTreeMap<u64, PageAot>,
     /// The chain table translated code tail-calls through (`wasmshim_aarch64_translate::abi::CHAIN_ENTRIES`).
@@ -231,6 +243,8 @@ impl EngineMem {
             shared_writes: 0,
             generation: 0,
             counts: Box::new([]),
+            page_counts: Box::new([]),
+            probed: BTreeMap::new(),
             aot_pages: BTreeMap::new(),
             chain: vec![CHAIN_EMPTY; (CHAIN * WAYS) as usize].into_boxed_slice(),
             chain_epoch: 0,
@@ -820,6 +834,79 @@ impl EngineMem {
         }
     }
 
+    /// Counts `ran` interpreted instructions of the block at `pc` for its page.
+    #[inline]
+    pub fn page_add(&mut self, pc: u64, ran: u64) {
+        if self.page_counts.is_empty() {
+            self.page_counts = vec![(u64::MAX, 0, 0); PAGE_COUNTERS].into_boxed_slice();
+        }
+        let vpn = pc >> 12;
+        let e = &mut self.page_counts[(vpn as usize) & (PAGE_COUNTERS - 1)];
+        if e.0 != vpn {
+            *e = (vpn, 0, 0);
+        }
+        e.1 = e.1.saturating_add(u32::try_from(ran).unwrap_or(u32::MAX));
+    }
+
+    /// `true` if `pc`'s page interpreted at least `n` instructions since its last translation,
+    /// and twice as many as when it was last reported (so a page the tier keeps declining is
+    /// reported at `n`, `2n`, `4n`, …).
+    #[inline]
+    pub fn page_due(&mut self, pc: u64, n: u32) -> bool {
+        let vpn = pc >> 12;
+        match self
+            .page_counts
+            .get_mut((vpn as usize) & (PAGE_COUNTERS - 1))
+        {
+            Some(e) if e.0 == vpn && e.1 >= n.max(e.2) => {
+                e.2 = e.1.saturating_mul(2);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The instructions `pc`'s page interpreted since its last translation.
+    pub fn page_heat(&self, pc: u64) -> u32 {
+        let vpn = pc >> 12;
+        match self.page_counts.get((vpn as usize) & (PAGE_COUNTERS - 1)) {
+            Some(&(at, n, _)) if at == vpn => n,
+            _ => 0,
+        }
+    }
+
+    /// `pc`'s page was translated: it counts from zero.
+    pub fn page_translated(&mut self, pc: u64) {
+        let vpn = pc >> 12;
+        if let Some(e) = self
+            .page_counts
+            .get_mut((vpn as usize) & (PAGE_COUNTERS - 1))
+            && e.0 == vpn
+        {
+            *e = (vpn, 0, 0);
+        }
+    }
+
+    /// `true` the first time it is asked for `pc`'s page at its current code version.
+    pub(crate) fn probe_due(&mut self, pc: u64) -> bool {
+        let version = self.mem.code_version(pc);
+        self.probed.insert(pc >> 12, version) != Some(version)
+    }
+
+    /// The run-time tier's identity of `pc`'s page (as [`EngineMem::hot_page`]) and its bytes;
+    /// `None` if it is not executable or not readable.
+    pub fn tier_page(&self, pc: u64) -> Option<(PageId, &[u8])> {
+        if !self.executable(pc) {
+            return None;
+        }
+        let bytes = self.mem.page_bytes(pc)?;
+        self.tier_seen.set(true);
+        Some((
+            (self.space(), pc & !PAGE_MASK, self.mem.code_version(pc)),
+            bytes,
+        ))
+    }
+
     fn count(&self, pc: u64) -> u32 {
         match self.counts.get(((pc >> 2) as usize) & (COUNTERS - 1)) {
             Some(&(at, n)) if at == pc => n,
@@ -854,7 +941,7 @@ impl EngineMem {
     }
 
     /// This address space's tag for the run-time tier.
-    fn space(&self) -> u64 {
+    pub(crate) fn space(&self) -> u64 {
         self as *const Self as usize as u64
     }
 

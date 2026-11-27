@@ -216,6 +216,34 @@ modules released and 5,974 of them placed in released slots. Content cycling ove
 with room for all 8, 0.05 compiles and 2.95 cache hits per rewrite; with room for one (as
 evicting idle translations at once would be), 3 compiles per rewrite.
 
+**What the tier costs, counted.** A node built with feature `jit-model`
+(`cargo xtask build --jit-model`, `wasmshim_aarch64_engine::model`) runs the tier against a host
+that accepts every module and places none: the tier plans, translates and caches exactly as for
+a real host, and where the dispatcher finds one of its slots it runs the region in the
+interpreter, counting its instructions as translated for as long as translated code would stay
+in the page's translation. Every instruction is interpreted, so results are the interpreter's,
+and `wasmshim-run --stats` shows the tier's work deterministically: modules, functions, Wasm
+bytes, instructions translated and run translated, retranslations. On the page's examples it
+reproduces what the page measures (the five-iteration shell loop: 24 modules, 517,329 bytes;
+`sleep 10`: 32,398 bytes).
+
+Fitted to the page's timings, the tier costs about 0.22 µs per byte of Wasm (translating in the
+node, compiling and instantiating in the host; about 120 bytes per instruction translated, so
+about 26 µs per instruction), and an instruction run translated saves about 12 ns. A translated
+instruction repays itself after about 2,000 executions. The default policy (`threshold` 128,
+`warm` 2) also translates blocks that ran twice, which is why short programs lose: the shell
+loop's translated code ran 124 times per instruction translated.
+
+The policy knobs, all off by default and set with the node's `--jit-policy KEY=N,...`:
+`page_insns` (a page is reported after this many interpreted instructions, then at twice as
+many, until translated), `rent` (a page is translated only once interpreting it has cost about
+what translating it will: its interpreted instructions per instruction to translate), `warm`,
+`retranslations`, `incremental` (a retranslation translates only new entries), `budget`
+(retired instructions per instruction translated: a bound on the tier's share of a run) and
+`probe` (a page's first execution in an address space installs a cached translation of the same
+bytes). `generated_code.rs` (`churn_under_trigger_policies`) runs rewritten code under them,
+exact against the interpreter.
+
 **Profiling.** `profile::ProfCpu` is the interpreter one block at a time, counting block
 entries; hot blocks are recorded as `PageProfile`s keyed by content, the input of
 `wasmshim_aarch64_translate::aot::translate_page` and `object`. A `Profile` also keeps each

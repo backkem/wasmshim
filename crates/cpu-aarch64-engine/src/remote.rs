@@ -396,6 +396,22 @@ impl Engine {
                 config::MAX_RECORDS => {
                     self.jit.policy.max_records = at(1).min(u64::from(u32::MAX)) as u32;
                 }
+                config::WARM => self.jit.policy.warm = at(1).min(u64::from(u32::MAX)) as u32,
+                config::RETRANSLATIONS => {
+                    self.jit.policy.retranslations = at(1).min(u64::from(u8::MAX)) as u8;
+                }
+                config::PAGE_INSNS => {
+                    let n = at(1).min(u64::from(u32::MAX)) as u32;
+                    self.jit.policy.page_insns = n;
+                    self.tier.page_insns = n;
+                }
+                config::INCREMENTAL => self.jit.policy.incremental = at(1) != 0,
+                config::BUDGET => self.jit.policy.budget = at(1).min(u64::from(u32::MAX)) as u32,
+                config::RENT => self.jit.policy.rent = at(1).min(u64::from(u32::MAX)) as u32,
+                config::PROBE => {
+                    self.jit.policy.probe = at(1) != 0;
+                    self.tier.probe = at(1) != 0;
+                }
                 _ => {}
             },
             service::TIER_STATS => {
@@ -416,6 +432,9 @@ impl Engine {
                     s.release_errors,
                     r.funcs,
                     r.idle as u64,
+                    // (A reply holds 16 words.)
+                    s.insns,
+                    s.retranslated,
                 ]);
             }
             service::RUN => {
@@ -518,20 +537,49 @@ impl Engine {
                     self.finish(cpu, event);
                     return Outcome::Done;
                 }
+                Stop::Probe(pc) => {
+                    // SAFETY: as below.
+                    let m = unsafe { &mut *mem };
+                    crate::jit::apply_gone(&mut self.jit);
+                    if let Some((id, bytes)) = m.tier_page(pc)
+                        && let Some(installed) = self.jit.probe(id, bytes)
+                    {
+                        crate::jit::install(&mut self.jit, m, id, &installed);
+                    }
+                }
                 Stop::Hot(pc) => {
                     // SAFETY: as above; the dispatcher holds no reference any more.
                     let m = unsafe { &mut *mem };
+                    // Between blocks: what address spaces dropped reaches the tier, which may
+                    // evict (releases first, then its decision).
+                    crate::jit::apply_gone(&mut self.jit);
+                    if !self
+                        .jit
+                        .admits(self.tier.stats.insns_jit + self.tier.stats.insns_interp)
+                    {
+                        m.uncount(pc);
+                        continue;
+                    }
                     let Some((id, bytes, warm)) = m.hot_page(pc) else {
                         continue;
                     };
                     let off = (pc & 0xfff) as u16;
-                    // Between blocks: what address spaces dropped reaches the tier, which may
-                    // evict (releases first, then its decision).
-                    crate::jit::apply_gone(&mut self.jit);
+                    self.jit.heat = u64::from(m.page_heat(pc));
                     self.pending = match self.jit.plan(&front, id, &bytes, off, &warm) {
-                        Plan::None => None,
-                        Plan::Install(i) => Some(Pending::Install(mem_id, id, i)),
-                        Plan::Compile(req) => Some(Pending::Compile(mem_id, id, req)),
+                        Plan::None => {
+                            if self.jit.take_deferred() {
+                                m.uncount(pc);
+                            }
+                            None
+                        }
+                        Plan::Install(i) => {
+                            m.page_translated(pc);
+                            Some(Pending::Install(mem_id, id, i))
+                        }
+                        Plan::Compile(req) => {
+                            m.page_translated(pc);
+                            Some(Pending::Compile(mem_id, id, req))
+                        }
                     };
                     self.releases.extend(self.jit.take_releases());
                     if let Some(o) = self.proceed() {

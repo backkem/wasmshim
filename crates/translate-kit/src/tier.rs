@@ -66,10 +66,16 @@ pub trait Instantiate {
 pub trait FrontHalf {
     /// The module of the page `bytes` with block entries at `entries` (page offsets).
     fn page_module(&self, bytes: &[u8], entries: &[u16]) -> PageModule;
+
+    /// The guest instructions [`FrontHalf::page_module`] would translate for these entries,
+    /// without translating them (what [`Policy::budget`] weighs). The default translates.
+    fn insns(&self, bytes: &[u8], entries: &[u16]) -> usize {
+        self.page_module(bytes, entries).insns
+    }
 }
 
 /// When and how much to translate.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// Interpreted executions of a block before its page is translated (`0`: never).
     pub threshold: u32,
@@ -82,6 +88,28 @@ pub struct Policy {
     /// Most live records in the engine's memory: page states plus cached translations
     /// ([`Tier::records`]).
     pub max_records: u32,
+    /// Interpreted instructions in one page, since it was last reported, that make the page
+    /// hot whichever of its blocks runs next (`0`: only [`Policy::threshold`] does). The
+    /// engine counts them.
+    pub page_insns: u32,
+    /// A retranslation translates only the entries no translation of the page version has
+    /// yet (the earlier ones stay installed), instead of all of them again.
+    pub incremental: bool,
+    /// Retired instructions per guest instruction translated (`0`: no budget). A compile
+    /// waits until the machine has retired this many instructions for every instruction
+    /// translated so far, its own included ([`Tier::retired`]); the engine reports the page
+    /// again later. Installs from the cache are free.
+    pub budget: u32,
+    /// The engine looks a page up in the translation cache the first time it runs a block of
+    /// it (per address space and code version, [`Tier::probe`]): code translated before
+    /// (another process, an earlier run of the same program) runs translated from its first
+    /// execution instead of after [`Policy::threshold`] more.
+    pub probe: bool,
+    /// Interpreted instructions in a page, since its last translation, per guest instruction
+    /// the next translation would translate (`0`: off): a page is translated only once
+    /// interpreting it has cost about what translating it will ([`Tier::heat`]; the engine
+    /// counts with [`Policy::page_insns`]). Rent until the rent paid equals the price, then buy.
+    pub rent: u32,
 }
 
 impl Default for Policy {
@@ -92,6 +120,11 @@ impl Default for Policy {
             retranslations: 8,
             max_funcs: 1 << 20,
             max_records: 1 << 16,
+            page_insns: 0,
+            incremental: false,
+            budget: 0,
+            probe: false,
+            rent: 0,
         }
     }
 }
@@ -134,6 +167,15 @@ pub struct Stats {
     pub evicted: u64,
     /// Releases the host refused (the engine does not retry).
     pub release_errors: u64,
+    /// Translations (compiled or from the cache) of a page version translated before.
+    pub retranslated: u64,
+    /// Compiles put off by [`Policy::budget`].
+    pub deferred: u64,
+    /// Pages not translated yet because they have not paid [`Policy::rent`].
+    pub renting: u64,
+    /// Cache lookups of [`Tier::probe`], and the installs they found.
+    pub probes: u64,
+    pub probed: u64,
 }
 
 /// What the engine installs: block entries at page offsets, each `(offset, table slot, block
@@ -208,6 +250,16 @@ pub struct Tier {
     funcs: u64,
     /// Ranges to give back to the host, oldest first ([`Tier::take_releases`]).
     releases: Vec<(u32, u32)>,
+    /// Instructions the machine has retired so far: the engine sets it before [`Tier::plan`]
+    /// ([`Policy::budget`]).
+    pub retired: u64,
+    /// Instructions the page of the next [`Tier::plan`] interpreted since its last translation:
+    /// the engine sets it ([`Policy::rent`]).
+    pub heat: u64,
+    /// The last plan put its compile off ([`Tier::take_deferred`]).
+    deferred: bool,
+    /// [`Policy::budget`]: the retired instructions the last compile put off waits for.
+    wait: u64,
 }
 
 impl Tier {
@@ -304,43 +356,39 @@ impl Tier {
         warm: &[(u16, u32)],
     ) -> Plan {
         self.stats.hot += 1;
-        if !self.enabled() {
+        self.deferred = false;
+        if !self.enabled() || !self.page_state(page) {
             self.stats.refused += 1;
             return Plan::None;
         }
-        if !self.pages.contains_key(&page) {
-            // The page's older versions in this address space are dead: their states go.
-            let (space, at, version) = page;
-            let old: Vec<_> = self
-                .pages
-                .range((space, at, 0)..=(space, at, u64::MAX))
-                .map(|(k, _)| *k)
-                .filter(|k| k.2 != version)
-                .collect();
-            for k in old {
-                self.pages.remove(&k);
-            }
-            if !self.make_room(1, 0) {
-                self.stats.refused += 1;
-                return Plan::None;
-            }
-        }
-        let hot = self.pages.entry(page).or_default();
+        let hot = &self.pages[&page];
         if hot.translations >= self.policy.retranslations {
             self.stats.refused += 1;
             return Plan::None;
         }
-        let mut wanted = hot.entries.clone();
-        wanted.push(offset);
+        let mut new = Vec::with_capacity(warm.len() + 1);
+        new.push(offset);
         for &(o, n) in warm {
             if n >= self.policy.warm {
-                wanted.push(o);
+                new.push(o);
             }
         }
-        wanted.sort_unstable();
-        wanted.dedup();
-        hot.entries = wanted.clone();
-        hot.translations += 1;
+        new.sort_unstable();
+        new.dedup();
+        let all = union(&hot.entries, &new);
+        let wanted = if self.policy.incremental {
+            new.retain(|o| hot.entries.binary_search(o).is_err());
+            new
+        } else {
+            all.clone()
+        };
+        if wanted.is_empty() {
+            // Everything asked for is translated already (a block that only its translation's
+            // own code reaches, run interpreted after an indirect branch).
+            self.stats.refused += 1;
+            return Plan::None;
+        }
+        let again = hot.translations > 0;
         let key = page_key(bytes);
         let cached = self.by_key.get(&key).and_then(|ids| {
             ids.iter()
@@ -348,6 +396,7 @@ impl Tier {
                 .find(|id| covers(&self.translations[id].entries, &wanted))
         });
         if let Some(id) = cached {
+            self.commit(page, all, again);
             self.stats.cache_hits += 1;
             // Installed again: no longer idle while the engine installs it.
             let c = &self.translations[&id];
@@ -357,8 +406,32 @@ impl Tier {
                 entries: c.install.clone(),
             });
         }
+        // What the translation would translate (decoded, not translated), when a policy weighs it.
+        let size = if self.policy.rent > 0 || self.policy.budget > 0 {
+            front.insns(bytes, &wanted) as u64
+        } else {
+            0
+        };
+        if self.policy.rent > 0 && self.heat < size.saturating_mul(u64::from(self.policy.rent)) {
+            self.stats.renting += 1;
+            return Plan::None;
+        }
+        if self.policy.budget > 0 {
+            let budget = u64::from(self.policy.budget);
+            let need = (self.stats.insns + size).saturating_mul(budget);
+            if need > self.retired {
+                self.stats.deferred += 1;
+                self.deferred = true;
+                // Until then every compile waits ([`Tier::admits`]).
+                self.wait = need;
+                return Plan::None;
+            }
+        }
         let module = front.page_module(bytes, &wanted);
-        if !self.make_room(1, u64::from(module.funcs)) {
+        let room = self.make_room(1, u64::from(module.funcs));
+        // (A refusal for room counts as a translation of the page, as it always has.)
+        self.commit(page, all, again && room);
+        if !room {
             self.stats.refused += 1;
             return Plan::None;
         }
@@ -367,6 +440,100 @@ impl Tier {
             key,
             entries: wanted,
         })
+    }
+
+    /// Makes sure page version `page` has a state (its older versions' states go). `false` if
+    /// there is no room for one.
+    fn page_state(&mut self, page: (u64, u64, u64)) -> bool {
+        if self.pages.contains_key(&page) {
+            return true;
+        }
+        // The page's older versions in this address space are dead: their states go.
+        let (space, at, version) = page;
+        let old: Vec<_> = self
+            .pages
+            .range((space, at, 0)..=(space, at, u64::MAX))
+            .map(|(k, _)| *k)
+            .filter(|k| k.2 != version)
+            .collect();
+        for k in old {
+            self.pages.remove(&k);
+        }
+        if !self.make_room(1, 0) {
+            return false;
+        }
+        self.pages.insert(page, HotPage::default());
+        true
+    }
+
+    /// A translation of `page` goes ahead: the page has `entries` from now on.
+    fn commit(&mut self, page: (u64, u64, u64), entries: Vec<u16>, again: bool) {
+        if again {
+            self.stats.retranslated += 1;
+        }
+        if let Some(hot) = self.pages.get_mut(&page) {
+            hot.entries = entries;
+            hot.translations = hot.translations.saturating_add(1);
+        }
+    }
+
+    /// Before [`Tier::plan`], with the instructions the machine retired so far: `false` (and
+    /// the report counts as put off) while [`Policy::budget`] cannot allow any compile yet, so
+    /// the engine skips the plan and reports the block again later. Cheap: no page is read.
+    pub fn admits(&mut self, retired: u64) -> bool {
+        self.retired = retired;
+        let budget = u64::from(self.policy.budget);
+        if budget == 0
+            || (self.stats.insns.saturating_mul(budget) <= retired && self.wait <= retired)
+        {
+            return true;
+        }
+        self.stats.hot += 1;
+        self.stats.deferred += 1;
+        false
+    }
+
+    /// `true` once after a [`Tier::plan`] that put its compile off ([`Policy::budget`]): the
+    /// engine should report the page again later (it counts the block from zero).
+    pub fn take_deferred(&mut self) -> bool {
+        core::mem::take(&mut self.deferred)
+    }
+
+    /// [`Policy::probe`]: page version `page` (bytes `bytes`) runs for the first time in its
+    /// address space. A cached translation of the same content (the one with the most entries)
+    /// to install, or `None` (no such translation, or no room for the page's state).
+    pub fn probe(&mut self, page: (u64, u64, u64), bytes: &[u8]) -> Option<Installed> {
+        if !self.enabled() || !self.policy.probe || self.translations.is_empty() {
+            return None;
+        }
+        self.stats.probes += 1;
+        let key = page_key(bytes);
+        self.by_key.get(&key)?;
+        if !self.page_state(page) {
+            return None;
+        }
+        // Making room evicts idle translations only: look the key up again after it.
+        let id = self.by_key.get(&key).and_then(|ids| {
+            ids.iter()
+                .copied()
+                .max_by_key(|id| (self.translations[id].entries.len(), *id))
+        })?;
+        let c = &self.translations[&id];
+        let (tick, entries, install) = (c.tick, c.entries.clone(), c.install.clone());
+        self.idle.remove(&(tick, id));
+        if let Some(hot) = self.pages.get_mut(&page) {
+            hot.entries = union(&hot.entries, &entries);
+        }
+        self.stats.probed += 1;
+        Some(Installed {
+            id,
+            entries: install,
+        })
+    }
+
+    /// The entries translation `id` translated (page offsets, sorted), while it is cached.
+    pub fn entries(&self, id: u32) -> Option<&[u16]> {
+        self.translations.get(&id).map(|c| c.entries.as_slice())
     }
 
     /// The host's answer to a [`Plan::Compile`]: the table index of `f0`, or `None` if it
@@ -501,6 +668,14 @@ impl Tier {
             }
         }
     }
+}
+
+/// The sorted union of two sorted lists.
+fn union(a: &[u16], b: &[u16]) -> Vec<u16> {
+    let mut v: Vec<u16> = a.iter().chain(b).copied().collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// `true` if the sorted `have` contains every element of the sorted `want`.
@@ -752,6 +927,89 @@ mod tests {
             t.unused(i.id);
         }
         assert_eq!(t.stats.compiled, 20, "every version translated");
+    }
+
+    #[test]
+    fn an_incremental_retranslation_translates_only_new_entries() {
+        let mut t = Tier::new(Policy {
+            threshold: 1,
+            incremental: true,
+            ..Policy::default()
+        });
+        let mut host = Host::default();
+        let page = [5u8; 4096];
+        let a = t
+            .hot(&Fake, &mut host, (1, 0, 0), &page, 0x10, &[(0x20, 2)])
+            .unwrap();
+        t.installed(a.id, 1);
+        assert_eq!(a.entries.len(), 2);
+        let b = t
+            .hot(&Fake, &mut host, (1, 0, 0), &page, 0x30, &[(0x20, 9)])
+            .unwrap();
+        assert_eq!(b.entries, [(0x30, 101, 0)], "only the new entry");
+        assert_eq!(t.stats.retranslated, 1);
+        // Nothing new: nothing to translate.
+        assert!(
+            t.hot(&Fake, &mut host, (1, 0, 0), &page, 0x30, &[])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rent_and_budget_put_a_compile_off_until_it_is_paid_for() {
+        let mut t = Tier::new(Policy {
+            threshold: 1,
+            rent: 100,
+            budget: 1000,
+            ..Policy::default()
+        });
+        let mut host = Host::default();
+        let page = [6u8; 4096];
+        // Two entries (the fake translates one instruction each): rent 200, budget 2 000.
+        let warm = [(0x20, 5)];
+        t.heat = 199;
+        assert!(t.admits(1_000_000));
+        assert!(
+            t.hot(&Fake, &mut host, (1, 0, 0), &page, 0x10, &warm)
+                .is_none()
+        );
+        assert_eq!(t.stats.renting, 1);
+        t.heat = 200;
+        assert!(t.admits(1999));
+        assert!(
+            t.hot(&Fake, &mut host, (1, 0, 0), &page, 0x10, &warm)
+                .is_none()
+        );
+        assert!(t.take_deferred(), "the budget put it off");
+        assert!(
+            !t.admits(1999),
+            "and every compile waits until it allows one"
+        );
+        assert!(t.admits(2000));
+        assert!(
+            t.hot(&Fake, &mut host, (1, 0, 0), &page, 0x10, &warm)
+                .is_some()
+        );
+        assert_eq!((t.stats.compiled, t.stats.deferred), (1, 2));
+    }
+
+    #[test]
+    fn a_probe_installs_the_cached_translation_with_the_most_entries() {
+        let mut t = Tier::new(Policy {
+            threshold: 1,
+            probe: true,
+            ..Policy::default()
+        });
+        let mut host = Host::default();
+        let page = [7u8; 4096];
+        assert!(t.probe((1, 0, 0), &page).is_none(), "nothing cached yet");
+        let a = hot(&mut t, &mut host, (1, 0, 0), &page, 0x10).unwrap();
+        let b = hot(&mut t, &mut host, (1, 0, 0), &page, 0x20).unwrap();
+        let p = t.probe((2, 0x7000, 0), &page).expect("cached");
+        assert_eq!(p.id, b.id, "two entries beat one");
+        assert_ne!(p.id, a.id);
+        assert!(t.probe((3, 0, 0), &[8; 4096]).is_none(), "other bytes");
+        assert_eq!((t.stats.probes, t.stats.probed), (2, 1));
     }
 
     #[test]

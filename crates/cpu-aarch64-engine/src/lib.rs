@@ -31,6 +31,8 @@ pub mod dispatch;
 pub mod jit;
 pub mod local;
 pub mod mem;
+#[cfg(feature = "model")]
+pub mod model;
 pub mod profile;
 #[cfg(feature = "core-module")]
 pub mod remote;

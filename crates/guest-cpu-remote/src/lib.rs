@@ -200,8 +200,9 @@ pub mod service {
     /// [`wasmshim_cpu::GuestMemory::set_watch`] (no pairs: clear the view).
     pub const SET_WATCH: u32 = 32;
     /// `() -> [hot, compiled, cache hits, declined, refused, functions, wasm bytes, page states,
-    /// cached translations, entries]`: the run-time tier's counters and what it holds in the
-    /// engine's memory (never guest-visible).
+    /// cached translations, entries, evicted, release errors, live functions, idle
+    /// translations, instructions translated, retranslations]`: the run-time tier's counters
+    /// and what it holds in the engine's memory (never guest-visible).
     pub const TIER_STATS: u32 = 33;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
@@ -219,6 +220,16 @@ pub mod config {
     pub const MAX_FUNCS: u64 = 3;
     /// Most records the run-time tier keeps (page states plus cached translations).
     pub const MAX_RECORDS: u64 = 4;
+    /// The run-time tier's policy (`wasmshim_translate::tier::Policy`): `warm`,
+    /// `retranslations`, `page_insns`, `incremental` (0 or 1), `budget`, `probe` (0 or 1),
+    /// `rent`.
+    pub const WARM: u64 = 5;
+    pub const RETRANSLATIONS: u64 = 6;
+    pub const PAGE_INSNS: u64 = 7;
+    pub const INCREMENTAL: u64 = 8;
+    pub const BUDGET: u64 = 9;
+    pub const PROBE: u64 = 10;
+    pub const RENT: u64 = 11;
 }
 
 /// `RUN` reply kinds.

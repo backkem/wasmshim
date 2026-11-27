@@ -10,6 +10,7 @@ wit_bindgen::generate!({ world: "translate:jit/engine", path: "../../crates/tran
 use translate::jit::jit::{Error, instantiate, release};
 
 /// `translate:jit` as the engine's [`wasmshim_aarch64_engine::jit::Instantiate`].
+#[cfg_attr(feature = "jit-model", allow(dead_code))]
 struct HostJit {
     /// The host said `unsupported`: stop asking.
     off: bool,
@@ -42,18 +43,31 @@ impl wasmshim_aarch64_engine::jit::Instantiate for HostJit {
 }
 
 /// Turns the tier on (`threshold` 0: off), within `max_records` live records and `max_funcs`
-/// live functions (`--jit-max-records`, `--jit-max-funcs`).
-pub fn enable(threshold: u32, max_records: u32, max_funcs: u32) {
+/// live functions (`--jit-max-records`, `--jit-max-funcs`), with the rest of `policy`
+/// (`--jit-policy`).
+pub fn enable(
+    threshold: u32,
+    max_records: u32,
+    max_funcs: u32,
+    policy: wasmshim_aarch64_engine::jit::Policy,
+) {
     if threshold == 0 {
         return;
     }
+    // Feature `jit-model`: the tier's work counted, nothing it translates run
+    // (`wasmshim_aarch64_engine::model`).
+    #[cfg(feature = "jit-model")]
+    let host: Box<dyn wasmshim_aarch64_engine::jit::Instantiate> =
+        Box::new(wasmshim_aarch64_engine::model::Host::default());
+    #[cfg(not(feature = "jit-model"))]
+    let host: Box<dyn wasmshim_aarch64_engine::jit::Instantiate> = Box::new(HostJit { off: false });
     wasmshim_aarch64_engine::jit::enable(
-        Box::new(HostJit { off: false }),
+        host,
         wasmshim_aarch64_engine::jit::Policy {
             threshold,
             max_records,
             max_funcs,
-            ..Default::default()
+            ..policy
         },
     );
 }
