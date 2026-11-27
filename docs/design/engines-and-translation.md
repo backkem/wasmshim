@@ -167,6 +167,43 @@ translates it when it is hot again. The stale translation is never entered.
 against the interpreter, through `EngineInstance`, for a write-xor-execute page and a writable
 executable one.
 
+**Reclaiming.** A guest that rewrites code for hours keeps running translated:
+- *When a translation is dead.* Each cached translation counts its users: the installed regions
+  in live address spaces. A region goes when its page's code version moves (a listed code
+  change kills the page's stale regions at once, from the dispatcher, instead of at their next
+  lookup; exactly the ones a lookup would kill), when a retranslation takes over every one of
+  its entries, or when its address space goes (exec, exit). A translation without users is
+  *idle*. Page states go when their page's code changes or their address space goes.
+- *Eviction.* Idle translations stay cached by content (a JIT often writes the same code again;
+  fork and exec map the same pages) until room is needed; then the least recently installed
+  goes first. The order is the tier's own install counter, never time or host state, so two
+  runs of one machine evict the same translations and report the same statistics. An evicted
+  translation's functions are given back (`release` in
+  [`jit.wit`](../../crates/translate-kit/wit/jit.wit); `STATUS_RELEASE` for a host of the
+  engine core module, `wasmshim_cpu_remote::abi`).
+- *Why a released slot is never called.* Translated code reaches another module's functions
+  only by loading a slot from the address space's chain table (with the target pc and the
+  epoch checked), never through an index built into a module; calls between the regions of
+  one page stay inside their module. Every `map`, `fast` and chain entry naming a slot belongs
+  to a pc of a live region of the translation that owns it (`kill` clears all of them), and a
+  translation is released only with no live region in any address space. Releases happen only
+  from the dispatcher, between blocks: translated code is on the stack only inside `exec`, it
+  returns to the dispatcher before any event (a system call, a fault) is reported, so a parked
+  thread holds no frame of it and resumes only through a lookup
+  (`dispatch::in_translated`, asserted where releases are issued).
+- *Caps* count live things: `Policy::max_funcs` live functions in the host's table
+  (default 2^20) and `Policy::max_records` live records (page states plus cached translations,
+  default 65,536), the node's `--jit-max-funcs` and `--jit-max-records`. Room is made by
+  evicting idle translations; the tier refuses new code (it then runs interpreted) only while
+  every cached translation is in use.
+
+`generated_code.rs` measures it: one page rewritten 2,000 times under `max_funcs` 48 and
+`max_records` 64, each version run hot, every version translated and exact, the table steady
+at 825 slots and the engine's memory at 2,359,296 bytes from the 100th rewrite on, with 5,975
+modules released and 5,974 of them placed in released slots. Content cycling over 8 versions:
+with room for all 8, 0.05 compiles and 2.95 cache hits per rewrite; with room for one (as
+evicting idle translations at once would be), 3 compiles per rewrite.
+
 **Profiling.** `profile::ProfCpu` is the interpreter one block at a time, counting block
 entries; hot blocks are recorded as `PageProfile`s keyed by content, the input of
 `wasmshim_aarch64_translate::aot::translate_page` and `object`. A `Profile` also keeps each
@@ -303,13 +340,11 @@ cleared between runs) and [`atomics.rs`](../../crates/linux-host-wasmtime/tests/
   carry no state pointer): one cell on `wasm32`, one per thread natively
   ([`state.rs`](../../crates/cpu-aarch64-engine/src/state.rs)). Engines on different native
   threads are independent; engines on one thread share the run-time tier and the counters.
-- The run-time tier reclaims nothing: every version of a page that was hot keeps a page state,
-  every translation stays cached by content, and the host's table never shrinks. It stops
-  translating (new code then runs interpreted) at `Policy::max_funcs` table functions
-  (default 2^20) or `Policy::max_records` records (page states plus cached translations,
-  default 65,536), which bounds what it keeps in the engine's memory. Measured for one code page
-  rewritten 299 times, each version run hot (`generated_code.rs`, `churn`): per rewrite three
-  compiles, five table slots, four records (one page state, three translations) with 15 block
-  entries, and about 0.7 KB of engine memory, so the record cap is reached after about 16,000
-  such rewrites.
+- The run-time tier's memory is bounded by its caps: at most `max_records` records (about 165
+  bytes each, measured, so about 11 MB at the default 65,536) and, with a host that honours
+  `release`, at most `max_funcs` live functions in the host's table and their compiled code.
+  A host that ignores `release` keeps every module it was given and its table only grows.
+- When code changes are not listed page by page (too many pages at once, or a shared object
+  stored to from elsewhere), every page with regions is checked: a cost per address space of
+  its translated pages, paid only then.
 - The remote engine's host-facing services assume a trusted host and panic on bad arguments.

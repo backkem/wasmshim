@@ -16,7 +16,7 @@ const OTHER: u64 = CODE + PAGE_SIZE;
 /// does).
 fn install(m: &mut EngineMem, pc: u64, slot: u32) {
     let ((_, page, version), _, _) = m.hot_page(pc).expect("a readable page");
-    m.install_page(page, version, &[((pc & 0xfff) as u16, slot, 0)]);
+    m.install_page(page, version, &[((pc & 0xfff) as u16, slot, 0)], 0);
 }
 
 fn engine_mem() -> EngineMem {
@@ -117,7 +117,7 @@ fn translations_need_an_executable_page() {
     assert!(m.hot_page(CODE).is_none(), "nothing to translate");
     // An install for the page's current version is refused too.
     let version = m.code_version(CODE);
-    m.install_page(CODE, version, &[(0, 7, 0)]);
+    m.install_page(CODE, version, &[(0, 7, 0)], 0);
     assert_eq!(m.lookup(CODE), None);
     assert_eq!(m.lookup(OTHER), Some((6, 0)), "other pages keep theirs");
     // Executable again: translations of the new version are valid.

@@ -92,7 +92,17 @@ struct RegionRec {
     version: u64,
     checked: u32,
     pcs: Vec<u64>,
+    /// The page it translates (`page_regions`).
+    vpn: u64,
+    /// The run-time tier's translation it belongs to, or [`AOT`].
+    translation: u32,
+    /// Entries of `map` that point at it: a region whose entries were all taken over by a
+    /// newer translation of the same code is superseded.
+    live: u32,
 }
+
+/// [`RegionRec::translation`] of an ahead-of-time region.
+const AOT: u32 = u32::MAX;
 
 /// A page as the run-time tier sees it ([`EngineMem::hot_page`]): (address space, page address,
 /// code version), its bytes, and the interpreted executions of its blocks (page offset, count).
@@ -137,6 +147,12 @@ pub struct EngineMem {
     map: BTreeMap<u64, Tr>,
     fast: Box<[(u64, Tr)]>,
     regions: Vec<Option<RegionRec>>,
+    /// Indices of `regions` that are free again (a killed region leaves no entry behind).
+    free_regions: Vec<u32>,
+    /// The live regions of each page, so a page whose code changes loses them at once.
+    page_regions: BTreeMap<u64, Vec<u32>>,
+    /// The run-time tier has seen this address space (a hot page): it must hear when it goes.
+    tier_seen: Cell<bool>,
     epoch: u64,
     /// [`wasmshim_cpu::SharedPages::code_epoch`] at the last `sync`.
     shared_code: u64,
@@ -207,6 +223,9 @@ impl EngineMem {
             // there, and its lookup must find nothing (it then faults in the interpreter).
             fast: vec![(u64::MAX, NONE); FAST].into_boxed_slice(),
             regions: Vec::new(),
+            free_regions: Vec::new(),
+            page_regions: BTreeMap::new(),
+            tier_seen: Cell::new(false),
             epoch: u64::MAX,
             shared_code: 0,
             shared_writes: 0,
@@ -480,14 +499,92 @@ impl EngineMem {
                 Some(pages) if !shared_moved => {
                     for vpn in pages {
                         self.unchain_page(vpn);
+                        // Its stale regions go now rather than at their next lookup, so the
+                        // run-time tier can reuse what they held (`kill_page`), and the tier's
+                        // state of the page's old code goes too.
+                        self.kill_page(vpn);
+                        if self.tier_seen.get() {
+                            crate::jit::note(crate::jit::Gone::Page(self.space(), vpn << 12));
+                        }
                     }
                 }
                 _ => {
                     self.chain_epoch = self.chain_epoch.wrapping_add(1);
                     self.chain_pages.fill(0);
+                    // Not listed (too many pages changed at once): every page with regions is
+                    // checked, so stale ones still go now (rare: a large mapping).
+                    let pages: Vec<u64> = self.page_regions.keys().copied().collect();
+                    for vpn in pages {
+                        self.kill_page(vpn);
+                    }
                 }
             }
         }
+    }
+
+    /// Kills the regions of page `vpn` whose code version is not the page's now: exactly the
+    /// ones a lookup would kill, only sooner. `sync` calls it, which only `lookup` and
+    /// `install_page` call: from the dispatcher, never inside translated code.
+    fn kill_page(&mut self, vpn: u64) {
+        let Some(list) = self.page_regions.get(&vpn) else {
+            return;
+        };
+        let version = self.mem.code_version(vpn << 12);
+        let stale: Vec<u32> = list
+            .iter()
+            .copied()
+            .filter(|&r| {
+                self.regions[r as usize]
+                    .as_ref()
+                    .is_some_and(|rec| rec.version != version)
+            })
+            .collect();
+        for r in stale {
+            self.kill(r);
+        }
+    }
+
+    /// A new region record; its index is reused from a killed one where there is one.
+    fn new_region(&mut self, vpn: u64, version: u64, translation: u32) -> u32 {
+        let rec = RegionRec {
+            version,
+            checked: self.generation,
+            pcs: Vec::new(),
+            vpn,
+            translation,
+            live: 0,
+        };
+        let region = match self.free_regions.pop() {
+            Some(r) => {
+                self.regions[r as usize] = Some(rec);
+                r
+            }
+            None => {
+                self.regions.push(Some(rec));
+                (self.regions.len() - 1) as u32
+            }
+        };
+        self.page_regions.entry(vpn).or_default().push(region);
+        self.stats.regions += 1;
+        region
+    }
+
+    /// Puts `tr` in `map` for `pc`: the region it replaces loses an entry, and is returned if
+    /// that was its last one (superseded).
+    fn map_insert(&mut self, pc: u64, tr: Tr) -> Option<u32> {
+        if let Some(Some(rec)) = self.regions.get_mut(tr.region as usize) {
+            rec.live += 1;
+        }
+        let old = self.map.insert(pc, tr)?;
+        if old.region == tr.region {
+            if let Some(Some(rec)) = self.regions.get_mut(tr.region as usize) {
+                rec.live -= 1;
+            }
+            return None;
+        }
+        let rec = self.regions.get_mut(old.region as usize)?.as_mut()?;
+        rec.live = rec.live.saturating_sub(1);
+        (rec.live == 0).then_some(old.region)
     }
 
     /// Clears the chain entries whose targets are in page `vpn` (if it may have any).
@@ -622,7 +719,8 @@ impl EngineMem {
             idx: u32::from(e.block),
             region,
         };
-        self.map.insert(pc, tr);
+        // (A miss: nothing was in `map` for `pc`, so nothing is superseded.)
+        let _ = self.map_insert(pc, tr);
         if let Some(Some(rec)) = self.regions.get_mut(region as usize) {
             rec.pcs.push(pc);
         }
@@ -633,13 +731,7 @@ impl EngineMem {
     /// A region record for page `vpn` at code `version`, which the directory has; the
     /// page's cached misses go (they were looked up before the page was found).
     fn record_page(&mut self, vpn: u64, version: u64) -> u32 {
-        let region = self.regions.len() as u32;
-        self.regions.push(Some(RegionRec {
-            version,
-            checked: self.generation,
-            pcs: Vec::new(),
-        }));
-        self.stats.regions += 1;
+        let region = self.new_region(vpn, version, AOT);
         self.stats.aot_regions += 1;
         // The page's 1 024 instruction slots index 1 024 consecutive fast slots.
         let first = ((vpn << 10) as usize) & (FAST - 1);
@@ -651,11 +743,32 @@ impl EngineMem {
         region
     }
 
+    /// Drops `region` and every way to reach it: its entries in `map`, `fast` and the chain
+    /// table go (a chain entry names a slot, not a region, so every entry for each of its pcs
+    /// goes). Its index is free again; a run-time translation hears it lost a user.
     fn kill(&mut self, region: u32) {
         let Some(rec) = self.regions[region as usize].take() else {
             return;
         };
         self.stats.killed += 1;
+        self.free_regions.push(region);
+        if let Some(list) = self.page_regions.get_mut(&rec.vpn) {
+            list.retain(|&r| r != region);
+            if list.is_empty() {
+                self.page_regions.remove(&rec.vpn);
+            }
+        }
+        if rec.translation == AOT {
+            // The directory page's record names this region: it is gone (the page is looked
+            // up again for its new code).
+            if let Some(st) = self.aot_pages.get_mut(&rec.vpn)
+                && st.page.is_some_and(|(_, r)| r == region)
+            {
+                st.page = None;
+            }
+        } else {
+            crate::jit::note(crate::jit::Gone::Region(rec.translation));
+        }
         for pc in rec.pcs {
             if self.map.get(&pc).is_some_and(|t| t.region == region) {
                 self.map.remove(&pc);
@@ -733,33 +846,45 @@ impl EngineMem {
             })
             .collect();
         // The address is only a tag: the version is never reused by another address space
-        // (`GuestMemory::code_version`), so an `EngineMem` allocated where a freed one was
-        // cannot inherit its per-page tier state.
-        let space = self as *const Self as usize as u64;
+        // (`GuestMemory::code_version`), and when this address space goes the tier forgets
+        // the tag (`Drop`), so one allocated where it was cannot inherit its page states.
+        self.tier_seen.set(true);
+        let space = self.space();
         Some(((space, page, version), bytes, warm))
     }
 
-    /// Installs run-time translations of the page at `page` for code version `version`: each
-    /// entry is (page offset, table slot of its region function, block index), grouped by
-    /// function (`wasmshim_translate::tier::Install`). Nothing is installed if the page's code
-    /// changed since `version` was read, or if the page is not executable.
-    pub fn install_page(&mut self, page: u64, version: u64, entries: &[(u16, u32, u16)]) {
+    /// This address space's tag for the run-time tier.
+    fn space(&self) -> u64 {
+        self as *const Self as usize as u64
+    }
+
+    /// Installs run-time translation `translation` of the page at `page` for code version
+    /// `version`: each entry is (page offset, table slot of its region function, block index),
+    /// grouped by function (`wasmshim_translate::tier::Install`). Nothing is installed if the
+    /// page's code changed since `version` was read, or if the page is not executable. Returns
+    /// the regions installed (the translation's users here); a region whose every entry a new
+    /// one took over is superseded and goes.
+    pub fn install_page(
+        &mut self,
+        page: u64,
+        version: u64,
+        entries: &[(u16, u32, u16)],
+        translation: u32,
+    ) -> u32 {
         self.sync();
         if self.mem.code_version(page) != version || !self.executable(page) {
-            return;
+            return 0;
         }
+        let vpn = page >> 12;
         let mut func = u32::MAX;
         let mut region = 0;
+        let mut regions = 0;
+        let mut superseded = Vec::new();
         for &(offset, slot, block) in entries {
             if slot != func {
                 func = slot;
-                region = self.regions.len() as u32;
-                self.regions.push(Some(RegionRec {
-                    version,
-                    checked: self.generation,
-                    pcs: Vec::new(),
-                }));
-                self.stats.regions += 1;
+                region = self.new_region(vpn, version, translation);
+                regions += 1;
                 self.stats.jit_regions += 1;
             }
             let at = page + u64::from(offset);
@@ -768,13 +893,40 @@ impl EngineMem {
                 idx: u32::from(block),
                 region,
             };
-            self.map.insert(at, tr);
+            superseded.extend(self.map_insert(at, tr));
             let h = ((at >> 2) as usize) & (FAST - 1);
             self.fast[h] = (at, tr);
             if let Some(Some(rec)) = self.regions.get_mut(region as usize) {
                 rec.pcs.push(at);
             }
         }
+        for r in superseded {
+            // Only run-time regions (an ahead-of-time page record stays its page's), and only
+            // if nothing took an entry back meanwhile.
+            if self.regions[r as usize]
+                .as_ref()
+                .is_some_and(|rec| rec.live == 0 && rec.translation != AOT)
+            {
+                self.kill(r);
+            }
+        }
+        regions
+    }
+}
+
+/// An address space the run-time tier saw goes: its run-time regions lose their user, and its
+/// page states go (queued for the dispatcher, `crate::jit`).
+impl Drop for EngineMem {
+    fn drop(&mut self) {
+        if !self.tier_seen.get() && self.stats.jit_regions == 0 {
+            return;
+        }
+        for rec in self.regions.iter().flatten() {
+            if rec.translation != AOT {
+                crate::jit::note(crate::jit::Gone::Region(rec.translation));
+            }
+        }
+        crate::jit::note(crate::jit::Gone::Space(self.space()));
     }
 }
 

@@ -21,7 +21,7 @@
 
 pub mod blob;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use wasmshim_cpu_remote::abi;
@@ -79,6 +79,27 @@ pub struct HostStats {
     pub wasm_bytes: u64,
     /// Calls into the engine.
     pub calls: u64,
+    /// Modules the engine gave back (slots set to null).
+    pub released: u64,
+    /// Modules put in slots released earlier (no table growth).
+    pub reused: u64,
+    /// Releases refused: not exactly one live module.
+    pub bad_releases: u64,
+    /// Slots holding live translated functions now.
+    pub live_slots: u64,
+}
+
+/// What a host does with the functions the engine gives back ([`EngineInstance::set_releases`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Releases {
+    /// Null the slots and hand them out again (first fit, else the table grows).
+    #[default]
+    Reuse,
+    /// Null the slots and never hand them out again: a released slot that is called traps
+    /// (for tests that nothing reaches it).
+    Poison,
+    /// Keep everything, as a host without `release` would.
+    Ignore,
 }
 
 /// An instantiated engine module and the translated code it asked for.
@@ -95,6 +116,13 @@ pub struct EngineInstance {
     /// Exports a translated module may import.
     importable: Vec<String>,
     stats: HostStats,
+    /// Live modules: first slot → functions.
+    live: BTreeMap<u32, u32>,
+    /// Released runs free to hand out: first slot → length.
+    free: BTreeMap<u32, u32>,
+    releases: Releases,
+    /// Every release asked for, in order (for tests comparing runs).
+    release_log: Vec<(u32, u32)>,
 }
 
 impl EngineInstance {
@@ -168,6 +196,10 @@ impl EngineInstance {
             cache: HashMap::new(),
             importable,
             stats: HostStats::default(),
+            live: BTreeMap::new(),
+            free: BTreeMap::new(),
+            releases: Releases::default(),
+            release_log: Vec::new(),
         };
         me.check_io()?;
         Ok(me)
@@ -188,6 +220,16 @@ impl EngineInstance {
     /// Host-side counters.
     pub fn stats(&self) -> HostStats {
         self.stats
+    }
+
+    /// What to do with the functions the engine gives back (default: reuse their slots).
+    pub fn set_releases(&mut self, releases: Releases) {
+        self.releases = releases;
+    }
+
+    /// Every release the engine asked for, in order.
+    pub fn release_log(&self) -> &[(u32, u32)] {
+        &self.release_log
     }
 
     /// Slots in the engine's function table (its own functions plus every translated one; a
@@ -259,6 +301,12 @@ impl EngineInstance {
                     let slot = self.compile_request()?;
                     self.put_u32(abi::IO_REQ_SLOT, slot);
                 }
+                abi::STATUS_RELEASE => {
+                    let first = self.get_u32(abi::IO_REQ_SLOT);
+                    let funcs = self.get_u32(abi::IO_REQ_FUNCS);
+                    let ok = self.release(first, funcs)?;
+                    self.put_u32(abi::IO_REQ_SLOT, u32::from(!ok));
+                }
                 s => return Err(trap(format!("unknown call status {s}"))),
             }
         }
@@ -298,10 +346,26 @@ impl EngineInstance {
             .linker
             .instantiate(&mut self.store, &module)
             .map_err(invalid)?;
-        let base = self
-            .table
-            .grow(&mut self.store, u64::from(funcs), Ref::Func(None))
-            .map_err(trap)?;
+        // Only now the slots: a released run that fits (first fit), else new ones.
+        let reusable = self
+            .free
+            .iter()
+            .find(|&(_, &n)| n >= funcs)
+            .map(|(&at, &n)| (at, n));
+        let base = match reusable {
+            Some((at, n)) => {
+                self.free.remove(&at);
+                if n > funcs {
+                    self.free.insert(at + funcs, n - funcs);
+                }
+                self.stats.reused += 1;
+                u64::from(at)
+            }
+            None => self
+                .table
+                .grow(&mut self.store, u64::from(funcs), Ref::Func(None))
+                .map_err(trap)?,
+        };
         for i in 0..funcs {
             let f = instance
                 .get_func(&mut self.store, &format!("f{i}"))
@@ -311,7 +375,45 @@ impl EngineInstance {
                 .map_err(trap)?;
         }
         self.stats.compile_time += started.elapsed();
-        u32::try_from(base).map_err(|_| trap("function table too large"))
+        let base = u32::try_from(base).map_err(|_| trap("function table too large"))?;
+        self.live.insert(base, funcs);
+        self.stats.live_slots += u64::from(funcs);
+        Ok(base)
+    }
+
+    /// Serves a release: `Ok(false)` if `first`, `funcs` is not exactly one live module.
+    fn release(&mut self, first: u32, funcs: u32) -> Result<bool, JitError> {
+        self.release_log.push((first, funcs));
+        if self.live.get(&first) != Some(&funcs) {
+            self.stats.bad_releases += 1;
+            return Ok(false);
+        }
+        if self.releases == Releases::Ignore {
+            return Ok(true);
+        }
+        self.live.remove(&first);
+        self.stats.released += 1;
+        self.stats.live_slots -= u64::from(funcs);
+        for i in 0..funcs {
+            self.table
+                .set(&mut self.store, u64::from(first + i), Ref::Func(None))
+                .map_err(trap)?;
+        }
+        if self.releases == Releases::Reuse {
+            // Merged with the free runs on either side.
+            let (mut at, mut n) = (first, funcs);
+            if let Some((&b, &m)) = self.free.range(..at).next_back()
+                && b + m == at
+            {
+                self.free.remove(&b);
+                (at, n) = (b, n + m);
+            }
+            if let Some(m) = self.free.remove(&(at + n)) {
+                n += m;
+            }
+            self.free.insert(at, n);
+        }
+        Ok(true)
     }
 
     /// The compiled module for `bytes`, from the cache or Cranelift.

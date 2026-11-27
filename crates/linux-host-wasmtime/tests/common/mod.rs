@@ -24,7 +24,7 @@ use wasmshim_cpu::{
     PagedMemory, Perms, SharedMemory, SharedPages,
 };
 use wasmshim_cpu_remote::{Remote, RemoteCpu, config};
-use wasmshim_wasmtime::{EngineInstance, engine_config};
+use wasmshim_wasmtime::{EngineInstance, HostStats, Releases, engine_config};
 use wasmtime::{Engine, Module};
 
 pub const PAGE: usize = PAGE_SIZE as usize;
@@ -255,6 +255,8 @@ pub struct Pair {
     objects: Vec<(Rc<SharedPages>, Rc<dyn SharedMemory>)>,
     /// The debugger's watch view set around every run ([`Pair::watch`]).
     view: Vec<(u64, Perms)>,
+    /// Other threads of the address space: (interpreter, engine) CPUs ([`Pair::switch`]).
+    threads: Vec<(Cpu, RemoteCpu<EngineInstance>)>,
 }
 
 /// Budget of one run: far more than any run here retires.
@@ -278,7 +280,49 @@ impl Pair {
             icpu: Cpu::new(),
             objects: Vec::new(),
             view: Vec::new(),
+            threads: Vec::new(),
         }
+    }
+
+    /// Another thread of this address space, with the current one's registers; returns its
+    /// number for [`Pair::switch`].
+    pub fn new_thread(&mut self) -> usize {
+        let ctx = self.icpu.context();
+        let mut icpu = Cpu::new();
+        icpu.set_context(&ctx);
+        let mut ecpu = self.remote.new_cpu();
+        ecpu.set_context(&ctx);
+        self.threads.push((icpu, ecpu));
+        self.threads.len() - 1
+    }
+
+    /// Makes thread `t` the current one (the current one takes its place).
+    pub fn switch(&mut self, t: usize) {
+        let (i, e) = &mut self.threads[t];
+        std::mem::swap(&mut self.icpu, i);
+        std::mem::swap(&mut self.ecpu, e);
+    }
+
+    /// Drops the address spaces last forked from (the process that forked exits).
+    pub fn drop_parent(&mut self) {
+        self.parents.pop().expect("a fork");
+    }
+
+    /// What the host does with the functions the engine gives back.
+    pub fn releases(&self, r: Releases) {
+        self.remote.with_link(|e| e.set_releases(r));
+    }
+
+    /// The host's counters, and every release it was asked for.
+    pub fn host(&self) -> (HostStats, Vec<(u32, u32)>) {
+        self.remote
+            .with_link(|e| (e.stats(), e.release_log().to_vec()))
+    }
+
+    /// Runs the current thread on from where it stopped (it must agree, as [`Pair::run`]).
+    pub fn resume(&mut self) -> Event {
+        let pc = self.icpu.pc();
+        self.run(pc)
     }
 
     pub fn map(&mut self, addr: u64, perms: Perms, bytes: &[u8]) {

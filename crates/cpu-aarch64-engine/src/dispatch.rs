@@ -106,6 +106,19 @@ instance_state! {
 
 const _: () = assert!(CTX_SIZE == 40);
 
+instance_state! {
+    /// Translated code is on the stack (inside [`exec`]): its frames are there until it
+    /// returns to the dispatcher, and only then may the run-time tier release functions.
+    fn exec_depth() -> *mut u32 = 0;
+}
+
+/// `true` while translated code is on the stack: from inside `jit_step` or `jit_fill`, which
+/// translated code calls. The run-time tier asserts it is not, where it releases.
+pub fn in_translated() -> bool {
+    // SAFETY: a plain read of this thread's cell.
+    unsafe { *exec_depth() > 0 }
+}
+
 /// Calls translated code at table index `slot`.
 #[cfg(target_arch = "wasm32")]
 fn exec(slot: u32, cpu: usize, tlb: usize, ctx: usize) -> i32 {
@@ -116,7 +129,12 @@ fn exec(slot: u32, cpu: usize, tlb: usize, ctx: usize) -> i32 {
     let f: Option<extern "C" fn(i32, i32, i32) -> i32> =
         unsafe { core::mem::transmute(slot as usize) };
     let f = f.expect("translated code at table slot 0");
-    f(cpu as i32, tlb as i32, ctx as i32)
+    // SAFETY: this thread's cell; translated code reaches only `step` and `fill`, which read it.
+    unsafe { *exec_depth() += 1 };
+    let code = f(cpu as i32, tlb as i32, ctx as i32);
+    // SAFETY: as above.
+    unsafe { *exec_depth() -= 1 };
+    code
 }
 
 /// Natively there is no translated code (it is Wasm): no translation is ever installed.

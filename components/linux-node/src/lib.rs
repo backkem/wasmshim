@@ -23,6 +23,10 @@ use wasmshim_linux::{Blob, BlobError, Config, Frontend};
 /// The run-time tier's default threshold (`--jit-threshold`).
 pub const DEFAULT_JIT_THRESHOLD: u32 = 128;
 
+/// The run-time tier's default caps (`--jit-max-records`, `--jit-max-funcs`): the engine's.
+pub const DEFAULT_JIT_MAX_RECORDS: u32 = 1 << 16;
+pub const DEFAULT_JIT_MAX_FUNCS: u32 = 1 << 20;
+
 /// Default guest environment.
 pub const DEFAULT_ENV: &[&str] = &[
     "PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
@@ -45,6 +49,12 @@ pub struct Options {
     /// translates its page (`0`: never). Only a build with the `jit` feature has the tier;
     /// others ignore it.
     pub jit_threshold: u32,
+    /// `--jit-max-records N`, `--jit-max-funcs N`: the run-time tier keeps at most this many
+    /// live records in the node's memory (page states and cached translations) and live
+    /// functions in its host's table; past them it evicts idle translations, and while every
+    /// one is in use, new code runs interpreted.
+    pub jit_max_records: u32,
+    pub jit_max_funcs: u32,
     /// `--profile-out PATH`: when the guest exits, write the profile of this `--engine
     /// profile` run there (a WASI path), as a profile file
     /// (`wasmshim_aarch64_engine::profile::format`). Only a build with the `profile-out`
@@ -130,6 +140,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         stats: false,
         engine: EngineChoice::Auto,
         jit_threshold: DEFAULT_JIT_THRESHOLD,
+        jit_max_records: DEFAULT_JIT_MAX_RECORDS,
+        jit_max_funcs: DEFAULT_JIT_MAX_FUNCS,
         profile_out: None,
         console: None,
         console_hints: false,
@@ -187,6 +199,18 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 o.jit_threshold = value("--jit-threshold")?
                     .parse()
                     .map_err(|e| format!("--jit-threshold: {e}"))?
+            }
+            "--jit-max-records" | "--jit-max-funcs" => {
+                let n: u32 = value(a)?.parse().map_err(|e| format!("{a}: {e}"))?;
+                // A plan needs room for two records (a page state and a translation).
+                if n < 2 {
+                    return Err(format!("{a} must be at least 2"));
+                }
+                if a == "--jit-max-records" {
+                    o.jit_max_records = n;
+                } else {
+                    o.jit_max_funcs = n;
+                }
             }
             "--ns-per-insn" => {
                 o.config.ns_per_insn = value("--ns-per-insn")?
@@ -682,6 +706,22 @@ mod tests {
         assert!(o.env.iter().any(|e| e.starts_with("PATH=")));
         assert!(parse_args(&s(&["--bogus", "x"])).is_err());
         assert!(parse_args(&s(&[])).is_err());
+        let o = parse_args(&s(&[
+            "--jit-max-records",
+            "64",
+            "--jit-max-funcs",
+            "256",
+            "/bin/sh",
+        ]))
+        .unwrap();
+        assert_eq!((o.jit_max_records, o.jit_max_funcs), (64, 256));
+        let o = parse_args(&s(&["/bin/sh"])).unwrap();
+        assert_eq!(
+            (o.jit_max_records, o.jit_max_funcs),
+            (DEFAULT_JIT_MAX_RECORDS, DEFAULT_JIT_MAX_FUNCS)
+        );
+        assert!(parse_args(&s(&["--jit-max-funcs", "1", "/bin/sh"])).is_err());
+        assert!(parse_args(&s(&["--jit-max-records", "x", "/bin/sh"])).is_err());
         assert_eq!(parse_args(&s(&["/bin/sh"])).unwrap().console, None);
         let o = parse_args(&s(&["--console", "/bin/sh"])).unwrap();
         assert_eq!(o.console, Some((80, 24)));

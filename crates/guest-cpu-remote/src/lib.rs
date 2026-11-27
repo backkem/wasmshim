@@ -39,7 +39,8 @@ use wasmshim_cpu::{
 /// * `EXPORT_INPUT` `(len: i32) -> i32`: the address of a buffer of at least `len` bytes for
 ///   the next call's input;
 /// * `EXPORT_CALL` `() -> i32`: performs the call described by the `Io` block and returns
-///   `STATUS_DONE` (the reply is in the block) or `STATUS_COMPILE` (see below).
+///   `STATUS_DONE` (the reply is in the block), `STATUS_COMPILE` or `STATUS_RELEASE` (see
+///   below).
 ///
 /// **Compile requests.** On `STATUS_COMPILE`, `req_ptr`/`req_len` hold a core module that
 /// may import only functions and the memory that the engine exports (module name `engine`),
@@ -48,6 +49,15 @@ use wasmshim_cpu::{
 /// `req_slot` (or `SLOT_DECLINED`) and calls `EXPORT_CALL` again to continue the same
 /// call. The engine decides what to translate and when; the host decides whether to compile.
 /// Neither choice may change what the guest observes.
+///
+/// **Release requests.** On `STATUS_RELEASE`, `req_slot` and `req_funcs` name one module a
+/// compile request installed (exactly its first index and function count): the engine is done
+/// with it, nothing it runs reaches those slots any more, and it asks only between blocks, never
+/// with translated code on the stack. The host may set the slots to null and hand the range out
+/// again; it writes 0 to `req_slot` if it took the range back (anything else: refused, counted
+/// by the engine, never retried) and calls `EXPORT_CALL` again to continue the same call. A host
+/// that ignores releases writes 0 and keeps the slots. (Added with the run-time tier's
+/// reclaiming; a host that predates it sees an unknown status.)
 pub mod abi {
     use core::mem::offset_of;
 
@@ -68,6 +78,8 @@ pub mod abi {
     pub const STATUS_DONE: i32 = 0;
     /// The engine asks for a module to be compiled before it can continue.
     pub const STATUS_COMPILE: i32 = 1;
+    /// The engine gives a module back before it continues (`req_slot`, `req_funcs`).
+    pub const STATUS_RELEASE: i32 = 2;
     /// `req_slot` value: the host did not install the module.
     pub const SLOT_DECLINED: u32 = u32::MAX;
 

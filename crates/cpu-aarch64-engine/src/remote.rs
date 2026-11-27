@@ -21,13 +21,22 @@ use wasmshim_cpu_remote::{
 
 use crate::dispatch::{Stop, Tier, dispatch};
 use crate::mem::EngineMem;
-use wasmshim_translate::tier::{Plan, Policy, Request, Tier as RunTier};
+use wasmshim_translate::tier::{Installed, Plan, Policy, Request, Tier as RunTier};
 
 /// How the host's call ended.
 pub enum Outcome {
     Done,
     /// A module waits in `req` for the host to compile.
     Compile,
+    /// The host may release the functions `release.0` .. `release.0 + release.1` (one module
+    /// the run-time tier evicted) before the call continues.
+    Release,
+}
+
+/// What the run-time tier decided, waiting behind the releases it queued.
+enum Pending {
+    Install(u32, (u64, u64, u64), Installed),
+    Compile(u32, (u64, u64, u64), Request),
 }
 
 struct RunState {
@@ -59,6 +68,11 @@ pub struct Engine {
     compile: Option<(u32, (u64, u64, u64), Request)>,
     pub req: Vec<u8>,
     pub req_funcs: u32,
+    /// Releases for the host, oldest first, then what the tier decided.
+    releases: alloc::collections::VecDeque<(u32, u32)>,
+    pending: Option<Pending>,
+    /// The release the host is serving (`Outcome::Release`).
+    pub release: (u32, u32),
     tier: Tier,
     stats: Stats,
 }
@@ -90,6 +104,9 @@ impl Engine {
             compile: None,
             req: Vec::new(),
             req_funcs: 0,
+            releases: alloc::collections::VecDeque::new(),
+            pending: None,
+            release: (0, 0),
             tier: Tier {
                 threshold: DEFAULT_THRESHOLD,
                 ..Tier::default()
@@ -166,6 +183,10 @@ impl Engine {
                 {
                     self.stats.regions += m.stats.regions;
                     self.stats.killed += m.stats.killed;
+                    // Its regions and page states are reported as it drops: given to the tier
+                    // now (it releases nothing here; only its planning does).
+                    drop(m);
+                    crate::jit::apply_gone(&mut self.jit);
                 }
             }
             service::NEW_CPU => {
@@ -391,6 +412,10 @@ impl Engine {
                     r.pages as u64,
                     r.translations as u64,
                     r.entries as u64,
+                    s.evicted,
+                    s.release_errors,
+                    r.funcs,
+                    r.idle as u64,
                 ]);
             }
             service::RUN => {
@@ -416,16 +441,65 @@ impl Engine {
         if let Some((mem, (_, page, version), req)) = self.compile.take() {
             let first = (slot != abi::SLOT_DECLINED).then_some(slot);
             match self.jit.compiled(req, first) {
-                Some(install) => self
-                    .mem(u64::from(mem))
-                    .install_page(page, version, &install),
+                Some(installed) => self.install(mem, page, version, &installed),
                 None => self.stats.declined += 1,
             }
         }
+        self.continue_run()
+    }
+
+    /// Continues a call after a release (`ok`: the host took the range back).
+    pub fn released(&mut self, ok: bool) -> Outcome {
+        if !ok {
+            self.jit.release_failed();
+        }
+        if let Some(o) = self.proceed() {
+            return o;
+        }
+        self.continue_run()
+    }
+
+    fn continue_run(&mut self) -> Outcome {
         if self.run.is_some() {
             self.dispatch()
         } else {
             Outcome::Done
+        }
+    }
+
+    fn install(&mut self, mem: u32, page: u64, version: u64, installed: &Installed) {
+        let regions =
+            self.mem(u64::from(mem))
+                .install_page(page, version, &installed.entries, installed.id);
+        self.jit.installed(installed.id, regions);
+    }
+
+    /// The next step of what the tier decided: a release for the host, then the install or
+    /// the compile request. `None` when the run continues.
+    fn proceed(&mut self) -> Option<Outcome> {
+        if let Some(r) = self.releases.pop_front() {
+            debug_assert!(
+                !crate::dispatch::in_translated(),
+                "releases happen only between blocks"
+            );
+            self.release = r;
+            return Some(Outcome::Release);
+        }
+        match self.pending.take()? {
+            Pending::Install(mem, (_, page, version), installed) => {
+                self.install(mem, page, version, &installed);
+                None
+            }
+            Pending::Compile(mem, id, req) => {
+                self.req = req.module.bytes.clone();
+                self.req_funcs = req.module.funcs;
+                let s = &mut self.tier.stats;
+                s.compiles += 1;
+                s.wasm_bytes += self.req.len() as u64;
+                s.insns_translated += req.module.insns as u64;
+                self.compile = Some((mem, id, req));
+                Some(Outcome::Compile)
+            }
         }
     }
     /// `RUN`: the shared dispatcher, until an event or a compile request.
@@ -451,22 +525,20 @@ impl Engine {
                         continue;
                     };
                     let off = (pc & 0xfff) as u16;
-                    match self.jit.plan(&front, id, &bytes, off, &warm) {
-                        Plan::None => {}
-                        Plan::Install(install) => m.install_page(id.1, id.2, &install),
-                        Plan::Compile(req) => {
-                            self.req = req.module.bytes.clone();
-                            self.req_funcs = req.module.funcs;
-                            let s = &mut self.tier.stats;
-                            s.compiles += 1;
-                            s.wasm_bytes += self.req.len() as u64;
-                            s.insns_translated += req.module.insns as u64;
-                            self.compile = Some((mem_id, id, req));
-                            if let Some(r) = self.run.as_mut() {
-                                r.left = left;
-                            }
-                            return Outcome::Compile;
+                    // Between blocks: what address spaces dropped reaches the tier, which may
+                    // evict (releases first, then its decision).
+                    crate::jit::apply_gone(&mut self.jit);
+                    self.pending = match self.jit.plan(&front, id, &bytes, off, &warm) {
+                        Plan::None => None,
+                        Plan::Install(i) => Some(Pending::Install(mem_id, id, i)),
+                        Plan::Compile(req) => Some(Pending::Compile(mem_id, id, req)),
+                    };
+                    self.releases.extend(self.jit.take_releases());
+                    if let Some(o) = self.proceed() {
+                        if let Some(r) = self.run.as_mut() {
+                            r.left = left;
                         }
+                        return o;
                     }
                 }
             }

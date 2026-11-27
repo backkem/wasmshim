@@ -7,7 +7,7 @@
 
 wit_bindgen::generate!({ world: "translate:jit/engine", path: "../../crates/translate-kit/wit" });
 
-use translate::jit::jit::{Error, instantiate};
+use translate::jit::jit::{Error, instantiate, release};
 
 /// `translate:jit` as the engine's [`wasmshim_aarch64_engine::jit::Instantiate`].
 struct HostJit {
@@ -31,13 +31,19 @@ impl wasmshim_aarch64_engine::jit::Instantiate for HostJit {
         }
     }
 
+    /// The engine is done with a module; an error is counted by the engine, never retried.
+    fn release(&mut self, first: u32, funcs: u32) -> bool {
+        release(first, funcs).is_ok()
+    }
+
     fn stopped(&self) -> bool {
         self.off
     }
 }
 
-/// Turns the tier on (`threshold` 0: off).
-pub fn enable(threshold: u32) {
+/// Turns the tier on (`threshold` 0: off), within `max_records` live records and `max_funcs`
+/// live functions (`--jit-max-records`, `--jit-max-funcs`).
+pub fn enable(threshold: u32, max_records: u32, max_funcs: u32) {
     if threshold == 0 {
         return;
     }
@@ -45,6 +51,8 @@ pub fn enable(threshold: u32) {
         Box::new(HostJit { off: false }),
         wasmshim_aarch64_engine::jit::Policy {
             threshold,
+            max_records,
+            max_funcs,
             ..Default::default()
         },
     );

@@ -8,7 +8,7 @@
 #[cfg(target_arch = "wasm32")]
 mod module {
 
-    use wasmshim_cpu_remote::abi::{self, Io, STATUS_COMPILE, STATUS_DONE};
+    use wasmshim_cpu_remote::abi::{self, Io, STATUS_COMPILE, STATUS_DONE, STATUS_RELEASE};
 
     use wasmshim_aarch64_engine::remote::{Engine, Outcome};
 
@@ -36,6 +36,9 @@ mod module {
     };
 
     static mut ENGINE: Option<Engine> = None;
+
+    /// A release request is out: the next `jit_call` continues after it.
+    static mut RELEASING: bool = false;
 
     /// The engine. One host thread; the dispatcher never holds this borrow across a translated
     /// call that may re-enter through `jit_step` with another one (see `dispatch.rs`).
@@ -70,6 +73,16 @@ mod module {
                 io.req_slot = abi::SLOT_DECLINED;
                 STATUS_COMPILE
             }
+            Outcome::Release => {
+                let (first, funcs) = e.release;
+                io.req_ptr = 0;
+                io.req_len = 0;
+                io.req_slot = first;
+                io.req_funcs = funcs;
+                // SAFETY: single-threaded; only the exports touch it, one at a time.
+                unsafe { RELEASING = true };
+                STATUS_RELEASE
+            }
         }
     }
 
@@ -93,7 +106,16 @@ mod module {
     pub extern "C" fn jit_call() -> i32 {
         let e = engine();
         let io = io();
-        let outcome = if io.req_len != 0 {
+        // SAFETY: single-threaded; only the exports touch it, one at a time.
+        let releasing = unsafe {
+            let r = RELEASING;
+            RELEASING = false;
+            r
+        };
+        let outcome = if releasing {
+            // The host served a release: `req_slot` is 0 if it took the range back.
+            e.released(io.req_slot == 0)
+        } else if io.req_len != 0 {
             // The host answered a compile request.
             let slot = io.req_slot;
             io.req_len = 0;

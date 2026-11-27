@@ -34,6 +34,8 @@ The first argument that is not an option starts the guest's `argv`.
 | `--engine auto\|interp\|dbt\|profile` | `auto` | `auto` is `dbt` when translations are linked or the run-time tier is on |
 | `--profile-out PATH` | none | with `--engine profile`: write the profile file there when the guest exits (`profile-out` builds only) |
 | `--jit-threshold N` | 128 | interpreted executions before the run-time tier translates (0: never; `jit` builds only) |
+| `--jit-max-records N` | 65536 | the run-time tier's live records (page states and cached translations) in the node's memory, about 165 bytes each; past it, idle translations are evicted (at least 2; `jit` builds only) |
+| `--jit-max-funcs N` | 1048576 | live translated functions in the host's table (with a host that honours `release`, also its compiled code); past it, idle translations are evicted (at least 2; `jit` builds only) |
 | `--quantum N` | 100000 | instructions per scheduling slice (positive) |
 | `--ns-per-insn N` | 1 | virtual nanoseconds per retired instruction |
 | `--console`, `--console-size COLSxROWS` | off, 80x24 | stdio is a terminal; stdin is raw keystrokes |

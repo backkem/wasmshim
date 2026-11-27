@@ -7,15 +7,22 @@
 //! The tier is invisible: a page's run-time translation is the code an ahead-of-time build of
 //! the same page and entries would link, so retired instructions, stops and every guest-visible
 //! effect are those of the interpreter. Only wall time changes.
+//!
+//! **Reclaiming.** Address spaces report what they drop ([`Gone`]: a run-time region killed or
+//! superseded, an address space gone) wherever that happens; the reports wait in a queue that
+//! the tier takes only from the dispatcher, before it plans (`hot`, and the hosted engine's
+//! `remote`). That is also the only place the tier gives functions back to the host, so a
+//! release never happens while translated code is on the stack (`dispatch::in_translated`).
 
 #![allow(unsafe_code)]
 
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use wasmshim_translate::tier::Tier;
-pub use wasmshim_translate::tier::{Instantiate, Policy, Stats};
+pub use wasmshim_translate::tier::{Instantiate, Policy, Records, Stats};
 
 use crate::mem::EngineMem;
 use crate::state::instance_state;
@@ -29,6 +36,48 @@ struct Jit {
 instance_state! {
     /// The tier of this engine instance (one machine per instance).
     fn jit_cell() -> *mut Option<Jit> = None;
+}
+
+/// What an address space dropped, for the run-time tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gone {
+    /// One installed region of this translation (its code changed, it was superseded, or its
+    /// address space went).
+    Region(u32),
+    /// This address space (its tag, `EngineMem::hot_page`).
+    Space(u64),
+    /// The code of the page at this address of this address space changed: the tier's states
+    /// of it are dead.
+    Page(u64, u64),
+}
+
+instance_state! {
+    /// Reports not yet given to the tier.
+    fn gone_cell() -> *mut Vec<Gone> = Vec::new();
+}
+
+/// Queues a report for the tier (taken by [`take_gone`] at the dispatcher).
+pub(crate) fn note(g: Gone) {
+    // SAFETY: one thread reaches the cell (`state`), and nothing holds a reference into it
+    // across this push.
+    unsafe { (*gone_cell()).push(g) }
+}
+
+/// The reports queued so far; the queue is left empty.
+pub fn take_gone() -> Vec<Gone> {
+    // SAFETY: as in `note`.
+    unsafe { core::mem::take(&mut *gone_cell()) }
+}
+
+/// Gives queued reports to `tier`.
+pub fn apply_gone(tier: &mut Tier) {
+    for g in take_gone() {
+        match g {
+            Gone::Region(id) => tier.unused(id),
+            Gone::Space(space) => tier.space_gone(space),
+            Gone::Page(space, page) => tier.page_changed(space, page),
+        }
+    }
 }
 
 fn jit() -> Option<&'static mut Jit> {
@@ -55,20 +104,32 @@ pub fn stats() -> Option<Stats> {
     jit().map(|j| j.tier.stats)
 }
 
+/// What the tier holds, if it is on.
+pub fn records() -> Option<Records> {
+    jit().map(|j| j.tier.records())
+}
+
 /// The dispatcher's hot threshold (`0` when the tier is off).
 pub(crate) fn threshold() -> u32 {
     jit().map_or(0, |j| j.tier.policy.threshold)
 }
 
 /// The block at `pc` of `mem` is hot: translate its page (or take it from the cache) and install
-/// what the host instantiated.
+/// what the host instantiated. Called by the dispatcher's caller between runs of translated
+/// code, never from inside one: the one place the tier releases functions.
 pub(crate) fn hot(mem: &mut EngineMem, pc: u64) {
+    debug_assert!(
+        !crate::dispatch::in_translated(),
+        "the tier runs only between blocks"
+    );
     let Some(j) = jit() else { return };
+    apply_gone(&mut j.tier);
     let Some((id, bytes, warm)) = mem.hot_page(pc) else {
         return;
     };
     let off = (pc & 0xfff) as u16;
-    if let Some(install) = j.tier.hot(&j.front, &mut *j.host, id, &bytes, off, &warm) {
-        mem.install_page(id.1, id.2, &install);
+    if let Some(installed) = j.tier.hot(&j.front, &mut *j.host, id, &bytes, off, &warm) {
+        let regions = mem.install_page(id.1, id.2, &installed.entries, installed.id);
+        j.tier.installed(installed.id, regions);
     }
 }
