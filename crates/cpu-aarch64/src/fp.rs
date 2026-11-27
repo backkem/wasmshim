@@ -297,6 +297,44 @@ pub(crate) fn round_int(f: Fmt, a: u64, mode: Round, dn: bool) -> u64 {
     }
 }
 
+/// `FJCVTZS` (the Arm ARM's `FPToFixedJS`): the double `a` as JavaScript's ToInt32 sees it
+/// (rounded toward zero, modulo 2^32; 0 for a NaN or an infinity), and whether the conversion
+/// was exact: an integer in the signed 32-bit range, not negative zero (the Z flag).
+pub(crate) fn fjcvtzs(a: u64) -> (u32, bool) {
+    let negative = a >> 63 != 0;
+    let exp = ((a >> 52) & 0x7ff) as i32;
+    let frac = a & ((1 << 52) - 1);
+    if exp == 0x7ff {
+        return (0, false);
+    }
+    if exp == 0 && frac == 0 {
+        return (0, !negative);
+    }
+    // |a| = m * 2^e.
+    let (m, e) = if exp == 0 {
+        (frac, -1074)
+    } else {
+        (frac | 1 << 52, exp - 1075)
+    };
+    let (low, exact) = if e >= 0 {
+        // At least 2^52: an integer, far outside the 32-bit range. Only the low 32 bits count.
+        let low = if e >= 32 { 0 } else { (m << e) as u32 };
+        (low, false)
+    } else if e <= -64 {
+        (0, false)
+    } else {
+        let int = m >> -e;
+        let fraction = m & ((1 << -e) - 1) != 0;
+        let fits = if negative {
+            int <= 1 << 31
+        } else {
+            int < 1 << 31
+        };
+        (int as u32, !fraction && fits)
+    };
+    (if negative { low.wrapping_neg() } else { low }, exact)
+}
+
 /// `FCVT*` to an integer of `width` bits: saturating, NaN to 0.
 pub(crate) fn to_int(f: Fmt, a: u64, mode: Round, signed: bool, width: u32) -> u64 {
     if f.is_nan(a) {

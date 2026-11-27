@@ -68,12 +68,12 @@ including `SMSTART`, `LDAPUR`/`STLUR`, LSE atomics on SIMD&FP registers, memory 
 Implemented: scalar FP in single and double precision (`FMOV`, `FABS`, `FNEG`, `FSQRT`,
 `FRINT{N,P,M,Z,A,X,I}`, `FCVT` between S and D, `FADD`, `FSUB`, `FMUL`, `FNMUL`, `FDIV`,
 `FMAX`/`FMIN`(`NM`), `FMADD`/`FMSUB`/`FNMADD`/`FNMSUB`, `FCMP`(`E`), `FCCMP`(`E`), `FCSEL`,
-`FMOV` immediate, conversions to and from integers and fixed point); and Advanced SIMD three
-same, three different, two-register miscellaneous, across lanes, scalar pairwise, copy
-(`DUP`, `INS`, `SMOV`, `UMOV`), modified immediate, shift by immediate, `UZP`/`TRN`/`ZIP`,
-`EXT`, `TBL`/`TBX`, by-element forms, and `LD1`–`LD4`/`ST1`–`ST4` (multiple, single lane,
-replicate). Within those groups, selector combinations the interpreter does not handle are
-`Undefined` when executed.
+`FMOV` immediate, conversions to and from integers and fixed point, and `FJCVTZS`, JavaScript's
+ToInt32 with Z set when exact); and Advanced SIMD three same, three different, two-register
+miscellaneous, across lanes, scalar pairwise, copy (`DUP`, `INS`, `SMOV`, `UMOV`), modified
+immediate, shift by immediate, `UZP`/`TRN`/`ZIP`, `EXT`, `TBL`/`TBX`, by-element forms, and
+`LD1`–`LD4`/`ST1`–`ST4` (multiple, single lane, replicate). Within those groups, selector
+combinations the interpreter does not handle are `Undefined` when executed.
 
 The cryptographic instructions are implemented: `AESE`, `AESD`, `AESMC`, `AESIMC`; `SHA1C`,
 `SHA1P`, `SHA1M`, `SHA1H`, `SHA1SU0`, `SHA1SU1`; `SHA256H`, `SHA256H2`, `SHA256SU0`,
@@ -90,8 +90,7 @@ that select code from it use their scalar paths.
 - **Crypto:** SHA-3 (`EOR3`, `RAX1`, `XAR`, `BCAX`), SM3 and SM4.
 - **Estimates:** `FRECPE`, `FRSQRTE`, `FRECPS`, `FRSQRTS`, `FRECPX`, `URECPE`, `URSQRTE`.
 - Dot products (`SDOT`, `UDOT`, `USDOT`), `SQRDMLAH`/`SQRDMLSH`, `FCMLA`/`FCADD`, I8MM,
-  `SQDMULL`/`SQDMLAL`/`SQDMLSL`, `SUQADD`/`USQADD`, `FCVTXN`, `FRINT32*`/`FRINT64*`,
-  `FJCVTZS`.
+  `SQDMULL`/`SQDMLAL`/`SQDMLSL`, `SUQADD`/`USQADD`, `FCVTXN`, `FRINT32*`/`FRINT64*`.
 
 ## The floating-point model
 

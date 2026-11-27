@@ -117,3 +117,125 @@ fn rbit_vector_reverses_the_bits_of_every_byte() {
     assert_eq!(one(0x6e60_5820, a, 0), (reversed, 0)); // rbit v0.16b, v1.16b
     assert_eq!(one(0x2e60_5820, a, 0), (reversed & ONES, 0)); // rbit v0.8b, v1.8b
 }
+
+/// JavaScript's ToInt32 of `v` written out directly (ECMA-262 7.1.6), and whether the
+/// conversion is exact in the sense of `FJCVTZS`'s Z flag: an integer in the signed 32-bit
+/// range that is not negative zero.
+fn to_int32(v: f64) -> (u32, bool) {
+    if !v.is_finite() {
+        return (0, false);
+    }
+    let t = v.trunc();
+    let r = t.rem_euclid(4_294_967_296.0) as u64 as u32;
+    let exact = v == t
+        && (-2_147_483_648.0..=2_147_483_647.0).contains(&t)
+        && !(v == 0.0 && v.is_sign_negative());
+    (r, exact)
+}
+
+#[test]
+fn fjcvtzs_is_javascript_to_int32() {
+    // FJCVTZS Wd, Dn: 0 00 11110 01 1 11 110 000000 Rn Rd; Rn = 1, Rd = 0.
+    let insn: u32 = 0x1e7e_0020;
+    let run = |bits: u64| {
+        let mut mem = PagedMemory::new();
+        mem.map(CODE, PAGE_SIZE, Perms::RX).unwrap();
+        mem.poke(CODE, &insn.to_le_bytes()).unwrap();
+        let mut cpu = Cpu::new();
+        cpu.set_pc(CODE);
+        let wasmshim_cpu::CpuContext::A64(mut ctx) = cpu.context();
+        ctx.x[0] = u64::MAX;
+        ctx.flags = 0xf << 28;
+        ctx.v[1] = u128::from(bits) | 0xdead << 64;
+        cpu.set_context(&wasmshim_cpu::CpuContext::A64(ctx));
+        assert_eq!(cpu.run_until_event(&mut mem, 1), Event::Yield);
+        (cpu.x(0), cpu.nzcv(), cpu.fpsr())
+    };
+    let check = |bits: u64| {
+        let (r, exact) = to_int32(f64::from_bits(bits));
+        let (x0, nzcv, fpsr) = run(bits);
+        assert_eq!(x0, u64::from(r), "{bits:#018x}: Wd, zero-extended");
+        assert_eq!(nzcv, u64::from(exact) << 30, "{bits:#018x}: NZCV = 0Z00");
+        assert_eq!(fpsr, 0, "{bits:#018x}: no FPSR flag");
+    };
+    let p = |e: i32| 2f64.powi(e);
+    let edges = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        -0.5,
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        p(31) - 1.0,
+        p(31),
+        -p(31),
+        -p(31) - 1.0,
+        p(31) + 0.5,
+        -p(31) - 0.5,
+        p(32),
+        p(32) - 1.0,
+        p(32) + 1.0,
+        -p(32),
+        -p(32) + 1.0,
+        p(32) - 0.5,
+        -(p(32) - 0.5),
+        p(52),
+        p(52) + 1.0,
+        p(53),
+        p(53) + 2.0,
+        p(63),
+        -p(63),
+        p(64),
+        p(64) + p(12),
+        p(84),
+        p(84) + p(32),
+        p(85) + p(33),
+        p(1023),
+        f64::MAX,
+        -f64::MAX,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        1e10,
+        -1e10,
+        123_456.789,
+        -123_456.789,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for v in edges {
+        check(v.to_bits());
+    }
+    // Denormals and NaNs, by bit pattern.
+    for bits in [
+        1,
+        0x8000_0000_0000_0001,
+        0x000f_ffff_ffff_ffff,
+        0x800f_ffff_ffff_ffff,
+        0x7ff8_0000_0000_0000,
+        0xfff8_0000_0000_0000,
+        0x7ff0_0000_0000_0001,
+        0x7fff_ffff_ffff_ffff,
+    ] {
+        check(bits);
+    }
+    // Random doubles: any bit pattern, and magnitudes around the 32- and 64-bit edges.
+    let mut s = 0x1234_5678_9abc_def0u64;
+    let mut next = || {
+        s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    for _ in 0..2000 {
+        check(next());
+        let r = next();
+        // Exponents 2^-4 .. 2^91.
+        let exp = 1023 - 4 + (r >> 52) % 96;
+        check(r & 0x800f_ffff_ffff_ffff | exp << 52);
+    }
+}

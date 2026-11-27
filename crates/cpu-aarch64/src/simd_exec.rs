@@ -1756,8 +1756,16 @@ impl Cpu {
     #[allow(clippy::too_many_arguments)]
     fn fp_int(&mut self, sf: bool, ftype: u8, rmode: u8, opcode: u8, rd: u8, rn: u8, pc: u64) -> R {
         let width = if sf { 64 } else { 32 };
-        // FMOV between general and FP registers.
+        // FMOV between general and FP registers, and FJCVTZS.
         match (sf, ftype, rmode, opcode) {
+            (false, 1, 3, 0b110) => {
+                // FJCVTZS Wd, Dn: NZCV = 0Z00. Like the other conversions, it sets no FPSR
+                // exception flag (only QC is modelled).
+                let (r, exact) = fp::fjcvtzs(elem(self.v(rn), 64, 0));
+                self.write_gp(rd, false, u64::from(r));
+                self.set_nzcv(u64::from(exact) << 30);
+                return Ok(());
+            }
             (false, 0, 0, 0b110) | (true, 1, 0, 0b110) => {
                 let v = elem(self.v(rn), width, 0);
                 self.write_gp(rd, sf, v);

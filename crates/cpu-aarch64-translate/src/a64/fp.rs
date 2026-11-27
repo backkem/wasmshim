@@ -533,6 +533,57 @@ impl A64 {
     fn fp_int(&mut self, sf: bool, ftype: u8, rmode: u8, opcode: u8, rd: u8, rn: u8) -> bool {
         let Some(d) = double(ftype) else { return false };
         match (rmode, opcode) {
+            // FJCVTZS Wd, Dn: JavaScript's ToInt32 (toward zero, modulo 2^32, 0 for a NaN or an
+            // infinity), NZCV = 0Z00 with Z when exact. In doubles, every step is exact:
+            // t - 2^32 * floor(t * 2^-32) is in [0, 2^32), and a NaN or an infinity becomes a
+            // NaN there, which the saturating conversion turns into 0.
+            (3, 0b110) if !sf && d => {
+                let f = |v: f64| v.to_bits() as i64;
+                self.fload(rn, true);
+                self.s()
+                    .local_tee(L_T0)
+                    .f64_trunc()
+                    .local_tee(L_T1)
+                    .local_get(L_T1)
+                    .i64_const(f(1.0 / 4_294_967_296.0))
+                    .f64_reinterpret_i64()
+                    .f64_mul()
+                    .f64_floor()
+                    .i64_const(f(4_294_967_296.0))
+                    .f64_reinterpret_i64()
+                    .f64_mul()
+                    .f64_sub()
+                    .i64_trunc_sat_f64_u();
+                self.set(rd);
+                // Z: an integer (v == t) in [-2^31, 2^31 - 1], and not -0.0.
+                self.s()
+                    .local_get(L_T0)
+                    .local_get(L_T1)
+                    .f64_eq()
+                    .local_get(L_T1)
+                    .i64_const(f(-2_147_483_648.0))
+                    .f64_reinterpret_i64()
+                    .f64_ge()
+                    .i32_and()
+                    .local_get(L_T1)
+                    .i64_const(f(2_147_483_647.0))
+                    .f64_reinterpret_i64()
+                    .f64_le()
+                    .i32_and()
+                    .local_get(L_T0)
+                    .i64_reinterpret_f64()
+                    .i64_const(i64::MIN)
+                    .i64_ne()
+                    .i32_and()
+                    .i64_extend_i32_u()
+                    .i64_const(8)
+                    .i64_shl()
+                    .local_set(L_FR)
+                    .i32_const(kind::PACKED)
+                    .local_set(L_FK);
+                self.kind = Some(kind::PACKED);
+                true
+            }
             // SCVTF, UCVTF: round to nearest even, never a NaN.
             (0, 0b010 | 0b011) => {
                 let signed = opcode == 0b010;

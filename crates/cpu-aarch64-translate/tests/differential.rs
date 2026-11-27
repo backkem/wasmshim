@@ -1946,6 +1946,40 @@ fn scalar_fp_integer_conversions() {
     });
 }
 
+/// `FJCVTZS Wd, Dn` (JavaScript's ToInt32, Z when exact) runs inline: alone on edge and
+/// random doubles, then among flag readers (`CSINC`) and adds.
+#[test]
+fn fjcvtzs_runs_inline() {
+    let mut rng = Rng(48);
+    for i in 0..3000 {
+        let w = 0x1E7E_0000 | rd(&mut rng) << 5 | rd(&mut rng);
+        let mut ctx = initial(&mut rng);
+        let rn = ((w >> 5) & 31) as usize;
+        let lane = match i % 3 {
+            0 => fp_lane(&mut rng, true),
+            1 => rng.next(),
+            _ => (rng.next() & 0x800f_ffff_ffff_ffff) | (1023 - 4 + rng.below(96)) << 52,
+        };
+        ctx.v[rn] = u128::from(lane) | u128::from(rng.next()) << 64;
+        let data = vec![0; PAGE_SIZE as usize];
+        let a = interp(&[w], &ctx, &data, 1);
+        let b = jit(&[w], &ctx, &data, 1, true);
+        assert!(b.steps.is_empty(), "{w:08x} on {lane:#018x} stepped");
+        assert_eq!(a.ctx, b.ctx, "{w:08x} on {lane:#018x}");
+    }
+    class_fp("fjcvtzs, csinc, add", 49, |r| match r.below(4) {
+        0 | 1 => 0x1E7E_0000 | rd(r) << 5 | rd(r),
+        // csinc xd, xzr, xzr, cond: reads the flags FJCVTZS set
+        2 => 0x9A9F_07E0 | (r.below(16) as u32) << 12 | rd(r),
+        _ => {
+            0x9100_0000
+                | (r.below(4096) as u32) << 10
+                | (r.below(31) as u32) << 5
+                | r.below(31) as u32
+        }
+    });
+}
+
 /// Scalar FP inside loop regions (block registers held across blocks and iterations, flags
 /// from FCMP read by branches in later blocks, NaN results stepped and executed mid-region),
 /// at every budget, against the interpreter.
