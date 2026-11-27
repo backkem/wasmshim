@@ -1,10 +1,13 @@
 // The page: downloads and compiles the node and the image once, then runs each command in a
 // fresh Worker (worker.ts), showing the guest's output as it arrives and, at the end, the exit
 // status, the virtual time and the wall time. "Shell" runs toybox's shell on a console, with
-// keystrokes sent line by line.
+// keystrokes sent line by line. `?stats` in the URL passes `--stats` to the node and shows the
+// run-time tier host's counters in the status line; `?jit=off` makes that host decline every
+// module (the run without the tier).
 
 import { hasJspi, JSPI_MISSING } from './codelib-web/dist/jspi.js';
 import { runInWorker, type WorkerRun } from './codelib-web/dist/worker/index.js';
+import { jitLine, type JitCounters } from './jit-host.js';
 import type { NodeSource } from './node.js';
 import type { Done, Init, Input, Output } from './worker.js';
 
@@ -24,6 +27,8 @@ interface RunRecord {
   virtualNs: string | null;
   wallMs: number | null;
   outcome: string;
+  /** What the run-time tier's host did. */
+  jit?: JitCounters;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -199,11 +204,13 @@ async function main(): Promise<void> {
     setStatus(interactive ? 'Starting the shell…' : 'Running…', 'running');
     // `?stats` in the page's URL: the node prints its `--stats` lines on stderr at exit (the
     // page's test reads the engine's line from them).
-    const stats = new URLSearchParams(location.search).has('stats') ? ['--stats'] : [];
+    const query = new URLSearchParams(location.search);
+    const stats = query.has('stats') ? ['--stats'] : [];
+    const declineJit = query.get('jit') === 'off';
     const nodeArgs = [...stats, ...(interactive ? ['--console'] : []), ...args];
     current = runInWorker<Init, Done>(new URL('worker.js', import.meta.url), {
       // The image is copied into the Worker (structured clone); the page keeps its own.
-      init: { node: loaded.node, image: loaded.image, args: nodeArgs, seed, interactive },
+      init: { node: loaded.node, image: loaded.image, args: nodeArgs, seed, interactive, declineJit },
       startTimeoutMs: 60_000,
       // A shell waits for its user; a command gets five minutes.
       ...(interactive ? {} : { timeoutMs: 300_000 }),
@@ -230,7 +237,10 @@ async function main(): Promise<void> {
       record.exitCode = v.exitCode;
       record.virtualNs = v.virtualNs;
       record.wallMs = v.wallMs;
-      setStatus(`Exit status ${v.exitCode} · virtual time ${seconds(BigInt(v.virtualNs))} · wall time ${v.wallMs} ms`, v.exitCode === 0 ? 'done' : 'failed');
+      record.jit = v.jit;
+      // The host's counters go to the status line, never into the guest's stderr.
+      const tier = stats.length > 0 ? ` · ${jitLine(v.jit)}` : '';
+      setStatus(`Exit status ${v.exitCode} · virtual time ${seconds(BigInt(v.virtualNs))} · wall time ${v.wallMs} ms${tier}`, v.exitCode === 0 ? 'done' : 'failed');
     } else if (outcome.status === 'error') {
       setStatus(`The node failed: ${outcome.error.message}`, 'error');
     } else if (outcome.status === 'timeout') {

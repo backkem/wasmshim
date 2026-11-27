@@ -5,6 +5,7 @@
 //   starts at 0 and moves only when the node waits, jumping to its next timer; a wall clock at
 //   2026-01-01T00:00:00Z plus that; seeded entropy; the command line as arguments;
 // - `linux:host/blob` from images held in memory (the root filesystem is blob `rootfs`);
+// - `translate:jit` from the run's `jit` host (jit-host.ts), for a node built with `jit`;
 // - `wasi:cli/run`, called once; the exit status is the guest's (`wasi:cli/exit`), or 0 when
 //   `run` returns.
 //
@@ -14,6 +15,8 @@
 import { instantiate } from './codelib-web/dist/load.js';
 import { WasiExit, wasiImports } from './codelib-web/dist/wasi/index.js';
 import { virtualWorld } from './codelib-web/dist/worlds.js';
+
+import type { JitHost } from './jit-host.js';
 
 /** Where the transpiled node is: its JS module and its core modules, compiled. */
 export interface NodeSource {
@@ -40,6 +43,11 @@ export interface RunOptions {
   stdin?: () => Promise<Uint8Array | undefined>;
   /** Called once the node is instantiated, just before `run`. */
   onRunning?: () => void;
+  /**
+   * The `translate:jit` host for a node built with `jit` (one per run: it captures this
+   * instance's table). The plain node does not import it.
+   */
+  jit?: JitHost;
 }
 
 export interface RunResult {
@@ -114,7 +122,11 @@ export async function runNode(o: RunOptions): Promise<RunResult> {
       throw new WasiExit(code);
     },
   };
-  const node = await instantiate(o.node.url, { ...wasi, 'wasi:cli/exit': exit, ...blobImports(o.blobs) }, { modules: o.node.modules });
+  const imports = { ...wasi, 'wasi:cli/exit': exit, ...blobImports(o.blobs), ...(o.jit?.imports ?? {}) };
+  const node = await instantiate(o.node.url, imports, {
+    modules: o.node.modules,
+    ...(o.jit ? { instantiateCore: o.jit.wrap() } : {}),
+  });
   o.onRunning?.();
   const t0 = performance.now();
   let exitCode: number;

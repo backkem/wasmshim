@@ -1,9 +1,10 @@
 // One run of the node in a Worker (the kit's `serveRun`; the page starts it with `runInWorker`).
 // `init` carries the compiled node, the image and the command line; the guest's output streams
 // back as messages while it runs; keystrokes come in as messages for a `--console` run; the exit
-// status and the times are the run's value.
+// status, the times and the run-time tier host's counters are the run's value.
 
 import { serveRun } from './codelib-web/dist/worker/index.js';
+import { createJitHost, type JitCounters } from './jit-host.js';
 import { runNode, type NodeSource } from './node.js';
 
 export interface Init {
@@ -16,6 +17,8 @@ export interface Init {
   seed: string;
   /** Keystrokes arrive as `Input` messages (the node runs with `--console`). */
   interactive?: boolean;
+  /** The run-time tier's host declines every module (the run without the tier). */
+  declineJit?: boolean;
 }
 
 export interface Done {
@@ -23,6 +26,8 @@ export interface Done {
   /** Virtual nanoseconds at the end, as a decimal string. */
   virtualNs: string;
   wallMs: number;
+  /** What the run-time tier's host did. */
+  jit: JitCounters;
 }
 
 /** What the Worker posts while the guest runs. */
@@ -53,6 +58,8 @@ serveRun<Init, Done>(async (init, ctx) => {
     return typed.shift();
   };
 
+  // The node imports `translate:jit` (it is built with `jit`): a host of its own for this run.
+  const jit = createJitHost({ declineAll: init.declineJit === true });
   const result = await runNode({
     node: init.node,
     blobs: { rootfs: init.image },
@@ -62,6 +69,7 @@ serveRun<Init, Done>(async (init, ctx) => {
     stderr: post('stderr'),
     ...(init.interactive ? { stdin } : {}),
     onRunning: () => ctx.running(),
+    jit,
   });
-  return { exitCode: result.exitCode, virtualNs: String(result.virtualNs), wallMs: Math.round(result.wallMs) };
+  return { exitCode: result.exitCode, virtualNs: String(result.virtualNs), wallMs: Math.round(result.wallMs), jit: { ...jit.counters } };
 });

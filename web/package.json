@@ -11,7 +11,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "serve": "node scripts/serve.mjs dist 8080 /wasmshim/",
-    "test": "node test/run.mjs"
+    "test": "node test/jit-host.mjs && node test/run.mjs"
   },
   "devDependencies": {
     "codelib-web": "file:vendor/codelib-web-0.1.2.tgz",
