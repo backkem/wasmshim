@@ -15,21 +15,22 @@
 //!                              pages), ahead of time and build a node with the translations
 //!                              linked in: target/aot/<recipe>/ for the sweep,
 //!                              target/aot/<recipe>-profile/ for profiles, or DIR (see `aot.rs`)
-//! cargo xtask profile --bench [WORKLOAD...] [--max-pages N] [--no-build]
-//!                              profile the bench's workloads, build a node from the profile into
-//!                              target/aot/bench/ and check it against the interpreter on each
-//!                              (see `profile.rs`)
+//! cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build]
+//!                              profile the bench's workloads or the page's examples, build a node
+//!                              from the profile into target/aot/bench/ or target/aot/web/ and
+//!                              check it against the interpreter on each run (see `profile.rs`)
 //! cargo xtask bench [--check] [--no-build] [--first N] [--later N] [--node NAME=PATH]...
 //!                   [WORKLOAD...]
 //!                              wall time of real programs (toybox) on each node variant, and a
 //!                              check that they agree exactly: target/bench/ (see `bench.rs`)
 //! cargo xtask check-deps       the dependency rules between the layers (see `deps.rs`)
-//! cargo xtask web [--no-build] [--test]
-//!                              the browser page in web/dist: `image toybox`, `build`, then
-//!                              `npm ci` (when the lockfile changed) and `npm run build` in web/;
-//!                              --no-build skips the Rust steps, --test also builds `wasmshim-run`
-//!                              and runs `npm test` (headless Chromium, compared with wasmshim-run).
-//!                              Needs Node 24 and npm, and a Chromium for --test
+//! cargo xtask web [--no-build] [--test] [--max-pages N]
+//!                              the browser page in web/dist: the page's node (`profile --web`,
+//!                              the N hottest pages, default 24, into target/aot/web/), then
+//!                              `npm ci` (when the lockfile changed) and `npm run build` in web/
+//!                              with that node; --no-build skips the Rust steps, --test also runs
+//!                              `npm test` (headless Chromium, compared with wasmshim-run on the
+//!                              same node). Needs Node 24 and npm, and a Chromium for --test
 //! ```
 //!
 //! A built node runs an image with `wasmshim-run`:
@@ -40,6 +41,7 @@ mod aot;
 mod bench;
 mod deps;
 mod profile;
+mod web;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -192,35 +194,37 @@ fn run(cmd: &mut Command) -> Result<()> {
 /// The image the page ships (`images/<WEB_IMAGE>.toml`).
 const WEB_IMAGE: &str = "toybox";
 
-/// The browser page: the image and the node, then web/package.json's scripts.
+/// The browser page: the image and the page's node (`cargo xtask profile --web`: translated
+/// from a profile of the page's examples, checked against the interpreter), then
+/// web/package.json's scripts with that node.
 fn web(args: &[String]) -> Result<()> {
+    const USAGE: &str = "usage: cargo xtask web [--no-build] [--test] [--max-pages N]";
     let mut no_build = false;
     let mut test = false;
-    for a in args {
+    let mut max_pages = web::MAX_PAGES;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
         match a.as_str() {
             "--no-build" => no_build = true,
             "--test" => test = true,
-            other => bail!("usage: cargo xtask web [--no-build] [--test] (unknown option {other})"),
+            "--max-pages" => max_pages = profile::max_pages(it.next())?,
+            other => bail!("{USAGE} (unknown option {other})"),
         }
     }
     let root = root();
     let web = root.join("web");
     if npm().arg("--version").output().is_err() {
-        bail!("web: needs Node 24 and npm on PATH");
+        bail!(
+            "web: needs Node 24 and npm on PATH (`cargo xtask profile --web` builds the node alone)"
+        );
     }
-    if !no_build {
-        image(&[WEB_IMAGE.to_owned()])?;
-        build(&[])?;
-        if test {
-            // The test compares every run with the native runner.
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            run(Command::new(cargo).current_dir(&root).args([
-                "build",
-                "--release",
-                "-p",
-                "wasmshim-run",
-            ]))?;
-        }
+    let node = if no_build {
+        root.join("target/aot/web/wasmshim_linux_node.wasm")
+    } else {
+        profile::node(&root, &web::set(&root)?, Some(max_pages), true)?.node
+    };
+    if !node.is_file() {
+        bail!("{}: missing (run without --no-build)", node.display());
     }
     // A fresh install when there is none, or when the lockfile changed since the last one.
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -234,9 +238,16 @@ fn web(args: &[String]) -> Result<()> {
     if stale {
         run(npm().current_dir(&web).arg("ci"))?;
     }
-    run(npm().current_dir(&web).args(["run", "build"]))?;
+    // The page ships, and its test compares the browser with, the page's node.
+    run(npm()
+        .current_dir(&web)
+        .env("WASMSHIM_NODE", &node)
+        .args(["run", "build"]))?;
     if test {
-        run(npm().current_dir(&web).arg("test"))?;
+        run(npm()
+            .current_dir(&web)
+            .env("WASMSHIM_NODE", &node)
+            .arg("test"))?;
     }
     println!("xtask web: the page is in {}", web.join("dist").display());
     Ok(())
@@ -255,10 +266,10 @@ fn main() -> ExitCode {
         _ => Err(anyhow::anyhow!(
             "usage: cargo xtask build [--profiler] | cargo xtask image <recipe> | \
              cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] | \
-             cargo xtask profile --bench [WORKLOAD...] [--max-pages N] [--no-build] | \
+             cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build] | \
              cargo xtask bench [--check] [--no-build] [--first N] [--later N] \
              [--node NAME=PATH]... [WORKLOAD...] | cargo xtask check-deps | \
-             cargo xtask web [--no-build] [--test]"
+             cargo xtask web [--no-build] [--test] [--max-pages N]"
         )),
     };
     match result {

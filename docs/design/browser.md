@@ -1,10 +1,11 @@
 # The node in a browser (`web/`)
 
-[`web/`](../../web) runs the plain node ([node.md](node.md)) in a browser tab, on the
+[`web/`](../../web) runs the node ([node.md](node.md)) in a browser tab, on the
 [codelib-web](https://github.com/backkem/codelib/tree/main/web) host kit: the page plays the part
-of [`wasmshim-run`](../../crates/linux-run/src/main.rs). Nothing in the node changes for it: the
-same `wasmshim_linux_node.wasm` that `cargo xtask build` makes, transpiled to JavaScript and core modules
-with the kit's pinned jco.
+of [`wasmshim-run`](../../crates/linux-run/src/main.rs). Nothing in the node changes for it: it is
+the plain node with ahead-of-time translations of what the page's own examples run linked in
+(see [Translated code](#translated-code)), transpiled to JavaScript and core modules with the
+kit's pinned jco.
 
 **Guarantee.** A browser run repeats itself: one command and one seed give the same output bytes
 and the same virtual time. It is not guaranteed to match a native run byte for byte (the order
@@ -51,17 +52,60 @@ kit waits for a pending stdin read `patient`ly (its loop's `patient`, since kit 
 the guest has timers, virtual time runs; when it waits for keystrokes alone, the loop waits for
 them in wall time. The binding only hands the page's keystrokes to the world as its `stdin`.
 
+## Translated code
+
+The page ships translated code for what it runs, and nothing else. `cargo xtask web` builds the
+node with `cargo xtask profile --web` ([`xtask/src/profile.rs`](../../xtask/src/profile.rs),
+[`xtask/src/web.rs`](../../xtask/src/web.rs)):
+
+- **The runs** are the page's own: every example button's `data-command` and the Shell
+  button's `data-shell` in [`page/index.html`](../../web/page/index.html), split into arguments
+  as the page splits them. The HTML is the one list: the page's test runs every button too. A
+  visitor's shell session is not known in advance, so the shell is profiled with a fixed
+  stand-in session (`SHELL_SESSION` in `web.rs`: `ls`, `echo`, `cat`, a loop, a pipeline).
+- **The node**: each run on the profiling node (`--engine profile`), the profiles merged, the
+  hottest pages kept (`--max-pages`, default `web::MAX_PAGES`), translated and linked into
+  `target/aot/web/wasmshim_linux_node.wasm`; `scripts/build.mjs` ships that node
+  (`WASMSHIM_NODE`).
+- **The check**, before anything is shipped: every run through `wasmshim-run` on that node gives
+  the plain node's interpreted stdout, stderr, exit status, retired count and virtual time, and
+  runs translated code. In the tab, the page's test opens the page with `?stats` (the node then
+  prints its `--stats` lines), runs every button and requires the same, engine line included,
+  as `wasmshim-run --stats` on the same node.
+
+Code the page's runs did not show hot (a command a visitor types that no example runs) is
+interpreted, with the same result.
+
+**The cap.** The page's runs touch 42 hot pages. Most of what they execute is `sha256sum` (49
+of their 52 million instructions), and heat counts block entries, so a small cap keeps its
+pages and leaves the short examples' startup code interpreted. Measured with `cargo xtask profile --web --max-pages N`
+(every run exact and translated at each cap; node bytes and `gzip -9` of the node over the plain
+node's):
+
+| `--max-pages` | heat kept | Wasm | node bytes added | gzipped | least translated run |
+|---|---|---|---|---|---|
+| 8 | 92.2% | 182 KiB | +223,560 | +63,935 | 27.8% (`sleep 10`) |
+| 16 | 97.6% | 404 KiB | +487,686 | +135,360 | 76.3% (`toybox`) |
+| **24** (default) | 99.2% | 522 KiB | +644,396 | +182,381 | 88.6% (`sleep 10`) |
+| 42 (all) | 100% | 639 KiB | +841,032 | +256,845 | 91.1% (`uname -a`) |
+
+24 keeps every example at least 88.6% translated (`sha256sum` 98.6%, the shell session 94.5%)
+for about 180 KB more gzipped download; the last 18 pages cost another 75 KB for two or three
+points.
+
 ## Size
 
 The release node is 19.4 MB, 16.5 MB of it DWARF line tables: the build drops the core modules'
 `.debug_*` custom sections (the name section stays, for stack traces). The page downloads about
 3.3 MB of node (core module and jco's glue) and the 0.6 MB gzipped image, plus 60 KB of the kit.
+The translations make the node 644 KB larger, 182 KB gzipped (measured on the whole node, as
+`cargo xtask web` prints it; the download is the transpiled core modules without DWARF, which a
+browser build will show).
 
 ## Limits
 
-- The node interprets; the translator ([engines-and-translation.md](engines-and-translation.md))
-  is not wired into this build. `sha256sum` of the 0.9 MB toybox binary takes about 0.8 s of
-  wall time in the tab.
+- Only what the page's examples and the stand-in shell session run hot is translated; anything
+  else runs in the interpreter.
 - No memory cap and no instruction budget: a run ends at its exit or its wall-clock deadline.
 - No network: the plain node is built without `net`.
 - The shell gets a line at a time from an input field; its output has terminal control

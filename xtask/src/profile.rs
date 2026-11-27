@@ -2,12 +2,14 @@
 //! against the interpreter on every one of them.
 //!
 //! ```text
-//! cargo xtask profile --bench [WORKLOAD...] [--max-pages N] [--no-build]
+//! cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build]
 //! ```
 //!
 //! A **set** is a list of runs (node options and a guest command line, and what to type when
 //! the guest reads a console): the bench's workloads (`--bench`, all of them or the ones
-//! named). For each set:
+//! named), or the browser page's examples and a stand-in shell session (`--web`, see `web.rs`;
+//! capped at `web::MAX_PAGES` unless `--max-pages` says otherwise: the node `cargo xtask web`
+//! ships). For each set:
 //!
 //! 1. unless `--no-build`: the image, the plain node, the profiling node
 //!    (`cargo xtask build --profiler`) and `wasmshim-run`;
@@ -33,7 +35,7 @@ use crate::bench::parse;
 
 /// The usage of `cargo xtask profile`.
 pub const USAGE: &str =
-    "usage: cargo xtask profile --bench [WORKLOAD...] [--max-pages N] [--no-build]";
+    "usage: cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build]";
 
 /// One run of a set.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +93,7 @@ pub fn bench_set(names: &[String]) -> Result<Set> {
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
     bench: Option<Vec<String>>,
+    web: bool,
     max_pages: Option<usize>,
     build: bool,
 }
@@ -98,6 +101,7 @@ struct Args {
 fn parse_args(args: &[String]) -> Result<Args> {
     let mut a = Args {
         bench: None,
+        web: false,
         max_pages: None,
         build: true,
     };
@@ -105,6 +109,7 @@ fn parse_args(args: &[String]) -> Result<Args> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--bench" => a.bench = Some(Vec::new()),
+            "--web" => a.web = true,
             "--no-build" => a.build = false,
             "--max-pages" => a.max_pages = Some(max_pages(it.next())?),
             s if s.starts_with('-') => bail!("unknown option {s}; {USAGE}"),
@@ -114,7 +119,7 @@ fn parse_args(args: &[String]) -> Result<Args> {
             },
         }
     }
-    if a.bench.is_none() {
+    if a.bench.is_some() == a.web {
         bail!(USAGE);
     }
     Ok(a)
@@ -134,8 +139,15 @@ pub fn max_pages(v: Option<&String>) -> Result<usize> {
 pub fn profile(args: &[String]) -> Result<()> {
     let a = parse_args(args)?;
     let root = crate::root();
-    let set = bench_set(a.bench.as_deref().unwrap_or_default())?;
-    node(&root, &set, a.max_pages, a.build)?;
+    let (set, max_pages) = match &a.bench {
+        Some(names) => (bench_set(names)?, a.max_pages),
+        // The page's cap unless one is given: the node `cargo xtask web` ships.
+        None => (
+            crate::web::set(&root)?,
+            Some(a.max_pages.unwrap_or(crate::web::MAX_PAGES)),
+        ),
+    };
+    node(&root, &set, max_pages, a.build)?;
     Ok(())
 }
 
@@ -415,15 +427,19 @@ mod tests {
             a,
             Args {
                 bench: Some(s(&["shell-loop", "sort"])),
+                web: false,
                 max_pages: Some(8),
                 build: true,
             }
         );
         let a = parse_args(&s(&["--bench", "--no-build"])).unwrap();
         assert!(!a.build && a.bench == Some(vec![]));
+        let a = parse_args(&s(&["--web", "--max-pages", "3"])).unwrap();
+        assert!(a.web && a.bench.is_none() && a.max_pages == Some(3));
         for (bad, why) in [
             (&[][..], USAGE),
             (&["--no-build"][..], USAGE),
+            (&["--bench", "--web"][..], USAGE),
             (&["sort"][..], "workloads follow --bench"),
             (&["--bench", "--max-pages", "0"][..], "must be positive"),
             (&["--bench", "--max-pages"][..], "needs a number"),

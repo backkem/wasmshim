@@ -50,8 +50,9 @@ jobs:
           npm ci
           npx playwright-core install --with-deps chromium-headless-shell
 
-      # The image, the node, wasmshim-run, the page, then the page's test in headless Chromium
-      # (every run compared with wasmshim-run).
+      # The image, the plain and profiling nodes, wasmshim-run, the page's node (translated from a
+      # profile of the page's examples and checked against the interpreter), the page, then the
+      # page's test in headless Chromium (every run compared with wasmshim-run on the same node).
       - name: Build and test the page
         run: cargo xtask web --test
 
