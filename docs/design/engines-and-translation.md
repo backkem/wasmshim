@@ -223,18 +223,20 @@ cleared between runs).
   not import ([node.md](node.md)). `wasmshim-run --profile-out FILE` preopens an empty
   directory of its own for it and moves the file to `FILE` after the run. An embedder reads the
   same profile with `wasmshim_linux_node::profile()` and saves it with `Profile::encode`.
-  For toybox and a shell loop of 20,000 iterations plus `sha256sum /bin/toybox` (1.38 billion
-  instructions; the same output, retired count and virtual time on every node):
+  For toybox and a shell loop of 20,000 iterations followed by `seq 10000 | rev | sort |
+  sha256sum` (1.42 billion instructions; the same output, retired count and virtual time on
+  every node):
 
   | node | pages | blocks | Wasm | node size | translated | run (one host) |
   |---|---|---|---|---|---|---|
-  | interpreter | | | | 19.4 MB | 0% | 24.2 s |
-  | sweep | 195 | 41,834 | 17,724 KiB | 38.7 MB | 97.2% | 5.2 s |
-  | profile | 40 | 1,560 | 701 KiB | 20.3 MB | 97.5% | 4.2 s |
-  | profile, `--max-pages 10` (89.8% of the heat) | 10 | 827 | 365 KiB | 19.8 MB | 84.8% | 9.0 s |
+  | interpreter | | | | 19.4 MB | 0% | 28.8 s |
+  | sweep | 195 | 41,834 | 17,724 KiB | 38.7 MB | 99.5% | 4.8 s |
+  | profile | 45 | 1,836 | 833 KiB | 20.5 MB | 99.8% | 4.0 s |
+  | profile, `--max-pages 11` (90.1% of the heat) | 11 | 867 | 395 KiB | 19.9 MB | 87.7% | 11.9 s |
 
-  The profile covers slightly more of the run than the sweep, because it holds the indirect
-  branch targets that a linear sweep cannot see.
+  The profile node runs slightly more of this workload translated than the sweep node: a profile
+  names every block entry the run took, indirect branch targets included, which a linear sweep
+  can miss.
 - `wasmshim-linux-node`'s `jit` feature imports `translate:jit`, which no host in this tree serves;
   `wasmshim-run` does not link it, so such a build does not instantiate there.
 
