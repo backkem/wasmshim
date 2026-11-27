@@ -21,6 +21,13 @@ impl Host for Decline {
         let _ = (module, funcs);
         Err(Error::Unsupported)
     }
+
+    /// Never called (no module was instantiated); every range is unknown here.
+    fn release(&mut self, first: u32, funcs: u32) -> Result<(), Error> {
+        Err(Error::Invalid(format!(
+            "no module at {first} ({funcs} functions)"
+        )))
+    }
 }
 
 pub use translate::jit::jit::add_to_linker;

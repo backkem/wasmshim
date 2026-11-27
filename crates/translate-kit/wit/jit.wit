@@ -10,11 +10,12 @@
 ///
 /// One engine per component instance: the call carries no identity of its caller.
 ///
-/// 0.2.0: `declined` for "not this module, keep asking", which 0.1.0 folded into `invalid`.
+/// 0.2.0: `declined` for "not this module, keep asking", which 0.1.0 folded into `invalid`;
+/// `release`, so a guest that rewrites its code for hours keeps running translated.
 package translate:jit@0.2.0;
 
 interface jit {
-    /// Why a module was not instantiated.
+    /// Why a module was not instantiated, or a range not released.
     variant error {
         /// This host does not instantiate modules, or no longer: it cannot tell which core
         /// instance to use, its table cannot grow, its cap on modules is reached, or the
@@ -22,8 +23,8 @@ interface jit {
         unsupported,
         /// The module breaks this contract (not valid, a start function or a data or element
         /// segment, an import from a module other than `engine` or of another name than the
-        /// four below, an export other than `f0`…). A defect in the engine; the engine keeps
-        /// going.
+        /// four below, an export other than `f0`…), or a `release` names a range that is not
+        /// exactly one live module. A defect in the engine; the engine keeps going.
         invalid(string),
         /// This host declines this one module (a size cap, a compile that failed for a reason
         /// of its own). The engine keeps going.
@@ -37,26 +38,44 @@ interface jit {
     /// `memory`, `__indirect_function_table`, `<prefix>_jit_step` and `<prefix>_jit_fill`
     /// (`wasmshim-linux-node`'s prefix is `linux`). It has no start function and no data or
     /// element segments: instantiating it writes nothing. It exports `funcs` functions named
-    /// `f0`, `f1`, …; the host appends them to that instance's table, in that order, and
-    /// returns the index of `f0`.
+    /// `f0`, `f1`, …; the host puts them in `funcs` consecutive slots of that instance's
+    /// table, in that order (slots it appends, or a run released earlier), and returns the
+    /// index of `f0`. The engine assumes nothing about where that is.
     ///
     /// Order of effects: the host checks the module's imports and exports, compiles and
-    /// instantiates it, and only then grows the table, so a failure leaves no slots behind.
+    /// instantiates it, and only then takes slots (or grows the table), so a failure leaves
+    /// no slots behind.
     ///
-    /// Lifetime: the indices returned are valid for the life of that core instance only.
-    /// Nothing instantiated survives it: a restored snapshot, a restarted node, a new
+    /// Lifetime: an index is valid from the `instantiate` that returned it until the
+    /// `release` of its module, or the end of that core instance, whichever is first. Nothing
+    /// instantiated survives the instance: a restored snapshot, a restarted node, a new
     /// instance has a new table and starts with nothing translated.
     ///
     /// Synchronous and deterministic in effect: the host must not suspend, even when other
     /// imports of the same component do (under JSPI this one is never an async import), must
     /// not call back into the component, and never traps: every failure is one of the errors
-    /// above. The engine calls it between two guest instructions and decides only which code
-    /// runs, never what it computes, with one cost a guest may notice: a host that accepts
-    /// makes the engine keep its translations' records in the component's memory, within the
-    /// engine's caps (`wasmshim_translate::tier::Policy::max_records` and `max_funcs`), so a
-    /// node whose memory an embedder caps reaches the cap sooner. The module's bytes are
-    /// copied by the call; the caller keeps ownership of nothing.
+    /// above. The engine calls it from its dispatcher, between two guest instructions, and
+    /// decides only which code runs, never what it computes, with one cost a guest may notice:
+    /// a host that accepts makes the engine keep its translations' records in the component's
+    /// memory, within the engine's caps on live records and live functions
+    /// (`wasmshim_translate::tier::Policy::max_records` and `max_funcs`), so a node whose
+    /// memory an embedder caps reaches the cap sooner. The module's bytes are copied by the
+    /// call; the caller keeps ownership of nothing.
     instantiate: func(module: list<u8>, funcs: u32) -> result<u32, error>;
+
+    /// The engine is done with one module: `first` and `funcs` are exactly what one
+    /// `instantiate` returned and was given. Before it calls, the engine has removed every way
+    /// its code could reach those slots (its lookups and its chain table; translated code
+    /// reaches another module's functions only through those, never through an index built
+    /// into a module), and it never uses them again. It releases only from its dispatcher,
+    /// between blocks, so no frame of that module is on the stack. The host sets the slots to
+    /// null, which lets the module's instance be collected, and may hand the run out again from
+    /// a later `instantiate`. A range that is not exactly one live module (partial, unknown,
+    /// already released) is `invalid`, and nothing changes. A host may ignore `release` (its
+    /// table then only grows). Same rules as `instantiate`: synchronous, never suspends, never
+    /// traps. The engine does not retry: it has dropped its side already and counts an error
+    /// in its statistics.
+    release: func(first: u32, funcs: u32) -> result<_, error>;
 }
 
 /// What an engine with a run-time tier imports.
