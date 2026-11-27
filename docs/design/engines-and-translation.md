@@ -152,6 +152,15 @@ interface `translate:jit` ([`jit.wit`](../../crates/translate-kit/wit/jit.wit)):
 this module against my memory and table". A host that answers `unsupported` turns the tier off
 and the engine keeps interpreting. Translations are cached by page content.
 
+**Code a guest generates.** A JIT compiler in the guest writes code into a page, makes it
+executable, runs it, and rewrites it in place later. Each rewrite (a store, or a permission
+change) moves the page's code version; the engine drops the old version's translations and
+forgets the execution counts of their blocks, so the new code counts from zero and the tier
+translates it when it is hot again. The stale translation is never entered.
+[`generated_code.rs`](../../crates/linux-host-wasmtime/tests/generated_code.rs) checks this
+against the interpreter, through `EngineInstance`, for a write-xor-execute page and a writable
+executable one.
+
 **Profiling.** `profile::ProfCpu` is the interpreter one block at a time, counting block
 entries; hot blocks are recorded as `PageProfile`s keyed by content, the input of
 `wasmshim_aarch64_translate::aot::translate_page` and `object`. A `Profile` also keeps each
@@ -281,5 +290,13 @@ cleared between runs) and [`atomics.rs`](../../crates/linux-host-wasmtime/tests/
   carry no state pointer): one cell on `wasm32`, one per thread natively
   ([`state.rs`](../../crates/cpu-aarch64-engine/src/state.rs)). Engines on different native
   threads are independent; engines on one thread share the run-time tier and the counters.
-- The run-time tier's per-page records are never pruned.
+- The run-time tier reclaims nothing: every version of a page that was hot keeps a page state,
+  every translation stays cached by content, and the host's table never shrinks. It stops
+  translating (new code then runs interpreted) at `Policy::max_funcs` table functions
+  (default 2^20) or `Policy::max_records` records (page states plus cached translations,
+  default 65,536), which bounds what it keeps in the engine's memory. Measured for one code page
+  rewritten 299 times, each version run hot (`generated_code.rs`, `churn`): per rewrite three
+  compiles, five table slots, four records (one page state, three translations) with 15 block
+  entries, and about 0.7 KB of engine memory, so the record cap is reached after about 16,000
+  such rewrites.
 - The remote engine's host-facing services assume a trusted host and panic on bad arguments.

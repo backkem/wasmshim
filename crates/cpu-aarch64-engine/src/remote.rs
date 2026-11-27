@@ -369,8 +369,30 @@ impl Engine {
                 }
                 // Accepted and ignored: this engine has no region size to set.
                 config::REGION_BLOCKS => {}
+                config::MAX_FUNCS => {
+                    self.jit.policy.max_funcs = at(1).min(u64::from(u32::MAX)) as u32;
+                }
+                config::MAX_RECORDS => {
+                    self.jit.policy.max_records = at(1).min(u64::from(u32::MAX)) as u32;
+                }
                 _ => {}
             },
+            service::TIER_STATS => {
+                let s = &self.jit.stats;
+                let r = self.jit.records();
+                self.values.extend_from_slice(&[
+                    s.hot,
+                    s.compiled,
+                    s.cache_hits,
+                    s.declined,
+                    s.refused,
+                    s.funcs,
+                    s.wasm_bytes,
+                    r.pages as u64,
+                    r.translations as u64,
+                    r.entries as u64,
+                ]);
+            }
             service::RUN => {
                 let cpu = self.cpu(at(0));
                 Self::apply_pending(cpu, args.get(4..).unwrap_or_default());

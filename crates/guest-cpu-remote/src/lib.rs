@@ -187,6 +187,10 @@ pub mod service {
     /// `(mem)`, input: `(page address, denied perms)` pairs of little-endian `u64`s `-> [ok]`:
     /// [`wasmshim_cpu::GuestMemory::set_watch`] (no pairs: clear the view).
     pub const SET_WATCH: u32 = 32;
+    /// `() -> [hot, compiled, cache hits, declined, refused, functions, wasm bytes, page states,
+    /// cached translations, entries]`: the run-time tier's counters and what it holds in the
+    /// engine's memory (never guest-visible).
+    pub const TIER_STATS: u32 = 33;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
@@ -199,6 +203,10 @@ pub mod config {
     pub const THRESHOLD: u64 = 1;
     /// Maximum blocks per region.
     pub const REGION_BLOCKS: u64 = 2;
+    /// Most functions the run-time tier appends to the host's table.
+    pub const MAX_FUNCS: u64 = 3;
+    /// Most records the run-time tier keeps (page states plus cached translations).
+    pub const MAX_RECORDS: u64 = 4;
 }
 
 /// `RUN` reply kinds.
@@ -532,6 +540,11 @@ impl<L: Link + 'static> Remote<L> {
     /// Engine statistics (implementation-defined counters).
     pub fn stats(&self) -> Vec<u64> {
         self.call(service::STATS, &[], &[], |r| r.values.clone())
+    }
+
+    /// The run-time tier's counters ([`service::TIER_STATS`]; empty from an engine without it).
+    pub fn tier_stats(&self) -> Vec<u64> {
+        self.call(service::TIER_STATS, &[], &[], |r| r.values.clone())
     }
 }
 

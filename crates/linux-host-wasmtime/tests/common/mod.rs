@@ -431,6 +431,22 @@ impl Pair {
         assert_eq!(ev, want, "a run from {pc:#x}");
     }
 
+    /// Engine tuning ([`config`]).
+    pub fn configure(&self, key: u64, value: u64) {
+        self.remote.configure(key, value);
+    }
+
+    /// The run-time tier's counters: `[hot, compiled, cache hits, declined, refused,
+    /// functions, wasm bytes, page states, cached translations, entries]`.
+    pub fn tier(&self) -> Vec<u64> {
+        self.remote.tier_stats()
+    }
+
+    /// Slots in the engine's function table and bytes of its linear memory.
+    pub fn footprint(&self) -> (u64, usize) {
+        self.remote.with_link(|e| (e.table_len(), e.memory_bytes()))
+    }
+
     /// Runs `f` and returns how many instructions it retired in translated code.
     pub fn translated_insns(&mut self, f: impl FnOnce(&mut Self)) -> u64 {
         let before = self.translated().1;

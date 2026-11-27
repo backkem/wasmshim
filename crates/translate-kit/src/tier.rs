@@ -18,9 +18,13 @@
 //! * **The translation cache** is keyed by page content ([`crate::aot::page_key`]): the same
 //!   bytes mapped elsewhere (another process, a re-mapped library, a JIT that wrote the same
 //!   code again) reuse the compiled functions without a compile.
-//! * **Bounded.** A page version is translated at most [`Policy::retranslations`] times, and the
-//!   tier stops once the host's table holds [`Policy::max_funcs`] of its functions (a table
-//!   never shrinks).
+//! * **Bounded, never reclaimed.** A page version is translated at most
+//!   [`Policy::retranslations`] times; the tier stops once the host's table holds
+//!   [`Policy::max_funcs`] of its functions (a table never shrinks) or once it keeps
+//!   [`Policy::max_records`] records ([`Tier::records`]: page states and cached translations, in
+//!   the engine's memory). Nothing is dropped: a page whose code changes gets a new state per
+//!   version, and translations stay cached by content, so code a guest rewrites again and again
+//!   reaches a cap and then runs interpreted.
 //!
 //! The tier is ISA-neutral: a front half supplies [`FrontHalf::page_module`], an engine supplies
 //! the page bytes, counts and installs, a host supplies [`Instantiate`].
@@ -57,6 +61,10 @@ pub struct Policy {
     pub retranslations: u8,
     /// Most functions the tier appends to the host's table.
     pub max_funcs: u32,
+    /// Most records the tier keeps in the engine's memory: per-page states plus cached
+    /// translations ([`Tier::records`]). With [`Policy::max_funcs`] this bounds the tier's
+    /// memory; nothing is reclaimed, so the tier stops translating at either cap.
+    pub max_records: u32,
 }
 
 impl Default for Policy {
@@ -66,8 +74,20 @@ impl Default for Policy {
             warm: 2,
             retranslations: 8,
             max_funcs: 1 << 20,
+            max_records: 1 << 16,
         }
     }
+}
+
+/// What the tier holds in the engine's memory ([`Tier::records`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Records {
+    /// Per-page states (one per page version that had a hot block).
+    pub pages: usize,
+    /// Cached translations (one per translation the host instantiated).
+    pub translations: usize,
+    /// Block entries held by both (each a few bytes).
+    pub entries: usize,
 }
 
 /// Statistics (never guest-visible).
@@ -137,6 +157,8 @@ pub struct Tier {
     /// By (address space, page address, code version): the engine's identity of a page.
     pages: BTreeMap<(u64, u64, u64), HotPage>,
     cache: BTreeMap<PageKey, Vec<Cached>>,
+    /// Cached translations (the lengths of `cache`'s vectors, summed).
+    translations: usize,
 }
 
 impl Tier {
@@ -145,6 +167,23 @@ impl Tier {
         Self {
             policy,
             ..Self::default()
+        }
+    }
+
+    /// What the tier holds: nothing is ever dropped, so this only grows (a page whose code
+    /// changes gets a new state per version, and each translation stays cached by content).
+    pub fn records(&self) -> Records {
+        let entries = self.pages.values().map(|p| p.entries.len()).sum::<usize>()
+            + self
+                .cache
+                .values()
+                .flatten()
+                .map(|c| c.entries.len() + c.install.len())
+                .sum::<usize>();
+        Records {
+            pages: self.pages.len(),
+            translations: self.translations,
+            entries,
         }
     }
 
@@ -166,7 +205,10 @@ impl Tier {
         warm: &[(u16, u32)],
     ) -> Plan {
         self.stats.hot += 1;
-        if !self.enabled() || self.stats.funcs >= u64::from(self.policy.max_funcs) {
+        // A plan adds at most two records (a page state, a translation): room for both, so the
+        // records never exceed `max_records`.
+        let full = self.pages.len() + self.translations + 2 > self.policy.max_records as usize;
+        if !self.enabled() || self.stats.funcs >= u64::from(self.policy.max_funcs) || full {
             self.stats.refused += 1;
             return Plan::None;
         }
@@ -220,6 +262,7 @@ impl Tier {
             .iter()
             .map(|&(off, func, block)| (off, first + func, block))
             .collect();
+        self.translations += 1;
         self.cache.entry(req.key).or_default().push(Cached {
             entries: req.entries,
             install: install.clone(),
@@ -350,5 +393,40 @@ mod tests {
         assert_eq!(t.stats.refused, 1);
         assert!(covers(&[1, 2, 3], &[1, 3]));
         assert!(!covers(&[1, 3], &[2]));
+    }
+
+    #[test]
+    fn rewritten_code_adds_records_until_the_cap() {
+        let mut t = Tier::new(Policy {
+            threshold: 1,
+            max_records: 7,
+            ..Policy::default()
+        });
+        let mut host = Host(0);
+        // One page rewritten again and again: a new version and new content each time.
+        for v in 0..3u64 {
+            let page = [v as u8 + 1; 4096];
+            assert!(
+                t.hot(&Fake, &mut host, (1, 0x1000, v), &page, 0, &[])
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            t.records(),
+            Records {
+                pages: 3,
+                translations: 3,
+                entries: 3 + 3 * 2,
+            }
+        );
+        // Six records: no room for a seventh and eighth, so the next version is refused and
+        // nothing grows.
+        let page = [9u8; 4096];
+        assert!(
+            t.hot(&Fake, &mut host, (1, 0x1000, 3), &page, 0, &[])
+                .is_none()
+        );
+        assert_eq!(t.stats.refused, 1);
+        assert_eq!(t.records().pages, 3);
     }
 }

@@ -190,6 +190,18 @@ impl EngineInstance {
         self.stats
     }
 
+    /// Slots in the engine's function table (its own functions plus every translated one; a
+    /// table never shrinks).
+    pub fn table_len(&self) -> u64 {
+        self.table.size(&self.store)
+    }
+
+    /// Bytes of the engine's linear memory (the guest's pages, the engine's state and the
+    /// run-time tier's records; a memory never shrinks).
+    pub fn memory_bytes(&self) -> usize {
+        self.memory.data_size(&self.store)
+    }
+
     fn put_u32(&mut self, off: usize, v: u32) {
         let at = self.io + off;
         self.memory.data_mut(&mut self.store)[at..at + 4].copy_from_slice(&v.to_le_bytes());

@@ -660,6 +660,10 @@ impl EngineMem {
             if self.map.get(&pc).is_some_and(|t| t.region == region) {
                 self.map.remove(&pc);
             }
+            // The code here changed: its blocks count again from zero, so the run-time tier
+            // hears of them when they are hot again (a count past the threshold never reports
+            // a block a second time, and code a JIT rewrites in place keeps its addresses).
+            self.uncount(pc);
             let h = ((pc >> 2) as usize) & (FAST - 1);
             if self.fast[h].0 == pc {
                 self.fast[h] = (u64::MAX, NONE);
