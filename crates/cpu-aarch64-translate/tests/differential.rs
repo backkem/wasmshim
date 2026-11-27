@@ -1005,8 +1005,12 @@ fn simd_three_same_two_misc() {
     });
     class("two misc", 24, |r| {
         let opcode = [5u32, 8, 9, 10][r.below(4) as usize];
-        // CNT/NOT are byte operations (RBIT vector, size 1, steps).
-        let size = if opcode == 5 { 0 } else { r.below(4) as u32 };
+        // CNT/NOT (size 0) and RBIT (U = 1, size 1) are byte operations.
+        let size = if opcode == 5 {
+            r.below(2) as u32
+        } else {
+            r.below(4) as u32
+        };
         0x0E20_0800
             | (r.below(2) as u32) << 30
             | (r.below(2) as u32) << 29

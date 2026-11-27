@@ -635,6 +635,26 @@ impl A64 {
             (0b00101, true) if size == 0 => {
                 self.s().v128_not();
             }
+            // RBIT (size 01 means bytes): each nibble reversed through a 16-entry table.
+            (0b00101, true) if size == 1 => {
+                let rev4 = |shift: u32| {
+                    let row: [u8; 16] = core::array::from_fn(|i| (i as u8).reverse_bits() >> shift);
+                    i128::from_le_bytes(row)
+                };
+                self.s()
+                    .local_set(super::L_V0)
+                    .v128_const(rev4(0))
+                    .local_get(super::L_V0)
+                    .v128_const(i128::from_le_bytes([0x0f; 16]))
+                    .v128_and()
+                    .i8x16_swizzle()
+                    .v128_const(rev4(4))
+                    .local_get(super::L_V0)
+                    .i32_const(4)
+                    .i8x16_shr_u()
+                    .i8x16_swizzle()
+                    .v128_or();
+            }
             // Compare with zero.
             (0b01000, false) => {
                 self.s().v128_const(0);
