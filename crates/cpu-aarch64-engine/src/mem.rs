@@ -161,8 +161,10 @@ struct PageAot {
 /// the AOT directory (hashing costs a few microseconds per page).
 const AOT_PROBES: u32 = 2;
 
+/// The TLB entry of `addr`'s page: the one translated code checks
+/// ([`wasmshim_aarch64_translate::abi::tlb_index`]).
 fn vpn_index(addr: u64) -> usize {
-    ((addr >> 12) as usize) & (TLB - 1)
+    wasmshim_aarch64_translate::abi::tlb_index(addr) as usize
 }
 
 impl EngineMem {
@@ -875,6 +877,55 @@ impl EngineMem {
     fn note_read(&self, addr: u64) {
         if self.filling.get() {
             self.fill_read(addr);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether the TLB (`write`: the write table) holds `addr`'s page.
+    fn holds(m: &EngineMem, write: bool, addr: u64) -> bool {
+        let i = vpn_index(addr) + if write { TLB } else { 0 };
+        m.tlb[i].get().tag == addr & !PAGE_MASK
+    }
+
+    #[test]
+    fn the_stack_top_and_the_mmap_top_stay_in_the_tlb_together() {
+        // The Linux personality's top stack page and top mmap page, 256 MiB apart: a loop
+        // that reads both must not evict one with the other on every access.
+        let (stack, mmap) = (0xdfff_f000, 0xcfff_f000);
+        let mut paged = PagedMemory::new();
+        for page in [stack, mmap] {
+            paged.map(page, PAGE_SIZE, Perms::RW).unwrap();
+        }
+        let mut m = EngineMem::new(paged);
+        for write in [false, true] {
+            for _ in 0..2 {
+                for page in [stack, mmap] {
+                    assert!(m.fill_for_jit(page + 0x870, write).is_some());
+                }
+            }
+            assert!(holds(&m, write, stack), "stack page, write table: {write}");
+            assert!(holds(&m, write, mmap), "mmap page, write table: {write}");
+        }
+    }
+
+    #[test]
+    fn neighbouring_pages_stay_in_the_tlb_together() {
+        // 2047 consecutive pages (8 MiB less one page) across an 8 MiB boundary, as a large
+        // copy between two buffers touches them: every page keeps its entry.
+        let pages = 2047;
+        let start = 0xd000_0000 - 1024 * PAGE_SIZE;
+        let mut paged = PagedMemory::new();
+        paged.map(start, pages * PAGE_SIZE, Perms::RW).unwrap();
+        let mut m = EngineMem::new(paged);
+        for p in 0..pages {
+            assert!(m.fill_for_jit(start + p * PAGE_SIZE, false).is_some());
+        }
+        for p in 0..pages {
+            assert!(holds(&m, false, start + p * PAGE_SIZE), "page {p}");
         }
     }
 }

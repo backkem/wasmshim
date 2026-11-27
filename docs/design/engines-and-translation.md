@@ -53,7 +53,11 @@ instruction, reporting whether it wrote into code). Coverage is in [cpu.md](cpu.
 - [`abi`](../../crates/translate-kit/src/abi.rs): the entry `f(cpu, tlb, ctx) -> exit`, the
   40-byte context block (budget left, entry block, page base, chain table, code epoch), exit
   codes, the two direct-mapped TLBs (2048 entries each, read and write) and the chain table
-  (8192 two-way sets) through which regions tail-call each other.
+  (8192 two-way sets) through which regions tail-call each other. A page's TLB entry is
+  `tlb_index`: the page number plus the page number divided by 2048, modulo 2048. The plain
+  page number would give regions a multiple of 8 MiB apart (the stack top and the `mmap` top)
+  the same entries. The engine fills entries and translated code checks them by this one
+  function, so changing it changes `TRANSLATOR_VERSION`.
 - [`aot`](../../crates/translate-kit/src/aot.rs): a translation is a function of a page's bytes
   and its hot entries, and is position-independent, so it is keyed by content (the first 16
   bytes of the page's SHA-256). The directory is sorted by a fast hash and confirmed by a

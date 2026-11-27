@@ -1902,14 +1902,22 @@ impl<'r> Emitter<'r> {
 
     /// Pushes the TLB hit test (i32) for `size` bytes at `L_A`, leaving the entry in `L_E`.
     fn tlb_hit(&mut self, table: u64, size: u64) {
+        // The entry index is `tlb_index(addr)`: (vpn + (vpn >> 11)) mod TLB_ENTRIES.
+        let bits = TLB_ENTRIES.trailing_zeros() as i64;
         self.s()
             .local_get(P_TLB)
             .local_get(L_A)
-            .i64_const(12 - 4)
+            .i64_const(12)
             .i64_shr_u()
+            .local_get(L_A)
+            .i64_const(12 + bits)
+            .i64_shr_u()
+            .i64_add()
             .i32_wrap_i64()
-            .i32_const(((TLB_ENTRIES - 1) << 4) as i32)
+            .i32_const((TLB_ENTRIES - 1) as i32)
             .i32_and()
+            .i32_const(TLB_ENTRY_SIZE.trailing_zeros() as i32)
+            .i32_shl()
             .i32_add()
             .local_tee(L_E)
             .i64_load(mem(table, 3))

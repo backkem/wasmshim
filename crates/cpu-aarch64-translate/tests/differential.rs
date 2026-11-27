@@ -187,7 +187,7 @@ fn jit_run(
                     return 0;
                 }
                 let m = memory.data_mut(&mut caller);
-                let idx = ((DATA >> 12) & (abi::TLB_ENTRIES - 1)) as usize;
+                let idx = abi::tlb_index(DATA) as usize;
                 let addend = (W_DATA as u32).wrapping_sub(DATA as u32);
                 let tables: &[u64] = if write != 0 {
                     &[abi::TLB_READ, abi::TLB_WRITE]
@@ -248,7 +248,7 @@ fn jit_run(
     }
     if tlb {
         for table in [abi::TLB_READ, abi::TLB_WRITE] {
-            let idx = ((DATA >> 12) & (abi::TLB_ENTRIES - 1)) as usize;
+            let idx = abi::tlb_index(DATA) as usize;
             let e = W_TLB + table as usize + idx * 16;
             mem[e..e + 8].copy_from_slice(&DATA.to_le_bytes());
             let addend = (W_DATA as u32).wrapping_sub(DATA as u32);

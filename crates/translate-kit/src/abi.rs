@@ -74,8 +74,25 @@ pub const EXIT_MEM: i32 = 4;
 /// into code") must take one more instruction off the budget itself.
 pub const STEP_STATUS_MIN: i32 = 16;
 
-/// Entries per TLB (direct mapped by virtual page number).
+/// Entries per TLB (direct mapped by [`tlb_index`]).
 pub const TLB_ENTRIES: u64 = 2048;
+
+/// The TLB entry of the page holding `addr`: the virtual page number plus the page number
+/// divided by [`TLB_ENTRIES`], modulo [`TLB_ENTRIES`]. The engine fills entries here and
+/// translated code computes the same index inline, so both change together (and the
+/// translator's version with them).
+///
+/// The plain page number modulo [`TLB_ENTRIES`] gives any two pages a multiple of 8 MiB
+/// apart the same entry. Address-space layouts put regions at round addresses (the Linux
+/// personality's stack top and `mmap` top are 256 MiB apart), so a loop that touches the
+/// top page of each would miss on every access. The added term moves each 8 MiB block one
+/// entry on: pages `m × 8 MiB` apart are `m` entries apart, and share one only when `m` is a
+/// multiple of 2048 (16 GiB). Neighbours keep their own entries: pages fewer than 2047 pages
+/// apart never share one, and pages exactly 2047 apart do only across an 8 MiB boundary.
+pub const fn tlb_index(addr: u64) -> u64 {
+    let vpn = addr >> 12;
+    vpn.wrapping_add(vpn >> TLB_ENTRIES.trailing_zeros()) & (TLB_ENTRIES - 1)
+}
 /// Bytes per TLB entry: `tag: u64` (the page's virtual address, or `u64::MAX` when
 /// empty), then `addend: u32` (host address of the page minus the low 32 bits of the
 /// page's virtual address, wrapping), then 4 bytes of padding.
@@ -90,3 +107,53 @@ pub const TLB_WRITE: u64 = TLB_ENTRIES * TLB_ENTRY_SIZE;
 pub const TLB_SIZE: usize = (2 * TLB_ENTRIES * TLB_ENTRY_SIZE) as usize;
 /// Offset of the addend in an entry.
 pub const TLB_ADDEND: u64 = 8;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: u64 = 4096;
+    /// The TLB's reach: one entry per page of it.
+    const REACH: u64 = TLB_ENTRIES * PAGE;
+
+    #[test]
+    fn pages_8_mib_apart_get_their_own_entries() {
+        // The Linux personality's stack top and mmap top pages, 256 MiB apart: the same
+        // entry under the plain page number, different ones here.
+        let (stack, mmap) = (0xe000_0000 - PAGE, 0xd000_0000 - PAGE);
+        assert_eq!((stack / PAGE) % TLB_ENTRIES, (mmap / PAGE) % TLB_ENTRIES);
+        assert_ne!(tlb_index(stack), tlb_index(mmap));
+        // Any multiple of 8 MiB below 16 GiB, from pages anywhere.
+        for base in [0, 0x40_0000, 0x7f00_1000, 0xdfff_f000, 1 << 40] {
+            for m in 1..TLB_ENTRIES {
+                assert_ne!(
+                    tlb_index(base),
+                    tlb_index(base + m * REACH),
+                    "{base:#x} + {m} x 8 MiB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn neighbouring_pages_never_share_an_entry() {
+        // Runs of 2047 pages from starts on both sides of 8 MiB boundaries, low and high.
+        for boundary in [REACH, 0x2000_0000, 0xd000_0000, 1 << 34, 1 << 47] {
+            for start in [
+                boundary - 2047 * PAGE,
+                boundary - 1024 * PAGE,
+                boundary - PAGE,
+                boundary,
+            ] {
+                let mut seen = [false; TLB_ENTRIES as usize];
+                for p in 0..2047 {
+                    let i = tlb_index(start + p * PAGE) as usize;
+                    assert!(!seen[i], "{start:#x}: page {p} shares an entry");
+                    seen[i] = true;
+                }
+            }
+        }
+        // Every address of a page has its page's entry.
+        assert_eq!(tlb_index(0xdfff_f000), tlb_index(0xdfff_ffff));
+    }
+}
