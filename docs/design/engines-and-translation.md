@@ -116,15 +116,23 @@ Gaining or losing execute permission (`map`, `unmap`, `protect`) moves the page'
 and the code epoch (the `GuestMemory::code_epoch` contract), so the dispatcher's next lookup
 drops them and the chain table loses its entries into the page before any translated code runs
 again. Bytes that match translated code in a page that may not run are entered by the
-interpreter, which raises the fault. Nothing is checked per entry: the check happens when
-translations are installed. A lookup miss in such a page is not cached and a block that reaches
+interpreter, which raises the fault. The dispatcher's fast path checks nothing: the check
+happens when a translation is installed (for the directory's, when an entry is resolved, see
+below). A lookup miss in such a page is not cached and a block that reaches
 the run-time threshold there counts again from zero, so the page is translated once it becomes
 executable. Shared pages get no translations at all (their bytes can change
 through another address space, so `PagedMemory::page_bytes` gives no key for them).
 
 **Ahead-of-time directory.** The object linked into the module defines
 `linux_aot_directory`. After two distinct untranslated entries into a page, the engine hashes
-the page and installs the directory's entries for it, whatever address the page is mapped at.
+the page and looks it up, whatever address the page is mapped at. A hit records the page (its
+directory page and one region record, valid for that code version); each entry is resolved
+when it is first dispatched to, through an index of the directory page's entries by offset
+that the engine instance builds once. So a new address space (every `fork` and `execve`)
+pays per page it enters and per entry it runs, not for every block of every page: toybox's
+pages hold about 300 entries each, of which a short-lived process runs a few. Entries looked
+up before their page was found are looked up again, and nothing resolved under an older code
+version is used.
 
 **Run-time tier.** With a host that can instantiate modules, a block whose interpreted
 executions reach `Policy::threshold` gets its page translated (with the page's other warm

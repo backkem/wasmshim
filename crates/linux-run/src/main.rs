@@ -769,7 +769,7 @@ const CONTEXTS: &[(&[&str], &str)] = &[
         "image loading (ELF, tar index, blob reads)",
     ),
     (
-        &["EngineMem>::try_aot", "aot::page_key", "sha2::"],
+        &["EngineMem>::resolve_aot", "aot::page_key", "sha2::"],
         "translation lookup (SHA-256 key, directory, install)",
     ),
     (

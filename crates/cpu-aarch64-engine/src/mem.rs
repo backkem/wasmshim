@@ -101,8 +101,13 @@ pub type HotPage = ((u64, u64, u64), Vec<u8>, Vec<(u16, u32)>);
 /// Engine statistics (never guest-visible).
 #[derive(Default)]
 pub struct MemStats {
+    /// Region records: one per page found in the AOT directory, one per function the
+    /// run-time tier installed.
     pub regions: u64,
+    /// Pages found in the AOT directory (per code version).
     pub aot_regions: u64,
+    /// Entries of those pages resolved (dispatched to at least once per code version).
+    pub aot_entries: u64,
     /// Regions installed by the run-time tier.
     pub jit_regions: u64,
     pub killed: u64,
@@ -149,12 +154,25 @@ pub struct EngineMem {
     pub stats: MemStats,
 }
 
-/// Whether a page was looked up in the AOT directory, for which version of its code.
+/// Whether a page was looked up in the AOT directory, for which version of its code, and
+/// what was found: the directory's page record and the page's region record.
 #[derive(Clone, Copy)]
 struct PageAot {
     version: u64,
     probes: u32,
     done: bool,
+    page: Option<(u32, u32)>,
+}
+
+impl PageAot {
+    fn new(version: u64) -> Self {
+        Self {
+            version,
+            probes: 0,
+            done: false,
+            page: None,
+        }
+    }
 }
 
 /// Distinct untranslated block entries seen in a page before it is hashed and looked up in
@@ -220,7 +238,8 @@ impl EngineMem {
         }
     }
 
-    /// Statistics: how many block entries of `pc`'s page have a translation installed.
+    /// Statistics: how many block entries of `pc`'s page have a translation installed (for
+    /// ahead-of-time pages: resolved, i.e. dispatched to).
     pub fn translated_entries(&self, pc: u64) -> usize {
         let page = pc & !PAGE_MASK;
         self.map
@@ -459,8 +478,7 @@ impl EngineMem {
                 // Not executable: nothing may run translated, and the miss is not cached (the
                 // page may become executable, and its entries be probed then).
                 None if !self.executable(pc) => return None,
-                None if self.try_aot(pc) => self.map.get(&pc).copied().unwrap_or(NONE),
-                None => NONE,
+                None => self.resolve_aot(pc),
             };
             self.fast[h] = (pc, tr);
             tr
@@ -499,71 +517,94 @@ impl EngineMem {
         Some((tr.slot, tr.idx))
     }
 
-    /// Installs the ahead-of-time translations of `pc`'s page, if the directory has its
-    /// content. `true` if anything was installed. Only for an executable page (`lookup`
-    /// checked): bytes that match a translated page are still data where they may not run.
-    fn try_aot(&mut self, pc: u64) -> bool {
+    /// The ahead-of-time translation of `pc`, an untranslated entry of an executable page
+    /// (`lookup` checked: bytes that match a translated page are still data where they may not
+    /// run), or [`NONE`].
+    ///
+    /// A page is looked up in the directory once per code version, after [`AOT_PROBES`]
+    /// distinct untranslated entries, and only the page is recorded (its directory page and
+    /// one region record for invalidation). Its entries are resolved one at a time, as they
+    /// are dispatched to: a new address space pays for what it runs, not for every block of
+    /// every page it touches.
+    fn resolve_aot(&mut self, pc: u64) -> Tr {
         let Some(dir) = crate::aot::directory() else {
-            return false;
+            return NONE;
         };
         let vpn = pc >> 12;
         let version = self.mem.code_version(pc);
-        let st = self.aot_pages.entry(vpn).or_insert(PageAot {
-            version,
-            probes: 0,
-            done: false,
-        });
-        if st.version != version {
-            *st = PageAot {
-                version,
-                probes: 0,
-                done: false,
-            };
-        }
-        if st.done {
-            return false;
-        }
-        st.probes += 1;
-        if st.probes < AOT_PROBES {
-            return false;
-        }
-        st.done = true;
-        let Some(bytes) = self.mem.page_bytes(pc) else {
-            return false;
+        let st = *self
+            .aot_pages
+            .entry(vpn)
+            .or_insert_with(|| PageAot::new(version));
+        let (page, region) = match st.page {
+            // Recorded for this version of the page's code.
+            Some(found) if st.version == version => found,
+            _ => {
+                let mut st = if st.version == version {
+                    st
+                } else {
+                    // The code changed: what was resolved goes, and the page starts over.
+                    if let Some((_, region)) = st.page {
+                        self.kill(region);
+                    }
+                    PageAot::new(version)
+                };
+                let found = if st.done {
+                    None
+                } else {
+                    st.probes += 1;
+                    if st.probes < AOT_PROBES {
+                        None
+                    } else {
+                        st.done = true;
+                        // A fast hash finds candidates; a whole-page compare confirms them.
+                        let page = self.mem.page_bytes(pc).and_then(|b| dir.find_page(b));
+                        page.map(|page| (page as u32, self.record_page(vpn, version)))
+                    }
+                };
+                st.page = found;
+                self.aot_pages.insert(vpn, st);
+                match found {
+                    Some(found) => found,
+                    None => return NONE,
+                }
+            }
         };
-        // A fast hash finds candidates; a whole-page compare confirms them.
-        let entries: Vec<wasmshim_aarch64_translate::aot::Entry> = dir.lookup_page(bytes).collect();
-        let page = pc & !PAGE_MASK;
-        let mut any = false;
-        let mut func = u32::MAX;
-        let mut region = 0;
-        for e in entries {
-            if e.func != func {
-                func = e.func;
-                region = self.regions.len() as u32;
-                self.regions.push(Some(RegionRec {
-                    version,
-                    checked: self.generation,
-                    pcs: Vec::new(),
-                }));
-                self.stats.regions += 1;
-                self.stats.aot_regions += 1;
-            }
-            let at = page + u64::from(e.offset);
-            let tr = Tr {
-                slot: e.func,
-                idx: u32::from(e.block),
-                region,
-            };
-            self.map.insert(at, tr);
-            let h = ((at >> 2) as usize) & (FAST - 1);
-            self.fast[h] = (at, tr);
-            if let Some(Some(rec)) = self.regions.get_mut(region as usize) {
-                rec.pcs.push(at);
-            }
-            any = true;
+        let Some(e) = crate::aot::entry(&dir, page as usize, (pc & PAGE_MASK) as u16) else {
+            return NONE;
+        };
+        let tr = Tr {
+            slot: e.func,
+            idx: u32::from(e.block),
+            region,
+        };
+        self.map.insert(pc, tr);
+        if let Some(Some(rec)) = self.regions.get_mut(region as usize) {
+            rec.pcs.push(pc);
         }
-        any
+        self.stats.aot_entries += 1;
+        tr
+    }
+
+    /// A region record for page `vpn` at code `version`, which the directory has; the
+    /// page's cached misses go (they were looked up before the page was found).
+    fn record_page(&mut self, vpn: u64, version: u64) -> u32 {
+        let region = self.regions.len() as u32;
+        self.regions.push(Some(RegionRec {
+            version,
+            checked: self.generation,
+            pcs: Vec::new(),
+        }));
+        self.stats.regions += 1;
+        self.stats.aot_regions += 1;
+        // The page's 1 024 instruction slots index 1 024 consecutive fast slots.
+        let first = ((vpn << 10) as usize) & (FAST - 1);
+        for slot in &mut self.fast[first..first + 1024] {
+            if slot.0 >> 12 == vpn {
+                *slot = (u64::MAX, NONE);
+            }
+        }
+        region
     }
 
     fn kill(&mut self, region: u32) {

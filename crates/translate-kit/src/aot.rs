@@ -299,6 +299,14 @@ impl<'a> Directory<'a> {
     /// The translated entries of the page with these contents: candidates by [`page_fast`],
     /// confirmed by comparing the whole page with the one that was translated.
     pub fn lookup_page(&self, page: &[u8]) -> impl Iterator<Item = Entry> + '_ {
+        let found = self.find_page(page);
+        // No page: no entries (`pages` is never a page index).
+        self.page_entries(found.unwrap_or(self.pages))
+    }
+
+    /// The index of the page record with these contents ([`Directory::lookup_page`]
+    /// without its entries).
+    pub fn find_page(&self, page: &[u8]) -> Option<usize> {
         let fast = page_fast(page);
         let (mut lo, mut hi) = (0, self.pages);
         while lo < hi {
@@ -309,24 +317,28 @@ impl<'a> Directory<'a> {
                 hi = mid;
             }
         }
-        let mut found = None;
-        if lo < self.pages && self.fast(lo) == fast {
-            let mut i = lo;
-            while i < self.pages && self.fast(i) == fast {
-                if self.page(i) == page {
-                    found = Some(i);
-                    break;
-                }
-                i += 1;
+        let mut i = lo;
+        while i < self.pages && self.fast(i) == fast {
+            if self.page(i) == page {
+                return Some(i);
             }
+            i += 1;
         }
-        let (first, count) = found.map_or((0, 0), |i| {
+        None
+    }
+
+    /// The translated entries of page record `i` (none if there is no such record), in the
+    /// directory's order: grouped by region function.
+    pub fn page_entries(&self, i: usize) -> impl Iterator<Item = Entry> + '_ {
+        let (first, count) = if i < self.pages {
             let at = HEADER + i * PAGE_RECORD + 24;
             (
                 u32_at(self.bytes, at) as usize,
                 u32_at(self.bytes, at + 4) as usize,
             )
-        });
+        } else {
+            (0, 0)
+        };
         // A page record naming entries past the entry records is malformed: no entries.
         let end = first
             .checked_add(count)

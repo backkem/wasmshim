@@ -134,7 +134,10 @@ The table has four parts. The first three are deterministic for a given tree and
 
 Subtract `start` from a workload's `run` to see the workload without the startup floor. A
 high translated share with no speed-up means the time goes somewhere other than guest
-instructions (system calls, fork, ELF loading). A low share has two causes. Either the
+instructions: system calls, ELF loading, or the engine's own work per address space. Until
+ahead-of-time translations were resolved per entry, every `fork` and `execve` installed every
+entry of every code page the new process touched, and `fork-wait` ran no faster than the
+interpreter for that reason. A low share has two causes. Either the
 translations do not cover the hot blocks (the ahead-of-time sweep did not find them), or
 translated code keeps leaving them. Inside a loop, a memory access that misses the TLB
 leaves translated code, and the interpreter runs the rest of that block. An access that
@@ -211,5 +214,7 @@ fork-wait   aot      |   1.567   1.976   3.559  |   0.027   1.935   1.934   1.97
 Read with the notes above, this example shows three things. The `start` floor is
 milliseconds once the node is cached, but compiling the translated node costs about 1.6 s on
 every first run. Translated code pays off where the guest's instructions are the cost
-(`shell-loop`, `sort`, `sha256sum`). It pays off little where the time goes to fork and exec
-rather than to instructions (`fork-wait`).
+(`shell-loop`, `sort`, `sha256sum`). In this run it paid off little in `fork-wait`, where each
+new address space installed every translation entry of every page it touched; since entries
+are resolved when first dispatched to, the same workload runs about 2.5 times as fast as the
+interpreter on this machine.

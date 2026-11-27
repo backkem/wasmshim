@@ -6,7 +6,14 @@
 
 #![allow(unsafe_code)]
 
-use wasmshim_aarch64_translate::aot::Directory;
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use wasmshim_aarch64_translate::aot::{Directory, Entry};
+
+use crate::state::instance_state;
 
 #[cfg(target_arch = "wasm32")]
 unsafe extern "C" {
@@ -29,4 +36,34 @@ pub fn directory() -> Option<Directory<'static>> {
     {
         None
     }
+}
+
+instance_state! {
+    /// Per page record of the directory, its entries sorted by page offset: built at the
+    /// page's first use and kept for the instance (bounded by the directory).
+    fn index_cell() -> *mut Vec<Option<Box<[Entry]>>> = Vec::new();
+}
+
+/// The translated entry at `offset` of the directory's page record `page`, if it has one.
+/// Where the directory lists an offset twice, the later record wins.
+pub(crate) fn entry(dir: &Directory<'_>, page: usize, offset: u16) -> Option<Entry> {
+    // SAFETY: one thread reaches the cell (`state`), and no reference into it outlives this
+    // function, which calls nothing that re-enters the engine.
+    let index = unsafe { &mut *index_cell() };
+    if index.len() != dir.pages() {
+        *index = (0..dir.pages()).map(|_| None).collect();
+    }
+    let entries = index.get_mut(page)?.get_or_insert_with(|| {
+        let mut v: Vec<Entry> = dir.page_entries(page).collect();
+        // Stable: records of one offset stay in directory order; the last one is kept.
+        v.sort_by_key(|e| e.offset);
+        v.reverse();
+        v.dedup_by_key(|e| e.offset);
+        v.reverse();
+        v.into_boxed_slice()
+    });
+    entries
+        .binary_search_by_key(&offset, |e| e.offset)
+        .ok()
+        .map(|i| entries[i])
 }
