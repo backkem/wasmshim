@@ -221,8 +221,10 @@ cleared between runs).
   guest instructions gain most, fork and exec little. The numbers, and how to read them, are
   in [benchmarks.md](../benchmarks.md).
 - `cargo xtask aot <recipe> --profile FILE... [--max-pages N]` builds the node from
-  **profiles** instead: only the pages and blocks profiled runs showed hot, which gives a
-  smaller object than a sweep of a large image. The files are merged (`Profile::merge`);
+  **profiles** instead, into `target/aot/<recipe>-profile/`: only the pages and blocks profiled
+  runs showed hot, which gives a smaller object than a sweep of a large image. It never
+  replaces the swept node in `target/aot/<recipe>/` (what `cargo xtask bench` measures as
+  `aot`); `--out DIR` puts either build elsewhere. The files are merged (`Profile::merge`);
   `--max-pages N` keeps the `N` pages with the most heat (ties by key). The cap counts pages
   because heat is counted per page: the cut is a prefix of the heat ranking, the same pages
   whatever the translator makes of them, and the summary line prints the share of the heat kept
@@ -236,6 +238,14 @@ cleared between runs).
       --engine profile /bin/toybox sh -c '...'
   cargo xtask aot toybox --profile toybox.profile --max-pages 16
   ```
+
+  `cargo xtask profile --bench [WORKLOAD...] [--max-pages N]`
+  ([`xtask/src/profile.rs`](../../xtask/src/profile.rs)) does all of it for a fixed set of
+  runs, the bench's workloads: it profiles each, builds the node into `target/aot/bench/`, and
+  checks each run against the interpreter (the profiling run and the translated run give the
+  interpreter's output, exit status, retired count and virtual time, and the translated run
+  runs translated code). It prints each run's translated share and what the translations add
+  to the node, as bytes and gzipped. CI runs it on the shell loop and the sort pipeline.
 
   The profiling node is the node with the `profile-out` feature: its `--profile-out PATH`
   writes the profile when the guest exits, through `wasi:filesystem`, which the plain node does

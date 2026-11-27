@@ -58,7 +58,7 @@ cargo xtask build --profiler
 cargo run --release -p wasmshim-run -- --image target/images/toybox.tar \
     --profile-out toybox.profile target/profiler/wasmshim_linux_node.wasm \
     --engine profile /bin/toybox sha256sum /bin/toybox
-cargo xtask aot toybox --profile toybox.profile
+cargo xtask aot toybox --profile toybox.profile   # target/aot/toybox-profile/
 ```
 
 ## How it fits together

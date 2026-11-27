@@ -8,12 +8,17 @@
 //! cargo xtask image <recipe>   fetch, verify and assemble images/<recipe>.tar from
 //!                              images/<recipe>.toml into target/images/ (downloads cached in
 //!                              .cache/artifacts)
-//! cargo xtask aot <recipe> [PATH...]
-//! cargo xtask aot <recipe> --profile FILE... [--max-pages N]
+//! cargo xtask aot <recipe> [PATH...] [--out DIR]
+//! cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR]
 //!                              translate the code of the image's programs (all of them, or the
 //!                              files at PATH), or the hot code of profile files (the N hottest
 //!                              pages), ahead of time and build a node with the translations
-//!                              linked in: target/aot/<recipe>/ (see `aot.rs`)
+//!                              linked in: target/aot/<recipe>/ for the sweep,
+//!                              target/aot/<recipe>-profile/ for profiles, or DIR (see `aot.rs`)
+//! cargo xtask profile --bench [WORKLOAD...] [--max-pages N] [--no-build]
+//!                              profile the bench's workloads, build a node from the profile into
+//!                              target/aot/bench/ and check it against the interpreter on each
+//!                              (see `profile.rs`)
 //! cargo xtask bench [--check] [--no-build] [--first N] [--later N] [--node NAME=PATH]...
 //!                   [WORKLOAD...]
 //!                              wall time of real programs (toybox) on each node variant, and a
@@ -34,6 +39,7 @@
 mod aot;
 mod bench;
 mod deps;
+mod profile;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -156,32 +162,13 @@ fn build(args: &[String]) -> Result<()> {
 /// `cargo xtask aot <recipe> [PATH...]` or `cargo xtask aot <recipe> --profile FILE...
 /// [--max-pages N]`: a node that runs the image's programs as translated code (see `aot.rs`).
 fn aot(args: &[String]) -> Result<()> {
-    let (name, source) = aot::Source::parse(args)?;
+    let request = aot::Request::parse(args)?;
     let root = root();
-    let tar = root.join("target/images").join(format!("{name}.tar"));
-    let started = std::time::Instant::now();
-    let (pages, what) = source.pages(&tar, &name)?;
-    let (object, stats) = aot::translate(&pages);
-    let dir = root.join("target/aot").join(&name);
-    std::fs::create_dir_all(&dir)?;
-    let object_path = dir.join("aot.o");
-    std::fs::write(&object_path, &object)?;
-    println!(
-        "xtask aot: {what}, {} blocks, {} instructions -> {} KiB of Wasm in {:.1}s",
-        stats.blocks,
-        stats.insns,
-        stats.code_bytes / 1024,
-        started.elapsed().as_secs_f64()
-    );
-    let node = dir.join("wasmshim_linux_node.wasm");
-    std::fs::copy(build_node(&root, Some(&object_path))?, &node)?;
-    // The default build output stays the plain node.
-    build_node(&root, None)?;
-    println!("xtask aot: {} (valid)", node.display());
+    let built = aot::build(&root, &request)?;
     println!(
         "run it: cargo run --release -p wasmshim-run -- --image {} {} PROGRAM [ARGS...]",
-        tar.display(),
-        node.display()
+        aot::image_path(&root, &request.recipe).display(),
+        built.node.display()
     );
     Ok(())
 }
@@ -262,11 +249,13 @@ fn main() -> ExitCode {
         Some("image") => image(&args[1..]),
         Some("aot") => aot(&args[1..]),
         Some("bench") => bench::bench(&args[1..]),
+        Some("profile") => profile::profile(&args[1..]),
         Some("check-deps") => check_deps(&args[1..]),
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
             "usage: cargo xtask build [--profiler] | cargo xtask image <recipe> | \
-             cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] | \
+             cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] | \
+             cargo xtask profile --bench [WORKLOAD...] [--max-pages N] [--no-build] | \
              cargo xtask bench [--check] [--no-build] [--first N] [--later N] \
              [--node NAME=PATH]... [WORKLOAD...] | cargo xtask check-deps | \
              cargo xtask web [--no-build] [--test]"

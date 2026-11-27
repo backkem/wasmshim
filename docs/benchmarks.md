@@ -67,21 +67,15 @@ to the floors on the translated share (`floor: true` on its entry); a `--node` v
 not.
 
 **A node built from a profile** is a `--node` variant, not a default one: it needs a
-profiling node, a profiling run per workload and two more node builds, and `cargo xtask aot`
-writes it where the bench's own `aot` variant lives (`target/aot/toybox/`), so it is copied out
-before the bench rebuilds that. Profile the workloads you measure (here two of them), build,
-keep the node, then bench it beside the others:
+profiling node, a profiling run per workload and two more node builds. `cargo xtask profile
+--bench` profiles the bench's own workloads (all of them, or the ones named), builds the node
+into `target/aot/bench/` (a profile build never replaces the swept node in
+`target/aot/toybox/`, which is the `aot` variant) and checks it against the interpreter; then
+bench it beside the others:
 
 ```sh
-cargo xtask build --profiler
-run() { cargo run --release -p wasmshim-run -- --image target/images/toybox.tar \
-    --profile-out "$1" target/profiler/wasmshim_linux_node.wasm --engine profile \
-    /bin/toybox sh -c "$2"; }
-run target/loop.profile 'i=0; s=0; while [ $i -lt 1000 ]; do s=$(( (s * 31 + i) % 1000003 )); i=$((i + 1)); done; echo $s'
-run target/sort.profile 'toybox seq 10000 | toybox rev | toybox sort | toybox sha256sum'
-cargo xtask aot toybox --profile target/loop.profile target/sort.profile
-cp target/aot/toybox/wasmshim_linux_node.wasm target/profile-node.wasm
-cargo xtask bench --node profile=target/profile-node.wasm   # rebuilds the swept `aot` node
+cargo xtask profile --bench shell-loop sort       # target/aot/bench/wasmshim_linux_node.wasm
+cargo xtask bench --node profile=target/aot/bench/wasmshim_linux_node.wasm
 ```
 
 A profile only covers what its runs executed: a workload that was not profiled runs mostly

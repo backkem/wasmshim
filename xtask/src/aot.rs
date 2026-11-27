@@ -21,6 +21,10 @@
 //!
 //! Either way a page is found again at run time by its content, so the object also serves any
 //! other image that maps the same bytes, and code it does not hold runs in the interpreter.
+//!
+//! **Where the node goes** ([`Request::dir`]): `target/aot/<recipe>/` for a sweep,
+//! `target/aot/<recipe>-profile/` for profiles, or `--out DIR`. A profile build never replaces
+//! the swept node, which `cargo xtask bench` measures.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -34,8 +38,8 @@ use wasmshim_linux_elf::{Elf, PT_LOAD};
 use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entries};
 
 /// The usage of `cargo xtask aot`.
-pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] | cargo xtask aot <recipe> --profile FILE... \
-     [--max-pages N]";
+pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] | \
+     cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR]";
 
 /// Where the pages to translate come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,14 +53,24 @@ pub enum Source {
     },
 }
 
-impl Source {
+/// One `cargo xtask aot`: the recipe, the pages and where the node goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub recipe: String,
+    pub source: Source,
+    /// `--out DIR`; otherwise [`Request::dir`]'s default.
+    pub out: Option<PathBuf>,
+}
+
+impl Request {
     /// `<recipe> [PATH...]` or `<recipe> --profile FILE... [--max-pages N]` (each `--profile`
-    /// takes the files after it): the recipe and the source.
-    pub fn parse(args: &[String]) -> Result<(String, Source)> {
+    /// takes the files after it), either with `--out DIR`.
+    pub fn parse(args: &[String]) -> Result<Request> {
         let Some((name, rest)) = args.split_first().filter(|(n, _)| !n.starts_with('-')) else {
             bail!(USAGE);
         };
         let (mut paths, mut files, mut max_pages, mut profiles) = (vec![], vec![], None, false);
+        let mut out = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -69,6 +83,7 @@ impl Source {
                     }
                     max_pages = Some(n);
                 }
+                "--out" => out = Some(PathBuf::from(it.next().context("--out needs a directory")?)),
                 s if s.starts_with('-') => bail!("unknown option {s}; {USAGE}"),
                 _ if profiles => files.push(PathBuf::from(a)),
                 _ => paths.push(a.clone()),
@@ -81,9 +96,65 @@ impl Source {
             (true, true) if files.is_empty() => bail!("--profile needs a file"),
             (true, true) => Source::Profiles { files, max_pages },
         };
-        Ok((name.clone(), source))
+        Ok(Request {
+            recipe: name.clone(),
+            source,
+            out,
+        })
     }
 
+    /// Where the node goes: `--out DIR`, else `target/aot/<recipe>/` for a sweep and
+    /// `target/aot/<recipe>-profile/` for profiles. A profile build never replaces the swept
+    /// node, which `cargo xtask bench` measures as its `aot` variant.
+    pub fn dir(&self, root: &Path) -> PathBuf {
+        match (&self.out, &self.source) {
+            (Some(out), _) => out.clone(),
+            (None, Source::Sweep(_)) => root.join("target/aot").join(&self.recipe),
+            (None, Source::Profiles { .. }) => root
+                .join("target/aot")
+                .join(format!("{}-profile", self.recipe)),
+        }
+    }
+}
+
+/// What [`build`] made.
+pub struct Built {
+    /// The node, `<dir>/wasmshim_linux_node.wasm`.
+    pub node: PathBuf,
+    pub stats: ObjectStats,
+}
+
+/// Translates the request's pages, writes `<dir>/aot.o` and builds the node with it into
+/// `<dir>/wasmshim_linux_node.wasm` (the build output stays the plain node).
+pub fn build(root: &Path, request: &Request) -> Result<Built> {
+    let tar = image_path(root, &request.recipe);
+    let started = std::time::Instant::now();
+    let (pages, what) = request.source.pages(&tar, &request.recipe)?;
+    let (object, stats) = translate(&pages);
+    let dir = request.dir(root);
+    std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
+    let object_path = dir.join("aot.o");
+    std::fs::write(&object_path, &object)?;
+    println!(
+        "xtask aot: {what}, {} blocks, {} instructions -> {} KiB of Wasm in {:.1}s",
+        stats.blocks,
+        stats.insns,
+        stats.code_bytes / 1024,
+        started.elapsed().as_secs_f64()
+    );
+    let node = dir.join("wasmshim_linux_node.wasm");
+    std::fs::copy(crate::build_node(root, Some(&object_path))?, &node)?;
+    crate::build_node(root, None)?;
+    println!("xtask aot: {} (valid)", node.display());
+    Ok(Built { node, stats })
+}
+
+/// The recipe's image, `target/images/<recipe>.tar`.
+pub fn image_path(root: &Path, recipe: &str) -> PathBuf {
+    root.join("target/images").join(format!("{recipe}.tar"))
+}
+
+impl Source {
     /// The pages to translate, and what they are (for the summary line). `tar` is the
     /// recipe's image, which only a sweep reads.
     pub fn pages(&self, tar: &Path, recipe: &str) -> Result<(Vec<PageProfile>, String)> {
@@ -362,7 +433,7 @@ mod tests {
 
     #[test]
     fn the_command_line_picks_a_sweep_or_profiles() {
-        let parse = |v: &[&str]| Source::parse(&args(v));
+        let parse = |v: &[&str]| Request::parse(&args(v)).map(|r| (r.recipe, r.source));
         assert_eq!(
             parse(&["toybox"]).unwrap(),
             ("toybox".into(), Source::Sweep(vec![]))
@@ -370,6 +441,22 @@ mod tests {
         assert_eq!(
             parse(&["toybox", "/bin/toybox"]).unwrap().1,
             Source::Sweep(vec!["/bin/toybox".into()])
+        );
+        // Where the node goes: the sweep's place, a profile's own, or `--out`.
+        let root = Path::new("/w");
+        let dir = |v: &[&str]| Request::parse(&args(v)).unwrap().dir(root);
+        assert_eq!(dir(&["toybox"]), root.join("target/aot/toybox"));
+        assert_eq!(
+            dir(&["toybox", "--profile", "p"]),
+            root.join("target/aot/toybox-profile")
+        );
+        assert_eq!(
+            dir(&["toybox", "--profile", "p", "--out", "elsewhere"]),
+            PathBuf::from("elsewhere")
+        );
+        assert_eq!(
+            dir(&["toybox", "--out", "elsewhere", "/bin/toybox"]),
+            PathBuf::from("elsewhere")
         );
         assert_eq!(
             parse(&[
@@ -414,6 +501,7 @@ mod tests {
                 "--max-pages x",
             ),
             (&["toybox", "--bogus"][..], "unknown option --bogus"),
+            (&["toybox", "--out"][..], "--out needs a directory"),
         ] {
             let e = parse(bad).unwrap_err().to_string();
             assert!(e.contains(why), "{bad:?}: {e}");

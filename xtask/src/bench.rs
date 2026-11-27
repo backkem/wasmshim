@@ -32,10 +32,10 @@
 //! variant's output goes to `target/bench/output/`. See `docs/benchmarks.md`.
 
 mod json;
-mod method;
-mod parse;
+pub(crate) mod method;
+pub(crate) mod parse;
 mod report;
-mod workloads;
+pub(crate) mod workloads;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
