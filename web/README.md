@@ -103,6 +103,11 @@ session typed into the shell, the notices page, the message a browser without JS
 width, and that the page makes no external requests. `.github/workflows/pages.yml` does all of
 this and deploys `dist/`.
 
+**The page's URL switches**, for measurement: `?stats` passes the node `--stats` and shows the
+run-time tier host's counters in the status line; `?jit=off` makes the host decline every module
+(the run without the tier); `?jit-threshold=N` passes the node `--jit-threshold N`.
+`cargo xtask web --bench` uses all three ([docs/benchmarks.md](../docs/benchmarks.md)).
+
 ## Limits
 
 - What the examples and the stand-in shell session run hot is translated ahead of time; the

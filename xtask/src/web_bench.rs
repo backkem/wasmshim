@@ -1,7 +1,8 @@
 //! `cargo xtask web --bench`: the page measured in headless Chromium, per node variant.
 //!
 //! ```text
-//! cargo xtask web --bench [--runs N] [--loads N] [--caps N,N...] [--no-build] [--dry-run]
+//! cargo xtask web --bench [--runs N] [--firsts N] [--loads N] [--caps N,N...] [--eager-compile]
+//!                         [--jit-threshold N] [--no-build] [--dry-run]
 //! ```
 //!
 //! The variants (see `docs/benchmarks.md`), from three page builds (one per node):
@@ -15,6 +16,12 @@
 //!
 //! `--caps 8,42` adds `profile-<N>+tier` variants: the page's node built with that cap instead,
 //! one more node and one more page build each.
+//!
+//! `--eager-compile` measures the loads and the first runs a second time, with Chromium's lazy
+//! WebAssembly compilation off (V8's `--no-wasm-lazy-compilation`): whether compiling the
+//! node's functions on first call is what the first runs pay. `--jit-threshold N` gives every
+//! variant whose node has the run-time tier `&jit-threshold=N` (the node's `--jit-threshold`),
+//! a measurement switch for the tier's policy.
 //!
 //! Steps: the nodes (unless `--no-build`), copied to `target/web-bench/nodes/`; `npm ci` when
 //! the lockfile changed; one `npm run build` per node, each `web/dist` copied to
@@ -44,10 +51,17 @@ pub const EXTRA_COMMANDS: &[&str] = &["/bin/toybox md5sum /bin/toybox"];
 pub struct Args {
     /// Runs of each command per variant: the first, then the later ones.
     pub runs: usize,
+    /// More first runs of each command per variant, each in a fresh page (besides the first run
+    /// of the page that takes the later ones).
+    pub firsts: usize,
     /// Cold loads (a fresh browser context each) and as many warm ones, per variant.
     pub loads: usize,
     /// Extra caps for the page's node (`profile-<N>+tier`).
     pub caps: Vec<usize>,
+    /// The loads and first runs again with lazy WebAssembly compilation off.
+    pub eager: bool,
+    /// `?jit-threshold=N` for every variant with the run-time tier.
+    pub jit_threshold: Option<u32>,
     pub build: bool,
     pub dry_run: bool,
 }
@@ -55,8 +69,11 @@ pub struct Args {
 pub fn parse_args(args: &[String]) -> Result<Args> {
     let mut a = Args {
         runs: 5,
+        firsts: 3,
         loads: 3,
         caps: Vec::new(),
+        eager: false,
+        jit_threshold: None,
         build: true,
         dry_run: false,
     };
@@ -73,6 +90,14 @@ pub fn parse_args(args: &[String]) -> Result<Args> {
         match arg.as_str() {
             "--runs" => a.runs = count(it.next(), "--runs")?,
             "--loads" => a.loads = count(it.next(), "--loads")?,
+            "--firsts" => a.firsts = count(it.next(), "--firsts")?,
+            "--eager-compile" => a.eager = true,
+            "--jit-threshold" => {
+                let v = it
+                    .next()
+                    .with_context(|| format!("--jit-threshold needs a number ({USAGE})"))?;
+                a.jit_threshold = Some(v.parse().with_context(|| format!("--jit-threshold {v}"))?);
+            }
             "--caps" => {
                 let v = it
                     .next()
@@ -232,6 +257,15 @@ fn slashed(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
+/// The page query of `v`, with `&jit-threshold=N` when it is given and `v`'s node has the
+/// run-time tier (every node but the plain one).
+pub fn query(v: &Variant, jit_threshold: Option<u32>) -> String {
+    match jit_threshold {
+        Some(n) if v.site != "plain" => format!("{}&jit-threshold={n}", v.query),
+        _ => v.query.to_owned(),
+    }
+}
+
 /// The manifest `web/test/bench.mjs` reads.
 pub fn manifest(
     paths: &Paths,
@@ -247,7 +281,13 @@ pub fn manifest(
         ("image", str(&slashed(&paths.image))),
         ("out", str(&slashed(&paths.out))),
         ("runs", Json::Int(a.runs as u64)),
+        ("firsts", Json::Int(a.firsts as u64)),
         ("loads", Json::Int(a.loads as u64)),
+        ("eager", Json::Bool(a.eager)),
+        (
+            "jitThreshold",
+            Json::opt(a.jit_threshold, |n| Json::Int(u64::from(n))),
+        ),
         ("seed", str("1")),
         (
             "sites",
@@ -274,7 +314,7 @@ pub fn manifest(
                         Json::obj([
                             ("name", str(&v.name)),
                             ("site", str(&v.site)),
-                            ("query", str(v.query)),
+                            ("query", str(&query(v, a.jit_threshold))),
                             ("about", str(&v.about)),
                         ])
                     })
@@ -414,8 +454,11 @@ mod tests {
             a,
             Args {
                 runs: 5,
+                firsts: 3,
                 loads: 3,
                 caps: vec![],
+                eager: false,
+                jit_threshold: None,
                 build: true,
                 dry_run: false
             }
@@ -423,23 +466,32 @@ mod tests {
         let a = parse_args(&s(&[
             "--runs",
             "7",
+            "--firsts",
+            "4",
             "--loads",
             "2",
             "--caps",
             "8,42,8",
+            "--eager-compile",
+            "--jit-threshold",
+            "0",
             "--no-build",
             "--dry-run",
         ]))
         .unwrap();
         assert_eq!(
-            (a.runs, a.loads, a.caps, a.build, a.dry_run),
-            (7, 2, vec![8, 42], false, true)
+            (a.runs, a.firsts, a.loads, a.caps, a.build, a.dry_run),
+            (7, 4, 2, vec![8, 42], false, true)
         );
+        assert_eq!((a.eager, a.jit_threshold), (true, Some(0)));
         for bad in [
             &["--runs", "0"][..],
+            &["--firsts", "0"],
             &["--loads"],
             &["--caps", "8,x"],
             &["--caps", "24"],
+            &["--jit-threshold", "-1"],
+            &["--jit-threshold"],
             &["--frob"],
         ] {
             assert!(parse_args(&s(bad)).is_err(), "{bad:?}");
@@ -526,5 +578,26 @@ mod tests {
         ] {
             assert!(m.contains(want), "{want} in\n{m}");
         }
+        for want in [
+            "\"firsts\": 3",
+            "\"eager\": false",
+            "\"jitThreshold\": null",
+        ] {
+            assert!(m.contains(want), "{want} in\n{m}");
+        }
+        // A threshold reaches every variant whose node has the tier, not the plain one.
+        let a = parse_args(&s(&["--jit-threshold", "1024", "--eager-compile"])).unwrap();
+        let m = manifest(&paths, &a, &sites, &variants, &s(&["x"]));
+        for want in [
+            "\"eager\": true",
+            "\"jitThreshold\": 1024",
+            "\"query\": \"?stats&jit=off&jit-threshold=1024\"",
+            "\"query\": \"?stats&jit-threshold=1024\"",
+        ] {
+            assert!(m.contains(want), "{want} in\n{m}");
+        }
+        let plain = variants.iter().find(|v| v.site == "plain").unwrap();
+        assert_eq!(query(plain, Some(1024)), "?stats");
+        assert_eq!(query(&variants[1], None), "?stats&jit=off");
     }
 }

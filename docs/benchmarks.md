@@ -255,14 +255,18 @@ npm and a Chromium.
 ```sh
 cargo xtask web --bench                  # build the nodes and three page builds, then measure
 cargo xtask web --bench --caps 8,42      # also the page's node at other caps
+cargo xtask web --bench --eager-compile  # also loads and first runs with lazy compilation off
 cargo xtask web --bench --dry-run        # the nodes and the manifest only (no Node.js needed)
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--runs N` | 5 | runs of each command per variant: the first and `N - 1` later ones |
+| `--runs N` | 5 | runs of each command per variant in one page: the first and `N - 1` later ones |
+| `--firsts N` | 3 | more first runs of each command per variant, each in a fresh page |
 | `--loads N` | 3 | cold loads per variant, and as many warm ones |
 | `--caps N,N...` | none | more variants: the page's node built with at most `N` profile pages (one more node and page build each) |
+| `--eager-compile` | off | measure the loads and the first runs again with V8's lazy WebAssembly compilation off (`--js-flags=--no-wasm-lazy-compilation`) |
+| `--jit-threshold N` | none | `&jit-threshold=N` on every variant whose node has the run-time tier: the node's `--jit-threshold`, a measurement switch for the tier's policy |
 | `--no-build` | off | reuse the nodes in `target/web-bench/nodes/` |
 | `--dry-run` | off | stop before npm |
 
@@ -289,15 +293,24 @@ and `md5sum /bin/toybox`, which no example runs, so no profile covers it.
   is the same page loaded again in that context. Each is timed from navigation start to the
   page's `ready` state, with when the node's core modules and the image finished downloading
   (Resource Timing). The page compiles the modules while they stream in, so download and
-  compile overlap: compiling is at most the time from the last module's download to `ready`.
+    compile overlap: compiling is at most the time from the last module's download to `ready`,
+  and with lazy compilation (the default) most functions are compiled on first call instead,
+  during the first runs.
   The page instantiates the node per run, not at load.
-- **Runs.** Every command `--runs` times in one loaded page per variant, in an order that
-  rotates per round. Each run is a fresh Worker and node instance, as on the page, so the
-  run-time tier starts over every run. Reported: the run's own wall time (the Worker's, from
-  instantiation to exit), the first run apart from the median of the later ones, the page's
+- **First runs.** Every command once in each of `--firsts` fresh pages per variant (a fresh
+  context, the page loaded, the commands in order), plus the first round of the page of the
+  later runs: the first time a tab runs each command. Reported as a median with its range.
+- **Later runs.** Every command `--runs - 1` more times in one loaded page per variant, in an
+  order that rotates per round. Each run is a fresh Worker and node instance, as on the page, so
+  the run-time tier starts over every run.
+- **Per run:** the run's own wall time (the Worker's, from instantiation to exit), the page's
   time from the click to the result (its overhead: the Worker, instantiation), the share of
-  instructions that ran translated, and the tier host's counters (modules, functions, bytes,
-  compile milliseconds).
+  instructions that ran translated, the tier host's counters (modules, functions, bytes,
+  compile milliseconds) and the engine's `[linux] jit:` line (blocks found hot, pages
+  translated, bytes of Wasm made).
+- **Eager compilation** (`--eager-compile`). Chromium compiles WebAssembly functions on their
+  first call; the loads and first runs are measured again with that off, so the cost moves
+  from the first runs into the load.
 - **Exactness.** Every run gives `wasmshim-run`'s stdout, stderr (but for the `engine:` and
   `jit:` lines, which say which code ran translated), exit status and virtual time on the
   same node, and every variant gives the same as every other. A difference fails the bench.
@@ -307,8 +320,108 @@ The table goes to stdout; the same data, and every sample, goes to `target/bench
 
 **What it does not show.** One machine, one headless Chromium; the server is on the same host,
 so there is no network latency and no bandwidth limit: on a real connection the bytes matter
-more than these load times say. Wall time varies between runs. The first run of a page also
-pays for the browser compiling the node's hot functions better; later runs do not.
+more than these load times say. Wall time varies between runs. The first run of a command in a
+tab also pays for compiling the node's functions it reaches first (likely Chromium's lazy
+WebAssembly compilation: `--eager-compile` checks); later runs in the tab do not.
+
+### An example of the page benchmark (provisional)
+
+Provisional: one run on 2026-11-27 in a Linux guest, headless Chromium 154, `cargo xtask web
+--bench --caps 8,42`, while two other benchmarks were running on the same host. It shows what the
+output looks like and is not a reference (see above). It was taken before `--firsts` and
+`--eager-compile` existed, so each first run is a single sample. A run on a quiet machine will
+replace it.
+
+```text
+Sites (one page build per node): bytes as served (no compression) and gzip -9, in kB
+site           node      site      gzip  what
+plain         19614      4576      1492  the plain node: no translations, no run-time tier
+tier          19618      4587      1494  the run-time tier alone (`cargo xtask build --jit`): no profile pages
+cap-8         19841      4811      1558  the page's profile with at most 8 pages, and the run-time tier
+cap-42        20459      5428      1753  the page's profile with at most 42 pages, and the run-time tier
+shipped       20262      5232      1677  the page's node: its profile's 24 hottest pages and the run-time tier
+
+Loads, ms from navigation start, median of 3 (measured on this machine; warm: the same page loaded again)
+variant         | cold ready  modules    image  kB sent  kB gzip | warm ready  kB sent cached
+interp          |       72.6     49.1     41.5     3477     1375 |       44.6        0     11
+profile         |       77.4     51.1     42.7     4125     1559 |       49.1        0     11
+profile+tier    |       73.1     53.1     42.2     4125     1559 |       49.3        0     11
+tier            |       70.6     50.7     42.4     3480     1376 |       43.9        0     11
+profile-8+tier  |       67.2     46.6     40.1     3704     1440 |       46.1        0     11
+profile-42+tier |       72.3     52.7     40.2     4321     1636 |       47.2        0     11
+
+Runs, ms (measured on this machine): the run's own wall time (instantiation to exit), first run and median of the 4 later ones; overhead = click to result minus the run
+command / variant                        |    first    later      min overhead | transl. modules  funcs     kB compile
+/bin/toybox uname -a
+  interp                                 |       63       17       12     73.3 |       -       0      0      0       0
+  profile                                |       66     19.5       12     76.5 |   88.7%       0      0      0       0
+  profile+tier                           |       60     12.5       12     61.1 |   88.7%       0      0      0       0
+  tier                                   |       79       32       21     62.3 |   12.6%       5     12     47       4
+  profile-8+tier                         |       70     18.5       18     82.1 |   33.6%       3      4     29     1.7
+  profile-42+tier                        |       56     12.5       12     67.1 |   91.1%       0      0      0       0
+/bin/toybox sh -c 'echo hello; ls /'
+  interp                                 |       33       27       24     73.7 |       -       0      0      0       0
+  profile                                |      195       27       24     65.4 |   93.1%       0      0      0       0
+  profile+tier                           |      199     27.5       25     71.5 |   93.1%       1      1      2     0.8
+  tier                                   |      232       93       85     80.2 |   50.0%      17     47    266    14.4
+  profile-8+tier                         |      162     89.5       56     90.7 |   61.6%       9     16    136     6.6
+  profile-42+tier                        |      133       35       23     75.5 |   95.2%       0      0      0       0
+/bin/toybox cat /etc/os-release
+  interp                                 |       13       18       11     86.4 |       -       0      0      0       0
+  profile                                |       14     12.5       12     63.7 |   89.6%       0      0      0       0
+  profile+tier                           |       16       12       12     60.6 |   89.6%       0      0      0       0
+  tier                                   |       56     23.5       22     60.7 |    8.8%       5     13     52     5.8
+  profile-8+tier                         |       38       18       18     73.4 |   31.6%       3      4     29     1.5
+  profile-42+tier                        |       15       13       12     68.8 |   91.8%       0      0      0       0
+/bin/toybox sh -c 'i=0; while [ $i -lt 5 ]; do echo $i; i=$((i+1)); done'
+  interp                                 |       32     34.5       33     66.7 |       -       0      0      0       0
+  profile                                |       38     27.5       27     67.3 |   93.9%       0      0      0       0
+  profile+tier                           |       38       28       28     62.2 |   94.1%       1      1      2       1
+  tier                                   |      153    145.5      143     58.4 |   75.4%      24     62    518     8.8
+  profile-8+tier                         |      112    112.5      111       65 |   80.3%      16     31    359     6.1
+  profile-42+tier                        |       39       27       25     68.5 |   96.6%       0      0      0       0
+/bin/toybox sleep 10
+  interp                                 |       41       14       14     62.8 |       -       0      0      0       0
+  profile                                |       30     15.5       15     66.2 |   88.6%       0      0      0       0
+  profile+tier                           |       36       15       15     59.2 |   88.6%       0      0      0       0
+  tier                                   |       52     22.5       22       62 |    8.1%       4      6     32     2.4
+  profile-8+tier                         |       21     21.5       21     69.7 |   28.9%       3      4     29     0.8
+  profile-42+tier                        |       39     15.5       15     70.4 |   91.1%       0      0      0       0
+/bin/toybox sha256sum /bin/toybox
+  interp                                 |     1213      757      757     63.3 |       -       0      0      0       0
+  profile                                |      159    141.5      139     65.2 |   98.6%       0      0      0       0
+  profile+tier                           |      153      134      132       62 |   99.9%       4      4      9     1.3
+  tier                                   |      182      174      170       63 |   99.9%      12     33    237     4.2
+  profile-8+tier                         |      144      139      137     70.6 |   99.9%       7      8     38     1.7
+  profile-42+tier                        |      323      132      129     65.5 |   99.9%       2      2      7     5.9
+/bin/toybox
+  interp                                 |       16       16       16     66.1 |       -       0      0      0       0
+  profile                                |       17       16       16     69.5 |   95.9%       0      0      0       0
+  profile+tier                           |       17       17       16     72.6 |   97.5%       1      1      3     0.5
+  tier                                   |       37     36.5       36       72 |   74.1%      10     23     92     3.3
+  profile-8+tier                         |       27       25       25       62 |   83.6%       6      8     40       2
+  profile-42+tier                        |       15       15       15     64.9 |   99.3%       0      0      0       0
+/bin/toybox md5sum /bin/toybox
+  interp                                 |      515      654      505     60.9 |       -       0      0      0       0
+  profile                                |      592    587.5      584     70.7 |    1.4%       0      0      0       0
+  profile+tier                           |      325      114      112     66.4 |   99.9%       4      9     53     2.6
+  tier                                   |      219    129.5      127     65.2 |   99.8%      13     26    140     7.1
+  profile-8+tier                         |      266    121.5      117     72.2 |   99.9%       7     13     82     4.5
+  profile-42+tier                        |      125      113      111       71 |   99.9%       2      7     51       1
+```
+
+How to read it, with the caveats above:
+
+- **Loads** do not tell the variants apart on a server on the same host: cold ready is 67 to
+  77 ms and warm ready 44 to 49 ms everywhere. The profile adds 648 kB raw (184 kB gzipped) to a
+  cold load, which counts on a real connection.
+- **The page's node** (`profile+tier`) is as fast as the fastest variant on every command
+  within noise, and the run-time tier is what makes `md5sum` fast (114 ms against 588 with the
+  tier declined).
+- **The run-time tier alone** is slower than the interpreter on short commands and much faster
+  on long ones; [design/browser.md](design/browser.md) explains its start-up cost.
+- **First runs** are slower than later ones, most of all the first command that reaches the
+  profile's translated shell code; `--eager-compile` measures whether lazy compilation is why.
 
 ## An example
 

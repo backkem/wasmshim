@@ -33,7 +33,8 @@
 //!                              with that node; --no-build skips the Rust steps, --test also runs
 //!                              `npm test` (headless Chromium, compared with wasmshim-run on the
 //!                              same node). Needs Node 24 and npm, and a Chromium for --test
-//! cargo xtask web --bench [--runs N] [--loads N] [--caps N,N...] [--no-build] [--dry-run]
+//! cargo xtask web --bench [--runs N] [--firsts N] [--loads N] [--caps N,N...] [--eager-compile]
+//!                         [--jit-threshold N] [--no-build] [--dry-run]
 //!                              the page measured in headless Chromium per node variant (plain,
 //!                              profile, profile and tier, tier alone): bytes, cold and warm loads,
 //!                              every example's wall time, each run compared with wasmshim-run;
@@ -305,7 +306,9 @@ fn main() -> ExitCode {
              cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build] | \
              cargo xtask bench [--check] [--no-build] [--first N] [--later N] \
              [--node NAME=PATH]... [WORKLOAD...] | cargo xtask check-deps | \
-             cargo xtask web [--no-build] [--test] [--max-pages N] | \n             cargo xtask web --bench [--runs N] [--loads N] [--caps N,N...] [--no-build] [--dry-run]"
+             cargo xtask web [--no-build] [--test] [--max-pages N] | \
+             cargo xtask web --bench [--runs N] [--firsts N] [--loads N] [--caps N,N...] \
+             [--eager-compile] [--jit-threshold N] [--no-build] [--dry-run]"
         )),
     };
     match result {

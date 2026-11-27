@@ -11,10 +11,17 @@
 //   warm ones (the same page loaded again in that context), each timed from navigation start
 //   to the page's "ready" state, with when the node's core modules and the image finished
 //   downloading (Resource Timing) and the bytes the server sent;
-// - runs: every command `runs` times in one loaded page (each run is a fresh Worker and a fresh
-//   node instance, as the page always runs), in an order rotated per round, with the run's own
-//   wall time (the Worker's, from instantiation to exit), the time the page took from the
-//   click to the result, and the run-time tier host's counters.
+// - first runs: every command once in each of `firsts` fresh pages (a fresh context, the page
+//   loaded, then the commands in the manifest's order), and once more in the page of the later
+//   runs: the first time a page runs each command;
+// - later runs: every command `runs - 1` more times in that page, in an order rotated per round.
+//
+// Each run is a fresh Worker and a fresh node instance, as the page always runs. A run records
+// its own wall time (the Worker's, from instantiation to exit), the time the page took from the
+// click to the result, the run-time tier host's counters and the engine's `[linux] jit:` line
+// (blocks found hot, pages compiled, bytes of Wasm). With `eager` in the manifest, the loads and
+// the first runs are measured again in a browser with V8's lazy WebAssembly compilation off
+// (`--js-flags=--no-wasm-lazy-compilation`): the node's functions are then all compiled at load.
 //
 // Every run must give `wasmshim-run`'s stdout, stderr (but for the lines that say which code ran
 // translated), exit status and virtual time on the same node, and every node the same as every
@@ -39,6 +46,8 @@ if (!manifestPath) {
 const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 const BASE = '/wasmshim/';
 const SEED = m.seed;
+const FIRSTS = m.firsts ?? 0;
+const EAGER_ARGS = ['--js-flags=--no-wasm-lazy-compilation'];
 
 const median = (xs) => {
   const v = xs.filter((x) => typeof x === 'number' && Number.isFinite(x)).sort((a, b) => a - b);
@@ -46,7 +55,9 @@ const median = (xs) => {
   const k = v.length >> 1;
   return v.length % 2 === 1 ? v[k] : (v[k - 1] + v[k]) / 2;
 };
-const least = (xs) => (xs.length === 0 ? null : Math.min(...xs));
+const numbers = (xs) => xs.filter((x) => typeof x === 'number' && Number.isFinite(x));
+const least = (xs) => (numbers(xs).length === 0 ? null : Math.min(...numbers(xs)));
+const most = (xs) => (numbers(xs).length === 0 ? null : Math.max(...numbers(xs)));
 const ms = (x) => (x === null || x === undefined ? null : Math.round(x * 10) / 10);
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 
@@ -123,6 +134,15 @@ function shareOf(stderr) {
   return t + i === 0 ? 0 : t / (t + i);
 }
 
+/** The engine's `[linux] jit:` line (the run-time tier's own counters) as numbers, or null. */
+function engineJitOf(stderr) {
+  const line = stderr.split('\n').find((l) => l.startsWith('[linux] jit: '));
+  if (line === undefined) return null;
+  const out = {};
+  for (const [, key, value] of line.matchAll(/(\w+)=(\d+)/g)) out[key] = Number(value);
+  return out;
+}
+
 const nativeRuns = new Map();
 function nativeOf(site, args) {
   const key = `${site}\0${JSON.stringify(args)}`;
@@ -132,14 +152,29 @@ function nativeOf(site, args) {
 
 const problems = [];
 const pageErrors = [];
+const reference = {};
+
+/** Checks one run against wasmshim-run on its node and against every other variant's runs. */
+function check(v, command, b) {
+  const n = nativeOf(v.site, b.args);
+  const pairs = { stdout: [b.stdout, n.stdout], stderr: [tierless(b.stderr), tierless(n.stderr)], exitCode: [b.exitCode, n.exitCode], virtualNs: [b.virtualNs, n.virtualNs] };
+  for (const [field, [x, y]] of Object.entries(pairs)) {
+    if (String(x) !== String(y)) problems.push(`${v.name}: ${command}: ${field} differs from wasmshim-run: browser ${JSON.stringify(x).slice(0, 300)}, native ${JSON.stringify(y).slice(0, 300)}`);
+  }
+  const mine = { stdout: sha256(b.stdout), stderr: sha256(tierless(b.stderr)), exitCode: b.exitCode, virtualNs: b.virtualNs };
+  const ref = (reference[command] ??= { ...mine, from: v.name });
+  for (const field of ['stdout', 'stderr', 'exitCode', 'virtualNs']) {
+    if (String(mine[field]) !== String(ref[field])) problems.push(`${command}: ${field}: ${v.name} differs from ${ref.from}`);
+  }
+}
 
 // ---- the browser.
 
 const executablePath = process.env.CHROMIUM ?? (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
-const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
+const launch = (args) => chromium.launch({ headless: true, args, ...(executablePath ? { executablePath } : {}) });
 
 /** A fresh context (empty caches) and a page in it that notes when the page leaves `loading`. */
-async function freshPage() {
+async function freshPage(browser) {
   const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
   await context.addInitScript(() => {
     const note = () => {
@@ -191,8 +226,9 @@ async function load(page, site, url) {
   };
 }
 
-/** Runs `command` in a loaded page (the command field, then Run): the page's record and times. */
-async function runOn(page, site, command) {
+/** Runs `command` in a loaded page (the command field, then Run), checks it, and returns its sample. */
+async function runOn(page, v, command, round) {
+  const site = sites[v.site];
   await page.fill('#command', command);
   await page.fill('#seed', SEED);
   site.take();
@@ -200,39 +236,78 @@ async function runOn(page, site, command) {
   await page.click('#run');
   await page.waitForFunction(() => window.lastRun !== undefined, null, { timeout: 300_000, polling: 10 });
   const pageMs = performance.now() - t0;
-  const record = await page.evaluate(() => window.lastRun);
+  const b = await page.evaluate(() => window.lastRun);
   const served = site.take();
-  if (record.outcome !== 'ok') throw new Error(`${command}: the run ended ${record.outcome}: ${await page.textContent('#status')}`);
-  return { record, pageMs, servedBytes: served.bytes };
+  if (b.outcome !== 'ok') throw new Error(`${command}: the run ended ${b.outcome}: ${await page.textContent('#status')}`);
+  check(v, command, b);
+  return {
+    round,
+    pageMs: ms(pageMs),
+    wallMs: b.wallMs,
+    overheadMs: ms(pageMs - b.wallMs),
+    servedBytes: served.bytes,
+    retired: retiredOf(b.stderr),
+    translatedShare: shareOf(b.stderr),
+    jit: b.jit ?? null,
+    engineJit: engineJitOf(b.stderr),
+  };
 }
 
 /** The variants in an order that rotates by one per round and per item (as `cargo xtask bench`). */
 const rotated = (round, item) => m.variants.map((_, i) => m.variants[(i + round + item) % m.variants.length]);
 
-// ---- 1. loads.
-
-const loads = Object.fromEntries(m.variants.map((v) => [v.name, { cold: [], warm: [] }]));
-for (let round = 0; round < m.loads; round++) {
-  for (const v of rotated(round, 0)) {
-    const site = sites[v.site];
-    const { context, page } = await freshPage();
-    try {
-      loads[v.name].cold.push(await load(page, site, site.url + v.query));
-      loads[v.name].warm.push(await load(page, site, site.url + v.query));
-    } catch (e) {
-      problems.push(`${v.name}: load: ${e.message}`);
+/** `loads` cold and warm loads per variant in `browser`. */
+async function measureLoads(browser, label) {
+  const loads = Object.fromEntries(m.variants.map((v) => [v.name, { cold: [], warm: [] }]));
+  for (let round = 0; round < m.loads; round++) {
+    for (const v of rotated(round, 0)) {
+      const site = sites[v.site];
+      const { context, page } = await freshPage(browser);
+      try {
+        loads[v.name].cold.push(await load(page, site, site.url + v.query));
+        loads[v.name].warm.push(await load(page, site, site.url + v.query));
+      } catch (e) {
+        problems.push(`${v.name}: ${label} load: ${e.message}`);
+      }
+      await context.close();
     }
-    await context.close();
+    console.log(`web bench: ${label} loads, round ${round + 1}/${m.loads} done`);
   }
-  console.log(`web bench: loads, round ${round + 1}/${m.loads} done`);
+  return loads;
 }
 
-// ---- 2. runs: one loaded page per variant, every command `runs` times.
+/** Every command once in each of `count` fresh pages per variant, in `browser`: first runs. */
+async function measureFirsts(browser, label, count) {
+  const firsts = Object.fromEntries(m.commands.map((c) => [c, Object.fromEntries(m.variants.map((v) => [v.name, []]))]));
+  for (let k = 0; k < count; k++) {
+    for (const v of rotated(k, 0)) {
+      const site = sites[v.site];
+      const { context, page } = await freshPage(browser);
+      try {
+        await load(page, site, site.url + v.query);
+        for (const command of m.commands) firsts[command][v.name].push(await runOn(page, v, command, 0));
+      } catch (e) {
+        problems.push(`${v.name}: ${label} first runs: ${e.message}`);
+      }
+      await context.close();
+    }
+    console.log(`web bench: ${label} first runs, page ${k + 1}/${count} done`);
+  }
+  return firsts;
+}
 
+// ---- 1. the browser as it ships: loads, first runs, later runs.
+
+const browser = await launch([]);
+const browserVersion = browser.version();
+const loads = await measureLoads(browser, 'lazy');
+const firsts = await measureFirsts(browser, 'lazy', FIRSTS);
+
+// The page of the later runs: one per variant; its first round adds a first run of each command.
 const pages = {};
 for (const v of m.variants) {
   const site = sites[v.site];
-  const p = await freshPage();
+  const p = await freshPage(browser);
   try {
     await load(p.page, site, site.url + v.query);
     pages[v.name] = p;
@@ -241,50 +316,32 @@ for (const v of m.variants) {
     await p.context.close();
   }
 }
-
 const runs = Object.fromEntries(m.commands.map((c) => [c, Object.fromEntries(m.variants.map((v) => [v.name, []]))]));
-const reference = {};
 for (let round = 0; round < m.runs; round++) {
   for (const [ci, command] of m.commands.entries()) {
     for (const v of rotated(round, ci)) {
       if (!pages[v.name]) continue;
-      const site = sites[v.site];
-      let r;
       try {
-        r = await runOn(pages[v.name].page, site, command);
+        const sample = await runOn(pages[v.name].page, v, command, round);
+        (round === 0 ? firsts : runs)[command][v.name].push(sample);
       } catch (e) {
         problems.push(`${v.name}: ${e.message}`);
-        continue;
       }
-      const b = r.record;
-      const n = nativeOf(v.site, b.args);
-      const pairs = { stdout: [b.stdout, n.stdout], stderr: [tierless(b.stderr), tierless(n.stderr)], exitCode: [b.exitCode, n.exitCode], virtualNs: [b.virtualNs, n.virtualNs] };
-      for (const [field, [x, y]] of Object.entries(pairs)) {
-        if (String(x) !== String(y)) problems.push(`${v.name}: ${command}: ${field} differs from wasmshim-run: browser ${JSON.stringify(x).slice(0, 300)}, native ${JSON.stringify(y).slice(0, 300)}`);
-      }
-      // Every variant, every node: one result.
-      const mine = { stdout: sha256(b.stdout), stderr: sha256(tierless(b.stderr)), exitCode: b.exitCode, virtualNs: b.virtualNs };
-      const ref = (reference[command] ??= { ...mine, from: v.name });
-      for (const field of ['stdout', 'stderr', 'exitCode', 'virtualNs']) {
-        if (String(mine[field]) !== String(ref[field])) problems.push(`${command}: ${field}: ${v.name} differs from ${ref.from}`);
-      }
-      runs[command][v.name].push({
-        round,
-        pageMs: ms(r.pageMs),
-        wallMs: b.wallMs,
-        overheadMs: ms(r.pageMs - b.wallMs),
-        servedBytes: r.servedBytes,
-        retired: retiredOf(b.stderr),
-        translatedShare: shareOf(b.stderr),
-        jit: b.jit ?? null,
-      });
     }
   }
   console.log(`web bench: runs, round ${round + 1}/${m.runs} done`);
 }
 for (const p of Object.values(pages)) await p.context.close();
-const browserVersion = browser.version();
 await browser.close();
+
+// ---- 2. with lazy WebAssembly compilation off: loads and first runs again.
+
+let eager = null;
+if (m.eager) {
+  const eagerBrowser = await launch(EAGER_ARGS);
+  eager = { browserArgs: EAGER_ARGS, loads: await measureLoads(eagerBrowser, 'eager'), firsts: await measureFirsts(eagerBrowser, 'eager', Math.max(FIRSTS, 1)) };
+  await eagerBrowser.close();
+}
 for (const s of Object.values(sites)) s.server.close();
 
 // ---- the summary, the table, the file.
@@ -299,32 +356,28 @@ const loadSummary = (samples) => ({
   servedGzip: summarize(samples, 'servedGzip'),
   fromCache: summarize(samples, 'fromCache'),
 });
-const runSummary = (samples) => {
-  const first = samples.filter((s) => s.round === 0);
-  const later = samples.filter((s) => s.round > 0);
-  const jitOf = (s) => s.jit ?? {};
+const spread = (samples) => {
+  const wall = samples.map((s) => s.wallMs);
+  return { n: samples.length, wallMs: ms(median(wall)), minWallMs: ms(least(wall)), maxWallMs: ms(most(wall)), pageMs: ms(median(samples.map((s) => s.pageMs))), overheadMs: ms(median(samples.map((s) => s.overheadMs))) };
+};
+const runSummary = (first, later) => {
+  const any = later[0] ?? first[0];
   return {
-    first: first[0] ?? null,
-    later: {
-      n: later.length,
-      wallMs: ms(median(later.map((s) => s.wallMs))),
-      minWallMs: ms(least(later.map((s) => s.wallMs))),
-      pageMs: ms(median(later.map((s) => s.pageMs))),
-      overheadMs: ms(median(later.map((s) => s.overheadMs))),
-      jitCompileMs: ms(median(later.map((s) => jitOf(s).compileMs))),
-    },
-    retired: samples[0]?.retired ?? null,
-    translatedShare: samples[0]?.translatedShare ?? null,
-    jit: samples[0]?.jit ?? null,
+    first: spread(first),
+    later: { ...spread(later), jitCompileMs: ms(median(later.map((s) => s.jit?.compileMs))) },
+    retired: any?.retired ?? null,
+    translatedShare: any?.translatedShare ?? null,
+    jit: any?.jit ?? null,
+    engineJit: any?.engineJit ?? null,
   };
 };
 
 const result = {
-  format: 1,
+  format: 2,
   exact: problems.length === 0,
   problems,
   pageErrors,
-  manifest: { runs: m.runs, loads: m.loads, seed: SEED, commands: m.commands },
+  manifest: { runs: m.runs, firsts: FIRSTS, loads: m.loads, eager: Boolean(m.eager), jitThreshold: m.jitThreshold ?? null, seed: SEED, commands: m.commands },
   sites: m.sites.map((s) => {
     const site = sites[s.name];
     return {
@@ -337,11 +390,18 @@ const result = {
       coreModules: site.files.filter((f) => f.path.endsWith('.wasm')).map((f) => ({ path: f.path, bytes: f.bytes, gzip: f.gzip })),
     };
   }),
-  variants: m.variants.map((v) => ({ ...v, cold: loadSummary(loads[v.name].cold), warm: loadSummary(loads[v.name].warm) })),
+  variants: m.variants.map((v) => ({
+    ...v,
+    cold: loadSummary(loads[v.name].cold),
+    warm: loadSummary(loads[v.name].warm),
+    ...(eager ? { eager: { cold: loadSummary(eager.loads[v.name].cold), warm: loadSummary(eager.loads[v.name].warm) } } : {}),
+  })),
   commands: m.commands.map((c) => ({
     command: c,
     reference: reference[c] ?? null,
-    variants: Object.fromEntries(m.variants.map((v) => [v.name, runSummary(runs[c][v.name])])),
+    variants: Object.fromEntries(
+      m.variants.map((v) => [v.name, { ...runSummary(firsts[c][v.name], runs[c][v.name]), ...(eager ? { eagerFirst: spread(eager.firsts[c][v.name]) } : {}) }]),
+    ),
   })),
   measurements: {
     note: 'wall-clock milliseconds in headless Chromium on this machine at unixTime, from a server on the same host (no network latency); they vary between runs and machines and are not results',
@@ -349,7 +409,9 @@ const result = {
     browser: browserVersion,
     host: { os: process.platform, arch: process.arch, cpus: os.cpus().length },
     loads,
+    firsts,
     runs,
+    eager,
   },
 };
 fs.mkdirSync(path.dirname(m.out), { recursive: true });
@@ -359,31 +421,44 @@ const pad = (s, n) => String(s ?? '-').padStart(n);
 const padEnd = (s, n) => String(s ?? '-').padEnd(n);
 const kb = (b) => (b === null || b === undefined ? '-' : (b / 1000).toFixed(0));
 const width = Math.max(...m.variants.map((v) => v.name.length), 7);
-console.log('\nSites (one page build per node): bytes as served (no compression) and gzip -9, in kB');
+const threshold = m.jitThreshold === null || m.jitThreshold === undefined ? '' : `, ?jit-threshold=${m.jitThreshold} on every node with the tier`;
+console.log(`\nSites (one page build per node): bytes as served (no compression) and gzip -9, in kB${threshold}`);
 console.log(`${padEnd('site', 9)} ${pad('node', 9)} ${pad('site', 9)} ${pad('gzip', 9)}  what`);
 for (const s of result.sites) console.log(`${padEnd(s.name, 9)} ${pad(kb(s.nodeBytes), 9)} ${pad(kb(s.bytes), 9)} ${pad(kb(s.gzip), 9)}  ${s.about}`);
 
-console.log(`\nLoads, ms from navigation start, median of ${m.loads} (measured on this machine; warm: the same page loaded again)`);
-console.log(`${padEnd('variant', width)} | ${pad('cold ready', 10)} ${pad('modules', 8)} ${pad('image', 8)} ${pad('kB sent', 8)} ${pad('kB gzip', 8)} | ${pad('warm ready', 10)} ${pad('kB sent', 8)} ${pad('cached', 6)}`);
-for (const v of result.variants) {
-  console.log(
-    `${padEnd(v.name, width)} | ${pad(v.cold.readyMs, 10)} ${pad(v.cold.coreModulesDownloadedMs, 8)} ${pad(v.cold.imageDownloadedMs, 8)} ${pad(kb(v.cold.servedBytes), 8)} ${pad(kb(v.cold.servedGzip), 8)} | ${pad(v.warm.readyMs, 10)} ${pad(kb(v.warm.servedBytes), 8)} ${pad(v.warm.fromCache, 6)}`,
-  );
-}
+const loadTable = (title, pick) => {
+  console.log(`\n${title}`);
+  console.log(`${padEnd('variant', width)} | ${pad('cold ready', 10)} ${pad('modules', 8)} ${pad('image', 8)} ${pad('kB sent', 8)} ${pad('kB gzip', 8)} | ${pad('warm ready', 10)} ${pad('kB sent', 8)} ${pad('cached', 6)}`);
+  for (const v of result.variants) {
+    const l = pick(v);
+    if (!l) continue;
+    console.log(
+      `${padEnd(v.name, width)} | ${pad(l.cold.readyMs, 10)} ${pad(l.cold.coreModulesDownloadedMs, 8)} ${pad(l.cold.imageDownloadedMs, 8)} ${pad(kb(l.cold.servedBytes), 8)} ${pad(kb(l.cold.servedGzip), 8)} | ${pad(l.warm.readyMs, 10)} ${pad(kb(l.warm.servedBytes), 8)} ${pad(l.warm.fromCache, 6)}`,
+    );
+  }
+};
+loadTable(`Loads, ms from navigation start, median of ${m.loads} (measured on this machine; warm: the same page loaded again)`, (v) => v);
+if (eager) loadTable(`Loads with lazy WebAssembly compilation off (${EAGER_ARGS.join(' ')}), median of ${m.loads}`, (v) => v.eager);
 
-console.log(`\nRuns, ms (measured on this machine): the run's own wall time (instantiation to exit), first run and median of the ${m.runs - 1} later ones; overhead = click to result minus the run`);
-console.log(`${padEnd('command / variant', 40)} | ${pad('first', 8)} ${pad('later', 8)} ${pad('min', 8)} ${pad('overhead', 8)} | ${pad('transl.', 7)} ${pad('modules', 7)} ${pad('funcs', 6)} ${pad('kB', 6)} ${pad('compile', 7)}`);
+console.log(
+  `\nRuns, ms (measured on this machine): the run's own wall time (instantiation to exit). First: median [min-max] of ${FIRSTS + 1} first runs, each in a fresh page; later: median of ${m.runs - 1}${eager ? '; eager: first runs with lazy compilation off' : ''}`,
+);
+console.log(
+  `${padEnd('command / variant', 34)} | ${pad('first', 6)} ${pad('[min-max]', 11)} ${pad('later', 7)} ${pad('overhead', 8)}${eager ? ` ${pad('eager', 6)}` : ''} | ${pad('transl.', 7)} ${pad('hot', 4)} ${pad('pages', 5)} ${pad('kB', 5)} ${pad('compile', 7)}`,
+);
 for (const c of result.commands) {
   console.log(c.command.length > 78 ? `${c.command.slice(0, 75)}...` : c.command);
   for (const v of m.variants) {
     const r = c.variants[v.name];
-    const j = r.jit ?? {};
     const share = r.translatedShare === null ? '-' : `${(r.translatedShare * 100).toFixed(1)}%`;
+    const e = r.engineJit ?? {};
+    const range = r.first.n > 0 ? `[${r.first.minWallMs}-${r.first.maxWallMs}]` : '-';
     console.log(
-      `  ${padEnd(v.name, 38)} | ${pad(r.first?.wallMs, 8)} ${pad(r.later.wallMs, 8)} ${pad(r.later.minWallMs, 8)} ${pad(r.later.overheadMs, 8)} | ${pad(share, 7)} ${pad(j.modules, 7)} ${pad(j.functions, 6)} ${pad(kb(j.bytes), 6)} ${pad(ms(j.compileMs), 7)}`,
+      `  ${padEnd(v.name, 32)} | ${pad(r.first.wallMs, 6)} ${pad(range, 11)} ${pad(r.later.wallMs, 7)} ${pad(r.later.overheadMs, 8)}${eager ? ` ${pad(r.eagerFirst?.wallMs, 6)}` : ''} | ${pad(share, 7)} ${pad(e.hot, 4)} ${pad(e.compiled, 5)} ${pad(kb(e.wasm), 5)} ${pad(ms(r.jit?.compileMs), 7)}`,
     );
   }
 }
+console.log('(hot, pages, kB: the engine\'s `[linux] jit:` line: blocks found hot, pages it translated, bytes of Wasm it made; compile: the host\'s milliseconds compiling them)');
 
 console.log(`\nweb bench: ${m.out}`);
 if (pageErrors.length > 0) console.log(`page errors:\n  ${pageErrors.join('\n  ')}`);

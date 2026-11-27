@@ -3,7 +3,9 @@
 // status, the virtual time and the wall time. "Shell" runs toybox's shell on a console, with
 // keystrokes sent line by line. `?stats` in the URL passes `--stats` to the node and shows the
 // run-time tier host's counters in the status line; `?jit=off` makes that host decline every
-// module (the run without the tier).
+// module (the run without the tier); `?jit-threshold=N` passes the node `--jit-threshold N`
+// (the interpreted executions of a block before the tier translates its page). The last two
+// are measurement switches (`cargo xtask web --bench`).
 
 import { hasJspi, JSPI_MISSING } from './codelib-web/dist/jspi.js';
 import { runInWorker, type WorkerRun } from './codelib-web/dist/worker/index.js';
@@ -207,7 +209,11 @@ async function main(): Promise<void> {
     const query = new URLSearchParams(location.search);
     const stats = query.has('stats') ? ['--stats'] : [];
     const declineJit = query.get('jit') === 'off';
-    const nodeArgs = [...stats, ...(interactive ? ['--console'] : []), ...args];
+    // `?jit-threshold=N` (measurement only): the run-time tier's threshold, as the node's
+    // `--jit-threshold N` (0: the tier never translates).
+    const threshold = query.get('jit-threshold');
+    const tierArgs: string[] = threshold !== null && /^\d+$/.test(threshold) ? ['--jit-threshold', threshold] : [];
+    const nodeArgs = [...stats, ...tierArgs, ...(interactive ? ['--console'] : []), ...args];
     current = runInWorker<Init, Done>(new URL('worker.js', import.meta.url), {
       // The image is copied into the Worker (structured clone); the page keeps its own.
       init: { node: loaded.node, image: loaded.image, args: nodeArgs, seed, interactive, declineJit },
