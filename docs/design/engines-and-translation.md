@@ -201,9 +201,40 @@ cleared between runs).
   fifth of the interpreter's time, with the same output, retired count and virtual time.
   `cargo xtask bench` measures both nodes on a fixed set of toybox programs and checks that
   they agree ([benchmarks.md](../benchmarks.md)).
-- Translating from a **profile** instead (only the blocks a run showed hot, which gives a
-  smaller object for a large image) has no command here: `--engine profile` records one,
-  `wasmshim_linux_node::profile()` reads it in an embedder, and the same two `aot` calls take it.
+- `cargo xtask aot <recipe> --profile FILE... [--max-pages N]` builds the node from
+  **profiles** instead: only the pages and blocks profiled runs showed hot, which gives a
+  smaller object than a sweep of a large image. The files are merged (`Profile::merge`);
+  `--max-pages N` keeps the `N` pages with the most heat (ties by key). The cap counts pages
+  because heat is counted per page: the cut is a prefix of the heat ranking, the same pages
+  whatever the translator makes of them, and the summary line prints the share of the heat kept
+  and the size, so a size goal is met by choosing `N`. A profile comes from a run of the
+  profiling node:
+
+  ```sh
+  cargo xtask build --profiler     # target/profiler/wasmshim_linux_node.wasm
+  cargo run --release -p wasmshim-run -- --image target/images/toybox.tar \
+      --profile-out toybox.profile target/profiler/wasmshim_linux_node.wasm \
+      --engine profile /bin/toybox sh -c '...'
+  cargo xtask aot toybox --profile toybox.profile --max-pages 16
+  ```
+
+  The profiling node is the node with the `profile-out` feature: its `--profile-out PATH`
+  writes the profile when the guest exits, through `wasi:filesystem`, which the plain node does
+  not import ([node.md](node.md)). `wasmshim-run --profile-out FILE` preopens an empty
+  directory of its own for it and moves the file to `FILE` after the run. An embedder reads the
+  same profile with `wasmshim_linux_node::profile()` and saves it with `Profile::encode`.
+  For toybox and a shell loop of 20,000 iterations plus `sha256sum /bin/toybox` (1.38 billion
+  instructions; the same output, retired count and virtual time on every node):
+
+  | node | pages | blocks | Wasm | node size | translated | run (one host) |
+  |---|---|---|---|---|---|---|
+  | interpreter | | | | 19.4 MB | 0% | 24.2 s |
+  | sweep | 195 | 41,834 | 17,724 KiB | 38.7 MB | 97.2% | 5.2 s |
+  | profile | 40 | 1,560 | 701 KiB | 20.3 MB | 97.5% | 4.2 s |
+  | profile, `--max-pages 10` (89.8% of the heat) | 10 | 827 | 365 KiB | 19.8 MB | 84.8% | 9.0 s |
+
+  The profile covers slightly more of the run than the sweep, because it holds the indirect
+  branch targets that a linear sweep cannot see.
 - `wasmshim-linux-node`'s `jit` feature imports `translate:jit`, which no host in this tree serves;
   `wasmshim-run` does not link it, so such a build does not instantiate there.
 

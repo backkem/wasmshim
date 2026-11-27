@@ -66,3 +66,21 @@ jobs:
       # must agree (wall time is not measured here). Uses the nodes and runner built above.
       - name: interpreted and translated agree on real programs
         run: cargo xtask bench --check --no-build
+      - name: translated from a profile, with the interpreter's result
+        run: |
+          run() { cargo run --release -p wasmshim-run -- --image target/images/toybox.tar "$@"; }
+          work="/bin/toybox sha256sum /bin/toybox"
+          run target/wasm32-wasip2/release/wasmshim_linux_node.wasm --engine interp --stats \
+            $work >want 2>want.stats
+          cargo xtask build --profiler
+          run --profile-out toybox.profile target/profiler/wasmshim_linux_node.wasm \
+            --engine profile --stats $work >profiled 2>profiled.stats
+          cargo xtask aot toybox --profile toybox.profile --max-pages 8
+          run target/aot/toybox/wasmshim_linux_node.wasm --stats $work >got 2>got.stats
+          cmp want profiled
+          cmp want got
+          grep -Eq "engine: translated=[1-9]" got.stats
+          # The same instructions retired at the same virtual time.
+          retired() { grep -Eo "retired=[0-9]+|virtual=[0-9]+ns" "$1"; }
+          test "$(retired want.stats)" = "$(retired profiled.stats)"
+          test "$(retired want.stats)" = "$(retired got.stats)"

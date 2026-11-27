@@ -1,25 +1,159 @@
 //! Ahead-of-time translation of an image's programs: the object a node links to run them as
-//! translated code.
+//! translated code. The pages to translate come from one of two sources ([`Source`]).
 //!
-//! No run is needed. Every code page of the image's AArch64 ELF files is translated, with the
-//! block entries a linear sweep finds (`wasmshim_translate::aot::static_entries`): the page
-//! start, the instruction after each block end, and the targets of direct branches inside the
-//! page. A block the sweep missed (an indirect target in the middle of straight-line code) runs
-//! in the interpreter, with the same result.
+//! **A sweep** (`cargo xtask aot <recipe> [PATH...]`) needs no run. Every code page of the
+//! image's AArch64 ELF files is translated, with the block entries a linear sweep finds
+//! (`wasmshim_translate::aot::static_entries`): the page start, the instruction after each
+//! block end, and the targets of direct branches inside the page. A block the sweep missed (an
+//! indirect target in the middle of straight-line code) runs in the interpreter, with the same
+//! result. A code page is the 4 KiB of the file at a page-aligned offset of an executable
+//! `PT_LOAD` segment (zeros past the end of the file), which is what the loader maps. A file
+//! the loader would reject has no code pages.
 //!
-//! A page is found again at run time by its content, so the object also serves any other image
-//! that maps the same bytes. A code page is the 4 KiB of the file at a page-aligned offset of an
-//! executable `PT_LOAD` segment (zeros past the end of the file), which is what the loader maps.
-//! A file the loader would reject has no code pages.
+//! **Profiles** (`cargo xtask aot <recipe> --profile FILE... [--max-pages N]`) are profile
+//! files of `--engine profile` runs (`wasmshim_aarch64_engine::profile::format`): only the
+//! pages and blocks those runs showed hot, which is a smaller object than a sweep of a large
+//! image. Several files are merged (`Profile::merge`: entries united, heat summed).
+//! `--max-pages N` keeps the `N` pages with the most heat (the block entries counted in them),
+//! ties broken by key. The cap counts pages because heat is per page: the cut is a prefix of
+//! the heat ranking, the same pages whatever the translator emits for them, and the command
+//! prints the resulting size, so a size goal is met by choosing `N`.
+//!
+//! Either way a page is found again at run time by its content, so the object also serves any
+//! other image that maps the same bytes, and code it does not hold runs in the interpreter.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
+use wasmshim_aarch64_engine::profile::Profile;
 use wasmshim_aarch64_translate::A64;
 use wasmshim_aarch64_translate::aot::{PageProfile, object, translate_page};
 use wasmshim_image_pack::tar::{self, Member};
 use wasmshim_linux_elf::{Elf, PT_LOAD};
-use wasmshim_translate::aot::{ObjectStats, PAGE, page_key, static_entries};
+use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entries};
+
+/// The usage of `cargo xtask aot`.
+pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] | cargo xtask aot <recipe> --profile FILE... \
+     [--max-pages N]";
+
+/// Where the pages to translate come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A sweep of the image's programs (all of them when empty, or the files at these paths).
+    Sweep(Vec<String>),
+    /// Profile files, merged, with at most `max_pages` of their hottest pages.
+    Profiles {
+        files: Vec<PathBuf>,
+        max_pages: Option<usize>,
+    },
+}
+
+impl Source {
+    /// `<recipe> [PATH...]` or `<recipe> --profile FILE... [--max-pages N]` (each `--profile`
+    /// takes the files after it): the recipe and the source.
+    pub fn parse(args: &[String]) -> Result<(String, Source)> {
+        let Some((name, rest)) = args.split_first().filter(|(n, _)| !n.starts_with('-')) else {
+            bail!(USAGE);
+        };
+        let (mut paths, mut files, mut max_pages, mut profiles) = (vec![], vec![], None, false);
+        let mut it = rest.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--profile" => profiles = true,
+                "--max-pages" => {
+                    let n = it.next().context("--max-pages needs a number")?;
+                    let n: usize = n.parse().with_context(|| format!("--max-pages {n}"))?;
+                    if n == 0 {
+                        bail!("--max-pages must be positive");
+                    }
+                    max_pages = Some(n);
+                }
+                s if s.starts_with('-') => bail!("unknown option {s}; {USAGE}"),
+                _ if profiles => files.push(PathBuf::from(a)),
+                _ => paths.push(a.clone()),
+            }
+        }
+        let source = match (profiles, paths.is_empty()) {
+            (false, _) if max_pages.is_some() => bail!("--max-pages needs --profile"),
+            (false, _) => Source::Sweep(paths),
+            (true, false) => bail!("PATH and --profile exclude each other; {USAGE}"),
+            (true, true) if files.is_empty() => bail!("--profile needs a file"),
+            (true, true) => Source::Profiles { files, max_pages },
+        };
+        Ok((name.clone(), source))
+    }
+
+    /// The pages to translate, and what they are (for the summary line). `tar` is the
+    /// recipe's image, which only a sweep reads.
+    pub fn pages(&self, tar: &Path, recipe: &str) -> Result<(Vec<PageProfile>, String)> {
+        match self {
+            Source::Sweep(paths) => {
+                let image = std::fs::read(tar).with_context(|| {
+                    format!("{} (run `cargo xtask image {recipe}` first)", tar.display())
+                })?;
+                let (pages, swept) = sweep(&image, paths)?;
+                if pages.is_empty() {
+                    bail!("{}: no AArch64 code to translate", tar.display());
+                }
+                let what = format!("{} files, {} code pages", swept.files, swept.pages);
+                Ok((pages, what))
+            }
+            Source::Profiles { files, max_pages } => {
+                let profile = read_profiles(files)?;
+                if profile.pages.is_empty() {
+                    bail!("the profiles hold no pages");
+                }
+                let (pages, kept) = hottest(&profile, *max_pages);
+                let mut what = format!(
+                    "{} profile{}, {} hot pages",
+                    files.len(),
+                    if files.len() == 1 { "" } else { "s" },
+                    profile.pages.len()
+                );
+                if pages.len() < profile.pages.len() {
+                    what = format!("{what}, the hottest {} kept", pages.len());
+                }
+                if kept.total > 0 && pages.len() < profile.pages.len() {
+                    let share = kept.heat as f64 * 100.0 / kept.total as f64;
+                    what = format!("{what} ({share:.1}% of the heat)");
+                }
+                Ok((pages, what))
+            }
+        }
+    }
+}
+
+/// The profile files at `files`, merged.
+pub fn read_profiles(files: &[PathBuf]) -> Result<Profile> {
+    let mut merged = Profile::default();
+    for file in files {
+        let bytes = std::fs::read(file).with_context(|| file.display().to_string())?;
+        let profile = Profile::decode(&bytes).with_context(|| file.display().to_string())?;
+        merged.merge(&profile);
+    }
+    Ok(merged)
+}
+
+/// The heat a cut kept, of the profile's total.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub heat: u64,
+    pub total: u64,
+}
+
+/// The profile's pages, hottest first (ties by key), at most `max` of them (all without one).
+pub fn hottest(profile: &Profile, max: Option<usize>) -> (Vec<PageProfile>, Kept) {
+    let heat = |key: &PageKey| profile.heat.get(key).copied().unwrap_or(0);
+    let mut ranked: Vec<_> = profile.pages.iter().collect();
+    ranked.sort_by_key(|&(key, _)| (std::cmp::Reverse(heat(key)), *key));
+    ranked.truncate(max.unwrap_or(usize::MAX));
+    let kept = Kept {
+        heat: ranked.iter().map(|&(key, _)| heat(key)).sum(),
+        total: profile.pages.keys().map(heat).sum(),
+    };
+    (ranked.into_iter().map(|(_, p)| p.clone()).collect(), kept)
+}
 
 /// `e_machine` of an AArch64 file.
 const EM_AARCH64: u16 = 183;
@@ -220,5 +354,176 @@ mod tests {
         let directory = wasmshim_aarch64_translate::aot::directory(&object[at..]).unwrap();
         assert_eq!(directory.pages(), 1);
         assert!(directory.lookup_page(&pages[0].bytes).next().is_some());
+    }
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_command_line_picks_a_sweep_or_profiles() {
+        let parse = |v: &[&str]| Source::parse(&args(v));
+        assert_eq!(
+            parse(&["toybox"]).unwrap(),
+            ("toybox".into(), Source::Sweep(vec![]))
+        );
+        assert_eq!(
+            parse(&["toybox", "/bin/toybox"]).unwrap().1,
+            Source::Sweep(vec!["/bin/toybox".into()])
+        );
+        assert_eq!(
+            parse(&[
+                "toybox",
+                "--profile",
+                "a",
+                "b",
+                "--profile",
+                "c",
+                "--max-pages",
+                "8"
+            ])
+            .unwrap()
+            .1,
+            Source::Profiles {
+                files: ["a", "b", "c"].map(PathBuf::from).into(),
+                max_pages: Some(8),
+            }
+        );
+        for (bad, why) in [
+            (&[][..], USAGE),
+            (&["--profile", "a"][..], USAGE),
+            (&["toybox", "--profile"][..], "--profile needs a file"),
+            (
+                &["toybox", "/bin/toybox", "--profile", "a"][..],
+                "PATH and --profile",
+            ),
+            (
+                &["toybox", "--max-pages", "3"][..],
+                "--max-pages needs --profile",
+            ),
+            (
+                &["toybox", "--profile", "a", "--max-pages", "0"][..],
+                "must be positive",
+            ),
+            (
+                &["toybox", "--profile", "a", "--max-pages"][..],
+                "needs a number",
+            ),
+            (
+                &["toybox", "--profile", "a", "--max-pages", "x"][..],
+                "--max-pages x",
+            ),
+            (&["toybox", "--bogus"][..], "unknown option --bogus"),
+        ] {
+            let e = parse(bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
+    }
+
+    /// A page of `PROGRAM` followed by `seed` (distinct contents, the same code).
+    fn page(seed: u8) -> Vec<u8> {
+        let mut p = vec![seed; PAGE];
+        for (i, w) in PROGRAM.iter().enumerate() {
+            p[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        p
+    }
+
+    /// Three pages with heat 5, 9 and 5.
+    fn profile() -> Profile {
+        let mut p = Profile::default();
+        for (seed, heat) in [(1, 5), (2, 9), (3, 5)] {
+            p.record(&page(seed), 0);
+            p.heat.insert(page_key(&page(seed)), heat);
+        }
+        p
+    }
+
+    #[test]
+    fn a_cap_keeps_the_hottest_pages() {
+        let p = profile();
+        let (all, kept) = hottest(&p, None);
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            kept,
+            Kept {
+                heat: 19,
+                total: 19
+            }
+        );
+        assert_eq!(all[0].bytes, page(2), "the hottest first");
+        // Equal heat: the smaller key first, so the cut is the same on every run.
+        let (k1, k3) = (page_key(&page(1)), page_key(&page(3)));
+        let tie_first = if k1 < k3 { page(1) } else { page(3) };
+        let (two, kept) = hottest(&p, Some(2));
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].bytes, page(2));
+        assert_eq!(two[1].bytes, tie_first);
+        assert_eq!(
+            kept,
+            Kept {
+                heat: 14,
+                total: 19
+            }
+        );
+        assert_eq!(hottest(&p, Some(10)).0.len(), 3);
+        // A page without heat ranks last.
+        let mut cold = p.clone();
+        cold.record(&page(4), 0);
+        assert_eq!(hottest(&cold, Some(4)).0[3].bytes, page(4));
+    }
+
+    #[test]
+    fn profile_files_are_merged_and_a_bad_one_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("xtask-aot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, bad) = (dir.join("a"), dir.join("b"), dir.join("bad"));
+        let mut first = profile();
+        first.pages.remove(&page_key(&page(3)));
+        first.heat.remove(&page_key(&page(3)));
+        let mut second = Profile::default();
+        second.record(&page(3), 0);
+        second.record(&page(1), 4);
+        second.heat.insert(page_key(&page(1)), 100);
+        std::fs::write(&a, first.encode()).unwrap();
+        std::fs::write(&b, second.encode()).unwrap();
+        std::fs::write(&bad, b"not a profile").unwrap();
+
+        let merged = read_profiles(&[a.clone(), b.clone()]).unwrap();
+        assert_eq!(merged.pages.len(), 3);
+        assert_eq!(merged.pages[&page_key(&page(1))].entries, [0, 4]);
+        assert_eq!(merged.heat[&page_key(&page(1))], 105, "heat adds up");
+        let source = Source::Profiles {
+            files: vec![a.clone(), b.clone()],
+            max_pages: Some(1),
+        };
+        let (pages, what) = source.pages(Path::new("unused.tar"), "toybox").unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].bytes, page(1));
+        assert_eq!(
+            what,
+            "2 profiles, 3 hot pages, the hottest 1 kept (92.1% of the heat)"
+        );
+        // The kept page translates, and the object finds it.
+        let (object, stats) = translate(&pages);
+        assert_eq!(stats.pages, 1);
+        let magic = wasmshim_translate::aot::DIRECTORY_MAGIC.to_le_bytes();
+        let at = object.windows(4).position(|w| w == magic).unwrap();
+        let directory = wasmshim_aarch64_translate::aot::directory(&object[at..]).unwrap();
+        assert!(directory.lookup_page(&page(1)).next().is_some());
+        assert!(directory.lookup_page(&page(2)).next().is_none());
+
+        let e = read_profiles(&[a, bad.clone()]).unwrap_err();
+        assert!(format!("{e:#}").contains("not a profile file"), "{e:#}");
+        assert!(format!("{e:#}").starts_with(&bad.display().to_string()));
+        let empty = dir.join("empty");
+        std::fs::write(&empty, Profile::default().encode()).unwrap();
+        let none = Source::Profiles {
+            files: vec![empty],
+            max_pages: None,
+        };
+        let e = none.pages(Path::new("unused.tar"), "toybox").unwrap_err();
+        assert_eq!(e.to_string(), "the profiles hold no pages");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

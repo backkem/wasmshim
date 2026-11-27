@@ -9,10 +9,13 @@ What this repository builds, runs and tests end to end: the node and its command
 `Host`, the CPU contract and the checkpoint container.
 
 `cargo xtask build` gives a node that interprets; `cargo xtask aot` gives one that runs
-translated code, from a static sweep of the image's programs. The translator is tested against
-the interpreter instruction class by instruction class. Not here yet: translating from a
-recorded profile (the library calls exist), and a host for the run-time tier
-([details](design/engines-and-translation.md)).
+translated code, from a static sweep of the image's programs or from profile files that
+`--engine profile` runs recorded (`cargo xtask aot <recipe> --profile FILE... [--max-pages N]`).
+The profile file is versioned (`aarch64-profile`, version 1). The profiling node that writes
+one (the node's `profile-out` feature, `cargo xtask build --profiler`) and `wasmshim-run
+--profile-out` are tooling for this path: they move with it, and the plain node never carries
+them. The translator is tested against the interpreter instruction class by instruction class.
+Not here yet: a host for the run-time tier ([details](design/engines-and-translation.md)).
 
 `images/alpine-busybox.toml` is a second recipe, for a dynamically linked busybox on Alpine's
 root filesystem. It pins packages in Alpine's repository, which drops old package versions, so

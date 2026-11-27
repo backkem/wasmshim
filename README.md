@@ -49,6 +49,18 @@ cargo run --release -p wasmshim-run -- --image target/images/toybox.tar \
     target/aot/toybox/wasmshim_linux_node.wasm /bin/toybox sha256sum /bin/toybox
 ```
 
+That translates every code page of the image. To translate only what a workload runs hot (a
+smaller node), record a profile with the profiling node and build from that
+([details](docs/design/engines-and-translation.md#what-this-tree-can-build-today)):
+
+```sh
+cargo xtask build --profiler
+cargo run --release -p wasmshim-run -- --image target/images/toybox.tar \
+    --profile-out toybox.profile target/profiler/wasmshim_linux_node.wasm \
+    --engine profile /bin/toybox sha256sum /bin/toybox
+cargo xtask aot toybox --profile toybox.profile
+```
+
 ## How it fits together
 
 ```text

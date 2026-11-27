@@ -9,9 +9,11 @@
 //!                              images/<recipe>.toml into target/images/ (downloads cached in
 //!                              .cache/artifacts)
 //! cargo xtask aot <recipe> [PATH...]
+//! cargo xtask aot <recipe> --profile FILE... [--max-pages N]
 //!                              translate the code of the image's programs (all of them, or the
-//!                              files at PATH) ahead of time and build a node with the
-//!                              translations linked in: target/aot/<recipe>/ (see `aot.rs`)
+//!                              files at PATH), or the hot code of profile files (the N hottest
+//!                              pages), ahead of time and build a node with the translations
+//!                              linked in: target/aot/<recipe>/ (see `aot.rs`)
 //! cargo xtask bench [--check] [--no-build] [--first N] [--later N] [--node NAME=PATH]...
 //!                   [WORKLOAD...]
 //!                              wall time of real programs (toybox) on each node variant, and a
@@ -151,30 +153,21 @@ fn build(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `cargo xtask aot <recipe> [PATH...]`: a node that runs the image's programs as translated
-/// code (see `aot.rs`).
+/// `cargo xtask aot <recipe> [PATH...]` or `cargo xtask aot <recipe> --profile FILE...
+/// [--max-pages N]`: a node that runs the image's programs as translated code (see `aot.rs`).
 fn aot(args: &[String]) -> Result<()> {
-    let Some((name, paths)) = args.split_first().filter(|(n, _)| !n.starts_with('-')) else {
-        bail!("usage: cargo xtask aot <recipe> [PATH...]");
-    };
+    let (name, source) = aot::Source::parse(args)?;
     let root = root();
     let tar = root.join("target/images").join(format!("{name}.tar"));
-    let image = std::fs::read(&tar)
-        .with_context(|| format!("{} (run `cargo xtask image {name}` first)", tar.display()))?;
     let started = std::time::Instant::now();
-    let (pages, swept) = aot::sweep(&image, paths)?;
-    if pages.is_empty() {
-        bail!("{}: no AArch64 code to translate", tar.display());
-    }
+    let (pages, what) = source.pages(&tar, &name)?;
     let (object, stats) = aot::translate(&pages);
-    let dir = root.join("target/aot").join(name);
+    let dir = root.join("target/aot").join(&name);
     std::fs::create_dir_all(&dir)?;
     let object_path = dir.join("aot.o");
     std::fs::write(&object_path, &object)?;
     println!(
-        "xtask aot: {} files, {} code pages, {} blocks, {} instructions -> {} KiB of Wasm in {:.1}s",
-        swept.files,
-        swept.pages,
+        "xtask aot: {what}, {} blocks, {} instructions -> {} KiB of Wasm in {:.1}s",
         stats.blocks,
         stats.insns,
         stats.code_bytes / 1024,
@@ -273,9 +266,10 @@ fn main() -> ExitCode {
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
             "usage: cargo xtask build [--profiler] | cargo xtask image <recipe> | \
-             cargo xtask aot <recipe> [PATH...] | cargo xtask bench [--check] [--no-build] \
-             [--first N] [--later N] [--node NAME=PATH]... [WORKLOAD...] | \
-             cargo xtask check-deps | cargo xtask web [--no-build] [--test]"
+             cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] | \
+             cargo xtask bench [--check] [--no-build] [--first N] [--later N] \
+             [--node NAME=PATH]... [WORKLOAD...] | cargo xtask check-deps | \
+             cargo xtask web [--no-build] [--test]"
         )),
     };
     match result {

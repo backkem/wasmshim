@@ -11,6 +11,8 @@ publish.workspace = true
 anyhow = "1"
 wasmshim-image-pack.workspace = true
 wasmshim-aarch64-translate.workspace = true
+# Profile files (`aot --profile`).
+wasmshim-aarch64-engine.workspace = true
 wasmshim-linux-elf.workspace = true
 wasmshim-translate.workspace = true
 
