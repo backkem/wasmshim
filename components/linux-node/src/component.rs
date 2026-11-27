@@ -310,6 +310,44 @@ async fn wait(shared: &std::rc::Rc<Loop>, until: Option<u64>, inputs_open: bool)
     }
 }
 
+/// Writes the profile file of this `--engine profile` run to `path` (feature `profile-out`), a
+/// file in a directory the host preopened.
+///
+/// Through `wasi:filesystem@0.2` directly, with positional writes only: each is one `write`
+/// call, which a host can complete before it returns. `std::fs` writes through an output
+/// stream, which a host may finish on another thread; a deterministic host that runs on one
+/// thread and moves virtual time whenever the node waits cannot tell that wait from a deadlock.
+#[cfg(all(feature = "profile-out", target_family = "wasm"))]
+fn write_profile(path: &str) -> Result<(), String> {
+    use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
+    let bytes = crate::profile().unwrap_or_default().encode();
+    let (dir, file) = wasip2::filesystem::preopens::get_directories()
+        .into_iter()
+        .find_map(|(dir, name)| {
+            let name = name.trim_end_matches('/');
+            let rest = path.strip_prefix(name)?.strip_prefix('/')?;
+            Some((dir, rest.to_owned()))
+        })
+        .ok_or("no preopened directory holds it")?;
+    let file = dir
+        .open_at(
+            PathFlags::empty(),
+            &file,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE,
+            DescriptorFlags::WRITE,
+        )
+        .map_err(|e| e.to_string())?;
+    let mut at = 0;
+    while at < bytes.len() {
+        match file.write(&bytes[at..], at as u64) {
+            Ok(0) => return Err("the host wrote nothing".into()),
+            Ok(n) => at += usize::try_from(n).map_err(|e| e.to_string())?,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
 /// The plain node's `wasi:cli/run`.
 #[cfg(all(feature = "export", target_family = "wasm"))]
 struct Node;
@@ -468,6 +506,16 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
                 s.insns_jit, s.insns_interp, s.jit_calls, s.steps, s.interp_blocks
             ));
         }
+        if let Some(p) = crate::profile() {
+            // `--engine profile`: what the profile holds (heat: the block entries counted in
+            // its pages).
+            host.diag(&format!(
+                "profile: pages={} entries={} heat={}",
+                p.pages.len(),
+                p.entries(),
+                p.heat.values().sum::<u64>()
+            ));
+        }
         if let Some(j) = wasmshim_aarch64_engine::jit::stats() {
             host.diag(&format!(
                 "jit: hot={} compiled={} cached={} declined={} refused={} funcs={} insns={} wasm={}B",
@@ -475,6 +523,14 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
                 j.wasm_bytes
             ));
         }
+    }
+    // The guest is done: what it ran is the whole profile. After `--stats`, so the run's own
+    // numbers never include it.
+    #[cfg(all(feature = "profile-out", target_family = "wasm"))]
+    if let Some(path) = &opts.profile_out
+        && let Err(e) = write_profile(path)
+    {
+        fail(&format!("--profile-out {path}: {e}"));
     }
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();

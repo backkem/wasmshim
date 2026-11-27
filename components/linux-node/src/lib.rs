@@ -45,6 +45,11 @@ pub struct Options {
     /// translates its page (`0`: never). Only a build with the `jit` feature has the tier;
     /// others ignore it.
     pub jit_threshold: u32,
+    /// `--profile-out PATH`: when the guest exits, write the profile of this `--engine
+    /// profile` run there (a WASI path), as a profile file
+    /// (`wasmshim_aarch64_engine::profile::format`). Only a build with the `profile-out`
+    /// feature accepts it.
+    pub profile_out: Option<String>,
     /// `--console`: stdio is a terminal of this size (columns, rows).
     pub console: Option<(u16, u16)>,
     /// `--console-hints`: the console signals a waiting reader in band.
@@ -125,6 +130,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         stats: false,
         engine: EngineChoice::Auto,
         jit_threshold: DEFAULT_JIT_THRESHOLD,
+        profile_out: None,
         console: None,
         console_hints: false,
         env: Vec::new(),
@@ -167,6 +173,16 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 }
             }
             "--env" => o.env.push(value("--env")?),
+            "--profile-out" => {
+                if !cfg!(feature = "profile-out") {
+                    return Err(
+                        "--profile-out: this node is built without the `profile-out` \
+                                feature (`cargo xtask build --profiler` builds one with it)"
+                            .into(),
+                    );
+                }
+                o.profile_out = Some(value("--profile-out")?);
+            }
             "--jit-threshold" => {
                 o.jit_threshold = value("--jit-threshold")?
                     .parse()
@@ -197,6 +213,9 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             }
         }
     }
+    if o.profile_out.is_some() && o.engine != EngineChoice::Profile {
+        return Err("--profile-out needs --engine profile".into());
+    }
     if o.argv.is_empty() {
         return Err("usage: linux-node [options] [--] PROGRAM [ARGS...]".into());
     }
@@ -218,7 +237,8 @@ pub enum EngineChoice {
     /// elsewhere.
     Dbt,
     /// The interpreter, counting block entries: hot code pages are recorded for ahead-of-time
-    /// translation and read out through inspection (`engine:profile`).
+    /// translation. An embedder reads the profile with [`profile`]; a `profile-out` build
+    /// writes it to a file (`--profile-out`).
     Profile,
 }
 
@@ -670,6 +690,28 @@ mod tests {
         assert!(parse_args(&s(&["--console-size", "80", "/bin/sh"])).is_err());
         let o = parse_args(&s(&["--engine", "profile", "/bin/sh"])).unwrap();
         assert_eq!(o.engine, EngineChoice::Profile);
+        assert_eq!(o.profile_out, None);
+    }
+
+    #[test]
+    fn profile_out_needs_the_feature_and_the_profiling_engine() {
+        let profiled = parse_args(&s(&[
+            "--engine",
+            "profile",
+            "--profile-out",
+            "/out/p",
+            "/bin/sh",
+        ]));
+        if cfg!(feature = "profile-out") {
+            assert_eq!(profiled.unwrap().profile_out.as_deref(), Some("/out/p"));
+        } else {
+            let e = profiled.unwrap_err();
+            assert!(e.contains("without the `profile-out` feature"), "{e}");
+        }
+        if cfg!(feature = "profile-out") {
+            let e = parse_args(&s(&["--profile-out", "/out/p", "/bin/sh"])).unwrap_err();
+            assert_eq!(e, "--profile-out needs --engine profile");
+        }
     }
 
     #[test]

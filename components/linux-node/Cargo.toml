@@ -14,7 +14,7 @@ publish.workspace = true
 # composition tool such as `wac`.
 #
 # Usage: wasmshim-linux-node [--trace] [--stats] [--host-loopback] [--hostname H] [--ns-per-insn N] [--quantum N] [--image NAME]
-#                   [--engine auto|interp|dbt|profile] [--jit-threshold N] [--iface SPEC]...
+#                   [--engine auto|interp|dbt|profile] [--profile-out PATH] [--jit-threshold N] [--iface SPEC]...
 #                   [--kernel-release S] [--kernel-version S] [--kernel-builder S]
 #                   [--console] [--console-size COLSxROWS] [--console-hints]   (a terminal on stdio)
 #                   [--env K=V]... [--] PROGRAM [ARGS...]
@@ -32,8 +32,9 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["export"]
-# `export` and `net` are the plain node's. The rest (`blob-words`, `jit`, `step-stats`) is embedder
-# surface, unstable: for programs that embed the node, and the first to change.
+# `export` and `net` are the plain node's. The rest (`blob-words`, `jit`, `profile-out`,
+# `step-stats`) is embedder surface, unstable: for programs that embed the node or tools that
+# build on it, and the first to change.
 # Exports `wasi:cli/run@0.3.0` (the plain node). Off for an embedder's own component.
 export = []
 net = []
@@ -49,6 +50,11 @@ jit = []
 # Dev diagnostics: `stat:engine` adds the slow-path steps by class and the most
 # frequent stepped shapes (slower: every step is classified).
 step-stats = ["wasmshim-aarch64-engine/step-stats"]
+# Tooling: `--profile-out PATH` writes the profile of an `--engine profile` run to a file when the
+# guest exits. Imports `wasi:filesystem@0.2.9` (`types` and `preopens`), which the plain node does
+# not: the host preopens where the file goes (`wasmshim-run --profile-out`). Built by
+# `cargo xtask build --profiler`.
+profile-out = ["dep:wasip2"]
 
 [dependencies]
 wasmshim-cpu.workspace = true
@@ -63,6 +69,10 @@ wasip3.workspace = true
 # async-spawn/inter-task-wakeup are always on, so switching the `net` feature rebuilds only
 # this crate.
 wit-bindgen = { workspace = true, features = ["macros", "realloc", "async-spawn", "inter-task-wakeup"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# `profile-out`: `wasi:filesystem` positional writes (the version std's own imports use).
+wasip2 = { version = "=1.0.3", optional = true }
 
 [build-dependencies]
 wasmshim-aarch64-translate.workspace = true

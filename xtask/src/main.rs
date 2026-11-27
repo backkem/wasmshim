@@ -1,8 +1,10 @@
 //! `cargo xtask` for this workspace (run from its root).
 //!
 //! ```text
-//! cargo xtask build            build the plain node (components/linux-node, wasm32-wasip2,
-//!                              release) and `wasm-tools validate` it
+//! cargo xtask build [--profiler]
+//!                              build the plain node (components/linux-node, wasm32-wasip2,
+//!                              release) and `wasm-tools validate` it; --profiler builds the
+//!                              profiling node (feature `profile-out`) into target/profiler/
 //! cargo xtask image <recipe>   fetch, verify and assemble images/<recipe>.tar from
 //!                              images/<recipe>.toml into target/images/ (downloads cached in
 //!                              .cache/artifacts)
@@ -77,6 +79,11 @@ fn check_deps(args: &[String]) -> Result<()> {
 /// Builds the node (`wasm32-wasip2`, release), with the translations of `aot` linked in when
 /// given, validates it and returns its path.
 fn build_node(root: &Path, aot: Option<&Path>) -> Result<PathBuf> {
+    build_node_with(root, aot, &[])
+}
+
+/// [`build_node`] with the node's `features` on.
+fn build_node_with(root: &Path, aot: Option<&Path>, features: &[&str]) -> Result<PathBuf> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.current_dir(root).args([
@@ -87,6 +94,9 @@ fn build_node(root: &Path, aot: Option<&Path>) -> Result<PathBuf> {
         "-p",
         "wasmshim-linux-node",
     ]);
+    if !features.is_empty() {
+        cmd.args(["--features", &features.join(",")]);
+    }
     // The node's build script links `$LINUX_AOT_OBJ` (an empty object without it) and reruns
     // when it changes.
     match aot {
@@ -119,11 +129,25 @@ fn build_node(root: &Path, aot: Option<&Path>) -> Result<PathBuf> {
 }
 
 fn build(args: &[String]) -> Result<()> {
-    if !args.is_empty() {
-        bail!("usage: cargo xtask build");
+    let root = root();
+    match args {
+        [] => {
+            let node = build_node(&root, None)?;
+            println!("xtask build: {} (valid)", node.display());
+        }
+        // The profiling node writes its profile to a file (`--profile-out`), which takes
+        // `wasi:filesystem`: a build of its own, so the plain node's imports stay as they are.
+        [flag] if flag == "--profiler" => {
+            let dir = root.join("target/profiler");
+            std::fs::create_dir_all(&dir)?;
+            let node = dir.join("wasmshim_linux_node.wasm");
+            std::fs::copy(build_node_with(&root, None, &["profile-out"])?, &node)?;
+            // The default build output stays the plain node.
+            build_node(&root, None)?;
+            println!("xtask build: {} (valid)", node.display());
+        }
+        _ => bail!("usage: cargo xtask build [--profiler]"),
     }
-    let node = build_node(&root(), None)?;
-    println!("xtask build: {} (valid)", node.display());
     Ok(())
 }
 
@@ -248,7 +272,7 @@ fn main() -> ExitCode {
         Some("check-deps") => check_deps(&args[1..]),
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
-            "usage: cargo xtask build | cargo xtask image <recipe> | \
+            "usage: cargo xtask build [--profiler] | cargo xtask image <recipe> | \
              cargo xtask aot <recipe> [PATH...] | cargo xtask bench [--check] [--no-build] \
              [--first N] [--later N] [--node NAME=PATH]... [WORKLOAD...] | \
              cargo xtask check-deps | cargo xtask web [--no-build] [--test]"

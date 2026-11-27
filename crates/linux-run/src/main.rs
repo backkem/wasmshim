@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! wasmshim-run [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel]
-//!           [--sample US [--sample-out FILE]] NODE.wasm [NODE ARGS...]
+//!           [--sample US [--sample-out FILE]] [--profile-out FILE] NODE.wasm [NODE ARGS...]
 //! ```
 //!
 //! * **Virtual time:** `wasi:clocks` (p2 and p3) read a virtual clock that starts at 0 (wall
@@ -24,6 +24,12 @@
 //!   the innermost functions and the share of time per component; `--sample-out FILE` also
 //!   writes the folded stacks (flamegraph format). With `$LINUX_RUN_PERF_CTL=FIFO`, `perf stat
 //!   -D -1 --control fifo:FIFO` counts only instantiation and run.
+//! * **Profiles for translation:** `--profile-out FILE` keeps the profile of an `--engine
+//!   profile` run of a node built with `profile-out` (`cargo xtask build --profiler`). The node
+//!   gets one directory of its own, empty and preopened as [`PROFILE_DIR`] (nothing else of the
+//!   host's file system), and the option `--profile-out` naming a file in it; after the run
+//!   the file moves to `FILE`. A run that leaves no file is a failure (exit 125). The guest
+//!   sees none of it: its file system is the image.
 //!
 //! A timing line goes to stderr when the run ends:
 //! `wasmshim-run: load=… (cache hit|compiled) instantiate=… run=… virtual=…ns exit=…`.
@@ -390,6 +396,8 @@ struct Args {
     sample: Option<u64>,
     /// Write the sampled stacks here (folded: `outer;...;inner count`).
     sample_out: Option<PathBuf>,
+    /// Keep the node's profile here (`--profile-out`).
+    profile_out: Option<PathBuf>,
     node: PathBuf,
     rest: Vec<String>,
 }
@@ -404,6 +412,7 @@ fn parse() -> Result<Args> {
         fuel: false,
         sample: None,
         sample_out: None,
+        profile_out: None,
         node: PathBuf::new(),
         rest: Vec::new(),
     };
@@ -426,6 +435,13 @@ fn parse() -> Result<Args> {
             "--no-cache" => a.cache = false,
             "--quiet" => a.quiet = true,
             "--fuel" => a.fuel = true,
+            "--profile-out" => {
+                a.profile_out = Some(
+                    it.next()
+                        .ok_or_else(|| format_err!("--profile-out needs a path"))?
+                        .into(),
+                )
+            }
             "--sample-out" => {
                 a.sample_out = Some(
                     it.next()
@@ -451,7 +467,7 @@ fn parse() -> Result<Args> {
     if a.node.as_os_str().is_empty() {
         bail!(
             "usage: wasmshim-run [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel] \
-             [--sample US [--sample-out FILE]] NODE.wasm [ARGS...]"
+             [--sample US [--sample-out FILE]] [--profile-out FILE] NODE.wasm [ARGS...]"
         );
     }
     Ok(a)
@@ -485,9 +501,24 @@ fn real_main() -> Result<u8> {
     let clock = Arc::new(VirtualClock::default());
     let stdin = HostInput::default();
     let rng = |stream: u64| Rng(a.seed.wrapping_mul(0x9e37_79b9).wrapping_add(stream));
+    let profile = a.profile_out.as_deref().map(ProfileOut::new).transpose()?;
     let mut b = WasiCtxBuilder::new();
-    b.arg("linux-node")
-        .args(&a.rest)
+    b.arg("linux-node");
+    if let Some(p) = &profile {
+        // File calls on this thread, inside the poll that makes them: `block_on` takes a node
+        // that is pending with no timer for a deadlock, and a call on a blocking-pool thread
+        // would be just that until the pool woke it. This covers opens and positional writes,
+        // which is what the profiling node uses (stream writes always go to the pool). Set
+        // before the preopen, which keeps it.
+        b.allow_blocking_current_thread(true);
+        // Before the node's own options: the node reads options up to the program.
+        b.preopened_dir(&p.dir, PROFILE_DIR, wasmtime_wasi::FsPerms::ReadWrite)?
+            .args(&[
+                "--profile-out",
+                format!("{PROFILE_DIR}/{PROFILE_NAME}").as_str(),
+            ]);
+    }
+    b.args(&a.rest)
         .stdin(stdin.clone())
         .stdout(HostOutput::Stdout)
         .stderr(HostOutput::Stderr)
@@ -529,6 +560,9 @@ fn real_main() -> Result<u8> {
     .and_then(|r| r);
     let run_time = t1.elapsed().saturating_sub(instantiate_time);
     perf_control("disable\n");
+    // Closes the preopened profile directory: an open directory cannot be removed on every
+    // host.
+    drop(store);
     let code: Result<u8> = match run {
         Ok(Ok(())) => Ok(0),
         Ok(Err(())) => Ok(1),
@@ -556,7 +590,72 @@ fn real_main() -> Result<u8> {
         );
     }
     // `{:?}` keeps the Wasm backtrace; `main` then prints the message chain and exits 125.
-    code.inspect_err(|e| eprintln!("wasmshim-run: {e:?}"))
+    let code = code.inspect_err(|e| eprintln!("wasmshim-run: {e:?}"))?;
+    if let Some(p) = profile {
+        let bytes = p.keep()?;
+        if !a.quiet {
+            eprintln!(
+                "wasmshim-run: profile in {} ({bytes} bytes)",
+                p.out.display()
+            );
+        }
+    }
+    Ok(code)
+}
+
+// ---- profiles ----
+
+/// Where the node sees its profile directory (`--profile-out`).
+const PROFILE_DIR: &str = "/profile-out";
+/// The profile's name in it.
+const PROFILE_NAME: &str = "profile";
+
+/// `--profile-out FILE`: a fresh, empty directory next to `FILE` that the node may write, and
+/// where its profile goes after the run. The directory is removed when this is dropped.
+struct ProfileOut {
+    out: PathBuf,
+    dir: PathBuf,
+}
+
+impl ProfileOut {
+    fn new(out: &Path) -> Result<Self> {
+        let Some(name) = out.file_name() else {
+            bail!("--profile-out {}: not a file path", out.display());
+        };
+        // Per process: two runs writing the same profile never share a directory.
+        let dir = out.with_file_name(format!(
+            ".{}.{}.partial",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir)
+            .map_err(|e| format_err!("--profile-out {}: {e}", dir.display()))?;
+        Ok(Self {
+            out: out.to_owned(),
+            dir,
+        })
+    }
+
+    /// Moves the node's profile to `FILE`; returns its size.
+    fn keep(&self) -> Result<u64> {
+        let written = self.dir.join(PROFILE_NAME);
+        let Ok(meta) = std::fs::metadata(&written) else {
+            bail!(
+                "--profile-out: the node wrote no profile (it takes a node built with the \
+                 `profile-out` feature, run with `--engine profile`)"
+            );
+        };
+        std::fs::rename(&written, &self.out)
+            .map_err(|e| format_err!("--profile-out {}: {e}", self.out.display()))?;
+        Ok(meta.len())
+    }
+}
+
+impl Drop for ProfileOut {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 type Counts = Arc<Mutex<BTreeMap<String, u64>>>;

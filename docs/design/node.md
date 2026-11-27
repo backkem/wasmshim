@@ -16,7 +16,9 @@ reproducible down to the retired-instruction count.
   `linux:host/blob-words.read-words`, the same bytes as little-endian `u64`s, which cross
   between two composed components about eight times faster than a byte list;
 - with `net`: `wasi:sockets@0.3` (`types`) for traffic that leaves the node;
-- with `jit`: `translate:jit` ([engines-and-translation.md](engines-and-translation.md)).
+- with `jit`: `translate:jit` ([engines-and-translation.md](engines-and-translation.md));
+- with `profile-out`: `wasi:filesystem@0.2.9` (`types`, `preopens`), for the one file
+  `--profile-out` writes. The plain node imports no file system.
 
 ## Command line
 
@@ -30,6 +32,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--trace` | off | one line per syscall on stderr, prefixed `[linux] ` |
 | `--stats` | off | retired instructions, elapsed time, MIPS and blob traffic at exit |
 | `--engine auto\|interp\|dbt\|profile` | `auto` | `auto` is `dbt` when translations are linked or the run-time tier is on |
+| `--profile-out PATH` | none | with `--engine profile`: write the profile file there when the guest exits (`profile-out` builds only) |
 | `--jit-threshold N` | 128 | interpreted executions before the run-time tier translates (0: never; `jit` builds only) |
 | `--quantum N` | 100000 | instructions per scheduling slice (positive) |
 | `--ns-per-insn N` | 1 | virtual nanoseconds per retired instruction |
@@ -53,6 +56,21 @@ that could wake one).
 | `blob-words` | reads the image through `blob-words`; for a node composed with its image provider |
 | `jit` | the run-time translation tier over `translate:jit`; the core module exports its function table and `linux_jit_step`/`linux_jit_fill` |
 | `step-stats` | diagnostics: engine slow-path steps by class and shape in the engine counters (slower) |
+| `profile-out` | tooling: `--profile-out PATH` writes the profile of an `--engine profile` run when the guest exits, through `wasi:filesystem` (`cargo xtask build --profiler` builds it into `target/profiler/`) |
+
+**The profiling node.** The node's contract is WASI plus `linux:host`, and the plain node
+writes nothing but its standard streams. A profile is tooling output, so it leaves through a
+build of its own: `profile-out` adds the `wasi:filesystem` imports and the one write, after the
+guest has exited and after `--stats` (so it changes no guest-visible time or count). The write
+uses positional `write` calls (the `wasip2` bindings), not `std::fs`: std writes through an
+output stream, which wasmtime finishes on a pool thread, and a one-thread host with a virtual
+clock (`wasmshim-run`) cannot tell that wait from a deadlock. A failed write is a node failure
+(exit 125); a node failure before the guest exits (a deadlock, a bad option) writes no profile.
+Any `--engine profile` run with `--stats` prints `profile: pages=.. entries=.. heat=..`.
+Rejected ways out:
+an extra export or a `linux:host` interface (a WIT change, for tooling), the profile framed
+into stderr (mixed with the guest's own stderr, which a guest could imitate), and the
+filesystem import in the plain node (a way out every node would carry).
 
 `build.rs` links the ahead-of-time translations from `LINUX_AOT_OBJ`, or an empty object when
 the variable is unset or the crate is built as an embedder's dependency.
@@ -111,10 +129,16 @@ calls `shared.wake.notify()`.
 
 [`wasmshim-run`](../../crates/linux-run/src/main.rs) runs a node under wasmtime:
 `wasmshim-run [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel] [--sample US
-[--sample-out FILE]] NODE.wasm [NODE ARGS...]`. Its clocks are virtual (monotonic from 0, wall
-clock from 2026-01-01T00:00:00Z) and jump to the next timer whenever the node waits; every
-`wasi:random` stream is a splitmix64 generator from `--seed` (default 1); `--image` serves the
-tar as blob `rootfs`. It prints a timing line on stderr unless `--quiet`.
+[--sample-out FILE]] [--profile-out FILE] NODE.wasm [NODE ARGS...]`. Its clocks are virtual
+(monotonic from 0, wall clock from 2026-01-01T00:00:00Z) and jump to the next timer whenever the
+node waits; every `wasi:random` stream is a splitmix64 generator from `--seed` (default 1);
+`--image` serves the tar as blob `rootfs`. It prints a timing line on stderr unless `--quiet`.
+
+`--profile-out FILE` keeps the profile of a profiling node's `--engine profile` run: the node
+gets a fresh empty directory next to `FILE`, preopened as `/profile-out` (no other host
+directory), and the option `--profile-out /profile-out/profile` ahead of its own; after the
+run the file moves to `FILE` and the directory is removed. No file is a failure (exit 125).
+The guest sees none of this: its file system is the image.
 
 The guest's stdout and stderr are written through to the process's as they are produced. Its
 stdin is the process's, for a console (`--console`) and for a plain program alike, delivered one
@@ -130,4 +154,6 @@ configuration): keep that directory private. Nothing prunes it; it is safe to de
 
 ## Limits
 
-- `--engine profile` collects a profile that only an embedder can read (`wasmshim_linux_node::profile`).
+- `--engine profile` keeps the whole profile in memory until the guest exits; a run that never
+  exits (a server) leaves a profile only to an embedder, which reads it with
+  `wasmshim_linux_node::profile()` at any time.
