@@ -103,7 +103,7 @@ pub type Region = wasmshim_translate::Region<A64>;
 
 /// Bumped whenever generated code or the directory format changes meaning: translations made
 /// by another version are ignored at run time.
-pub const TRANSLATOR_VERSION: u32 = 17;
+pub const TRANSLATOR_VERSION: u32 = 18;
 
 /// How A64 translations are linked: the engine's symbols are `linux_*` (the
 /// `wasmshim-aarch64-engine` defines them), the helpers of [`helpers`].
@@ -146,6 +146,16 @@ pub fn helpers() -> Vec<wasmshim_translate::emit::Helper> {
         body: crypto::pmull_body(),
     });
     debug_assert_eq!(h.len(), usize::from(crypto::HELPER_PMULL) + 1);
+    // CRC32* and CRC32C*: (acc: i32, data: i64, bytes: i32) -> i32.
+    for (name, poly) in [("crc32", 0xEDB8_8320), ("crc32c", 0x82F6_3B78)] {
+        h.push(Helper {
+            name,
+            params: &[0x7f, 0x7e, 0x7f],
+            results: &[0x7f],
+            body: crypto::crc_body(poly),
+        });
+    }
+    debug_assert_eq!(h.len(), usize::from(crypto::crc_helper(true)) + 1);
     h
 }
 

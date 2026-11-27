@@ -15,6 +15,8 @@
 //! * The 64 x 64-bit carry-less product is three 32 x 32-bit products (Karatsuba), each computed
 //!   with ordinary multiplications of operands masked to every fourth bit, so the carries of a
 //!   product land in bits the mask discards.
+//! * `CRC32*` and `CRC32C*` are one helper per polynomial, `(acc: i32, data: i64, bytes: i32) ->
+//!   i32`, bit by bit on a 64-bit register ([`crc_body`]).
 
 use alloc::vec::Vec;
 
@@ -340,6 +342,74 @@ pub(crate) fn pmull_body() -> Vec<u8> {
         .i64_shr_u()
         .i64_xor()
         .i64x2_replace_lane(1);
+    b.finish()
+}
+
+/// The helper index of `CRC32*`, or with `castagnoli` of `CRC32C*` (after `pmull64`).
+pub(crate) const fn crc_helper(castagnoli: bool) -> u8 {
+    HELPER_PMULL + 1 + castagnoli as u8
+}
+
+/// `crc32(acc: i32, data: i64, bytes: i32) -> i32`: `acc` updated with the low `bytes` bytes
+/// of `data`, low byte first, for the bit-reflected CRC with polynomial `poly` (reflected), as
+/// the interpreter's `CRC32*`/`CRC32C*` compute it. No table: bit by bit on one 64-bit
+/// register, `v = acc ^ data` and, eight times per byte, `v = v >> 1 ^ (poly & -(v & 1))`; the
+/// result is the low 32 bits (the data's bytes enter the low byte in turn, exactly as in the
+/// byte-at-a-time form).
+pub(crate) fn crc_body(poly: u32) -> Vec<u8> {
+    const ACC: u32 = 0;
+    const DATA: u32 = 1;
+    const BYTES: u32 = 2;
+    let mut b = Body::new(3);
+    let v = b.local(ValType::I64);
+    // v = (data & (-1 >> (64 - 8 * bytes))) ^ acc
+    b.s()
+        .local_get(DATA)
+        .i64_const(-1)
+        .i64_const(64)
+        .local_get(BYTES)
+        .i64_extend_i32_u()
+        .i64_const(3)
+        .i64_shl()
+        .i64_sub()
+        .i64_shr_u()
+        .i64_and()
+        .local_get(ACC)
+        .i64_extend_i32_u()
+        .i64_xor()
+        .local_set(v);
+    // One byte per iteration, its eight bits unrolled; `BYTES` counts down.
+    b.s()
+        .block(wasm_encoder::BlockType::Empty)
+        .loop_(wasm_encoder::BlockType::Empty)
+        .local_get(BYTES)
+        .i32_eqz()
+        .br_if(1);
+    for _ in 0..8 {
+        b.s()
+            .local_get(v)
+            .i64_const(1)
+            .i64_shr_u()
+            .i64_const(i64::from(poly))
+            .i64_const(0)
+            .local_get(v)
+            .i64_const(1)
+            .i64_and()
+            .i64_sub()
+            .i64_and()
+            .i64_xor()
+            .local_set(v);
+    }
+    b.s()
+        .local_get(BYTES)
+        .i32_const(1)
+        .i32_sub()
+        .local_set(BYTES)
+        .br(0)
+        .end()
+        .end()
+        .local_get(v)
+        .i32_wrap_i64();
     b.finish()
 }
 

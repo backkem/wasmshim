@@ -82,9 +82,10 @@ into code is executed by the interpreter. The cryptographic instructions (AES, S
 SHA-256, SHA-512, 64-bit `PMULL`) call helper functions, one per instruction
 ([`crypto.rs`](../../crates/cpu-aarch64-translate/src/crypto.rs)): SHA rounds as integer
 arithmetic, AES `SubBytes` as `i8x16.swizzle` lookups into the S-box held in constants, the
-carry-less product from masked multiplications. An object file holds each helper once; a
-run-time module holds the ones its code calls (the others are an `unreachable` stub). Still
-stepped: half precision, pair exclusives, `CRC32*` and the rest of what is not listed. The back
+carry-less product from masked multiplications. `CRC32*` and `CRC32C*` call one helper per
+polynomial, bit by bit with no table. An object file holds each helper once; a run-time
+module holds the ones its code calls (the others are an `unreachable` stub). Still stepped:
+half precision, pair exclusives and the rest of what is not listed. The back
 half ([`emit.rs`](../../crates/cpu-aarch64-translate/src/emit.rs)) writes the A64 code shape;
 `emit::Options` holds its switches, and the defaults are what ships. `TRANSLATOR_VERSION`
 names the format; translations of another version are ignored at run time.

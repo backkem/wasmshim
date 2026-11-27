@@ -1136,6 +1136,13 @@ impl A64 {
                 self.set_w(w, rd);
             }
             Inst::Dp2 { sf, op, rd, rn, rm } => self.dp2(sf, op, rd, rn, rm),
+            Inst::Crc32 {
+                castagnoli,
+                bytes,
+                rd,
+                rn,
+                rm,
+            } => self.crc32(castagnoli, bytes, rd, rn, rm),
             Inst::Dp3 {
                 sf,
                 op,
@@ -1384,6 +1391,17 @@ impl A64 {
             .i64_const(mask as i64)
             .i64_and();
         self.set(rd);
+    }
+
+    /// `CRC32*`/`CRC32C*`: `Wd` = the helper's update of `Wn` with the low `bytes` bytes of `Rm`
+    /// (`crate::crypto::crc_body`).
+    fn crc32(&mut self, castagnoli: bool, bytes: u8, rd: Reg, rn: Reg, rm: Reg) {
+        self.get_w(W::W, rn);
+        self.get(rm);
+        self.s().i32_const(i32::from(bytes));
+        self.b
+            .helper(crate::crypto::crc_helper(castagnoli), 3, Ty::I32);
+        self.set_w(W::W, rd);
     }
 
     fn dp2(&mut self, sf: bool, op: Dp2Op, rd: Reg, rn: Reg, rm: Reg) {
