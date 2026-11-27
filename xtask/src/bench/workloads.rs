@@ -128,8 +128,9 @@ pub const OPENSSL: &[Workload] = &[
         what: "openssl info -cpusettings: loading glibc, libssl and libcrypto, and which code \
                OpenSSL picked for this CPU",
         argv: &["/usr/bin/openssl", "info", "-cpusettings"],
-        // The `OPENSSL_armcap` bits: 0x1 is NEON only (`AT_HWCAP` says FP and ASIMD).
-        expect: Expect::Stdout("OPENSSL_armcap=0x1\n"),
+        // The `OPENSSL_armcap` bits: 0x7d is NEON, AES, SHA-1, SHA-256, PMULL and SHA-512, all
+        // that `AT_HWCAP` advertises of what OpenSSL reads.
+        expect: Expect::Stdout("OPENSSL_armcap=0x7d\n"),
         min_translated: 0.97,
     },
     Workload {

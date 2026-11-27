@@ -14,7 +14,9 @@ same results interpreted and translated. One known hole:
   Both tiers agree with each other here; they disagree with hardware.
 
 Also in the CPU: fixed-point `SCVTF` and `UCVTF` round twice, so a few results differ from
-hardware in the last bit.
+hardware in the last bit. And `MIDR_EL1` (and `/proc/cpuinfo`'s `CPU part`) say Cortex-A72 while
+`AT_HWCAP` advertises LSE atomics and SHA-512, which that core lacks; only a program that
+compares the two can tell ([cpu.md](design/cpu.md)).
 
 ## Linux semantics
 

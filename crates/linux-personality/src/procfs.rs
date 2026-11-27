@@ -184,7 +184,7 @@ impl Kernel {
             ["mounts"] => Ok(ProcNode::Link(b"self/mounts".to_vec())),
             ["cpuinfo"] => file(format!(
                 "processor\t: 0\nBogoMIPS\t: 2000.00\nFeatures\t: {}\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd08\nCPU revision\t: 3\n\n",
-                "fp asimd"
+                self.arch.cpuinfo_features()
             )),
             ["meminfo"] => file(
                 "MemTotal:        4194304 kB\nMemFree:         3145728 kB\nMemAvailable:    3145728 kB\nBuffers:               0 kB\nCached:                0 kB\nSwapCached:            0 kB\nActive:                0 kB\nInactive:              0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nShmem:                 0 kB\n"

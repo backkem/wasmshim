@@ -23,13 +23,22 @@ Linux personality delivers as `SIGILL` (`ILL_ILLOPC`). It is never executed appr
 | `DCZID_EL0` | `4`: `DC ZVA` zeroes 64 bytes |
 | `CNTFRQ_EL0` | 1 GHz; `CNTVCT_EL0` is virtual time in ns, fixed for the length of one run |
 | `TPIDRRO_EL0` | always 0 |
-| `AT_HWCAP` | `FP | ASIMD` only; `AT_HWCAP2` is 0 |
+| `AT_HWCAP` | `FP`, `ASIMD`, `AES`, `PMULL`, `SHA1`, `SHA2`, `CRC32`, `ATOMICS`, `JSCVT`, `SHA512`; `AT_HWCAP2` is 0; `/proc/cpuinfo` lists the same |
 
 `MRS` reads `NZCV`, `FPCR`, `FPSR`, `TPIDR_EL0`, `TPIDRRO_EL0`, `CNTVCT_EL0`, `CNTFRQ_EL0`,
 `CTR_EL0`, `DCZID_EL0` and `MIDR_EL1`. `MSR` writes `NZCV`, `FPCR`, `FPSR` and `TPIDR_EL0`.
 Every other system register is `Undefined`, including the `ID_AA64*` registers (`HWCAP_CPUID`
-is not advertised). LSE atomics are implemented (and translated inline) but not advertised in
-`AT_HWCAP`, so libraries that check it use `LDXR`/`STXR`.
+is not advertised).
+
+**What `AT_HWCAP` advertises** is what both tiers execute: every instruction of each feature
+listed below (`crates/linux-personality/src/arch.rs`, `Arch::hwcap`; a hosted-engine test runs a
+representative of each bit in both). Programs select code from it at run time: glibc's
+outline atomics take LSE, OpenSSL its ARMv8 AES, GHASH and SHA code (`OPENSSL_armcap=0x7d`), Go
+its AES map hashing, crypto, CRC32 and atomics, V8 `FJCVTZS`. Off until implemented: `DIT`
+(`MSR` immediate is `Undefined`), `CPUID` (the `ID_AA64*` registers are `Undefined`), `BTI` in
+`AT_HWCAP2` (`mprotect` refuses `PROT_BTI`), and every feature not implemented below.
+`MIDR_EL1` stays Cortex-A72, which has neither LSE nor SHA-512; nothing cross-checks the two,
+because programs read MIDR only through `CPUID`.
 
 ## Integer instructions
 
@@ -41,7 +50,7 @@ Implemented:
   `ADC`/`SBC`(`S`), `CCMP`/`CCMN` (register and immediate), `CSEL`/`CSINC`/`CSINV`/`CSNEG`,
   `RBIT`, `REV16`, `REV32`, `REV`, `CLZ`, `CLS`, `UDIV`, `SDIV`, `LSLV`, `LSRV`, `ASRV`, `RORV`,
   `MADD`, `MSUB`, `SMADDL`, `SMSUBL`, `UMADDL`, `UMSUBL`, `SMULH`, `UMULH`, `CRC32B/H/W/X` and
-  `CRC32CB/H/W/X` (not advertised in `AT_HWCAP` yet).
+  `CRC32CB/H/W/X`.
 - **Branches:** `B`, `BL`, `B.cond` (and `BC.cond`), `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, and the plain
   `BR`, `BLR`, `RET`.
 - **Loads and stores:** all sizes, signed and unsigned; unsigned offset, unscaled, unprivileged
@@ -79,9 +88,7 @@ The cryptographic instructions are implemented: `AESE`, `AESD`, `AESMC`, `AESIMC
 `SHA1P`, `SHA1M`, `SHA1H`, `SHA1SU0`, `SHA1SU1`; `SHA256H`, `SHA256H2`, `SHA256SU0`,
 `SHA256SU1`; `SHA512H`, `SHA512H2`, `SHA512SU0`, `SHA512SU1`; and `PMULL`/`PMULL2` on 64-bit
 lanes as well as bytes ([`crypto.rs`](../../crates/cpu-aarch64/src/crypto.rs)). Their reserved
-`size` and `opcode` values stay `Undefined`, as on hardware. Like the LSE atomics they are not
-advertised yet: `AT_HWCAP` has no `AES`, `PMULL`, `SHA1`, `SHA2` or `SHA512` bit, so libraries
-that select code from it use their scalar paths.
+`size` and `opcode` values stay `Undefined`, as on hardware.
 
 `Undefined`:
 

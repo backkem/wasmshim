@@ -90,9 +90,42 @@ wasmshim-run --image target/images/debian-openssl.tar NODE.wasm /usr/bin/openssl
 
 It prints `OPENSSL_armcap=0x...`, OpenSSL's capability bits (`include/crypto/arm_arch.h`):
 `0x1` NEON, `0x4` AES, `0x8` SHA-1, `0x10` SHA-256, `0x20` PMULL, `0x40` SHA-512. Today it is
-`0x1`: the node reports FP and Advanced SIMD in `AT_HWCAP` and nothing else, so OpenSSL runs
-its NEON and plain code. The `start` workload pins that line, so a change to `AT_HWCAP`
-changes its expected output in the same commit.
+`0x7d`: the node advertises all of those in `AT_HWCAP` ([cpu.md](design/cpu.md)), so OpenSSL runs
+its ARMv8 AES, GHASH and SHA code. The `start` workload pins that line, so a change to
+`AT_HWCAP` changes its expected output in the same commit.
+
+**What the advertised features change.** Measured when `AT_HWCAP` went from `FP | ASIMD` to
+also `ATOMICS`, `AES`, `PMULL`, `SHA1`, `SHA2`, `SHA512`, `CRC32` and `JSCVT` (off: the commit
+before; on: that commit). Retired instructions and virtual time are exact and the same on
+both engines; the translated share is the `aot` variant's, with the profile recorded again
+with the bits on (off: 415 pages, 10,271 blocks, 5,729 KiB of Wasm; on: 419 pages, 10,240
+blocks, 5,680 KiB).
+
+| workload | retired off | retired on | virtual ns off | virtual ns on | translated off / on |
+|---|---|---|---|---|---|
+| `start` | 7,662,888 | 7,652,184 | 7,600,000 | 7,600,000 | 99.4% / 99.4% |
+| `sha512` | 167,658,628 | 43,893,932 | 167,602,146 | 43,802,130 | 99.4% / 99.5% |
+| `sha256` | 121,203,641 | 19,122,451 | 121,202,146 | 19,102,130 | 99.6% / 98.3% |
+| `aes-gcm` | 174,254,265 | 125,914,267 | 174,211,222 | 125,848,225 | 99.4% / 99.2% |
+| `tls` | 156,120,410 | 106,710,972 | 1,136,303,186 | 1,087,084,158 | 99.0% / 99.1% |
+| `xz-threads` | 91,751,138 | 91,748,884 | 91,697,033 | 91,694,779 | 99.7% / 99.7% |
+
+Wall time on the machine of the example below, with nothing else running: later runs' `run`
+median in seconds, off then on.
+
+| workload | `interp` | `aot` |
+|---|---|---|
+| `start` | 0.119 / 0.122 | 0.022 / 0.024 |
+| `sha512` | 1.692 / 1.444 | 0.109 / 0.082 |
+| `sha256` | 2.765 / 0.584 | 0.094 / 0.073 |
+| `aes-gcm` | 2.593 / 1.897 | 0.233 / 0.223 |
+| `tls` | 2.398 / 1.677 | 0.271 / 0.253 |
+| `xz-threads` | 1.473 / 1.478 | 0.106 / 0.111 |
+
+The toybox set (static, it does not read `AT_HWCAP`) retires exactly what it did, with the same
+shares and wall times within 2%. Most of the change is OpenSSL's ARMv8 SHA and AES code; glibc's atomics (LSE) take a
+few thousand instructions off every workload, and xz's CRC32 code a few hundred (more with
+`--check=crc32`: 91,450,197 to 91,081,179). Nothing in either image contains `FJCVTZS`.
 
 **The translated node** of this set comes from a profile, not a sweep. Sweeping the image's
 34 files would translate 3200 code pages into 250 MiB of Wasm (a 300 MB node, minutes to

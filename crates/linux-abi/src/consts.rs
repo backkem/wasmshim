@@ -41,6 +41,35 @@ pub mod hwcap {
     pub const FPHP: u64 = 1 << 9;
     pub const ASIMDHP: u64 = 1 << 10;
     pub const CPUID: u64 = 1 << 11;
+    pub const ASIMDRDM: u64 = 1 << 12;
+    pub const JSCVT: u64 = 1 << 13;
+    pub const FCMA: u64 = 1 << 14;
+    pub const LRCPC: u64 = 1 << 15;
+    pub const DCPOP: u64 = 1 << 16;
+    pub const SHA3: u64 = 1 << 17;
+    pub const SM3: u64 = 1 << 18;
+    pub const SM4: u64 = 1 << 19;
+    pub const ASIMDDP: u64 = 1 << 20;
+    pub const SHA512: u64 = 1 << 21;
+    pub const SVE: u64 = 1 << 22;
+    pub const ASIMDFHM: u64 = 1 << 23;
+    pub const DIT: u64 = 1 << 24;
+    pub const USCAT: u64 = 1 << 25;
+    pub const ILRCPC: u64 = 1 << 26;
+    pub const FLAGM: u64 = 1 << 27;
+    pub const SSBS: u64 = 1 << 28;
+    pub const SB: u64 = 1 << 29;
+    pub const PACA: u64 = 1 << 30;
+    pub const PACG: u64 = 1 << 31;
+
+    /// The names `/proc/cpuinfo` lists for bits 0 to 31, in the kernel's order
+    /// (`arch/arm64/kernel/cpuinfo.c`, `hwcap_str`).
+    pub const NAMES: [&str; 32] = [
+        "fp", "asimd", "evtstrm", "aes", "pmull", "sha1", "sha2", "crc32", "atomics", "fphp",
+        "asimdhp", "cpuid", "asimdrdm", "jscvt", "fcma", "lrcpc", "dcpop", "sha3", "sm3", "sm4",
+        "asimddp", "sha512", "sve", "asimdfhm", "dit", "uscat", "ilrcpc", "flagm", "ssbs", "sb",
+        "paca", "pacg",
+    ];
 }
 
 /// `mmap`/`mprotect` protection bits.

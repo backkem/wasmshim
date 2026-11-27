@@ -1650,6 +1650,8 @@ dependencies = [
  "wasmshim-aarch64-translate",
  "wasmshim-cpu",
  "wasmshim-cpu-remote",
+ "wasmshim-linux",
+ "wasmshim-linux-abi",
  "wasmtime",
 ]
 

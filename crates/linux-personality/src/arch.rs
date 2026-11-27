@@ -48,12 +48,61 @@ impl Arch {
         }
     }
 
-    /// `AT_HWCAP`: what the CPU backend implements. Deliberately minimal: FP and Advanced SIMD
-    /// (required by the AArch64 ABI) only. No LSE atomics advertised (libraries then use
-    /// LDXR/STXR, which every backend must support anyway), no CPUID emulation.
+    /// `AT_HWCAP`: the features whose every instruction the CPU backends implement, in the
+    /// interpreter and through translated code: FP and Advanced SIMD (the AArch64 ABI's
+    /// baseline), the LSE atomics, AES, 64-bit `PMULL`, SHA-1, SHA-256, SHA-512, `CRC32`/
+    /// `CRC32C` and `FJCVTZS`. Programs select code from these bits at run time (glibc's
+    /// atomics, OpenSSL, Go, V8), so a change here changes what they execute and retire.
+    ///
+    /// Off until implemented, because a program that sees the bit executes what we cannot:
+    /// `DIT` (a program may then set `PSTATE.DIT` with `MSR`, as Go's `crypto/subtle` does;
+    /// `MSR` immediate is `Undefined` here), `CPUID` (programs then read the `ID_AA64*`
+    /// registers with `MRS`; only `MIDR_EL1`, `CTR_EL0` and `DCZID_EL0` are readable), and in
+    /// `AT_HWCAP2` (0), `BTI` (glibc's loader then maps code with `PROT_BTI`, which `mprotect`
+    /// refuses). `MIDR_EL1` still says Cortex-A72, which has neither LSE nor SHA-512: nothing
+    /// cross-checks it, because programs read it only with `CPUID`.
     pub fn hwcap(self) -> u64 {
         match self {
-            Self::Aarch64 => hwcap::FP | hwcap::ASIMD,
+            Self::Aarch64 => {
+                hwcap::FP
+                    | hwcap::ASIMD
+                    | hwcap::AES
+                    | hwcap::PMULL
+                    | hwcap::SHA1
+                    | hwcap::SHA2
+                    | hwcap::CRC32
+                    | hwcap::ATOMICS
+                    | hwcap::JSCVT
+                    | hwcap::SHA512
+            }
         }
+    }
+
+    /// The `Features` line of `/proc/cpuinfo`: the names of the [`Arch::hwcap`] bits, in the
+    /// kernel's order.
+    pub fn cpuinfo_features(self) -> String {
+        let bits = self.hwcap();
+        hwcap::NAMES
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| bits & 1 << i != 0)
+            .map(|(_, name)| *name)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpuinfo_lists_the_advertised_bits_by_their_kernel_names() {
+        assert_eq!(
+            Arch::Aarch64.cpuinfo_features(),
+            "fp asimd aes pmull sha1 sha2 crc32 atomics jscvt sha512"
+        );
+        assert_eq!(hwcap::NAMES[13], "jscvt");
+        assert_eq!(hwcap::NAMES[21], "sha512");
     }
 }

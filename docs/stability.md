@@ -17,6 +17,10 @@ one (the node's `profile-out` feature, `cargo xtask build --profiler`) and `wasm
 them. The translator is tested against the interpreter instruction class by instruction class.
 Not here yet: a host for the run-time tier ([details](design/engines-and-translation.md)).
 
+What the CPU advertises to guests (`AT_HWCAP`, `/proc/cpuinfo`, [cpu.md](design/cpu.md)) is part of
+the core: programs choose their code from it, so changing it changes what they retire. It
+changes only together with the instructions it names, in both tiers, and with a measurement.
+
 `images/alpine-busybox.toml` is a second recipe, for a dynamically linked busybox on Alpine's
 root filesystem. It pins packages in Alpine's repository, which drops old package versions, so
 it can stop building; the toybox recipe names a release file that stays. `images/debian-openssl.toml`
