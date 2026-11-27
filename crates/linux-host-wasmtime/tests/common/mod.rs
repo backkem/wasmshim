@@ -378,6 +378,11 @@ impl Pair {
     /// Runs both from `pc` (under the watch view, if one is set); they must agree on the
     /// event, every register and the retired count.
     pub fn run(&mut self, pc: u64) -> Event {
+        self.run_with(pc, BUDGET)
+    }
+
+    /// [`Pair::run`] with a budget of `budget` instructions.
+    pub fn run_with(&mut self, pc: u64, budget: u64) -> Event {
         self.icpu.set_pc(pc);
         self.ecpu.set_pc(pc);
         let viewing = !self.view.is_empty();
@@ -385,8 +390,8 @@ impl Pair {
             assert!(self.imem.set_watch(&self.view));
             assert!(self.emem.set_watch(&self.view));
         }
-        let want = self.icpu.run_until_event(&mut *self.imem, BUDGET);
-        let got = self.ecpu.run_until_event(&mut *self.emem, BUDGET);
+        let want = self.icpu.run_until_event(&mut *self.imem, budget);
+        let got = self.ecpu.run_until_event(&mut *self.emem, budget);
         if viewing {
             self.imem.set_watch(&[]);
             self.emem.set_watch(&[]);

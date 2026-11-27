@@ -1622,12 +1622,11 @@ impl<'r> Emitter<'r> {
                     );
                 }
                 Op::Helper(d, index, args) => {
-                    debug_assert_eq!(*index, crate::a64::HELPER_PACK);
                     self.regs_before_call();
                     for &a in args {
                         self.vget(a);
                     }
-                    self.call(Callee::Helper(0));
+                    self.call(Callee::Helper(*index));
                     self.vset(*d);
                 }
                 Op::Exit { code, pc, giveback } => {

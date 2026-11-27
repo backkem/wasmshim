@@ -51,6 +51,7 @@ use wasmshim_aarch64::Inst;
 
 mod a64;
 pub mod aot;
+mod crypto;
 mod emit;
 
 /// The contract between translated modules and the engine that runs them (the kit's).
@@ -102,10 +103,10 @@ pub type Region = wasmshim_translate::Region<A64>;
 
 /// Bumped whenever generated code or the directory format changes meaning: translations made
 /// by another version are ignored at run time.
-pub const TRANSLATOR_VERSION: u32 = 16;
+pub const TRANSLATOR_VERSION: u32 = 17;
 
 /// How A64 translations are linked: the engine's symbols are `linux_*` (the
-/// `wasmshim-aarch64-engine` defines them), one helper (`pack`).
+/// `wasmshim-aarch64-engine` defines them), the helpers of [`helpers`].
 pub fn linking(
     helpers: &[wasmshim_translate::emit::Helper],
     direct_chain: bool,
@@ -118,14 +119,34 @@ pub fn linking(
     }
 }
 
-/// The A64 front half's helper functions, in index order: `pack(kind, x, y, r) -> nzcv`.
-pub fn helpers() -> [wasmshim_translate::emit::Helper; 1] {
-    [wasmshim_translate::emit::Helper {
+/// The A64 front half's helper functions, in index order: `pack(kind, x, y, r) -> nzcv`, one
+/// function `(d, n, m: v128) -> v128` per cryptographic instruction, and `pmull64(a, b: i64) ->
+/// v128` (see `crypto.rs`). A helper's index is its position: a new one goes at the end. An object
+/// file carries every body; a run-time module only those its regions call.
+pub fn helpers() -> Vec<wasmshim_translate::emit::Helper> {
+    use wasmshim_translate::emit::Helper;
+    let mut h = alloc::vec![Helper {
         name: "pack",
         params: &[0x7f, 0x7e, 0x7e, 0x7e],
         results: &[0x7f],
         body: emit::pack_body(),
-    }]
+    }];
+    for op in crypto::OPS {
+        h.push(Helper {
+            name: crypto::name(op),
+            params: &[0x7b, 0x7b, 0x7b],
+            results: &[0x7b],
+            body: crypto::body(op),
+        });
+    }
+    h.push(Helper {
+        name: "pmull64",
+        params: &[0x7e, 0x7e],
+        results: &[0x7b],
+        body: crypto::pmull_body(),
+    });
+    debug_assert_eq!(h.len(), usize::from(crypto::HELPER_PMULL) + 1);
+    h
 }
 
 /// Translates `region` into a complete Wasm module (imports per [`abi`], one exported

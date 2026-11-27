@@ -2012,7 +2012,8 @@ fn effects(inst: &Inst) -> Effects {
     };
     match inst {
         Inst::Simd(s) => match s {
-            SimdInst::ThreeSame { .. }
+            SimdInst::Crypto { .. }
+            | SimdInst::ThreeSame { .. }
             | SimdInst::ThreeDiff { .. }
             | SimdInst::TwoMisc { .. }
             | SimdInst::AcrossLanes { .. }

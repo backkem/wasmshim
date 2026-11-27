@@ -1,6 +1,7 @@
 //! Native translations of the instructions hot code (glibc's NEON string routines, CPython,
 //! V8) would otherwise hand to `jit_step`: FP↔GPR moves, byte/bit reversal, high multiplies,
-//! and a subset of Advanced SIMD integer operations on Wasm `v128` values.
+//! and a subset of Advanced SIMD integer operations on Wasm `v128` values, and the cryptographic
+//! instructions (calls of the helpers in `crate::crypto`).
 //!
 //! Every case mirrors the interpreter (`wasmshim-aarch64`'s `simd_exec.rs`) exactly, including
 //! the zeroing of the upper half for 64-bit (`q == false`) forms and the encodings it treats
@@ -8,12 +9,12 @@
 //! SIMD&FP registers live in memory (`cpu.vreg`), so these touch no cached locals except the
 //! general registers they name.
 
-use wasmshim_aarch64::simd::{ModImmOp, SimdInst};
+use wasmshim_aarch64::simd::{CryptoOp, ModImmOp, SimdInst};
 use wasmshim_aarch64::{Dp1Op, Dp3Op, Inst, Reg, VReg, ZR, layout};
 
 use super::{A64, L_T0, L_T1, L_W0, P_CPU, W, mem};
-use crate::ir::PureOps;
 use crate::ir::build::Builder;
+use crate::ir::{PureOps, Ty};
 
 /// Low 64 bits set.
 pub(super) const LOW64: i128 = 0xffff_ffff_ffff_ffff;
@@ -253,8 +254,48 @@ impl A64 {
 
     // ---- SIMD ----
 
+    /// A cryptographic instruction: its helper (`crate::crypto`) computes the new `Vd` from `Vd`,
+    /// `Vn` and `Vm`.
+    fn crypto(&mut self, op: CryptoOp, rd: VReg, rn: VReg, rm: VReg) {
+        self.vstore_begin();
+        self.vload(rd);
+        self.vload(rn);
+        self.vload(rm);
+        self.b.helper(crate::crypto::helper_index(op), 3, Ty::V128);
+        self.vstore_end(rd, true);
+    }
+
+    /// `PMULL` (`q`: `PMULL2`) on 64-bit lanes: the carry-less product of lane `q` of `Vn` and
+    /// `Vm`, by helper.
+    fn pmull64(&mut self, q: bool, rd: VReg, rn: VReg, rm: VReg) {
+        self.vstore_begin();
+        for r in [rn, rm] {
+            self.vload(r);
+            self.s().i64x2_extract_lane(u8::from(q));
+        }
+        self.b.helper(crate::crypto::HELPER_PMULL, 2, Ty::V128);
+        self.vstore_end(rd, true);
+    }
+
     fn simd(&mut self, s: &SimdInst) -> bool {
         match *s {
+            SimdInst::Crypto { op, rd, rn, rm } => {
+                self.crypto(op, rd, rn, rm);
+                true
+            }
+            // PMULL/PMULL2 Vd.1Q (the 64-bit lanes).
+            SimdInst::ThreeDiff {
+                q,
+                u: false,
+                size: 3,
+                opcode: 0b1110,
+                rd,
+                rn,
+                rm,
+            } => {
+                self.pmull64(q, rd, rn, rm);
+                true
+            }
             SimdInst::FpInt {
                 sf,
                 ftype,

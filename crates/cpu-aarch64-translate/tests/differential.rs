@@ -2354,6 +2354,52 @@ fn vector_three_different_and_scalar_forms() {
     });
 }
 
+/// A random crypto-group encoding with registers `d`, `n`, `m`. Reserved opcodes come out
+/// too (the classes skip them as undefined).
+fn crypto_insn(r: &mut Rng, d: u32, n: u32, m: u32) -> u32 {
+    let op = r.below(4) as u32;
+    match r.below(6) {
+        // AESE, AESD, AESMC, AESIMC
+        0 => 0x4e28_4800 | op << 12 | n << 5 | d,
+        // SHA1C, SHA1P, SHA1M, SHA1SU0, SHA256H, SHA256H2, SHA256SU1 (and reserved 111)
+        1 => 0x5e00_0000 | m << 16 | (r.below(8) as u32) << 12 | n << 5 | d,
+        // SHA1H, SHA1SU1, SHA256SU0 (and reserved 00011)
+        2 => 0x5e28_0800 | op << 12 | n << 5 | d,
+        // SHA512H, SHA512H2, SHA512SU1 (and RAX1, not implemented)
+        3 => 0xce60_8000 | m << 16 | op << 10 | n << 5 | d,
+        // SHA512SU0
+        4 => 0xcec0_8000 | n << 5 | d,
+        // PMULL, PMULL2 on 64-bit lanes
+        _ => 0x0ee0_e000 | bit(r) << 30 | m << 16 | n << 5 | d,
+    }
+}
+
+#[test]
+fn crypto_instructions_run_inline() {
+    // Every AES, SHA-1, SHA-256 and SHA-512 instruction and PMULL/PMULL2 1Q, computed by the
+    // translation's helpers and never stepped: distinct registers, then the destination
+    // aliasing a source (Vd == Vn, Vd == Vm, all three the same).
+    class("crypto", 100, |r| {
+        let (d, n, m) = (vr(r), vr(r), vr(r));
+        crypto_insn(r, d, n, m)
+    });
+    class("crypto, aliased", 101, |r| {
+        let (d, x) = (vr(r), vr(r));
+        let (n, m) = match r.below(3) {
+            0 => (d, x),
+            1 => (x, d),
+            _ => (d, d),
+        };
+        crypto_insn(r, d, n, m)
+    });
+    // Chains through few registers, so each instruction reads the previous one's result.
+    class("crypto, chained", 102, |r| {
+        let v = |r: &mut Rng| r.below(3) as u32;
+        let (d, n, m) = (v(r), v(r), v(r));
+        crypto_insn(r, d, n, m)
+    });
+}
+
 #[test]
 fn vector_structure_loads_and_stores() {
     // Bases x1-x3 (into the data page) or SP; post-index by the size (rm = 31) or by x5
