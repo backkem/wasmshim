@@ -242,6 +242,22 @@ impl Engine {
                 let r = self.mem(at(0)).protect(at(1), at(2), perms_of(at(3)));
                 self.values.push(map_error_code(r));
             }
+            service::SET_WATCH => {
+                let input = core::mem::take(&mut self.input);
+                let pages: Vec<(u64, wasmshim_cpu::Perms)> = input[..input_len]
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .map(|p| {
+                        let (addr, deny) = p.split_at(8);
+                        let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+                        (word(addr), perms_of(word(deny)))
+                    })
+                    .collect();
+                self.input = input;
+                let ok = self.mem(at(0)).set_watch(&pages);
+                self.values.push(u64::from(ok));
+            }
             service::READ => {
                 let mut out = core::mem::take(&mut self.output);
                 out.resize(at(2) as usize, 0);

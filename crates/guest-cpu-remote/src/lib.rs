@@ -184,6 +184,9 @@ pub mod service {
     pub const SHARED_ZERO_FROM: u32 = 30;
     /// `(mem, addr, len, perms, id, first) -> map error code`: [`wasmshim_cpu::GuestMemory::map_shared`].
     pub const MAP_SHARED: u32 = 31;
+    /// `(mem)`, input: `(page address, denied perms)` pairs of little-endian `u64`s `-> [ok]`:
+    /// [`wasmshim_cpu::GuestMemory::set_watch`] (no pairs: clear the view).
+    pub const SET_WATCH: u32 = 32;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
@@ -640,6 +643,18 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
             255 => None,
             v => Some(perms_of(v)),
         }
+    }
+
+    fn set_watch(&mut self, pages: &[(u64, Perms)]) -> bool {
+        let input: Vec<u8> = pages
+            .iter()
+            .flat_map(|&(addr, deny)| [addr, perms_code(deny)])
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        self.remote
+            .call(service::SET_WATCH, &[self.id], &input, |r| {
+                r.values.first() == Some(&1)
+            })
     }
 
     fn address_limit(&self) -> u64 {
