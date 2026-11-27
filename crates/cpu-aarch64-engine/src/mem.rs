@@ -143,6 +143,8 @@ pub struct EngineMem {
     /// [`wasmshim_cpu::SharedPages::write_epoch`] at the last `sync`.
     shared_writes: u64,
     generation: u32,
+    /// Interpreted executions per block (direct mapped), for the run-time tier: empty until
+    /// its first count, so an address space that never counts never allocates them.
     counts: Box<[(u64, u32)]>,
     /// Ahead-of-time translation state per code page (vpn).
     aot_pages: BTreeMap<u64, PageAot>,
@@ -209,7 +211,7 @@ impl EngineMem {
             shared_code: 0,
             shared_writes: 0,
             generation: 0,
-            counts: vec![(u64::MAX, 0); COUNTERS].into_boxed_slice(),
+            counts: Box::new([]),
             aot_pages: BTreeMap::new(),
             chain: vec![CHAIN_EMPTY; (CHAIN * WAYS) as usize].into_boxed_slice(),
             chain_epoch: 0,
@@ -669,6 +671,9 @@ impl EngineMem {
     /// Counts one execution of the block at `pc`; returns the new count.
     #[inline]
     pub fn bump(&mut self, pc: u64) -> u32 {
+        if self.counts.is_empty() {
+            self.start_counting();
+        }
         let e = &mut self.counts[((pc >> 2) as usize) & (COUNTERS - 1)];
         if e.0 == pc {
             e.1 = e.1.saturating_add(1);
@@ -678,18 +683,26 @@ impl EngineMem {
         e.1
     }
 
+    #[cold]
+    fn start_counting(&mut self) {
+        self.counts = vec![(u64::MAX, 0); COUNTERS].into_boxed_slice();
+    }
+
     /// Forgets the executions counted for the block at `pc` (it reached the threshold where it
     /// may not run translated: it counts again from zero once it may).
     pub(crate) fn uncount(&mut self, pc: u64) {
-        let e = &mut self.counts[((pc >> 2) as usize) & (COUNTERS - 1)];
-        if e.0 == pc {
+        if let Some(e) = self.counts.get_mut(((pc >> 2) as usize) & (COUNTERS - 1))
+            && e.0 == pc
+        {
             e.1 = 0;
         }
     }
 
     fn count(&self, pc: u64) -> u32 {
-        let e = self.counts[((pc >> 2) as usize) & (COUNTERS - 1)];
-        if e.0 == pc { e.1 } else { 0 }
+        match self.counts.get(((pc >> 2) as usize) & (COUNTERS - 1)) {
+            Some(&(at, n)) if at == pc => n,
+            _ => 0,
+        }
     }
 
     /// The run-time tier's view of `pc`'s page: its identity (this address
