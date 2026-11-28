@@ -174,7 +174,7 @@ pub fn translate_with(region: &Region, opts: Options) -> Vec<u8> {
     })
 }
 
-pub use emit::Options;
+pub use emit::{Options, census};
 
 /// The body of a region function (see `emit`'s module docs) calling `callees`, for
 /// embedding in a module or an object file.

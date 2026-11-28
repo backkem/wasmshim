@@ -49,6 +49,7 @@
 
 mod aot;
 mod bench;
+mod census;
 mod deps;
 mod profile;
 mod web;
@@ -310,6 +311,7 @@ fn main() -> ExitCode {
         Some("image") => image(&args[1..]),
         Some("aot") => aot(&args[1..]),
         Some("bench") => bench::bench(&args[1..]),
+        Some("census") => census::run(&args[1..]),
         Some("profile") => profile::profile(&args[1..]),
         Some("check-deps") => check_deps(&args[1..]),
         Some("web") => web(&args[1..]),

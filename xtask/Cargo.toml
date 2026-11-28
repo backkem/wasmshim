@@ -17,6 +17,8 @@ wasmshim-linux-elf.workspace = true
 wasmshim-translate.workspace = true
 # What translations add to a node, gzipped (`profile`).
 flate2 = "1"
+# Wasm bodies, decoded (`census`).
+wasmparser = { version = "=0.258.3", default-features = false, features = ["simd"] }
 
 [dev-dependencies]
 # SHA-512, to check the OpenSSL workloads' expected digests.

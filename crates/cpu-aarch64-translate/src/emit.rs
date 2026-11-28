@@ -192,6 +192,9 @@ pub struct Options {
     /// so smaller regions compile fewer bytes at a time.
     pub region_blocks: usize,
     pub region_insns: usize,
+    /// Measurement only (default off): record which bytes of each body do what
+    /// (`Body::census`, categories in [`census`]). The code is the same either way.
+    pub census: bool,
 }
 
 impl Default for Options {
@@ -215,8 +218,59 @@ impl Default for Options {
             compact_locals: true,
             region_blocks: wasmshim_translate::aot::REGION_BLOCKS,
             region_insns: wasmshim_translate::aot::REGION_INSNS,
+            census: false,
         }
     }
+}
+
+/// What the bytes of a body do ([`Options::census`]): the category a span of `Body::census`
+/// starts.
+pub mod census {
+    /// The guest instructions' own work (values, ALU, the IR's pure operations).
+    pub const COMPUTE: u8 = 0;
+    /// Guest registers loaded from the CPU into locals (block-scoped fills, prologue loads).
+    pub const REG_LOAD: u8 = 1;
+    /// Guest registers written back to the CPU (flushes, epilogue stores).
+    pub const REG_STORE: u8 = 2;
+    /// A memory access's fast path: the TLB check, the host address, the access.
+    pub const MEM: u8 = 3;
+    /// A memory access's miss arm: `jit_fill`, the repeated access, `jit_step`, a side exit,
+    /// and the flushes and reloads around them.
+    pub const MISS: u8 = 4;
+    /// Lazy flags: their records, loads, stores and `pack` calls.
+    pub const FLAGS: u8 = 5;
+    /// The budget: entry checks and per-block accounting.
+    pub const BUDGET: u8 = 6;
+    /// Exits: the exit PC, the budget given back, the branch to the shared exit, and the shared
+    /// exit itself (`cpu.pc`).
+    pub const EXIT: u8 = 7;
+    /// `jit_step` of an instruction the translation leaves to the interpreter, with its
+    /// flushes, reloads and status check.
+    pub const STEP: u8 = 8;
+    /// Control flow: the dispatch loop, labels, branches between blocks.
+    pub const CONTROL: u8 = 9;
+    /// The prologue's context loads.
+    pub const PROLOGUE: u8 = 10;
+    /// The epilogue: `ctx.left`, direct tail calls, the chain lookup.
+    pub const EPILOGUE: u8 = 11;
+    /// Guest registers written back to the CPU at an exit.
+    pub const REG_STORE_EXIT: u8 = 12;
+    /// Names, by category.
+    pub const NAMES: [&str; 13] = [
+        "compute",
+        "reg load",
+        "reg store",
+        "mem fast path",
+        "miss arm",
+        "flags",
+        "budget",
+        "exit",
+        "step",
+        "control",
+        "prologue",
+        "epilogue",
+        "reg store at exit",
+    ];
 }
 
 /// [`region_body`] with `opts`.
@@ -250,6 +304,7 @@ pub(crate) fn region_body_linked<'a>(
     e.opts = opts;
     e.peers = peers;
     e.known_rw = core::mem::take(&mut first.rw);
+    e.census = opts.census.then(Vec::new);
     e.body();
     e.finish()
 }
@@ -381,6 +436,11 @@ struct Emitter<'r> {
     /// instruction, and per group its `ok` and host-base locals and its low offset.
     merge: BTreeMap<u32, crate::opt::Merge>,
     groups: BTreeMap<u32, (u32, u32, i64)>,
+    /// [`Options::census`]: where each category starts in `code`, the current category, and
+    /// whether it is held (an enclosing span keeps its category).
+    census: Option<Vec<(usize, u8)>>,
+    cat: u8,
+    cat_held: bool,
 }
 
 /// The register cache around one `if` (block-scoped registers).
@@ -489,7 +549,36 @@ impl<'r> Emitter<'r> {
             consts: BTreeMap::new(),
             merge: BTreeMap::new(),
             groups: BTreeMap::new(),
+            census: None,
+            cat: census::CONTROL,
+            cat_held: false,
         }
+    }
+
+    /// [`Options::census`]: the bytes from here on are category `c`.
+    fn mark(&mut self, c: u8) {
+        if self.cat != c
+            && let Some(v) = &mut self.census
+        {
+            v.push((self.code.len(), c));
+        }
+        self.cat = c;
+    }
+
+    /// Enters category `c` (unless an enclosing span holds its own; `hold`: hold this one).
+    /// Returns what [`Self::leave`] restores.
+    fn enter(&mut self, c: u8, hold: bool) -> (u8, bool) {
+        let prev = (self.cat, self.cat_held);
+        if !self.cat_held {
+            self.mark(c);
+            self.cat_held = hold;
+        }
+        prev
+    }
+
+    fn leave(&mut self, prev: (u8, bool)) {
+        self.mark(prev.0);
+        self.cat_held = prev.1;
     }
 
     fn s(&mut self) -> InstructionSink<'_> {
@@ -568,6 +657,9 @@ impl<'r> Emitter<'r> {
         pro.local_get(P_CTX)
             .i64_load(mem(CTX_BASE, 3))
             .local_set(L_BASE);
+        let mut marks: Vec<(usize, u8)> = alloc::vec![(0, census::PROLOGUE)];
+        marks.push((code.len(), census::REG_LOAD));
+        let mut pro = InstructionSink::new(&mut code);
         for r in regs(u.used) {
             pro.local_get(P_CPU)
                 .i64_load(mem(reg_off(r), 3))
@@ -577,6 +669,8 @@ impl<'r> Emitter<'r> {
         let block = self.block_regs();
         let flags_written = u.flags_written && !block;
         let load_flags = !block && u.flags_used && (u.flags_in || !self.opts.flags_on_demand);
+        marks.push((code.len(), census::FLAGS));
+        let mut pro = InstructionSink::new(&mut code);
         if !load_flags && flags_written {
             // The region sets the flags before it reads them: nothing to load; FK = -1
             // says "untouched" until it does, and the epilogue stores nothing then.
@@ -588,6 +682,11 @@ impl<'r> Emitter<'r> {
         debug_assert!(self.pending.is_none(), "an IR value left on the stack");
         let body_start = code.len();
         code.extend_from_slice(&self.code);
+        marks.push((body_start, census::CONTROL));
+        if let Some(m) = &self.census {
+            marks.extend(m.iter().map(|&(o, c)| (body_start + o, c)));
+        }
+        marks.push((code.len(), census::REG_STORE));
         let mut epi = InstructionSink::new(&mut code);
         epi.local_set(L_ST);
         for r in regs(u.written) {
@@ -608,6 +707,8 @@ impl<'r> Emitter<'r> {
         } else {
             Vec::new()
         };
+        marks.push((code.len(), census::FLAGS));
+        let mut epi = InstructionSink::new(&mut code);
         if flags_written {
             if load_flags {
                 store_lazy_flags(&mut epi);
@@ -620,6 +721,7 @@ impl<'r> Emitter<'r> {
                 epi.end();
             }
         }
+        marks.push((code.len(), census::EPILOGUE));
         InstructionSink::new(&mut code)
             .local_get(P_CTX)
             .local_get(L_LEFT)
@@ -649,6 +751,11 @@ impl<'r> Emitter<'r> {
         calls.push((header + type_at, Callee::EntryType));
         InstructionSink::new(&mut code).local_get(L_ST).end();
         let mut hints = hints;
+        let mut marks: Vec<(usize, u8)> = if self.census.is_some() {
+            marks.iter().map(|&(o, c)| (header + o, c)).collect()
+        } else {
+            Vec::new()
+        };
         // Every local after the parameters may move: the fixed ones a region does not use go
         // too (a fixed local read before any write keeps its own zero-initialised slot).
         let all: Vec<ValType> = fixed
@@ -666,6 +773,9 @@ impl<'r> Emitter<'r> {
                 *o = header2 + c.map(*o - header);
             }
             for (o, _) in &mut hints {
+                *o = header2 + c.map(*o - header);
+            }
+            for (o, _) in &mut marks {
                 *o = header2 + c.map(*o - header);
             }
             code = c.code;
@@ -705,6 +815,7 @@ impl<'r> Emitter<'r> {
             } else {
                 Vec::new()
             },
+            census: marks,
             hints,
             block_mergeable: self
                 .region
@@ -727,6 +838,7 @@ impl<'r> Emitter<'r> {
         // Every path above ended in a branch; then the `$exit` tail.
         self.s().unreachable().end();
         self.labels.pop();
+        self.mark(census::EXIT);
         self.s()
             .local_set(L_ST)
             .local_get(P_CPU)
@@ -910,8 +1022,10 @@ impl<'r> Emitter<'r> {
         }
         let j = self.entries[&pc] as usize;
         let need = (k - 1) * per + self.reach[j];
+        let c = self.enter(census::BUDGET, false);
         self.s().local_get(L_LEFT).i64_const(need as i64).i64_ge_s();
         self.if_hint(true);
+        self.leave(c);
         for _ in 1..k {
             self.s().block(BlockType::Empty);
             self.labels.push(Label::Next(pc));
@@ -1027,19 +1141,26 @@ impl<'r> Emitter<'r> {
 
     /// Leaves with `code`, the PC on the stack (i64).
     fn exit_pc_on_stack(&mut self, code: i32) {
+        let c = self.enter(census::EXIT, false);
+        let f = self.enter(census::REG_STORE_EXIT, true);
         self.flush(self.dirty);
+        self.leave(f);
         let depth = self.depth_of(Label::Exit).expect("$exit");
         self.s().local_set(L_PC).i32_const(code).br(depth);
         self.dead = true;
+        self.leave(c);
     }
 
     fn exit_to(&mut self, code: i32, pc: u64) {
+        let c = self.enter(census::EXIT, false);
         self.pc(pc);
         self.exit_pc_on_stack(code);
+        self.leave(c);
     }
 
     /// Leaves with the status in `L_ST`, the PC already stored, giving back `adjust`.
     fn exit_stored(&mut self, adjust: i64) {
+        let c = self.enter(census::EXIT, false);
         if adjust != 0 {
             self.s()
                 .local_get(L_LEFT)
@@ -1047,14 +1168,18 @@ impl<'r> Emitter<'r> {
                 .i64_add()
                 .local_set(L_LEFT);
         }
+        let f = self.enter(census::REG_STORE_EXIT, true);
         self.flush(self.dirty);
+        self.leave(f);
         let depth = self.depth_of(Label::Done).expect("$done");
         self.s().local_get(L_ST).br(depth);
         self.dead = true;
+        self.leave(c);
     }
 
     /// Transfers control to `target` at the end of a block.
     fn jump(&mut self, target: u64) {
+        let c = self.enter(census::CONTROL, false);
         // Block-scoped registers: every block ends with the register file up to date, except
         // for the registers it hands to a block it is the only forward predecessor of.
         match self.carry_set(target) {
@@ -1066,9 +1191,16 @@ impl<'r> Emitter<'r> {
         }
         self.jump_to(target);
         self.dead = true;
+        self.leave(c);
     }
 
     fn jump_to(&mut self, target: u64) {
+        let c = self.enter(census::CONTROL, false);
+        self.jump_to_inner(target);
+        self.leave(c);
+    }
+
+    fn jump_to_inner(&mut self, target: u64) {
         // A block (or loop) later in the layout: its label encloses this code, so a direct
         // branch gets there, skipping its entry check (the check that led here covered it).
         if let Some(depth) = self.depth_of(Label::Fwd(target)) {
@@ -1085,10 +1217,12 @@ impl<'r> Emitter<'r> {
         if self.depth_of(Label::Loop(target)).is_some() {
             let j = self.entries[&target] as usize;
             let reach = self.reach[j] as i64;
+            let c = self.enter(census::BUDGET, false);
             self.s().local_get(L_LEFT).i64_const(reach).i64_lt_s();
             self.if_hint(false);
             self.exit_to(EXIT_BUDGET, target);
             self.end();
+            self.leave(c);
             let depth = self.depth_of(Label::Loop(target)).expect("loop");
             self.s().br(depth);
             return;
@@ -1134,6 +1268,7 @@ impl<'r> Emitter<'r> {
 
     /// Writes the cached registers (and [`FLAGS`]) in `mask` back to the CPU.
     fn flush(&mut self, mask: u64) {
+        let c = self.enter(census::REG_STORE, false);
         for r in regs(mask & self.dirty) {
             self.s()
                 .local_get(P_CPU)
@@ -1144,10 +1279,12 @@ impl<'r> Emitter<'r> {
             self.store_flags_now();
         }
         self.dirty &= !mask;
+        self.leave(c);
     }
 
     /// Stores the flag locals into the CPU, only the fields the kind known here needs.
     fn store_flags_now(&mut self) {
+        let c = self.enter(census::FLAGS, false);
         let cpu = |s: &mut InstructionSink<'_>, local: u32, at: usize| {
             s.local_get(P_CPU)
                 .local_get(local)
@@ -1180,6 +1317,7 @@ impl<'r> Emitter<'r> {
             }
             None => store_lazy_flags(&mut s),
         }
+        self.leave(c);
     }
 
     /// The registers the rest of the current block may read (the current instruction's own
@@ -1204,6 +1342,7 @@ impl<'r> Emitter<'r> {
     /// Loads the cached state in `mask` that is not cached yet (registers, [`FLAGS`]).
     fn fill_cache(&mut self, mask: u64) {
         let missing = mask & !self.cached;
+        let c = self.enter(census::REG_LOAD, false);
         for r in regs(missing) {
             self.s()
                 .local_get(P_CPU)
@@ -1211,9 +1350,13 @@ impl<'r> Emitter<'r> {
                 .local_set(L_REG0 + u32::from(r));
         }
         if missing & FLAGS != 0 {
+            if !self.cat_held {
+                self.mark(census::FLAGS);
+            }
             load_lazy_flags(&mut self.s());
         }
         self.cached |= missing;
+        self.leave(c);
     }
 
     /// Before code reads the flag locals with a kind unknown at translation time: in a
@@ -1241,10 +1384,12 @@ impl<'r> Emitter<'r> {
         } else if self.block_regs() {
             if self.cached & bit(r) == 0 {
                 self.cached |= bit(r);
+                let c = self.enter(census::REG_LOAD, false);
                 self.s()
                     .local_get(P_CPU)
                     .i64_load(mem(reg_off(r), 3))
                     .local_tee(L_REG0 + u32::from(r));
+                self.leave(c);
             } else {
                 self.s().local_get(L_REG0 + u32::from(r));
             }
@@ -1276,12 +1421,14 @@ impl<'r> Emitter<'r> {
             self.flush(mask);
             return;
         }
+        let c = self.enter(census::REG_STORE, false);
         for r in regs(mask & self.usage.written) {
             self.s()
                 .local_get(P_CPU)
                 .local_get(L_REG0 + u32::from(r))
                 .i64_store(mem(reg_off(r), 3));
         }
+        self.leave(c);
     }
 
     /// Reloads the registers in `mask` that native code keeps in locals.
@@ -1292,12 +1439,14 @@ impl<'r> Emitter<'r> {
             self.dirty &= !mask;
             return;
         }
+        let c = self.enter(census::REG_LOAD, false);
         for r in regs(mask & self.usage.used) {
             self.s()
                 .local_get(P_CPU)
                 .i64_load(mem(reg_off(r), 3))
                 .local_set(L_REG0 + u32::from(r));
         }
+        self.leave(c);
     }
 
     // ---- flags ----
@@ -1311,12 +1460,14 @@ impl<'r> Emitter<'r> {
     /// the budget, exactly, in the interpreter). Forward branches skip this: the check at the
     /// path's start already covered them. (Back edges to a loop header check at the branch.)
     fn entry_check(&mut self, i: usize) {
+        let c = self.enter(census::BUDGET, false);
         let pc = self.region.blocks[i].pc;
         let reach = self.reach[i] as i64;
         self.s().local_get(L_LEFT).i64_const(reach).i64_lt_s();
         self.if_hint(false);
         self.exit_to(EXIT_BUDGET, pc);
         self.end();
+        self.leave(c);
     }
 
     fn block(&mut self, block: &Block) {
@@ -1341,11 +1492,13 @@ impl<'r> Emitter<'r> {
         self.kind = None;
         self.len = block.insts.len() as u32;
         let n = i64::from(self.len);
+        let c = self.enter(census::BUDGET, false);
         self.s()
             .local_get(L_LEFT)
             .i64_const(n)
             .i64_sub()
             .local_set(L_LEFT);
+        self.leave(c);
         // Liveness within the block, from what pass 1 saw each instruction read and write.
         self.bases = 0;
         self.live_out.clear();
@@ -1398,7 +1551,9 @@ impl<'r> Emitter<'r> {
         for (k, ops) in ir.ops.iter().enumerate() {
             self.cur_pc = block.pc + 4 * k as u64;
             self.cur_k = k;
+            let c = self.enter(census::COMPUTE, false);
             self.ir_ops(ops);
+            self.leave(c);
             if self.dead {
                 return;
             }
@@ -1622,12 +1777,17 @@ impl<'r> Emitter<'r> {
                     );
                 }
                 Op::Helper(d, index, args) => {
+                    let flags = *index == crate::a64::HELPER_PACK;
+                    let c = flags.then(|| self.enter(census::FLAGS, false));
                     self.regs_before_call();
                     for &a in args {
                         self.vget(a);
                     }
                     self.call(Callee::Helper(*index));
                     self.vset(*d);
+                    if let Some(c) = c {
+                        self.leave(c);
+                    }
                 }
                 Op::Exit { code, pc, giveback } => {
                     if *giveback != 0 {
@@ -1667,9 +1827,11 @@ impl<'r> Emitter<'r> {
     fn slot_set(&mut self, slot: crate::ir::Slot) {
         match slot_local(slot) {
             Some(l) => {
+                let c = self.enter(census::FLAGS, false);
                 self.s().local_set(l);
                 self.seen.flags_used = true;
                 self.seen.flags_written = true;
+                self.leave(c);
                 self.rw.entry(self.cur_pc).or_default().1 |= FLAGS;
                 self.flags_written();
             }
@@ -1741,6 +1903,13 @@ impl<'r> Emitter<'r> {
     }
 
     fn ir_mem(&mut self, m: &crate::ir::Mem) {
+        let c = self.enter(census::MEM, true);
+        let own = !(c.1 && c.0 != census::MEM);
+        self.ir_mem_inner(m, own);
+        self.leave(c);
+    }
+
+    fn ir_mem_inner(&mut self, m: &crate::ir::Mem, own: bool) {
         use crate::opt::Merge;
         let check = match m.check {
             crate::ir::Check::None => Check::None,
@@ -1788,6 +1957,9 @@ impl<'r> Emitter<'r> {
                 .local_set(L_H);
             self.ir_ops(&fast);
             self.else_();
+            if own {
+                self.mark(census::MISS);
+            }
             self.ir_guarded(m, check, &fast);
             // The group's locals are redefined after the slow path's calls (the rest of the
             // group takes its own checks), so neither lives across a call.
@@ -1834,6 +2006,7 @@ impl<'r> Emitter<'r> {
 
     /// The condition (i32) is on the stack: branch to `taken` or `fallthrough`.
     fn cond_jump(&mut self, taken: u64, fallthrough: u64) {
+        let c = self.enter(census::CONTROL, false);
         // Both ways leave the block: write back once, before the branch (the condition stays
         // on the stack), except what a way may carry to its target.
         let keep = [taken, fallthrough]
@@ -1845,6 +2018,7 @@ impl<'r> Emitter<'r> {
         self.jump(taken);
         self.end();
         self.jump(fallthrough);
+        self.leave(c);
     }
 
     /// Calls `jit_step` for the instruction at `pc` (index `k`): stores the registers it may
@@ -1852,6 +2026,12 @@ impl<'r> Emitter<'r> {
     /// leaves on a nonzero status. Storing the outputs too keeps memory and locals equal on
     /// every outcome: a fault changes nothing, a retired instruction updated memory.
     fn call_step(&mut self, k: u32, pc: u64, reads: u64, writes: u64, flags: (bool, bool)) {
+        let c = self.enter(census::STEP, true);
+        self.call_step_inner(k, pc, reads, writes, flags);
+        self.leave(c);
+    }
+
+    fn call_step_inner(&mut self, k: u32, pc: u64, reads: u64, writes: u64, flags: (bool, bool)) {
         if self.block_regs() {
             self.regs_before_call();
         } else {
@@ -1939,6 +2119,7 @@ impl<'r> Emitter<'r> {
 
     /// The fast-path/slow-path frame around one memory instruction.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn guarded(
         &mut self,
         k: u32,
@@ -1948,6 +2129,26 @@ impl<'r> Emitter<'r> {
         check: Check,
         inputs: u64,
         outputs: u64,
+        fast: impl Fn(&mut Self),
+    ) {
+        let c = self.enter(census::MEM, true);
+        // Inside a miss arm (a merged group's slow path) everything stays the miss arm's.
+        let own = !(c.1 && c.0 != census::MEM);
+        self.guarded_inner(k, pc, table, size, check, inputs, outputs, own, fast);
+        self.leave(c);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn guarded_inner(
+        &mut self,
+        k: u32,
+        pc: u64,
+        table: u64,
+        size: u64,
+        check: Check,
+        inputs: u64,
+        outputs: u64,
+        own: bool,
         fast: impl Fn(&mut Self),
     ) {
         self.tlb_hit(table, size);
@@ -1988,6 +2189,9 @@ impl<'r> Emitter<'r> {
             self.s().br(1);
             self.s().end();
             self.labels.pop();
+            if own {
+                self.mark(census::MISS);
+            }
             self.check(check);
             self.s().if_(BlockType::Result(ValType::I32)).local_get(L_A);
             self.s()
@@ -2015,6 +2219,9 @@ impl<'r> Emitter<'r> {
             (self.cached, self.dirty) = state;
             self.dead = false;
             let _ = (inputs, outputs);
+            if own {
+                self.mark(census::MEM);
+            }
             fast(self);
             return;
         }
@@ -2025,6 +2232,9 @@ impl<'r> Emitter<'r> {
         self.host_addr(table);
         fast(self);
         self.else_();
+        if own {
+            self.mark(census::MISS);
+        }
         if self.opts.mem_exits && self.in_loop() {
             // A side exit: nothing of this instruction ran; give back its budget
             // and the rest of the block's, and leave with its PC. The engine executes it in

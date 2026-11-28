@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use wasmshim_aarch64_engine::profile::Profile;
 use wasmshim_aarch64_translate::A64;
-use wasmshim_aarch64_translate::aot::{PageProfile, object, translate_page};
+use wasmshim_aarch64_translate::aot::PageProfile;
 use wasmshim_image_pack::tar::{self, Member};
 use wasmshim_linux_elf::{Elf, PT_LOAD};
 use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entries};
@@ -133,7 +133,7 @@ pub fn build(root: &Path, request: &Request) -> Result<Built> {
     let tar = image_path(root, &request.recipe);
     let started = std::time::Instant::now();
     let (pages, what) = request.source.pages(&tar, &request.recipe)?;
-    let (object, stats) = translate(&pages);
+    let (object, stats) = translate(&pages)?;
     let dir = request.dir(root);
     std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
     let object_path = dir.join("aot.o");
@@ -327,9 +327,17 @@ pub fn sweep(image: &[u8], paths: &[String]) -> Result<(Vec<PageProfile>, Swept)
 
 /// Translates `pages` into one relocatable object (what `$LINUX_AOT_OBJ` names when the node is
 /// built).
-pub fn translate(pages: &[PageProfile]) -> (Vec<u8>, ObjectStats) {
-    let translated: Vec<_> = pages.iter().map(translate_page).collect();
-    object(&translated)
+pub fn translate(pages: &[PageProfile]) -> Result<(Vec<u8>, ObjectStats)> {
+    // Code-shape experiments: `$XTASK_TRANSLATE_OPTS` (see `census::apply_opts`).
+    let opts = crate::census::env_opts()?;
+    let translated: Vec<_> = pages
+        .iter()
+        .map(|p| wasmshim_aarch64_translate::aot::translate_page_with(p, opts))
+        .collect();
+    Ok(wasmshim_aarch64_translate::aot::object_with(
+        &translated,
+        opts,
+    ))
 }
 
 #[cfg(test)]
@@ -421,7 +429,7 @@ mod tests {
     fn the_object_s_directory_finds_the_page_by_its_content() {
         let tar = image(&[("bin/one", &elf(&PROGRAM))]);
         let (pages, _) = sweep(&tar, &[]).unwrap();
-        let (object, stats) = translate(&pages);
+        let (object, stats) = translate(&pages).unwrap();
         assert_eq!(stats.pages, 1);
         assert!(stats.blocks >= 1);
         let magic = wasmshim_translate::aot::DIRECTORY_MAGIC.to_le_bytes();
@@ -600,7 +608,7 @@ mod tests {
             "2 profiles, 3 hot pages, the hottest 1 kept (92.1% of the heat)"
         );
         // The kept page translates, and the object finds it.
-        let (object, stats) = translate(&pages);
+        let (object, stats) = translate(&pages).unwrap();
         assert_eq!(stats.pages, 1);
         let magic = wasmshim_translate::aot::DIRECTORY_MAGIC.to_le_bytes();
         let at = object.windows(4).position(|w| w == magic).unwrap();

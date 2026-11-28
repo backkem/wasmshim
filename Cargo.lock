@@ -2073,6 +2073,7 @@ dependencies = [
  "anyhow",
  "flate2",
  "sha2",
+ "wasmparser 0.258.3",
  "wasmshim-aarch64-engine",
  "wasmshim-aarch64-translate",
  "wasmshim-image-pack",
