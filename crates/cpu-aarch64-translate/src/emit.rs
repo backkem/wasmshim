@@ -205,8 +205,10 @@ pub struct Options {
     /// the fill fails. Default on; a host where leaving translated code costs much more than
     /// calling into the engine may build with it off.
     pub miss_exits: bool,
-    /// Measurement only (default off): record which bytes of each body do what
-    /// (`Body::census`, categories in [`census`]). The code is the same either way.
+    /// Measurement only (default off; the crate's `census` feature): record which bytes of
+    /// each body do what (`Body::census`, categories in [`census`]). The code is the same
+    /// either way.
+    #[cfg(feature = "census")]
     pub census: bool,
 }
 
@@ -231,13 +233,14 @@ impl Default for Options {
             region_blocks: wasmshim_translate::aot::REGION_BLOCKS,
             region_insns: wasmshim_translate::aot::REGION_INSNS,
             miss_exits: true,
+            #[cfg(feature = "census")]
             census: false,
         }
     }
 }
 
-/// What the bytes of a body do ([`Options::census`]): the category a span of `Body::census`
-/// starts.
+/// What the bytes of a body do (`Options::census`, with the crate's `census` feature): the
+/// category a span of `Body::census` starts. Without the feature nothing records them.
 pub mod census {
     /// The guest instructions' own work (values, ALU, the IR's pure operations).
     pub const COMPUTE: u8 = 0;
@@ -327,7 +330,10 @@ pub(crate) fn region_body_linked<'a>(
     e.opts = opts;
     e.peers = peers;
     e.known_rw = core::mem::take(&mut first.rw);
-    e.census = opts.census.then(Vec::new);
+    #[cfg(feature = "census")]
+    {
+        e.census = opts.census.then(Vec::new);
+    }
     e.body();
     e.finish()
 }
@@ -459,12 +465,16 @@ struct Emitter<'r> {
     /// instruction, and per group its `ok` and host-base locals and its low offset.
     merge: BTreeMap<u32, crate::opt::Merge>,
     groups: BTreeMap<u32, (u32, u32, i64, bool)>,
-    /// [`Options::census`]: where each category starts in `code`, the current category, and
+    /// `Options::census`: where each category starts in `code`, the current category, and
     /// whether it is held (an enclosing span keeps its category).
+    #[cfg(feature = "census")]
     census: Option<Vec<(usize, u8)>>,
+    #[cfg(feature = "census")]
     cat: u8,
+    #[cfg(feature = "census")]
     cat_held: bool,
     /// Inside a memory access's miss arm: categories entered there count as its parts.
+    #[cfg(feature = "census")]
     in_miss: bool,
 }
 
@@ -572,14 +582,19 @@ impl<'r> Emitter<'r> {
             consts: BTreeMap::new(),
             merge: BTreeMap::new(),
             groups: BTreeMap::new(),
+            #[cfg(feature = "census")]
             census: None,
+            #[cfg(feature = "census")]
             cat: census::CONTROL,
+            #[cfg(feature = "census")]
             cat_held: false,
+            #[cfg(feature = "census")]
             in_miss: false,
         }
     }
 
-    /// [`Options::census`]: the bytes from here on are category `c`.
+    /// `Options::census`: the bytes from here on are category `c`.
+    #[cfg(feature = "census")]
     fn mark(&mut self, c: u8) {
         if self.cat != c
             && let Some(v) = &mut self.census
@@ -591,6 +606,7 @@ impl<'r> Emitter<'r> {
 
     /// Enters category `c` (unless an enclosing span holds its own; `hold`: hold this one).
     /// Returns what [`Self::leave`] restores.
+    #[cfg(feature = "census")]
     fn enter(&mut self, c: u8, hold: bool) -> (u8, bool) {
         let c = if self.in_miss {
             match c {
@@ -612,16 +628,63 @@ impl<'r> Emitter<'r> {
     }
 
     /// A memory access's miss arm starts here (its parts are counted apart).
+    #[cfg(feature = "census")]
     fn miss_begin(&mut self) {
         self.mark(census::MISS);
         self.in_miss = true;
         self.cat_held = false;
     }
 
+    #[cfg(feature = "census")]
     fn leave(&mut self, prev: (u8, bool)) {
         self.mark(prev.0);
         self.cat_held = prev.1;
     }
+
+    /// Marks category `c` unless an enclosing span holds its own.
+    #[cfg(feature = "census")]
+    fn mark_unheld(&mut self, c: u8) {
+        if !self.cat_held {
+            self.mark(c);
+        }
+    }
+
+    #[cfg(feature = "census")]
+    fn in_miss(&self) -> bool {
+        self.in_miss
+    }
+
+    #[cfg(feature = "census")]
+    fn set_in_miss(&mut self, v: bool) {
+        self.in_miss = v;
+    }
+
+    // Without the census feature nothing is recorded: these compile to nothing.
+    #[cfg(not(feature = "census"))]
+    #[inline(always)]
+    fn mark(&mut self, _c: u8) {}
+    #[cfg(not(feature = "census"))]
+    #[inline(always)]
+    fn enter(&mut self, _c: u8, _hold: bool) -> (u8, bool) {
+        (0, false)
+    }
+    #[cfg(not(feature = "census"))]
+    #[inline(always)]
+    fn miss_begin(&mut self) {}
+    #[cfg(not(feature = "census"))]
+    #[inline(always)]
+    fn leave(&mut self, _prev: (u8, bool)) {}
+    #[cfg(not(feature = "census"))]
+    #[inline(always)]
+    fn mark_unheld(&mut self, _c: u8) {}
+    #[cfg(not(feature = "census"))]
+    #[inline(always)]
+    fn in_miss(&self) -> bool {
+        false
+    }
+    #[cfg(not(feature = "census"))]
+    #[inline(always)]
+    fn set_in_miss(&mut self, _v: bool) {}
 
     fn s(&mut self) -> InstructionSink<'_> {
         self.flush_pending();
@@ -699,7 +762,9 @@ impl<'r> Emitter<'r> {
         pro.local_get(P_CTX)
             .i64_load(mem(CTX_BASE, 3))
             .local_set(L_BASE);
+        #[cfg(feature = "census")]
         let mut marks: Vec<(usize, u8)> = alloc::vec![(0, census::PROLOGUE)];
+        #[cfg(feature = "census")]
         marks.push((code.len(), census::REG_LOAD));
         let mut pro = InstructionSink::new(&mut code);
         for r in regs(u.used) {
@@ -711,6 +776,7 @@ impl<'r> Emitter<'r> {
         let block = self.block_regs();
         let flags_written = u.flags_written && !block;
         let load_flags = !block && u.flags_used && (u.flags_in || !self.opts.flags_on_demand);
+        #[cfg(feature = "census")]
         marks.push((code.len(), census::FLAGS));
         let mut pro = InstructionSink::new(&mut code);
         if !load_flags && flags_written {
@@ -724,10 +790,13 @@ impl<'r> Emitter<'r> {
         debug_assert!(self.pending.is_none(), "an IR value left on the stack");
         let body_start = code.len();
         code.extend_from_slice(&self.code);
+        #[cfg(feature = "census")]
         marks.push((body_start, census::CONTROL));
+        #[cfg(feature = "census")]
         if let Some(m) = &self.census {
             marks.extend(m.iter().map(|&(o, c)| (body_start + o, c)));
         }
+        #[cfg(feature = "census")]
         marks.push((code.len(), census::REG_STORE));
         let mut epi = InstructionSink::new(&mut code);
         epi.local_set(L_ST);
@@ -749,6 +818,7 @@ impl<'r> Emitter<'r> {
         } else {
             Vec::new()
         };
+        #[cfg(feature = "census")]
         marks.push((code.len(), census::FLAGS));
         let mut epi = InstructionSink::new(&mut code);
         if flags_written {
@@ -763,6 +833,7 @@ impl<'r> Emitter<'r> {
                 epi.end();
             }
         }
+        #[cfg(feature = "census")]
         marks.push((code.len(), census::EPILOGUE));
         InstructionSink::new(&mut code)
             .local_get(P_CTX)
@@ -793,6 +864,7 @@ impl<'r> Emitter<'r> {
         calls.push((header + type_at, Callee::EntryType));
         InstructionSink::new(&mut code).local_get(L_ST).end();
         let mut hints = hints;
+        #[cfg(feature = "census")]
         let mut marks: Vec<(usize, u8)> = if self.census.is_some() {
             marks.iter().map(|&(o, c)| (header + o, c)).collect()
         } else {
@@ -817,6 +889,7 @@ impl<'r> Emitter<'r> {
             for (o, _) in &mut hints {
                 *o = header2 + c.map(*o - header);
             }
+            #[cfg(feature = "census")]
             for (o, _) in &mut marks {
                 *o = header2 + c.map(*o - header);
             }
@@ -857,6 +930,7 @@ impl<'r> Emitter<'r> {
             } else {
                 Vec::new()
             },
+            #[cfg(feature = "census")]
             census: marks,
             hints,
             block_mergeable: self
@@ -1398,9 +1472,7 @@ impl<'r> Emitter<'r> {
                 .local_set(L_REG0 + u32::from(r));
         }
         if missing & FLAGS != 0 {
-            if !self.cat_held {
-                self.mark(census::FLAGS);
-            }
+            self.mark_unheld(census::FLAGS);
             load_lazy_flags(&mut self.s());
         }
         self.cached |= missing;
@@ -1960,10 +2032,10 @@ impl<'r> Emitter<'r> {
     }
 
     fn ir_mem(&mut self, m: &crate::ir::Mem) {
-        let own = !self.in_miss;
+        let own = !self.in_miss();
         let c = self.enter(census::MEM, own);
         self.ir_mem_inner(m, own);
-        self.in_miss = !own;
+        self.set_in_miss(!own);
         self.leave(c);
     }
 
@@ -2210,10 +2282,10 @@ impl<'r> Emitter<'r> {
         fast: impl Fn(&mut Self),
     ) {
         // Inside a miss arm (a merged group's slow path) all of it is that miss arm's.
-        let own = !self.in_miss;
+        let own = !self.in_miss();
         let c = self.enter(census::MEM, own);
         self.guarded_inner(k, pc, table, size, check, inputs, outputs, own, fast);
-        self.in_miss = !own;
+        self.set_in_miss(!own);
         self.leave(c);
     }
 

@@ -15,6 +15,10 @@ sha2 = { version = "0.10", default-features = false }
 # Local compaction reads finished bodies.
 wasmparser = { version = "=0.258.3", default-features = false, features = ["simd"] }
 
+[features]
+# The byte census of translated bodies (`Body::census`), for measurement tools only.
+census = []
+
 [dev-dependencies]
 wasmparser = { version = "=0.258.3", default-features = false, features = ["validate", "features", "simd"] }
 

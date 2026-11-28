@@ -54,8 +54,10 @@ pub struct Body {
     /// Statistics: per block, the memory accesses off a base register an earlier access
     /// of the block used, unchanged since (their checks could merge).
     pub block_mergeable: Vec<u32>,
-    /// With the front half's byte census on: where each category of bytes starts in `body`
-    /// (ascending; the front half names the categories). Empty otherwise.
+    /// With the front half's byte census on (the `census` feature): where each category of
+    /// bytes starts in `body` (ascending; the front half names the categories). Empty
+    /// otherwise.
+    #[cfg(feature = "census")]
     pub census: Vec<(usize, u8)>,
 }
 

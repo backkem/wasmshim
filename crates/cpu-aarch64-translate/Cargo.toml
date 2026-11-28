@@ -13,6 +13,11 @@ wasmshim-translate.workspace = true
 wasm-encoder = { version = "=0.258.3", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 
+[features]
+# The byte census (`Options::census`, `Body::census`): which bytes of a translated body do
+# what. For measurement (`cargo xtask census`); off, none of it is compiled.
+census = ["wasmshim-translate/census"]
+
 [dev-dependencies]
 wasmshim-cpu.workspace = true
 wasmparser = { version = "=0.258.3", default-features = false, features = ["validate", "features", "simd"] }

@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 wasmshim-image-pack.workspace = true
-wasmshim-aarch64-translate.workspace = true
+wasmshim-aarch64-translate = { workspace = true, features = ["census"] }
 # Profile files (`aot --profile`).
 wasmshim-aarch64-engine.workspace = true
 wasmshim-linux-elf.workspace = true
