@@ -18,6 +18,8 @@ use wasmshim_cpu::{
 };
 
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
+/// Most pages a write keeps the read entries of ([`EngineMem::after_write`]).
+const REFRESH_PAGES: u64 = 64;
 const TLB: usize = TLB_ENTRIES as usize;
 /// Direct-mapped execution counters.
 const COUNTERS: usize = 1 << 14;
@@ -1312,14 +1314,15 @@ impl EngineMem {
     /// After a write through the interpreter or the personality. The page may have become
     /// resident or private (a new host address), so its read entry may be stale.
     ///
-    /// * A successful write within one page keeps that page's read entry, if it has one,
-    ///   derived again from the page as a fill derives it (the new host address, or no entry if
-    ///   the page may not be read now). Dropping it instead made a loop miss on every
-    ///   iteration when the interpreter ran part of it: a load misses in translated code, which
-    ///   leaves the region (a memory side exit), the interpreter runs the rest of that block,
-    ///   its store into the page drops the entry, and the next iteration's load misses again.
-    /// * A failed write, or one that crosses a page boundary (the personality's copies into
-    ///   guest memory, an unaligned store), drops the read entries of the pages it touched.
+    /// * A successful write keeps the read entry of each page it touched that has one, derived
+    ///   again from the page as a fill derives it (the new host address, or no entry if the
+    ///   page may not be read now). Dropping it instead made a loop miss on every iteration when
+    ///   the interpreter ran part of it (a load misses in translated code, which leaves the
+    ///   region, the interpreter runs the rest of that block, its store into the page drops the
+    ///   entry, and the next iteration's load misses again), and made every page the
+    ///   personality copied into (a `read` into a buffer) miss once more.
+    /// * A failed write drops the read entries of the pages it touched, and so does a write
+    ///   over more than [`REFRESH_PAGES`] pages (cheaper than deriving each).
     ///
     /// While translated code's slow path runs, refill both entries.
     #[inline]
@@ -1330,6 +1333,18 @@ impl EngineMem {
                 match self.mem.host_read_page(addr) {
                     Some(host) if ok => self.set_entry(false, addr, host),
                     _ => self.tlb[i].set(EMPTY),
+                }
+            }
+        } else if ok && len <= REFRESH_PAGES * PAGE_SIZE {
+            let first = addr & !PAGE_MASK;
+            let end = addr.saturating_add(len);
+            for page in (first..end).step_by(PAGE_SIZE as usize) {
+                let i = vpn_index(page);
+                if self.tlb[i].get().tag == page {
+                    match self.mem.host_read_page(page) {
+                        Some(host) => self.set_entry(false, page, host),
+                        None => self.tlb[i].set(EMPTY),
+                    }
                 }
             }
         } else {
@@ -1475,13 +1490,13 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_store_or_one_across_pages_drops_the_read_entries() {
+    fn a_failed_store_drops_the_read_entry_and_one_across_pages_keeps_both() {
         // Read-only: the store fails, the entry goes (as before).
         let mut m = one_page(Perms::R);
         assert!(m.fill_for_jit(DATA, false).is_some());
         assert!(m.write_u64(DATA, 5).is_err());
         assert_eq!(read_entry(&m, DATA), None);
-        // Across a page boundary: both pages' entries go.
+        // Across a page boundary: both pages keep their entries, derived again.
         let mut paged = PagedMemory::new();
         paged.map(DATA, 2 * PAGE_SIZE, Perms::RW).unwrap();
         let mut m = EngineMem::new(paged);
@@ -1489,8 +1504,19 @@ mod tests {
             assert!(m.fill_for_jit(page, false).is_some());
         }
         m.write(DATA + PAGE_SIZE - 4, &[1; 8]).unwrap();
+        for page in [DATA, DATA + PAGE_SIZE] {
+            assert_eq!(read_entry(&m, page), fill_host(&m, page), "{page:#x}");
+            assert!(read_entry(&m, page).is_some());
+        }
+        // A write over more pages than are worth deriving one by one drops them.
+        let mut paged = PagedMemory::new();
+        let n = REFRESH_PAGES + 1;
+        paged.map(DATA, n * PAGE_SIZE, Perms::RW).unwrap();
+        let mut m = EngineMem::new(paged);
+        assert!(m.fill_for_jit(DATA, false).is_some());
+        m.write(DATA, &alloc::vec![1; (n * PAGE_SIZE) as usize])
+            .unwrap();
         assert_eq!(read_entry(&m, DATA), None);
-        assert_eq!(read_entry(&m, DATA + PAGE_SIZE), None);
     }
 
     #[test]
