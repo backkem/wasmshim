@@ -167,7 +167,7 @@ the write table leaves with `EXIT_MEM_WRITE`, for which the engine also fills th
 stores and forks (below). Natively a miss now costs an exit, the interpreted rest of a block
 and a re-entry where it cost a call. Against the translations before (`cargo xtask bench`,
 later-run medians of 5 rounds), the workloads that start many processes or threads pay for
-their first touches and for TLB conflicts (`fork-wait` +4 %, `xz-threads` +3 %); the others are
+their first touches and for TLB conflicts (`fork-wait` +4 %, `xz-threads` +2 %); the others are
 level or up to 10 % faster, and compiling the bench's toybox node on a first run takes 1.0 s
 instead of 1.6 s. The run-time tier shares the shape: counted with `jit-model` on four
 workloads (toybox's shell loop and `sha256sum`, OpenSSL's `sha512` and `tls`), it translated
