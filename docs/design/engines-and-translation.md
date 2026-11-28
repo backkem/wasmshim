@@ -145,10 +145,11 @@ plain node interpreting is 0.352 / 1.332 / 1.192 / 0.599):
 | fork and exec, 300 times | 0.984 to 0.818 | 0.296 to 0.295 |
 
 Exit codes: `EXIT_JUMP` (continue at the new PC), `EXIT_SYSCALL`, `EXIT_BUDGET` (finish the
-budget in the interpreter), `EXIT_MEM` (run that one memory instruction in the interpreter,
-filling the TLB, then the rest of its block, and go on at the next block), and `jit_step`
-statuses. Translated code calls `linux_jit_step`
-to have the interpreter execute one instruction and `linux_jit_fill` to fill a TLB entry. The
+budget in the interpreter), `EXIT_MEM` (run that memory instruction and the rest of its block
+in the interpreter, filling the TLB for each access, so that a block touching several pages for
+the first time leaves once, and go on at the next block), and `jit_step` statuses. Translated
+code calls `linux_jit_step` to have the interpreter execute one instruction and
+`linux_jit_fill` to fill a TLB entry. The
 write TLB never holds an executable page, so a store into code always reaches the interpreter,
 which moves the page's code version; translations of the old version are not run again.
 

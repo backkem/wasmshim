@@ -178,9 +178,11 @@ fn page(bytes: &[u8]) -> Vec<u8> {
     p
 }
 
-/// Maps the loop and its data on both sides and runs it over `blocks` blocks twice: the first
-/// run interprets and translates (the run-time tier), the second must run translated without a
-/// step.
+/// Maps the loop and its data on both sides and runs it over `blocks` blocks three times: the
+/// first run interprets and translates (the run-time tier); in the second, translated code leaves
+/// at its first touch of the data pages (a TLB miss is a memory side exit, and the interpreter
+/// fills the TLB for the rest of that block), at most once per page; the third must run
+/// translated without a step.
 fn run_loop(code: &[u32], data: &[u8], keys: &[u8], state: &[u8], blocks: u64) -> Pair {
     let mut t = Pair::new(Tier::Jit);
     let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -205,9 +207,13 @@ fn run_loop(code: &[u32], data: &[u8], keys: &[u8], state: &[u8], blocks: u64) -
     };
     run(&mut t);
     let first = t.icpu.context();
+    let steps = t.steps();
+    run(&mut t);
+    assert_eq!(t.icpu.context(), first, "the second run differs");
+    assert!(t.steps() - steps <= 4, "{} side exits", t.steps() - steps);
     let (steps, retired) = (t.steps(), t.icpu.retired());
     let ran = t.translated_insns(run);
-    assert_eq!(t.icpu.context(), first, "the second run differs");
+    assert_eq!(t.icpu.context(), first, "the third run differs");
     // The loop body ran translated, and no instruction was handed to the interpreter.
     let all = t.icpu.retired() - retired;
     assert!(2 * ran > all, "{ran} of {all} instructions ran translated");

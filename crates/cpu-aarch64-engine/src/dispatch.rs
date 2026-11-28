@@ -280,10 +280,14 @@ pub unsafe fn dispatch(
                         }
                         // Then the rest of its block, interpreted here: the middle of a block is
                         // never an entry of translated code, so the lookup the loop would make
-                        // there (and, ahead of time, the directory probe) only costs time.
+                        // there (and, ahead of time, the directory probe) only costs time. Its
+                        // accesses fill the TLB too: a block that touches several pages for the
+                        // first time then leaves once, not once per page.
                         if *left > 0 {
                             let before = (*cpu).retired();
+                            (*mem).filling.set(true);
                             let ev = (*cpu).run_block(&mut *mem, *left);
+                            (*mem).filling.set(false);
                             let ran = (*cpu).retired() - before;
                             tier.stats.insns_interp += ran;
                             *left -= ran;
