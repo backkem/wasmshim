@@ -278,6 +278,17 @@ impl EngineMem {
         // The pages become shared: no direct writes through this TLB any more.
         self.drop_write_entries();
         let mut copy = Self::new(self.mem.clone());
+        // The copy's pages are this address space's, shared copy-on-write: each read entry is
+        // the entry a fill in the copy would make (the same host page) until a write moves
+        // the page, which `after_write` follows. Write entries were dropped above.
+        for &i in self.filled.borrow().iter() {
+            let i = i as usize;
+            let e = self.tlb[i].get();
+            if i < TLB && e.tag != u64::MAX && copy.tlb[i].get().tag == u64::MAX {
+                copy.tlb[i].set(e);
+                copy.filled.borrow_mut().push(i as u32);
+            }
+        }
         for (&vpn, st) in &self.aot_pages {
             let Some((page, _)) = st.page else { continue };
             if st.version != self.mem.code_version(vpn << 12) {
@@ -1472,6 +1483,27 @@ mod tests {
         assert_eq!(read_entry(&parent, DATA), fill_host(&parent, DATA));
         assert_eq!(parent.read_u64(DATA), Ok(3));
         assert_eq!(child.read_u64(DATA), Ok(2));
+    }
+
+    #[test]
+    fn a_forked_address_space_starts_with_the_read_entries() {
+        let mut parent = one_page(Perms::RW);
+        parent.write_u64(DATA, 1).unwrap();
+        assert!(parent.fill_for_jit(DATA, true).is_some());
+        let mut child = parent.fork();
+        // The read entry carries over, pointing where a fill in the child would point; no
+        // write entry does, on either side.
+        assert_eq!(read_entry(&child, DATA), fill_host(&child, DATA));
+        assert!(read_entry(&child, DATA).is_some());
+        assert!(!holds(&child, true, DATA) && !holds(&parent, true, DATA));
+        // A store in the child moves the child's entry to its own copy.
+        child.write_u64(DATA, 2).unwrap();
+        assert_eq!(read_entry(&child, DATA), fill_host(&child, DATA));
+        assert_ne!(read_entry(&child, DATA), read_entry(&parent, DATA));
+        assert_eq!(
+            (parent.read_u64(DATA), child.read_u64(DATA)),
+            (Ok(1), Ok(2))
+        );
     }
 
     #[test]
