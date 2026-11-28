@@ -474,7 +474,7 @@ cleared between runs) and [`atomics.rs`](../../crates/linux-host-wasmtime/tests/
   can miss.
 - `wasmshim-linux-node`'s `jit` feature imports `translate:jit`; `cargo xtask build --jit`
   builds it into `target/jit/`. The translator ships in every node (the engine links the tier's
-  code either way), so the feature adds only the import's glue: about 5 KB, 2.4 KB gzipped.
+  code either way), so the feature adds only the import's glue: about 11 KB, 5 KB gzipped.
   **Natively there is no host for the tier, by design.** `wasmshim-run` declines the import
   (a node built with `jit` runs there on its ahead-of-time code and the interpreter), so it is
   the reference that a host serving the tier is compared with; the tier itself is tested

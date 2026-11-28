@@ -204,7 +204,7 @@ The release node is 19.4 MB, 16.5 MB of it DWARF line tables: the build drops th
 The translations make the node 471 KB larger, 166 KB gzipped (measured on the whole node, as
 `cargo xtask web` prints it; the download is the transpiled core modules without DWARF, which a
 browser build will show). The run-time tier adds almost nothing: the translator is in every
-node, and `jit` adds the import's glue, about 5 KB (2.4 KB gzipped).
+node, and `jit` adds the import's glue, about 11 KB (5 KB gzipped).
 
 ## Limits
 
