@@ -77,6 +77,10 @@ struct Totals {
     local_ops: usize,
     local_wide: usize,
     const_bytes: usize,
+    /// Operators after an unconditional branch, before the end of its block: code that
+    /// cannot run.
+    dead_ops: usize,
+    dead_bytes: usize,
     ops: BTreeMap<&'static str, (usize, usize)>,
 }
 
@@ -136,10 +140,39 @@ fn add_body(t: &mut Totals, body: &[u8], marks: &[(usize, u8)], insns: usize) {
         return;
     };
     let mut r = fb;
+    // After an unconditional branch: the blocks opened since (code up to the enclosing
+    // block's `else` or `end` cannot run).
+    let mut dead: Option<usize> = None;
     while !r.eof() {
         let at = r.original_position();
         let Ok(op) = r.read() else { return };
         let len = (r.original_position() - at) as usize;
+        if let Some(depth) = dead.as_mut() {
+            match &op {
+                Operator::Else | Operator::End if *depth == 0 => dead = None,
+                _ => {
+                    match &op {
+                        Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } => {
+                            *depth += 1
+                        }
+                        Operator::End => *depth -= 1,
+                        _ => {}
+                    }
+                    t.dead_ops += 1;
+                    t.dead_bytes += len;
+                }
+            }
+        } else if matches!(
+            op,
+            Operator::Br { .. }
+                | Operator::BrTable { .. }
+                | Operator::Return
+                | Operator::ReturnCall { .. }
+                | Operator::ReturnCallIndirect { .. }
+                | Operator::Unreachable
+        ) {
+            dead = Some(0);
+        }
         match &op {
             Operator::Call { .. } | Operator::ReturnCall { .. } => t.calls += 1,
             Operator::LocalGet { local_index }
@@ -212,6 +245,10 @@ fn print(t: &Totals) {
         t.local_wide,
         t.const_bytes,
         per(t.const_bytes)
+    );
+    println!(
+        "unreachable: {} operators, {} bytes after an unconditional branch",
+        t.dead_ops, t.dead_bytes
     );
     let mut ops: Vec<_> = t.ops.iter().collect();
     ops.sort_by_key(|(_, (_, b))| std::cmp::Reverse(*b));
