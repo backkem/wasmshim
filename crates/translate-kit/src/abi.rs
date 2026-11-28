@@ -65,10 +65,14 @@ pub const EXIT_SYSCALL: i32 = 3;
 /// A memory instruction translated code does not do inline (a TLB miss, a page-crossing or
 /// misaligned access, a store into code): nothing of it ran, the CPU's `pc` is that
 /// instruction and the budget of it and the rest of its block is given back. The engine
-/// executes it in the interpreter, filling the TLB, and goes on (a side exit keeps
-/// the slow path's call out of hot loops; regions built without `Options::mem_exits` call
-/// `jit_fill` and `jit_step` instead).
+/// executes it in the interpreter, filling the TLB, then the rest of its block, and goes on
+/// (no call in the translated code; a front half may call `jit_fill` and `jit_step` instead).
 pub const EXIT_MEM: i32 = 4;
+/// [`EXIT_MEM`] for an access checked against the write table that is not itself a store (a
+/// load in a merged group of loads and stores): the engine also fills the write entry of the
+/// page the instruction read, as `jit_fill` for a write would, or the group would miss again
+/// (the interpreter fills only a read entry for a load).
+pub const EXIT_MEM_WRITE: i32 = 5;
 /// `jit_step` statuses at or above this are returned as exit codes. The translated code
 /// treats the stepped instruction as **not** retired (it gives back the budget of it and
 /// of the rest of its block); an engine status meaning "it did retire" (e.g. "it wrote

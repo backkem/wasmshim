@@ -1,7 +1,7 @@
 //! `cargo xtask census`: what the Wasm bytes of a translation are made of.
 //!
 //! ```text
-//! cargo xtask census [--opts LIST] (--profile FILE... | --pages DIR)
+//! cargo xtask census [--opts LIST] (--profile FILE... [--max-pages N] | --pages DIR)| --pages DIR)
 //! ```
 //!
 //! Translates the pages of the profile files (merged), or of a directory of pages (`<name>.page`:
@@ -34,6 +34,7 @@ pub fn apply_opts(opts: &mut Options, list: &str) -> Result<()> {
             "trees" => &mut opts.trees,
             "direct_chain" => &mut opts.direct_chain,
             "compact_locals" => &mut opts.compact_locals,
+            "miss_exits" => &mut opts.miss_exits,
             _ => bail!("--opts: unknown switch {name}"),
         };
         *flag = !*flag;
@@ -254,7 +255,7 @@ fn print(t: &Totals) {
 /// `cargo xtask census ...` (see the module docs).
 pub fn run(args: &[String]) -> Result<()> {
     let mut opts = env_opts()?;
-    let (mut files, mut dir) = (Vec::new(), None);
+    let (mut files, mut dir, mut max_pages) = (Vec::new(), None, None);
     let mut it = args.iter();
     let mut profiles = false;
     while let Some(a) = it.next() {
@@ -262,6 +263,9 @@ pub fn run(args: &[String]) -> Result<()> {
             "--opts" => apply_opts(&mut opts, it.next().context("--opts needs a list")?)?,
             "--profile" => profiles = true,
             "--pages" => dir = Some(PathBuf::from(it.next().context("--pages needs a dir")?)),
+            "--max-pages" => {
+                max_pages = Some(crate::profile::max_pages(it.next())?);
+            }
             s if s.starts_with('-') => bail!("unknown option {s}"),
             _ if profiles => files.push(PathBuf::from(a)),
             _ => bail!("usage: cargo xtask census [--opts LIST] (--profile FILE... | --pages DIR)"),
@@ -269,10 +273,10 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let pages: Vec<PageProfile> = match dir {
         Some(d) => read_page_dir(&d)?,
-        None if !files.is_empty() => crate::aot::read_profiles(&files)?
-            .pages
-            .into_values()
-            .collect(),
+        None if !files.is_empty() => {
+            let profile = crate::aot::read_profiles(&files)?;
+            crate::aot::hottest(&profile, max_pages).0
+        }
         None => bail!("--profile FILE... or --pages DIR"),
     };
     opts.census = true;

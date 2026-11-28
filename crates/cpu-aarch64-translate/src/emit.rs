@@ -88,6 +88,9 @@ const L_FR: u32 = 19;
 const L_REG0: u32 = 20; // 33 × i64: X0..X30, (31 unused), SP
 const L_V0: u32 = L_REG0 + 33; // v128 temp
 
+/// Longest span of a merged check group with [`Options::miss_exits`].
+const MISS_EXIT_SPAN: u64 = 256;
+
 /// Largest loop body (instructions) given unchecked copies (`Options::unroll`).
 const UNROLL_INSNS: usize = 24;
 
@@ -192,6 +195,12 @@ pub struct Options {
     /// so smaller regions compile fewer bytes at a time.
     pub region_blocks: usize,
     pub region_insns: usize,
+    /// Default off. On: outside loops too, a memory access that misses the TLB or fails its
+    /// check leaves the region ([`EXIT_MEM`]), as in loops with [`Options::mem_exits`]: no
+    /// `jit_fill` or `jit_step` call and no repeated access in the code. A merged group's member
+    /// leaves on the group's miss (groups span at most `MISS_EXIT_SPAN` bytes, and a load in a
+    /// group checked against the write table leaves with [`EXIT_MEM_WRITE`]).
+    pub miss_exits: bool,
     /// Measurement only (default off): record which bytes of each body do what
     /// (`Body::census`, categories in [`census`]). The code is the same either way.
     pub census: bool,
@@ -218,6 +227,7 @@ impl Default for Options {
             compact_locals: true,
             region_blocks: wasmshim_translate::aot::REGION_BLOCKS,
             region_insns: wasmshim_translate::aot::REGION_INSNS,
+            miss_exits: false,
             census: false,
         }
     }
@@ -255,8 +265,14 @@ pub mod census {
     pub const EPILOGUE: u8 = 11;
     /// Guest registers written back to the CPU at an exit.
     pub const REG_STORE_EXIT: u8 = 12;
+    /// Parts of a miss arm: the registers written back before it calls or exits, read again
+    /// after a call, its exit, and its `jit_step`.
+    pub const MISS_FLUSH: u8 = 13;
+    pub const MISS_RELOAD: u8 = 14;
+    pub const MISS_EXIT: u8 = 15;
+    pub const MISS_STEP: u8 = 16;
     /// Names, by category.
-    pub const NAMES: [&str; 13] = [
+    pub const NAMES: [&str; 17] = [
         "compute",
         "reg load",
         "reg store",
@@ -270,6 +286,10 @@ pub mod census {
         "prologue",
         "epilogue",
         "reg store at exit",
+        "miss: flush",
+        "miss: reload",
+        "miss: exit",
+        "miss: step",
     ];
 }
 
@@ -435,12 +455,14 @@ struct Emitter<'r> {
     /// Merged memory checks of the block ([`crate::opt::merged_checks`]): roles by
     /// instruction, and per group its `ok` and host-base locals and its low offset.
     merge: BTreeMap<u32, crate::opt::Merge>,
-    groups: BTreeMap<u32, (u32, u32, i64)>,
+    groups: BTreeMap<u32, (u32, u32, i64, bool)>,
     /// [`Options::census`]: where each category starts in `code`, the current category, and
     /// whether it is held (an enclosing span keeps its category).
     census: Option<Vec<(usize, u8)>>,
     cat: u8,
     cat_held: bool,
+    /// Inside a memory access's miss arm: categories entered there count as its parts.
+    in_miss: bool,
 }
 
 /// The register cache around one `if` (block-scoped registers).
@@ -552,6 +574,7 @@ impl<'r> Emitter<'r> {
             census: None,
             cat: census::CONTROL,
             cat_held: false,
+            in_miss: false,
         }
     }
 
@@ -568,12 +591,30 @@ impl<'r> Emitter<'r> {
     /// Enters category `c` (unless an enclosing span holds its own; `hold`: hold this one).
     /// Returns what [`Self::leave`] restores.
     fn enter(&mut self, c: u8, hold: bool) -> (u8, bool) {
+        let c = if self.in_miss {
+            match c {
+                census::REG_STORE | census::REG_STORE_EXIT => census::MISS_FLUSH,
+                census::REG_LOAD => census::MISS_RELOAD,
+                census::EXIT => census::MISS_EXIT,
+                census::STEP => census::MISS_STEP,
+                _ => census::MISS,
+            }
+        } else {
+            c
+        };
         let prev = (self.cat, self.cat_held);
         if !self.cat_held {
             self.mark(c);
             self.cat_held = hold;
         }
         prev
+    }
+
+    /// A memory access's miss arm starts here (its parts are counted apart).
+    fn miss_begin(&mut self) {
+        self.mark(census::MISS);
+        self.in_miss = true;
+        self.cat_held = false;
     }
 
     fn leave(&mut self, prev: (u8, bool)) {
@@ -1060,6 +1101,12 @@ impl<'r> Emitter<'r> {
         self.labels.iter().any(|l| matches!(l, Label::Loop(_)))
     }
 
+    /// Every memory miss leaves the region, outside loops too ([`Options::miss_exits`], which
+    /// needs [`Options::mem_exits`]).
+    fn misses_leave(&self) -> bool {
+        self.opts.mem_exits && self.opts.miss_exits
+    }
+
     /// Opens an `if` (the condition is on the stack). With block-scoped registers, each arm
     /// starts from the cache state here and [`Self::end`] reconciles the two.
     fn if_(&mut self) {
@@ -1544,7 +1591,16 @@ impl<'r> Emitter<'r> {
         self.reads = reads;
         self.deferred.clear();
         self.merge = if self.opts.merge_checks {
-            crate::opt::merged_checks(&ir, 4096)
+            // When every miss leaves the region, a group that spans pages (which its check
+            // rejects) would leave every time: keep groups short.
+            crate::opt::merged_checks(
+                &ir,
+                if self.misses_leave() {
+                    MISS_EXIT_SPAN
+                } else {
+                    4096
+                },
+            )
         } else {
             BTreeMap::new()
         };
@@ -1903,9 +1959,10 @@ impl<'r> Emitter<'r> {
     }
 
     fn ir_mem(&mut self, m: &crate::ir::Mem) {
-        let c = self.enter(census::MEM, true);
-        let own = !(c.1 && c.0 != census::MEM);
+        let own = !self.in_miss;
+        let c = self.enter(census::MEM, own);
         self.ir_mem_inner(m, own);
+        self.in_miss = !own;
         self.leave(c);
     }
 
@@ -1941,11 +1998,11 @@ impl<'r> Emitter<'r> {
             self.s().local_tee(ok).if_(BlockType::Empty);
             self.host_addr(table);
             self.s().local_get(L_H).local_set(hg).end();
-            self.groups.insert(id, (ok, hg, lo));
+            self.groups.insert(id, (ok, hg, lo, write));
         }
         let fast = m.fast.clone();
         if let Some(Merge::Head { id, off, .. } | Merge::Member { id, off }) = role
-            && let Some(&(ok, hg, lo)) = self.groups.get(&id)
+            && let Some(&(ok, hg, lo, write)) = self.groups.get(&id)
         {
             // In the group's page: the access is the fast path at a known offset.
             self.s().local_get(ok);
@@ -1958,16 +2015,36 @@ impl<'r> Emitter<'r> {
             self.ir_ops(&fast);
             self.else_();
             if own {
-                self.mark(census::MISS);
+                self.miss_begin();
             }
-            self.ir_guarded(m, check, &fast);
-            // The group's locals are redefined after the slow path's calls (the rest of the
-            // group takes its own checks), so neither lives across a call.
-            self.s()
-                .i32_const(0)
-                .local_set(ok)
-                .i32_const(0)
-                .local_set(hg);
+            if self.misses_leave() {
+                // Every miss leaves the region: no second check of this access. A group checked
+                // against the write table asks the engine for the write entry too (the
+                // interpreter fills only a read entry for a load, and the group would miss
+                // again every time).
+                let back = i64::from(self.len) - i64::from(m.k);
+                self.s()
+                    .local_get(L_LEFT)
+                    .i64_const(back)
+                    .i64_add()
+                    .local_set(L_LEFT);
+                let code = if write && !m.write {
+                    EXIT_MEM_WRITE
+                } else {
+                    EXIT_MEM
+                };
+                self.exit_to(code, self.page.wrapping_add(m.pc));
+            } else {
+                self.ir_guarded(m, check, &fast);
+                // The group's locals are redefined after the slow path's calls (the rest of
+                // the group takes its own checks), so neither lives across a call. (A miss that
+                // leaves does not fall through: nothing follows its exit.)
+                self.s()
+                    .i32_const(0)
+                    .local_set(ok)
+                    .i32_const(0)
+                    .local_set(hg);
+            }
             self.end();
             return;
         }
@@ -2131,10 +2208,11 @@ impl<'r> Emitter<'r> {
         outputs: u64,
         fast: impl Fn(&mut Self),
     ) {
-        let c = self.enter(census::MEM, true);
-        // Inside a miss arm (a merged group's slow path) everything stays the miss arm's.
-        let own = !(c.1 && c.0 != census::MEM);
+        // Inside a miss arm (a merged group's slow path) all of it is that miss arm's.
+        let own = !self.in_miss;
+        let c = self.enter(census::MEM, own);
         self.guarded_inner(k, pc, table, size, check, inputs, outputs, own, fast);
+        self.in_miss = !own;
         self.leave(c);
     }
 
@@ -2168,7 +2246,8 @@ impl<'r> Emitter<'r> {
                     .i32_and();
             }
         }
-        if self.opts.compact_miss && !(self.opts.mem_exits && self.in_loop()) {
+        let exits = (self.opts.mem_exits && self.in_loop()) || self.misses_leave();
+        if self.opts.compact_miss && !exits {
             // Compact miss path: the access exists once.
             //   block $go { block $miss { hit? else br $miss; host address; br $go }
             //     check? fill(addr) -> L_H, br_if $go; side exit (EXIT_MEM) }
@@ -2190,7 +2269,7 @@ impl<'r> Emitter<'r> {
             self.s().end();
             self.labels.pop();
             if own {
-                self.mark(census::MISS);
+                self.miss_begin();
             }
             self.check(check);
             self.s().if_(BlockType::Result(ValType::I32)).local_get(L_A);
@@ -2220,6 +2299,8 @@ impl<'r> Emitter<'r> {
             self.dead = false;
             let _ = (inputs, outputs);
             if own {
+                self.in_miss = false;
+                self.cat_held = true;
                 self.mark(census::MEM);
             }
             fast(self);
@@ -2233,14 +2314,14 @@ impl<'r> Emitter<'r> {
         fast(self);
         self.else_();
         if own {
-            self.mark(census::MISS);
+            self.miss_begin();
         }
-        if self.opts.mem_exits && self.in_loop() {
+        if exits {
             // A side exit: nothing of this instruction ran; give back its budget
             // and the rest of the block's, and leave with its PC. The engine executes it in
-            // the interpreter (filling the TLB) and goes on. No call on the loop's path.
-            // Only inside loops: elsewhere a miss is cheaper as a call than as an exit (an exit
-            // also interprets the rest of the block and re-enters; CPython misses often).
+            // the interpreter (filling the TLB) and goes on. No call on the loop's path. Outside
+            // loops too with `miss_exits`: the code is a third smaller, and what made such misses
+            // repeat is kept out (see `Options::miss_exits`).
             let back = i64::from(self.len - k);
             self.s()
                 .local_get(L_LEFT)

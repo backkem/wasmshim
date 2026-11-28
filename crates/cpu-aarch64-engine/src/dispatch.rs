@@ -255,15 +255,23 @@ pub unsafe fn dispatch(
                         break Stop::Event(ev);
                     }
                     jit::EXIT_SYSCALL => break Stop::Event(Event::Syscall(frame(&*cpu))),
-                    jit::EXIT_MEM => {
+                    jit::EXIT_MEM | jit::EXIT_MEM_WRITE => {
                         // A memory access translated code left to us: run that one
                         // instruction here, filling the TLB as `jit_step` does, and go on (the
                         // rest of its block runs interpreted, the next block translated).
                         tier.stats.steps += 1;
                         let before = (*cpu).retired();
+                        (*mem).first_read.set(None);
                         (*mem).filling.set(true);
                         let ev = (*cpu).run_raw(&mut *mem, 1);
                         (*mem).filling.set(false);
+                        // A load whose group was checked against the write table: its page's
+                        // write entry too, as `jit_fill` for a write would make it.
+                        if let Some(addr) = (*mem).first_read.take()
+                            && code == jit::EXIT_MEM_WRITE
+                        {
+                            (*mem).fill_for_jit(addr, true);
+                        }
                         let ran = (*cpu).retired() - before;
                         tier.stats.insns_interp += ran;
                         *left -= ran;

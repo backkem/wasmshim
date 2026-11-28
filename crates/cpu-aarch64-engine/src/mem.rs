@@ -153,6 +153,9 @@ pub struct EngineMem {
     tlb: Box<[Cell<TlbEntry>]>,
     /// Fill the TLB on successful accesses (only while the slow path of translated code runs).
     pub(crate) filling: Cell<bool>,
+    /// While `filling`: the first address a read reached (the dispatcher clears it before an
+    /// `EXIT_MEM` step and reads it after, for `EXIT_MEM_WRITE`).
+    pub(crate) first_read: Cell<Option<u64>>,
     /// TLB indices that may be non-empty.
     filled: RefCell<Vec<u32>>,
     map: BTreeMap<u64, Tr>,
@@ -239,6 +242,7 @@ impl EngineMem {
             mem,
             tlb: (0..2 * TLB).map(|_| Cell::new(EMPTY)).collect(),
             filling: Cell::new(false),
+            first_read: Cell::new(None),
             filled: RefCell::new(Vec::new()),
             map: BTreeMap::new(),
             // An empty slot is a "no translation" entry for pc `u64::MAX`: a guest may branch
@@ -1371,6 +1375,9 @@ impl EngineMem {
     #[inline]
     fn note_read(&self, addr: u64) {
         if self.filling.get() {
+            if self.first_read.get().is_none() {
+                self.first_read.set(Some(addr));
+            }
             self.fill_read(addr);
         }
     }
