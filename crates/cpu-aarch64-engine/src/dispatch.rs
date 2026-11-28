@@ -267,10 +267,23 @@ pub unsafe fn dispatch(
                         let ran = (*cpu).retired() - before;
                         tier.stats.insns_interp += ran;
                         *left -= ran;
-                        match ev {
-                            Event::Yield => continue,
-                            ev => break Stop::Event(ev),
+                        if !matches!(ev, Event::Yield) {
+                            break Stop::Event(ev);
                         }
+                        // Then the rest of its block, interpreted here: the middle of a block is
+                        // never an entry of translated code, so the lookup the loop would make
+                        // there (and, ahead of time, the directory probe) only costs time.
+                        if *left > 0 {
+                            let before = (*cpu).retired();
+                            let ev = (*cpu).run_block(&mut *mem, *left);
+                            let ran = (*cpu).retired() - before;
+                            tier.stats.insns_interp += ran;
+                            *left -= ran;
+                            if let Some(ev) = ev {
+                                break Stop::Event(ev);
+                            }
+                        }
+                        continue;
                     }
                     STATUS_FAULT => {
                         break Stop::Event(current().event.take().unwrap_or(Event::Yield));
