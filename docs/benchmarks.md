@@ -521,10 +521,9 @@ less. [design/browser.md](design/browser.md) weighs the two.
 
 ## An example
 
-One run on 2026-11-27, on a 24-core x86-64 desktop running Windows 11 that was also building
-other code at the time. It shows what the output looks like. It is not a reference to compare
-against (see above). The first three parts are deterministic for this tree and image; the
-last one is the machine's.
+One run on 2026-11-28, on a 24-core x86-64 desktop running Windows 11. It shows what the output
+looks like. It is not a reference to compare against (see above). The first three parts are
+deterministic for this tree and image; the last one is the machine's.
 
 ```text
 Exact results (asserted: every variant and every run must give the same)
@@ -537,37 +536,39 @@ fork-wait      0      126,217,958      126,089,831  5 bytes, sha256 83c02ac2d48c
 
 Nodes
 variant    node bytes  translations  options
-interp     19,295,932             -  --engine interp
-aot        39,048,675   +19,752,743  (default)
+interp     20,391,621             -  --engine interp
+aot        34,947,229   +14,555,608  (default)
+(translations: the node's size minus the plain node's, the bytes the translated code adds)
 
 Share of instructions that ran translated (asserted: at least the floor for aot)
 workload      interp       aot     floor
-start              -     99.3%     97.0%
+start              -     98.7%     97.0%
 shell-loop         -     99.5%     97.0%
 sort               -     99.8%     97.0%
-sha256sum          -     99.0%     97.0%
-fork-wait          -     99.5%     97.0%
+sha256sum          -     99.9%     97.0%
+fork-wait          -     99.3%     97.0%
 
 Wall time in seconds, measured on this machine (it varies between runs and machines)
                      | first run, compiled (median of 3)  | later runs, cached (median of 5)
 workload    variant  |    load     run process  |    load     run min run process  | run vs interp
-start       interp   |   0.222   0.001   0.235  |   0.013   0.001   0.001   0.022  | 1.00x
-start       aot      |   1.616   0.002   1.633  |   0.027   0.002   0.002   0.036  | 0.66x
-shell-loop  interp   |   0.218   1.372   1.601  |   0.013   1.357   1.356   1.380  | 1.00x
-shell-loop  aot      |   1.651   0.271   1.935  |   0.026   0.271   0.268   0.308  | 5.00x
-sort        interp   |   0.211   1.241   1.460  |   0.014   1.231   1.225   1.252  | 1.00x
-sort        aot      |   1.634   0.141   1.792  |   0.026   0.139   0.139   0.174  | 8.88x
-sha256sum   interp   |   0.226   1.944   2.228  |   0.014   1.944   1.938   1.967  | 1.00x
-sha256sum   aot      |   1.574   0.106   1.694  |   0.026   0.105   0.105   0.140  | 18.58x
-fork-wait   interp   |   0.209   2.073   2.291  |   0.013   2.052   2.033   2.076  | 1.00x
-fork-wait   aot      |   1.567   1.976   3.559  |   0.027   1.935   1.934   1.970  | 1.06x
+start       interp   |   0.291   0.001   0.301  |   0.014   0.001   0.001   0.023  | 1.00x
+start       aot      |   0.998   0.001   1.010  |   0.024   0.002   0.002   0.033  | 0.85x
+shell-loop  interp   |   0.293   1.334   1.638  |   0.014   1.323   1.320   1.347  | 1.00x
+shell-loop  aot      |   1.015   0.260   1.291  |   0.024   0.258   0.255   0.290  | 5.12x
+sort        interp   |   0.296   1.195   1.503  |   0.014   1.191   1.180   1.213  | 1.00x
+sort        aot      |   0.989   0.128   1.129  |   0.024   0.128   0.127   0.160  | 9.33x
+sha256sum   interp   |   0.222   1.904   2.162  |   0.014   1.892   1.882   1.913  | 1.00x
+sha256sum   aot      |   1.002   0.075   1.089  |   0.024   0.076   0.076   0.108  | 24.85x
+fork-wait   interp   |   0.290   2.009   2.310  |   0.014   2.007   2.003   2.029  | 1.00x
+fork-wait   aot      |   1.005   0.857   1.877  |   0.024   0.860   0.857   0.892  | 2.33x
 (load: reading and compiling or deserializing the node; run: instantiation to exit; process: the whole wasmshim-run process)
 ```
 
 Read with the notes above, this example shows three things. The `start` floor is
-milliseconds once the node is cached, but compiling the translated node costs about 1.6 s on
-every first run. Translated code pays off where the guest's instructions are the cost
-(`shell-loop`, `sort`, `sha256sum`). In this run it paid off little in `fork-wait`, where each
-new address space installed every translation entry of every page it touched; since entries
-are resolved when first dispatched to, the same workload runs about 2.5 times as fast as the
-interpreter on this machine.
+milliseconds once the node is cached, but compiling the translated node costs about 1 s on every
+first run (1.6 s before translated code left on every TLB miss, which made the node's
+translations a quarter smaller; both nodes measured in the same rounds). Translated code pays
+off where the guest's instructions are the cost (`shell-loop`, `sort`, `sha256sum`). It pays
+off least in `fork-wait` (2.3 times), where every new address space starts again: its
+processes touch each page for the first time, and translation entries are resolved when first
+dispatched to.

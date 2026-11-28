@@ -72,8 +72,9 @@ cargo xtask web --bench    # the page measured per node variant (docs/benchmarks
 every example button (`data-command` in `page/index.html`) and a stand-in shell session,
 builds the node from the profile with the hottest pages kept (`--max-pages N`, default 24) into
 `target/aot/web/`, checks every run against the interpreter through `wasmshim-run`, prints what
-the translations add (plain and gzipped), and hands that node to `npm run build` and `npm test`
-as `WASMSHIM_NODE`. Without `WASMSHIM_NODE` both use the plain node
+the translations add (plain and gzipped; at the default cap 343 KiB of Wasm, +471,227 bytes of
+node and +165,549 gzipped), and hands that node to `npm run build` and `npm test` as
+`WASMSHIM_NODE`. Without `WASMSHIM_NODE` both use the plain node
 (`target/wasm32-wasip2/release/`). A new example is one more button: the profile, the check
 and the page's test pick it up.
 

@@ -160,13 +160,18 @@ on a Node.js guest's profile of 3,491 pages, 105 to 70 on the OpenSSL bench set,
 the page's; `cargo xtask census`). Exactness is the loop path's: nothing of the instruction
 ran, the budget of it and of the rest of its block is given back, and the interpreter goes on
 from there. What would make a miss repeat is kept out: a merged group spans at most 256 bytes
-(a group across two pages fails its one check every time), a load in a group checked against the
-write table leaves with `EXIT_MEM_WRITE`, for which the engine also fills the write entry (the
-interpreter fills only a read entry for a load), and the engine keeps read entries across stores and forks (below).
-Natively a miss now costs an exit, the interpreted rest of a block and a re-entry where it cost
-a call: workloads that start many processes pay for their first touches (`fork-wait` +4 %),
-others lose nothing or gain from the smaller code. A host where leaving translated code costs
-much more than a call can build with `miss_exits` off.
+(a group across two pages fails its one check every time), a load in a group checked against
+the write table leaves with `EXIT_MEM_WRITE`, for which the engine also fills the write entry
+(the interpreter fills only a read entry for a load), and the engine keeps read entries across
+stores and forks (below). Natively a miss now costs an exit, the interpreted rest of a block
+and a re-entry where it cost a call. Against the translations before (`cargo xtask bench`,
+later-run medians of 5 rounds), the workloads that start many processes or threads pay for
+their first touches and for TLB conflicts (`fork-wait` +4 %, `xz-threads` +3 %); the others are
+level or up to 10 % faster, and compiling the bench's toybox node on a first run takes 1.0 s
+instead of 1.6 s. The run-time tier shares the shape: counted with `jit-model` on four
+workloads (toybox's shell loop and `sha256sum`, OpenSSL's `sha512` and `tls`), it translated
+the same blocks into 27 to 34 % fewer bytes. A host where leaving translated code costs much
+more than a call can build with `miss_exits` off (`XTASK_TRANSLATE_OPTS=miss_exits=off`).
 
 **Read and write permission.** A TLB entry exists only for an access the page allows now, as
 the interpreter sees it (a debugger's watch view included). A write entry also stands for
