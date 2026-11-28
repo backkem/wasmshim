@@ -111,13 +111,13 @@ node's):
 
 | `--max-pages` | heat kept | Wasm | node bytes added | gzipped | least translated run |
 |---|---|---|---|---|---|
-| 8 | 92.2% | 128 KiB | +179,784 | +62,622 | 27.6% (`sleep 10`) |
-| 16 | 97.6% | 276 KiB | +367,708 | +125,114 | 76.3% (`toybox`) |
-| **24** (default) | 99.2% | 343 KiB | +471,227 | +165,549 | 88.2% (`sleep 10`) |
-| 42 (all) | 100% | 427 KiB | +635,051 | +235,774 | 90.7% (`sleep 10`) |
+| 8 | 92.2% | 128 KiB | +179,776 | +61,627 | 27.6% (`sleep 10`) |
+| 16 | 97.6% | 276 KiB | +367,700 | +124,559 | 76.3% (`toybox`) |
+| **24** (default) | 99.2% | 343 KiB | +471,219 | +164,841 | 88.2% (`sleep 10`) |
+| 42 (all) | 100% | 427 KiB | +635,043 | +235,724 | 90.7% (`sleep 10`) |
 
 24 keeps every example at least 88.2% translated (`sha256sum` 99.5%, the shell session 94.4%)
-for about 165 KB more gzipped download; the last 18 pages cost another 70 KB for two or three
+for about 165 KB more gzipped download; the last 18 pages cost another 71 KB for two or three
 points.
 In a browser (`cargo xtask web --bench --caps 8,42`, [benchmarks.md](../benchmarks.md);
 measured on one machine before the run-time tier's default policy became rent, below, and with
@@ -201,10 +201,10 @@ policies, later runs; [benchmarks.md](../benchmarks.md)). The policy and its cou
 The release node is 19.4 MB, 16.5 MB of it DWARF line tables: the build drops the core modules'
 `.debug_*` custom sections (the name section stays, for stack traces). The page downloads about
 3.3 MB of node (core module and jco's glue) and the 0.6 MB gzipped image, plus 60 KB of the kit.
-The translations make the node 471 KB larger, 166 KB gzipped (measured on the whole node, as
+The translations make the node 471 KB larger, 165 KB gzipped (measured on the whole node, as
 `cargo xtask web` prints it; the download is the transpiled core modules without DWARF, which a
 browser build will show). The run-time tier adds almost nothing: the translator is in every
-node, and `jit` adds the import's glue, about 11 KB (5 KB gzipped).
+node, and `jit` adds the import's glue, about 11 KB (4 KB gzipped).
 
 ## Limits
 

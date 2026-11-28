@@ -22,7 +22,8 @@
 //! cargo xtask census [--opts LIST] (--profile FILE... [--max-pages N] | --pages DIR)
 //!                              what the Wasm bytes of a translation are made of: bytes per guest
 //!                              instruction, function sizes, bytes by what they do, for profile
-//!                              files or a directory of pages (see `census.rs`)
+//!                              files or a directory of pages (see `census.rs`; xtask builds the
+//!                              translator with its `census` feature, which no node has)
 //! cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build]
 //!                              profile the bench's workloads or the page's examples, build a node
 //!                              from the profile into target/aot/bench/ or target/aot/web/ and

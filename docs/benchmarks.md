@@ -536,8 +536,8 @@ fork-wait      0      126,217,958      126,089,831  5 bytes, sha256 83c02ac2d48c
 
 Nodes
 variant    node bytes  translations  options
-interp     20,391,868             -  --engine interp
-aot        34,814,954   +14,423,086  (default)
+interp     20,346,376             -  --engine interp
+aot        34,769,462   +14,423,086  (default)
 (translations: the node's size minus the plain node's, the bytes the translated code adds)
 
 Share of instructions that ran translated (asserted: at least the floor for aot)
@@ -551,16 +551,16 @@ fork-wait          -     99.3%     97.0%
 Wall time in seconds, measured on this machine (it varies between runs and machines)
                      | first run, compiled (median of 3)  | later runs, cached (median of 5)
 workload    variant  |    load     run process  |    load     run min run process  | run vs interp
-start       interp   |   0.228   0.001   0.240  |   0.014   0.001   0.001   0.022  | 1.00x
-start       aot      |   1.009   0.001   1.023  |   0.024   0.002   0.002   0.033  | 0.87x
-shell-loop  interp   |   0.230   1.357   1.598  |   0.014   1.338   1.337   1.360  | 1.00x
-shell-loop  aot      |   1.011   0.262   1.286  |   0.024   0.257   0.257   0.290  | 5.20x
-sort        interp   |   0.227   1.207   1.449  |   0.014   1.203   1.194   1.225  | 1.00x
-sort        aot      |   1.003   0.127   1.143  |   0.024   0.126   0.125   0.159  | 9.51x
-sha256sum   interp   |   0.228   1.930   2.175  |   0.014   1.900   1.883   1.922  | 1.00x
-sha256sum   aot      |   1.022   0.075   1.109  |   0.024   0.075   0.075   0.108  | 25.33x
-fork-wait   interp   |   0.227   2.027   2.267  |   0.014   2.026   2.008   2.049  | 1.00x
-fork-wait   aot      |   1.003   0.856   1.873  |   0.024   0.866   0.862   0.899  | 2.34x
+start       interp   |   0.226   0.001   0.240  |   0.014   0.001   0.001   0.022  | 1.00x
+start       aot      |   1.006   0.001   1.019  |   0.024   0.002   0.002   0.033  | 0.82x
+shell-loop  interp   |   0.225   1.330   1.564  |   0.014   1.326   1.317   1.347  | 1.00x
+shell-loop  aot      |   0.982   0.262   1.258  |   0.024   0.257   0.255   0.289  | 5.16x
+sort        interp   |   0.287   1.210   1.507  |   0.014   1.197   1.190   1.218  | 1.00x
+sort        aot      |   1.023   0.127   1.163  |   0.023   0.128   0.127   0.161  | 9.36x
+sha256sum   interp   |   0.234   1.931   2.197  |   0.014   1.929   1.908   1.950  | 1.00x
+sha256sum   aot      |   0.997   0.077   1.087  |   0.024   0.076   0.075   0.107  | 25.54x
+fork-wait   interp   |   0.222   2.017   2.246  |   0.014   2.007   2.006   2.031  | 1.00x
+fork-wait   aot      |   0.994   0.857   1.868  |   0.024   0.861   0.857   0.893  | 2.33x
 (load: reading and compiling or deserializing the node; run: instantiation to exit; process: the whole wasmshim-run process)
 ```
 

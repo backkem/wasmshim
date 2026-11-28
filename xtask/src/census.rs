@@ -14,6 +14,10 @@
 //! `--opts` (or `$XTASK_TRANSLATE_OPTS`, which every ahead-of-time translation of xtask reads too)
 //! sets code-shape switches: a comma-separated list of `name=on` or `name=off` (see
 //! [`crate::aot::apply_opts`]), for example `miss_exits=off`.
+//!
+//! The census needs the `census` feature of `wasmshim-aarch64-translate`, which xtask turns on for
+//! itself (no flag to pass); the nodes xtask builds are separate cargo builds without it, so the
+//! census code is in no node.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
