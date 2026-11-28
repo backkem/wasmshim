@@ -1,7 +1,7 @@
 //! `cargo xtask census`: what the Wasm bytes of a translation are made of.
 //!
 //! ```text
-//! cargo xtask census [--opts LIST] (--profile FILE... [--max-pages N] | --pages DIR)| --pages DIR)
+//! cargo xtask census [--opts LIST] (--profile FILE... [--max-pages N] | --pages DIR)
 //! ```
 //!
 //! Translates the pages of the profile files (merged), or of a directory of pages (`<name>.page`:
@@ -11,8 +11,9 @@
 //! distribution, the bytes by what they do (`wasmshim_aarch64_translate::census`), and an
 //! operand view (padded call indices, two-byte local indices, constants, opcodes).
 //!
-//! `--opts` (also `$XTASK_TRANSLATE_OPTS`, which `cargo xtask aot` reads too) is a comma-separated
-//! list of code-shape switches to flip from their defaults (see [`apply_opts`]).
+//! `--opts` (or `$XTASK_TRANSLATE_OPTS`, which every ahead-of-time translation of xtask reads too)
+//! sets code-shape switches: a comma-separated list of `name=on` or `name=off` (see
+//! [`crate::aot::apply_opts`]), for example `miss_exits=off`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,36 +21,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use wasmparser::{BinaryReader, FunctionBody, Operator};
 use wasmshim_aarch64_translate::aot::{PageProfile, page_key, translate_page_with};
-use wasmshim_aarch64_translate::{Options, census};
-
-/// Flips the named switches of `opts` (comma-separated names; unknown names are an error).
-pub fn apply_opts(opts: &mut Options, list: &str) -> Result<()> {
-    for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let flag = match name {
-            "compact_miss" => &mut opts.compact_miss,
-            "mem_exits" => &mut opts.mem_exits,
-            "merge_checks" => &mut opts.merge_checks,
-            "block_regs" => &mut opts.block_regs,
-            "carry" => &mut opts.carry,
-            "trees" => &mut opts.trees,
-            "direct_chain" => &mut opts.direct_chain,
-            "compact_locals" => &mut opts.compact_locals,
-            "miss_exits" => &mut opts.miss_exits,
-            _ => bail!("--opts: unknown switch {name}"),
-        };
-        *flag = !*flag;
-    }
-    Ok(())
-}
-
-/// The code-shape options `$XTASK_TRANSLATE_OPTS` asks for (the defaults without it).
-pub fn env_opts() -> Result<Options> {
-    let mut opts = Options::default();
-    if let Ok(list) = std::env::var("XTASK_TRANSLATE_OPTS") {
-        apply_opts(&mut opts, &list)?;
-    }
-    Ok(opts)
-}
+use wasmshim_aarch64_translate::census;
 
 fn read_page_dir(dir: &Path) -> Result<Vec<PageProfile>> {
     let mut pages = Vec::new();
@@ -254,13 +226,15 @@ fn print(t: &Totals) {
 
 /// `cargo xtask census ...` (see the module docs).
 pub fn run(args: &[String]) -> Result<()> {
-    let mut opts = env_opts()?;
+    let mut opts = crate::aot::env_opts()?;
     let (mut files, mut dir, mut max_pages) = (Vec::new(), None, None);
     let mut it = args.iter();
     let mut profiles = false;
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--opts" => apply_opts(&mut opts, it.next().context("--opts needs a list")?)?,
+            "--opts" => {
+                crate::aot::apply_opts(&mut opts, it.next().context("--opts needs a list")?)?
+            }
             "--profile" => profiles = true,
             "--pages" => dir = Some(PathBuf::from(it.next().context("--pages needs a dir")?)),
             "--max-pages" => {

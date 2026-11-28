@@ -17,9 +17,10 @@
 //! interpreter one instruction at a time: half precision, LSE atomics and compare-and-swap, pair
 //! exclusives, the other system instructions, and every encoding not listed in those modules.
 //! A memory access the fast path cannot do (a TLB miss, a page-crossing or misaligned access, a
-//! store into code) leaves through [`abi::EXIT_MEM`] inside loops and calls `jit_fill` and
-//! `jit_step` elsewhere. The interpreter stays the reference implementation; the differential
-//! tests (`tests/differential.rs`) compare the two per instruction class.
+//! store into code) leaves through [`abi::EXIT_MEM`] (with `Options::miss_exits` off it calls
+//! `jit_fill` and `jit_step` outside loops). The interpreter stays the reference
+//! implementation; the differential tests (`tests/differential.rs`) compare the two per
+//! instruction class.
 //!
 //! **Retired-instruction exactness.** Each block first checks that the remaining budget covers
 //! the whole block, otherwise it exits ([`abi::EXIT_BUDGET`]) and the engine finishes the budget
@@ -103,7 +104,7 @@ pub type Region = wasmshim_translate::Region<A64>;
 
 /// Bumped whenever generated code or the directory format changes meaning: translations made
 /// by another version are ignored at run time.
-pub const TRANSLATOR_VERSION: u32 = 19;
+pub const TRANSLATOR_VERSION: u32 = 20;
 
 /// How A64 translations are linked: the engine's symbols are `linux_*` (the
 /// `wasmshim-aarch64-engine` defines them), the helpers of [`helpers`].

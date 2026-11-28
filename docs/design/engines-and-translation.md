@@ -146,10 +146,27 @@ plain node interpreting is 0.352 / 1.332 / 1.192 / 0.599):
 
 Exit codes: `EXIT_JUMP` (continue at the new PC), `EXIT_SYSCALL`, `EXIT_BUDGET` (finish the
 budget in the interpreter), `EXIT_MEM` (run that one memory instruction in the interpreter,
-filling the TLB, and go on), and `jit_step` statuses. Translated code calls `linux_jit_step`
+filling the TLB, then the rest of its block, and go on at the next block), and `jit_step`
+statuses. Translated code calls `linux_jit_step`
 to have the interpreter execute one instruction and `linux_jit_fill` to fill a TLB entry. The
 write TLB never holds an executable page, so a store into code always reaches the interpreter,
 which moves the page's code version; translations of the old version are not run again.
+
+**A TLB miss leaves translated code.** A memory access that misses the TLB or fails its check
+leaves the region with `EXIT_MEM`, in loops and outside them (`emit::Options::miss_exits`): no
+miss arm calls the engine, repeats the access or flushes and reloads registers around a call,
+which made translations about a third smaller (bytes of Wasm per guest instruction: 127 to 78
+on a Node.js guest's profile of 3,491 pages, 105 to 70 on the OpenSSL bench set, 122 to 80 on
+the page's; `cargo xtask census`). Exactness is the loop path's: nothing of the instruction
+ran, the budget of it and of the rest of its block is given back, and the interpreter goes on
+from there. What would make a miss repeat is kept out: a merged group spans at most 256 bytes
+(a group across two pages fails its one check every time), a load in a group checked against the
+write table leaves with `EXIT_MEM_WRITE`, for which the engine also fills the write entry (the
+interpreter fills only a read entry for a load), and the engine keeps read entries across stores and forks (below).
+Natively a miss now costs an exit, the interpreted rest of a block and a re-entry where it cost
+a call: workloads that start many processes pay for their first touches (`fork-wait` +4 %),
+others lose nothing or gain from the smaller code. A host where leaving translated code costs
+much more than a call can build with `miss_exits` off.
 
 **Read and write permission.** A TLB entry exists only for an access the page allows now, as
 the interpreter sees it (a debugger's watch view included). A write entry also stands for
@@ -164,10 +181,13 @@ not involved: translated code does not know why a check misses.
 **Stores outside translated code.** A store by the interpreter or the personality may make
 its page resident or private (copy-on-write), so the page's read entry may point at the old
 host page. A successful store within one page keeps that entry, derived again as a fill would
-derive it (the page's current host address, or no entry if the page may not be read now); a
-failed store, or one that crosses a page boundary (the personality's copies into guest memory,
-an unaligned store), drops the entries of the pages it touched. Dropping the entry on every
-store made an in-place loop miss on every iteration: inside a loop, a miss leaves the region
+derive it (the page's current host address, or no entry if the page may not be read now); so
+does a store across a page boundary, for each page it touched, up to 64 pages (the
+personality's copies into guest memory, an unaligned store). A failed store, or a larger one,
+drops the entries. A fork gives the new address space the read entries of the old one: until
+a write moves a page, they point at the same shared page a fill in the copy would find (write
+entries are dropped at a fork, as before). Dropping the entry on every store made an in-place
+loop miss on every iteration: inside a loop, a miss leaves the region
 (`EXIT_MEM`), the interpreter runs the rest of that block, its store into the page the loop
 reads dropped the entry, and the next iteration's load missed again. AES-GCM over a TLS
 record, whose loop body is one block of about 200 instructions, ran a third of its time in

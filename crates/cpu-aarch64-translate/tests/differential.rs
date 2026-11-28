@@ -86,6 +86,11 @@ fn initial(rng: &mut Rng) -> A64Context {
     ctx
 }
 
+/// A memory side exit: `EXIT_MEM`, or `EXIT_MEM_WRITE` for a load checked with stores.
+fn side_exit(code: i32) -> bool {
+    code == abi::EXIT_MEM || code == abi::EXIT_MEM_WRITE
+}
+
 fn interp(words: &[u32], ctx: &A64Context, data: &[u8], budget: u64) -> Outcome {
     let mut mem = PagedMemory::new();
     mem.map(CODE, PAGE_SIZE, Perms::RX).unwrap();
@@ -451,7 +456,7 @@ fn class(name: &str, seed: u64, make: impl Fn(&mut Rng) -> u32) {
         let budget = words.len() as u64;
         let a = interp(&words, &ctx, &data, budget);
         let b = jit(&words, &ctx, &data, budget, !FILLS.with(|f| f.get()));
-        if b.exit == abi::EXIT_MEM {
+        if side_exit(b.exit) {
             // A side exit: the engine runs that instruction and the rest of the
             // block in the interpreter; so does the test, and it must end where the
             // interpreter alone ends.
@@ -712,23 +717,21 @@ fn loads_and_stores_hit_the_tlb() {
     });
 }
 
-/// The same accesses with an empty TLB and a `jit_fill` that succeeds: the compact miss path
-/// fills, joins the one copy of the access and goes on (no step, no exit).
+/// The same accesses with an empty TLB and a `jit_fill` that succeeds, in the shape that asks
+/// it (`Options::miss_exits` off): the miss arm fills and repeats the access (no step, no
+/// exit). With the default shape every miss leaves the region instead
+/// (`every_miss_outside_a_loop_leaves_with_nothing_of_the_access_run`).
 #[test]
 fn loads_and_stores_after_a_fill() {
-    FILLS.with(|f| f.set(true));
-    loads_and_stores_hit_the_tlb();
-    // And with compact miss paths (one copy of the access, joined after the fill).
     JIT_OPTS.with(|o| {
         o.set(Some(Options {
-            compact_miss: true,
+            miss_exits: false,
             ..Options::default()
         }))
     });
+    FILLS.with(|f| f.set(true));
     loads_and_stores_hit_the_tlb();
     FILLS.with(|f| f.set(false));
-    // Fills that fail: side exits.
-    loads_and_stores_hit_the_tlb();
     JIT_OPTS.with(|o| o.set(None));
 }
 
@@ -747,16 +750,23 @@ fn budget_shorter_than_the_block_exits_before_it() {
 #[test]
 fn tlb_miss_steps_or_leaves_with_the_registers_in_memory() {
     // add x0, x0, #1; str x0, [x1]; ...: with an empty TLB (and a fill that fails, as the
-    // stub's does), the store goes to `jit_step` in straight-line code (the stub returns 99),
-    // or with compact miss paths leaves the region (EXIT_MEM), as it does in a block that
-    // loops on itself; always with the add retired and stored, and the store and
-    // the rest of the block given back.
+    // stub's does), the store leaves the region (EXIT_MEM) in straight-line code as in a block
+    // that loops on itself, or, with `Options::miss_exits` off, goes to `jit_step` in
+    // straight-line code (the stub returns 99); always with the add retired and stored, and
+    // the store and the rest of the block given back.
     let mut rng = Rng(7);
     let mut ctx = initial(&mut rng);
     ctx.x[1] = DATA;
     let data = vec![0; PAGE_SIZE as usize];
     let straight = [0x9100_0400u32, 0xf900_0020, 0x9100_0400];
+    JIT_OPTS.with(|o| {
+        o.set(Some(Options {
+            miss_exits: false,
+            ..Options::default()
+        }))
+    });
     let b = jit(&straight, &ctx, &data, 10, false);
+    JIT_OPTS.with(|o| o.set(None));
     assert_eq!(b.steps, vec![CODE + 4], "the store is stepped");
     assert_eq!(b.exit, 99, "the step status is the exit code");
     assert_eq!(
@@ -768,14 +778,7 @@ fn tlb_miss_steps_or_leaves_with_the_registers_in_memory() {
         ctx.x[0].wrapping_add(1),
         "the add retired, x0 is in memory"
     );
-    JIT_OPTS.with(|o| {
-        o.set(Some(Options {
-            compact_miss: true,
-            ..Options::default()
-        }))
-    });
     let b = jit(&straight, &ctx, &data, 10, false);
-    JIT_OPTS.with(|o| o.set(None));
     assert!(b.steps.is_empty(), "no call to jit_step");
     assert_eq!(b.exit, abi::EXIT_MEM);
     assert_eq!(b.ctx.pc, CODE + 4, "pc = the store");
@@ -811,6 +814,67 @@ fn tlb_miss_steps_or_leaves_with_the_registers_in_memory() {
     );
     assert_eq!(b.data, data, "the store did not run");
     check("no-op", &[0xd503_201f], &mut rng, true);
+}
+
+/// With side exits for every miss (the default), an access that misses the TLB outside a loop
+/// leaves the region with `EXIT_MEM` (`EXIT_MEM_WRITE` for a load checked with stores) at its
+/// own PC: nothing of it ran, the instructions before it did, and the budget of it and of the rest of the block is given back. The interpreter,
+/// going on from there, ends where it ends alone. Loads, stores and atomics, with an empty TLB
+/// and fills that fail.
+#[test]
+fn every_miss_outside_a_loop_leaves_with_nothing_of_the_access_run() {
+    let mut rng = Rng(77);
+    let mut ran = 0;
+    for _ in 0..300 {
+        let mut words = Vec::new();
+        for _ in 0..rng.below(3) {
+            words.push(0x9100_0400 | (rng.below(8) as u32) << 10); // add x0, x0, #imm
+        }
+        let first = words.len();
+        for _ in 0..1 + rng.below(3) {
+            let rt = 4 + rng.below(8) as u32;
+            words.push(match rng.below(4) {
+                // LDADD / SWP X5, Xt, [X3] (the base is 8-byte aligned)
+                0 => 0xf825_0060 | (rng.below(2) as u32) << 15 | rt,
+                // LDR/STR (unsigned offset), 32 or 64 bits, off x1..x3.
+                _ => {
+                    let size = 2 + rng.below(2) as u32;
+                    (size << 30)
+                        | 0b111001 << 24
+                        | (rng.below(2) as u32) << 22
+                        | (rng.below(64) as u32) << 10
+                        | (1 + rng.below(3) as u32) << 5
+                        | rt
+                }
+            });
+        }
+        let ctx = initial(&mut rng);
+        let data: Vec<u8> = (0..PAGE_SIZE).map(|_| rng.next() as u8).collect();
+        let budget = words.len() as u64;
+        let a = interp(&words, &ctx, &data, budget);
+        if a.exit != 0 {
+            continue;
+        }
+        let b = jit(&words, &ctx, &data, budget, false);
+        assert!(b.steps.is_empty(), "no jit_step: {words:x?}");
+        assert!(side_exit(b.exit), "{words:x?}");
+        assert_eq!(
+            b.ctx.pc,
+            CODE + 4 * first as u64,
+            "at the first access: {words:x?}"
+        );
+        assert_eq!(
+            b.left,
+            (budget - first as u64) as i64,
+            "its budget and the rest of the block's are given back: {words:x?}"
+        );
+        assert_eq!(b.data, data, "the access did not run: {words:x?}");
+        let c = interp(&words, &b.ctx, &b.data, b.left as u64);
+        assert_eq!(a.ctx, c.ctx, "{words:x?}");
+        assert_eq!(a.data, c.data, "{words:x?}");
+        ran += 1;
+    }
+    assert!(ran >= 100, "only {ran} sequences ran");
 }
 
 #[test]
@@ -906,21 +970,19 @@ fn lse_atomics() {
     });
 }
 
-/// The same with an empty TLB: fills that succeed (inline after the fill, with and without
-/// compact miss paths), then fills that fail.
+/// The same with an empty TLB and fills that succeed, in the shape that asks them
+/// (`Options::miss_exits` off): inline after the fill.
 #[test]
 fn lse_atomics_after_a_fill() {
-    FILLS.with(|f| f.set(true));
-    lse_atomics();
     JIT_OPTS.with(|o| {
         o.set(Some(Options {
-            compact_miss: true,
+            miss_exits: false,
             ..Options::default()
         }))
     });
+    FILLS.with(|f| f.set(true));
     lse_atomics();
     FILLS.with(|f| f.set(false));
-    lse_atomics();
     JIT_OPTS.with(|o| o.set(None));
 }
 
@@ -1259,12 +1321,12 @@ fn memory_side_exits_at_every_access_position() {
                     .join("\n  ")
             };
             assert!(b.steps.is_empty(), "no jit_step:\n  {}", show());
-            if a.exit != 0 && b.exit != abi::EXIT_MEM {
+            if a.exit != 0 && !side_exit(b.exit) {
                 // An earlier access faulted in the interpreter (a register it loaded): the
                 // translation left before or at it, compared below only when it side-exited.
                 continue;
             }
-            assert_eq!(b.exit, abi::EXIT_MEM, "j={j}: exit\n  {}", show());
+            assert!(side_exit(b.exit), "j={j}: exit\n  {}", show());
             assert!(
                 b.ctx.pc <= CODE + 4 * at as u64,
                 "j={j}: left after the access\n  {}",
@@ -1429,7 +1491,7 @@ fn loop_regions_exit_exactly_like_the_interpreter() {
                 let (a, a2) = interp2(&words, &ctx, &data, &data2, budget);
                 let b = jit_run(&engine, &module, &ctx, &data, budget, true);
                 assert!(b.steps.is_empty(), "no jit_step:\n  {}", show());
-                if b.exit == abi::EXIT_MEM {
+                if side_exit(b.exit) {
                     mem_exits += 1;
                 }
                 let (c, c2) = interp2(&words, &b.ctx, &b.data, &data2, b.left as u64);
@@ -1605,7 +1667,7 @@ fn page_regions_exit_exactly_like_the_interpreter() {
                     let (a, a2) = interp2(&words, &ctx, &data, &data2, budget);
                     let b = jit_run(&engine, &module, &ctx, &data, budget, true);
                     // Slow paths: steps, and memory side exits (a failed fill outside loops).
-                    steps += b.steps.len() + usize::from(b.exit == abi::EXIT_MEM);
+                    steps += b.steps.len() + usize::from(side_exit(b.exit));
                     // A syscall ends the run in both; anything else the interpreter finishes.
                     let (c, c2) = if b.exit == abi::EXIT_SYSCALL {
                         let mut c = interp2(&words, &b.ctx, &b.data, &data2, 0).0;
@@ -1811,7 +1873,7 @@ fn class_with(
                 .collect::<Vec<_>>()
                 .join("\n  ")
         };
-        if b.exit == abi::EXIT_MEM {
+        if side_exit(b.exit) {
             // A memory side exit (a fill that failed: a fault, a page crossing): nothing of
             // that instruction ran; the interpreter takes over from there.
             let c = interp(&words, &b.ctx, &b.data, b.left as u64);

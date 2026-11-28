@@ -19,6 +19,10 @@
 //!                              pages), ahead of time and build a node with the translations
 //!                              linked in: target/aot/<recipe>/ for the sweep,
 //!                              target/aot/<recipe>-profile/ for profiles, or DIR (see `aot.rs`)
+//! cargo xtask census [--opts LIST] (--profile FILE... [--max-pages N] | --pages DIR)
+//!                              what the Wasm bytes of a translation are made of: bytes per guest
+//!                              instruction, function sizes, bytes by what they do, for profile
+//!                              files or a directory of pages (see `census.rs`)
 //! cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build]
 //!                              profile the bench's workloads or the page's examples, build a node
 //!                              from the profile into target/aot/bench/ or target/aot/web/ and
@@ -42,6 +46,13 @@
 //!                              every example's wall time, each run compared with wasmshim-run;
 //!                              target/bench/web.json (see `web_bench.rs`). --dry-run stops before npm
 //! ```
+//!
+//! Every ahead-of-time translation (`aot`, `profile`, `web`, the bench's profile-built nodes)
+//! uses the translator's default code shape unless `$XTASK_TRANSLATE_OPTS` sets switches of
+//! `wasmshim_aarch64_translate::Options`: a comma-separated list of `name=on` or `name=off`
+//! (`aot::apply_opts`). `XTASK_TRANSLATE_OPTS=miss_exits=off cargo xtask aot ...` builds a
+//! node whose translated code calls the engine on a TLB miss outside loops instead of leaving
+//! (larger code, for a host where leaving costs more than a call).
 //!
 //! A built node runs an image with `wasmshim-run`:
 //! `cargo run --release -p wasmshim-run -- --image target/images/<recipe>.tar

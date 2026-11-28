@@ -43,10 +43,16 @@
 //!
 //! **Memory accesses** check the TLB inline (`tag == (addr + size - 1) & !0xfff` also rejects
 //! page-crossing accesses) and the alignment rules; accesses of a block off one base can share
-//! one check ([`Options::merge_checks`]). Inside a loop a failed check leaves the region with
-//! [`EXIT_MEM`] (no call in the loop, [`Options::mem_exits`]); elsewhere the miss arm calls
-//! `jit_fill` and repeats the access, and steps the instruction with `jit_step` if the fill
-//! fails.
+//! one check ([`Options::merge_checks`]). A failed check leaves the region with [`EXIT_MEM`]
+//! ([`Options::mem_exits`], [`Options::miss_exits`]): the engine runs the instruction and the
+//! rest of its block in the interpreter, filling the TLB, and re-enters at the next block. No
+//! miss arm calls the engine or repeats the access, so the code stays small; a merged group's
+//! member leaves on the group's miss, groups span at most `MISS_EXIT_SPAN` bytes (a group across
+//! two pages would miss every time), and a load in a group checked against the write table
+//! leaves with [`EXIT_MEM_WRITE`], for which the engine fills the write entry too (the
+//! interpreter would fill only a read entry for a load). With `miss_exits` off, the miss arm
+//! outside loops calls `jit_fill`, repeats the access, and steps the instruction with
+//! `jit_step` if the fill fails.
 //!
 //! **Budget.** Every block checks that the budget covers it before running ([`EXIT_BUDGET`]
 //! otherwise); a block that loops on itself runs as a Wasm `loop` ([`Options::self_loops`]), and
@@ -134,7 +140,7 @@ pub struct Options {
     /// In loops (a self-looping block, or any block of a loop region), a memory access that
     /// misses the TLB or fails its check leaves the region ([`EXIT_MEM`]) instead of calling
     /// `jit_fill` and `jit_step`: no call in the loop, so its values stay in registers.
-    /// Elsewhere misses stay calls. Default on.
+    /// Elsewhere misses stay calls unless [`Options::miss_exits`]. Default on.
     pub mem_exits: bool,
     /// Region formation (`aot::translate_page_with`): every single-entry loop nest of a page's
     /// hot blocks becomes a region of its own, laid out as structured Wasm loops, and the page
@@ -180,11 +186,6 @@ pub struct Options {
     /// The Advanced SIMD lane arithmetic of `a64/neon.rs` runs inline. Default on;
     /// off: it steps.
     pub neon: bool,
-    /// Default off. On: outside loops, a memory access that misses the TLB asks `jit_fill` and
-    /// joins the one copy of the access; a failed fill leaves the region (`EXIT_MEM`). Off: the
-    /// access is repeated in the miss arm, which flushes and reloads the cached registers
-    /// around the calls and steps on a failed fill.
-    pub compact_miss: bool,
     /// Value locals packed by live range
     /// (`wasmshim_translate::locals::compact`). Every value of a block otherwise keeps a local for
     /// the whole block, and engines pay per declared local at every merge, so fewer locals
@@ -195,11 +196,14 @@ pub struct Options {
     /// so smaller regions compile fewer bytes at a time.
     pub region_blocks: usize,
     pub region_insns: usize,
-    /// Default off. On: outside loops too, a memory access that misses the TLB or fails its
-    /// check leaves the region ([`EXIT_MEM`]), as in loops with [`Options::mem_exits`]: no
-    /// `jit_fill` or `jit_step` call and no repeated access in the code. A merged group's member
-    /// leaves on the group's miss (groups span at most `MISS_EXIT_SPAN` bytes, and a load in a
-    /// group checked against the write table leaves with [`EXIT_MEM_WRITE`]).
+    /// With [`Options::mem_exits`], outside loops too: a memory access that misses the TLB or
+    /// fails its check leaves the region ([`EXIT_MEM`]), and a merged group's member leaves on
+    /// the group's miss (groups span at most `MISS_EXIT_SPAN` bytes, and a load in a group
+    /// checked against the write table leaves with [`EXIT_MEM_WRITE`]). No miss arm calls
+    /// `jit_step` or repeats the access, which makes translations about a third smaller.
+    /// Off: outside loops the miss arm asks `jit_fill`, repeats the access, and steps it when
+    /// the fill fails. Default on; a host where leaving translated code costs much more than
+    /// calling into the engine may build with it off.
     pub miss_exits: bool,
     /// Measurement only (default off): record which bytes of each body do what
     /// (`Body::census`, categories in [`census`]). The code is the same either way.
@@ -223,11 +227,10 @@ impl Default for Options {
             hint_mem: false,
             scalar_fp: true,
             neon: true,
-            compact_miss: false,
             compact_locals: true,
             region_blocks: wasmshim_translate::aot::REGION_BLOCKS,
             region_insns: wasmshim_translate::aot::REGION_INSNS,
-            miss_exits: false,
+            miss_exits: true,
             census: false,
         }
     }
@@ -495,8 +498,6 @@ enum Label {
     Next(u64),
     /// An `if` inside a block.
     If,
-    /// The blocks around a memory access with a compact miss path (`Options::compact_miss`).
-    Mem,
 }
 
 impl<'r> Emitter<'r> {
@@ -2247,65 +2248,6 @@ impl<'r> Emitter<'r> {
             }
         }
         let exits = (self.opts.mem_exits && self.in_loop()) || self.misses_leave();
-        if self.opts.compact_miss && !exits {
-            // Compact miss path: the access exists once.
-            //   block $go { block $miss { hit? else br $miss; host address; br $go }
-            //     check? fill(addr) -> L_H, br_if $go; side exit (EXIT_MEM) }
-            //   the access
-            // No register is flushed or reloaded around the fill (it runs no instruction);
-            // a failed fill (fault, page crossing, store into code, an SP check) leaves the
-            // region with nothing of the instruction run, like a loop's side exit.
-            let state = (self.cached, self.dirty);
-            let hit = self.tmp_local(0);
-            self.s().local_set(hit);
-            self.flush_pending();
-            self.s().block(BlockType::Empty);
-            self.labels.push(Label::Mem);
-            self.s().block(BlockType::Empty);
-            self.labels.push(Label::Mem);
-            self.s().local_get(hit).i32_eqz().br_if(0);
-            self.host_addr(table);
-            self.s().br(1);
-            self.s().end();
-            self.labels.pop();
-            if own {
-                self.miss_begin();
-            }
-            self.check(check);
-            self.s().if_(BlockType::Result(ValType::I32)).local_get(L_A);
-            self.s()
-                .i32_const(i32::from(table == TLB_WRITE))
-                .i32_const(size as i32);
-            self.call(Callee::Fill);
-            self.s()
-                .local_tee(L_H)
-                .i32_const(0)
-                .i32_ne()
-                .else_()
-                .i32_const(0)
-                .end()
-                .br_if(0);
-            let back = i64::from(self.len - k);
-            self.s()
-                .local_get(L_LEFT)
-                .i64_const(back)
-                .i64_add()
-                .local_set(L_LEFT);
-            self.exit_to(EXIT_MEM, pc);
-            self.s().end();
-            self.labels.pop();
-            // Only the joining paths continue: the cache is the hit path's.
-            (self.cached, self.dirty) = state;
-            self.dead = false;
-            let _ = (inputs, outputs);
-            if own {
-                self.in_miss = false;
-                self.cat_held = true;
-                self.mark(census::MEM);
-            }
-            fast(self);
-            return;
-        }
         // Hit: the access, inline. Miss (but the check passed): ask the engine to fill the TLB,
         // which gives the host address or 0 (the access needs the interpreter). The hit path
         // stays a straight line; the access code is repeated in the cold arm.

@@ -31,8 +31,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use wasmshim_aarch64_engine::profile::Profile;
-use wasmshim_aarch64_translate::A64;
 use wasmshim_aarch64_translate::aot::PageProfile;
+use wasmshim_aarch64_translate::{A64, Options};
 use wasmshim_image_pack::tar::{self, Member};
 use wasmshim_linux_elf::{Elf, PT_LOAD};
 use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entries};
@@ -325,11 +325,46 @@ pub fn sweep(image: &[u8], paths: &[String]) -> Result<(Vec<PageProfile>, Swept)
     Ok((pages, swept))
 }
 
+/// Sets the named switches of `opts`: a comma-separated list of `name=on` or `name=off`, the
+/// names those of [`Options`]' boolean fields below (anything else is an error).
+pub fn apply_opts(opts: &mut Options, list: &str) -> Result<()> {
+    for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (name, value) = match item.split_once('=') {
+            Some((name, "on")) => (name, true),
+            Some((name, "off")) => (name, false),
+            _ => bail!("translate options: {item}: expected name=on or name=off"),
+        };
+        let flag = match name {
+            "mem_exits" => &mut opts.mem_exits,
+            "merge_checks" => &mut opts.merge_checks,
+            "block_regs" => &mut opts.block_regs,
+            "carry" => &mut opts.carry,
+            "trees" => &mut opts.trees,
+            "direct_chain" => &mut opts.direct_chain,
+            "compact_locals" => &mut opts.compact_locals,
+            "miss_exits" => &mut opts.miss_exits,
+            _ => bail!("translate options: unknown switch {name}"),
+        };
+        *flag = value;
+    }
+    Ok(())
+}
+
+/// The code shape `$XTASK_TRANSLATE_OPTS` asks for (see [`apply_opts`]; the defaults
+/// without it): every translation of `cargo xtask aot`, `profile` and `web`, and of the
+/// bench's profile-built nodes.
+pub fn env_opts() -> Result<Options> {
+    let mut opts = Options::default();
+    if let Ok(list) = std::env::var("XTASK_TRANSLATE_OPTS") {
+        apply_opts(&mut opts, &list)?;
+    }
+    Ok(opts)
+}
+
 /// Translates `pages` into one relocatable object (what `$LINUX_AOT_OBJ` names when the node is
 /// built).
 pub fn translate(pages: &[PageProfile]) -> Result<(Vec<u8>, ObjectStats)> {
-    // Code-shape experiments: `$XTASK_TRANSLATE_OPTS` (see `census::apply_opts`).
-    let opts = crate::census::env_opts()?;
+    let opts = env_opts()?;
     let translated: Vec<_> = pages
         .iter()
         .map(|p| wasmshim_aarch64_translate::aot::translate_page_with(p, opts))
