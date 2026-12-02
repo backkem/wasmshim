@@ -118,8 +118,13 @@ pub(crate) struct Tty {
     edit_column: u32,
     /// The next input byte is taken literally (`^V`).
     lnext: bool,
-    /// Bytes for the master to read (a pty) or for the host (the console; drained at once).
+    /// Bytes for the master to read (a pty) or for the host (the console: drained at once, or,
+    /// with a capacity, when the embedder drains it).
     pub out: VecDeque<u8>,
+    /// The most output bytes queued before slave writes block: [`OUTPUT_CAPACITY`] for a pty;
+    /// none for the console unless the embedder sets one
+    /// ([`crate::Kernel::set_console_output_capacity`]).
+    pub out_capacity: Option<usize>,
     /// The output column (for tabs and `ONOCR`).
     column: u32,
     /// Monotonic time of the last input byte (`VTIME`'s inter-byte timer).
@@ -171,6 +176,10 @@ impl Tty {
             edit_column: 0,
             lnext: false,
             out: VecDeque::new(),
+            out_capacity: match kind {
+                TtyKind::Pty(_) => Some(OUTPUT_CAPACITY),
+                TtyKind::Console => None,
+            },
             column: 0,
             last_input: 0,
             hints: false,

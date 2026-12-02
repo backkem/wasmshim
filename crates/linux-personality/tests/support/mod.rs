@@ -77,8 +77,21 @@ pub struct Outcome {
     pub diag: Vec<String>,
     /// Virtual time at the end.
     pub now: u64,
+    /// With a console: each drain of its output, the instant and how many bytes.
+    pub drains: Vec<(u64, usize)>,
     /// The machine, for looking at its state afterwards (the VFS is public).
     pub kernel: Kernel,
+}
+
+/// A console terminal on the program's stdio (`Kernel::attach_console`), as an embedder drives
+/// one: what is typed, at which instants, and how its output is drained.
+pub struct Console {
+    /// Bytes typed at the console, each at a virtual instant.
+    pub typed: Vec<(u64, Vec<u8>)>,
+    /// `Kernel::set_console_output_capacity`; `None`: drained at once (the default console).
+    pub capacity: Option<usize>,
+    /// With a capacity: `bytes` drained every `every_ns` of virtual time while output waits.
+    pub drain: (usize, u64),
 }
 
 /// A machine to run one program on.
@@ -89,6 +102,8 @@ pub struct Machine {
     pub stdin: Vec<u8>,
     /// A network provider to attach, if any (`Kernel::set_network`).
     pub network: Option<Box<dyn wasmshim_linux::net::Network>>,
+    /// A console on stdio, if any.
+    pub console: Option<Console>,
 }
 
 impl Default for Machine {
@@ -103,6 +118,7 @@ impl Default for Machine {
             seed: 1,
             stdin: Vec::new(),
             network: None,
+            console: None,
         }
     }
 }
@@ -123,6 +139,16 @@ impl Machine {
             kernel.set_network(net);
         }
         let mut host = TestHost::new(self.seed, self.stdin);
+        let mut console = self.console;
+        if let Some(c) = &mut console {
+            kernel.attach_console(24, 80);
+            kernel.set_console_output_capacity(c.capacity);
+            c.typed.sort_by_key(|t| t.0);
+            c.typed.reverse();
+        }
+        let mut drains = Vec::new();
+        // When the console's output was last drained.
+        let mut drained_at = START_NS;
         // The CPU the kernel makes for the loaded image runs this.
         *next.borrow_mut() = Some(Start::process(Box::new(body)));
         let spawn = Spawn {
@@ -132,7 +158,13 @@ impl Machine {
         };
         kernel.spawn(&spawn, &mut host).expect("the program loads");
         let status = loop {
-            let step = kernel.run(&mut host);
+            if let Some(c) = &mut console {
+                while c.typed.last().is_some_and(|t| t.0 <= host.now) {
+                    let (_, bytes) = c.typed.pop().expect("one is due");
+                    kernel.console_input(&bytes, &mut host);
+                }
+            }
+            let mut step = kernel.run(&mut host);
             // The count of written file bytes is kept up to date as files change: after every
             // step of every test it must equal the count taken from scratch.
             assert_eq!(
@@ -140,8 +172,34 @@ impl Machine {
                 kernel.vfs.recount_written(),
                 "the count of written file bytes drifted"
             );
+            // The console, as an embedder drives it: what is typed at its instant, and a bounded
+            // console's output drained `bytes` at a time, every `every_ns`.
+            if let (Some(c), RunStatus::Wait { until }) = (&console, &step) {
+                let mut due: Option<u64> = c.typed.last().map(|t| t.0);
+                if c.capacity.is_some() && kernel.console_output_pending() > 0 {
+                    let (bytes, every) = c.drain;
+                    if host.now >= drained_at + every {
+                        let n = kernel.drain_console(bytes, &mut host);
+                        drains.push((host.now, n));
+                        drained_at = host.now;
+                        continue;
+                    }
+                    due = Some(due.map_or(drained_at + every, |d| d.min(drained_at + every)));
+                } else {
+                    drained_at = drained_at.max(host.now.saturating_sub(c.drain.1));
+                }
+                if let Some(d) = due {
+                    step = RunStatus::Wait {
+                        until: Some(until.map_or(d, |t| t.min(d))),
+                    };
+                }
+            }
             match step {
-                RunStatus::Exited(status) => break status,
+                RunStatus::Exited(status) => {
+                    let pending = kernel.console_output_pending();
+                    kernel.drain_console(pending, &mut host);
+                    break status;
+                }
                 RunStatus::Wait { until: Some(t) } => {
                     host.now = host.now.max(t);
                     assert!(
@@ -162,6 +220,7 @@ impl Machine {
             stderr: host.stderr,
             diag: host.diag,
             now: host.now,
+            drains,
             kernel,
         }
     }

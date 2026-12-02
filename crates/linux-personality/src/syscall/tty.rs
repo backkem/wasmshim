@@ -21,7 +21,7 @@ use super::SysResult;
 use crate::fd::{FileKind, FileRef, open_file};
 use crate::host::Host;
 use crate::kernel::{Kernel, Pid, Tid, WaitKey};
-use crate::objects::tty::{ConsoleDecoder, ConsoleEvent, OUTPUT_CAPACITY, Tty, TtyKind, TtyRef};
+use crate::objects::tty::{ConsoleDecoder, ConsoleEvent, Tty, TtyKind, TtyRef};
 use crate::objects::{EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDNORM, EPOLLWRNORM};
 use crate::uaccess::{read_array, write_bytes, write_u32};
 use crate::vfs::{Device, Ino};
@@ -145,7 +145,8 @@ impl Kernel {
         }
     }
 
-    /// Hands console output to the host.
+    /// Hands console output to the host, unless the console has a capacity: then it waits in
+    /// the queue for [`Kernel::drain_console`].
     pub(crate) fn flush_console(&mut self, host: &mut dyn Host) {
         if let Some(console) = &self.console {
             let mut c = console.borrow_mut();
@@ -156,12 +157,49 @@ impl Kernel {
                     c.out.extend(crate::objects::tty::READING_HINT);
                 }
             }
-            if !c.out.is_empty() {
+            if c.out_capacity.is_none() && !c.out.is_empty() {
                 let data: Vec<u8> = c.out.drain(..).collect();
                 drop(c);
                 host.stdout(&data);
             }
         }
+    }
+
+    /// Bounds the console's output: at most `capacity` bytes wait to be drained
+    /// ([`Kernel::drain_console`]), and a writer blocks while they do (`EAGAIN` when
+    /// non-blocking; a signal ends the wait), as with a pty whose master reads slowly. `None`,
+    /// the default, hands every write to [`Host::stdout`] at once: a console infinitely fast.
+    /// Stdout and stderr, both the console, share the one queue, in order. Output already
+    /// queued stays queued.
+    pub fn set_console_output_capacity(&mut self, capacity: Option<usize>) {
+        if let Some(c) = &self.console {
+            c.borrow_mut().out_capacity = capacity;
+        }
+    }
+
+    /// Console output waiting to be drained (always 0 without a capacity).
+    pub fn console_output_pending(&self) -> usize {
+        self.console.as_ref().map_or(0, |c| c.borrow().out.len())
+    }
+
+    /// Hands up to `max` bytes of the console's queued output to [`Host::stdout`], oldest
+    /// first, and wakes a writer or `tcdrain` waiting on the queue. Answers how many.
+    pub fn drain_console(&mut self, max: usize, host: &mut dyn Host) -> usize {
+        let Some(console) = self.console.clone() else {
+            return 0;
+        };
+        let (data, id) = {
+            let mut c = console.borrow_mut();
+            let n = max.min(c.out.len());
+            if n == 0 {
+                return 0;
+            }
+            c.generation += 1;
+            (c.out.drain(..n).collect::<Vec<u8>>(), c.id)
+        };
+        host.stdout(&data);
+        self.object_changed(id);
+        data.len()
     }
 
     // ---- sessions ----
@@ -511,13 +549,16 @@ impl Kernel {
         if t.hung_up {
             return Err(Errno::EIO);
         }
-        let n = match t.kind {
-            TtyKind::Console => data.len(),
-            TtyKind::Pty(_) => {
-                if t.masters == 0 {
-                    return Err(Errno::EIO);
-                }
-                let space = OUTPUT_CAPACITY.saturating_sub(t.out.len());
+        if matches!(t.kind, TtyKind::Pty(_)) && t.masters == 0 {
+            return Err(Errno::EIO);
+        }
+        // A pty's output waits for its master to read it; the console's, with a capacity, for
+        // the embedder to drain it (at the line's speed). Full, a writer blocks (a signal ends
+        // the wait); otherwise it writes what fits.
+        let n = match t.out_capacity {
+            None => data.len(),
+            Some(capacity) => {
+                let space = capacity.saturating_sub(t.out.len());
                 if space == 0 {
                     if nonblock {
                         return Err(Errno::EAGAIN);
@@ -569,7 +610,7 @@ impl Kernel {
         if readable || t.input_eof {
             ev |= EPOLLIN | EPOLLRDNORM;
         }
-        if matches!(t.kind, TtyKind::Console) || t.out.len() < OUTPUT_CAPACITY {
+        if t.out_capacity.is_none_or(|capacity| t.out.len() < capacity) {
             ev |= EPOLLOUT | EPOLLWRNORM;
         }
         (ev, t.generation)
@@ -758,7 +799,18 @@ impl Kernel {
                 0..=3 => Ok(0),
                 _ => Err(Errno::EINVAL),
             },
-            ioctl::TCSBRK | ioctl::TCSBRKP => Ok(0),
+            ioctl::TCSBRK | ioctl::TCSBRKP => {
+                // `tcdrain` (and a break, which drains first): the console's queued output is
+                // waited for, as Linux's `tty_wait_until_sent`; a signal ends the wait. A pty's
+                // output, which its master reads when it likes, is not.
+                let t = tty.borrow();
+                if !master && t.kind == TtyKind::Console && !t.out.is_empty() {
+                    let id = t.id;
+                    drop(t);
+                    return Err(self.wait_for(WaitKey::Object(id), None, None));
+                }
+                Ok(0)
+            }
             ioctl::TIOCSTI => {
                 let c = crate::uaccess::read_bytes(mm.borrow_mut().mem.as_mut(), arg, 1)?;
                 let now = self.core.slice_now;

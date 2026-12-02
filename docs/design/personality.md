@@ -82,6 +82,19 @@ terminals, the foreground group, `^C`/`^\` and `SIGWINCH` work; background group
 stopped, so `^Z` does nothing. Without a console, stdio is the host's streams and terminal
 ioctls on it are `ENOTTY`.
 
+The console's output goes to `Host::stdout` after each system call: by default every write is
+taken whole, at the instant it is made, so the console is infinitely fast, which no real
+terminal is (a guest that writes megabytes in one call moves them in no time). An embedder can
+bound it instead (`set_console_output_capacity`): output then waits in a queue of that many
+bytes, which the embedder drains when it likes (`drain_console`, `console_output_pending`), as
+a pty's master reads its output. A writer blocks while the queue is full (`EAGAIN` when
+non-blocking, a short count when part fits) and a signal ends the wait; `poll` reports the
+console writable only while there is room; `tcdrain` (`TCSBRK`) waits for the queue to empty;
+stdout and stderr, both the console, share the queue in order. The personality has no notion of
+the line's speed: draining is the embedder's, on its clock (the node's `--console-rate`,
+[node.md](node.md)). An attached console already keeps a machine from being checkpointed
+([checkpoints.md](checkpoints.md)), so a queue's bytes are never lost to one.
+
 ## Sockets
 
 - **Local:** `AF_UNIX` (stream, datagram, seqpacket, path and abstract names, `SCM_RIGHTS`) and
