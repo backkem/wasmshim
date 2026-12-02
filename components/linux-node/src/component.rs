@@ -234,6 +234,19 @@ fn fail(msg: &str) -> ! {
 
 const DEADLOCK: &str = "guest deadlock: every thread is blocked with no deadline";
 
+/// The interfaces netlink, `/proc/net` and the interface ioctls report: `--iface`, or else the
+/// socket provider's own ([`crate::net::SocketExt::interfaces`]).
+fn provider_interfaces(ext: &dyn NodeExt, cfg: &mut Config) {
+    #[cfg(feature = "net")]
+    if cfg.interfaces.is_empty()
+        && let Some(found) = ext.socket_ext().and_then(|e| e.interfaces())
+    {
+        cfg.interfaces = found;
+    }
+    #[cfg(not(feature = "net"))]
+    let _ = (ext, cfg);
+}
+
 /// What wakes the run loop besides its own deadlines: the network pumps (`net` builds) and the
 /// console pump.
 #[cfg(feature = "net")]
@@ -399,6 +412,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     let (frontend, tier) = crate::frontend(opts.engine);
     // Shared so control calls can read it while `run` waits; never borrowed across an await.
     let mut cfg = opts.config.to_config();
+    provider_interfaces(ext.as_ref(), &mut cfg);
     ext.config(&mut cfg);
     let kernel = std::rc::Rc::new(std::cell::RefCell::new(Kernel::new(
         cfg,
@@ -451,6 +465,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
                 vfs.mount_image(Box::new(cached))
                     .map_err(|e| format!("image {image:?}: {e}"))?;
                 let mut cfg = cfg.to_config();
+                provider_interfaces(ext2.as_ref(), &mut cfg);
                 ext2.config(&mut cfg);
                 Ok((vfs, crate::frontend(engine).0, cfg))
             }),

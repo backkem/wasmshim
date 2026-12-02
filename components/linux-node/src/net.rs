@@ -116,6 +116,13 @@ pub trait SocketExt {
         let _ = name;
         None
     }
+    /// The provider's interfaces besides `lo`, in index order (index 2, 3, ...), for netlink,
+    /// `/proc/net` and the interface ioctls; `None` when it does not know them (then only
+    /// `--iface` names any). Asked once, when the node starts, and only if no `--iface` is given.
+    /// A wasmnet embedder answers from `wasmnet:sockets-ext/interfaces`.
+    fn interfaces(&self) -> Option<Vec<wasmshim_linux::NetInterface>> {
+        None
+    }
 }
 
 /// A datagram an ICMP echo socket received: its bytes, its sender and the hop limit it came

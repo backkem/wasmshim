@@ -44,7 +44,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--console-hints` | off | an in-band marker on output when a reader waits for input |
 | `--hostname H` | `linux` | `uname -n` |
 | `--kernel-release`, `--kernel-version`, `--kernel-builder` | `6.6.0`, `#1 SMP PREEMPT`, `linux` | what `uname` and `/proc/version` report |
-| `--iface NAME,mac=..[,mtu=N][,addr=A/P]...` | none | an interface besides `lo` that netlink reports (descriptive only) |
+| `--iface NAME,mac=..[,mtu=N][,addr=A/P]...` | the provider's | an interface besides `lo` that netlink, `/proc/net` and the interface ioctls report (descriptive only); without any, the socket provider's own (`SocketExt::interfaces`, `net` builds) |
 | `--host-loopback` | off | loopback traffic with no local listener goes to the network |
 | `--dns-stub ADDR[:PORT]` | off | the DNS stub answers the guest's UDP queries to that address (port 53 unless given) from the embedder's name lookup ([below](#the-dns-stub); `net` builds only) |
 
@@ -118,7 +118,8 @@ An embedder that needs more than the plain node depends on `wasmshim-linux-node`
 | `stop(&Stop, &mut StopTarget)` | the debugger ([debug-hooks.md](debug-hooks.md)) |
 
 `net::SocketExt` adds what `wasi:sockets@0.3` lacks: `abort` (RST) and `set_no_delay`,
-`icmp_create` (unprivileged ping sockets), and provider ids plus `reclaim_*` for checkpoints of
+`icmp_create` (unprivileged ping sockets), `interfaces` (what netlink reports, when no `--iface`
+is given), and provider ids plus `reclaim_*` for checkpoints of
 idle and listening sockets, and `resolve` (a name's addresses, for the DNS stub, below). Without
 it an abort is a FIN, `TCP_NODELAY` is accepted and ignored, a ping socket is `EACCES`, socket
 checkpoints are refused and the stub answers `SERVFAIL`.

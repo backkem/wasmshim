@@ -103,7 +103,7 @@ ioctls on it are `ENOTTY`.
 - **Netlink:** `NETLINK_ROUTE` `RTM_GETLINK`/`RTM_GETADDR`/`RTM_GETROUTE` dumps, enough for
   `getifaddrs`, `ip addr` and `ip route`/`route`. The routes are the main table's subnet routes of
   the configured addresses (no gateway is known, so no default route). The interfaces are
-  `Config::interfaces` (the node's `--iface`).
+  `Config::interfaces`: the node's `--iface`, or its socket provider's (`SocketExt::interfaces`).
 
 `SOCK_RAW` is `EPERM`; other families are `EAFNOSUPPORT`.
 
