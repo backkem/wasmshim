@@ -8,6 +8,7 @@
 
 #[cfg(not(test))]
 mod component;
+pub mod dns;
 #[cfg(all(not(test), feature = "jit"))]
 mod jit;
 #[cfg(all(not(test), feature = "net"))]
@@ -69,6 +70,10 @@ pub struct Options {
     pub console: Option<(u16, u16)>,
     /// `--console-hints`: the console signals a waiting reader in band.
     pub console_hints: bool,
+    /// `--dns-stub ADDR`: the DNS stub ([`dns`]) answers the guest's UDP queries to this address
+    /// (a bare IP address means port 53) from the embedder's name lookup. Only a build with the
+    /// `net` feature accepts it.
+    pub dns_stub: Option<std::net::SocketAddr>,
     pub env: Vec<String>,
     /// The guest program and its arguments (`argv[0]` is the path to execute).
     pub argv: Vec<String>,
@@ -107,6 +112,20 @@ impl ConfigOpts {
             ..Config::default()
         }
     }
+}
+
+/// `--dns-stub`: `ADDR` (port 53), `ADDR:PORT` or `[ADDR6]:PORT`.
+pub fn parse_stub(s: &str) -> Result<std::net::SocketAddr, String> {
+    let addr = match s.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, 53),
+        Err(_) => s
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| format!("--dns-stub: expected ADDR or ADDR:PORT, got {s}"))?,
+    };
+    if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+        return Err(format!("--dns-stub: {s} cannot be listened at"));
+    }
+    Ok(addr)
 }
 
 /// The console size when `--console` names none: columns, rows.
@@ -152,6 +171,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         profile_out: None,
         console: None,
         console_hints: false,
+        dns_stub: None,
         env: Vec::new(),
         argv: Vec::new(),
     };
@@ -201,6 +221,12 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                     );
                 }
                 o.profile_out = Some(value("--profile-out")?);
+            }
+            "--dns-stub" => {
+                if !cfg!(feature = "net") {
+                    return Err("--dns-stub: this node is built without the `net` feature".into());
+                }
+                o.dns_stub = Some(parse_stub(&value("--dns-stub")?)?);
             }
             "--jit-threshold" => {
                 o.jit_threshold = Some(
@@ -837,6 +863,29 @@ mod tests {
         if cfg!(feature = "profile-out") {
             let e = parse_args(&s(&["--profile-out", "/out/p", "/bin/sh"])).unwrap_err();
             assert_eq!(e, "--profile-out needs --engine profile");
+        }
+    }
+
+    #[test]
+    fn dns_stub_needs_net_and_an_address_to_listen_at() {
+        let stub = parse_args(&s(&["--dns-stub", "127.0.0.53", "/bin/sh"]));
+        if cfg!(feature = "net") {
+            assert_eq!(
+                stub.unwrap().dns_stub,
+                Some("127.0.0.53:53".parse().unwrap())
+            );
+        } else {
+            let e = stub.unwrap_err();
+            assert!(e.contains("without the `net` feature"), "{e}");
+        }
+        assert_eq!(
+            parse_stub("127.0.0.53:5353"),
+            Ok("127.0.0.53:5353".parse().unwrap())
+        );
+        assert_eq!(parse_stub("[::1]:53"), Ok("[::1]:53".parse().unwrap()));
+        assert_eq!(parse_stub("::1"), Ok("[::1]:53".parse().unwrap()));
+        for bad in ["0.0.0.0", "127.0.0.53:0", "224.0.0.251", "resolver", ""] {
+            assert!(parse_stub(bad).is_err(), "{bad}");
         }
     }
 

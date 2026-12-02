@@ -53,6 +53,11 @@ pub struct Shared {
     socks: RefCell<BTreeMap<u64, Entry>>,
     /// What the embedder's socket provider adds beyond `wasi:sockets` ([`SocketExt`]).
     ext: RefCell<Option<Rc<dyn SocketExt>>>,
+    /// The DNS stub's address (`--dns-stub`), if it answers.
+    dns_stub: Cell<Option<SocketAddr>>,
+    /// DNS lookups in flight, by the kernel socket that asked: such a socket cannot be
+    /// checkpointed until its answer is queued.
+    lookups: RefCell<BTreeMap<u64, usize>>,
 }
 
 /// What a socket provider may offer beyond standard `wasi:sockets@0.3`: TCP abort (RST) and
@@ -104,6 +109,14 @@ pub trait SocketExt {
     fn checkpoints(&self) -> bool {
         false
     }
+    /// Looks up the addresses of `name` (no trailing dot), for the DNS stub (`--dns-stub`,
+    /// [`crate::dns`]); `None` when the provider has no name lookup, and the stub then answers
+    /// `SERVFAIL`. A wasmnet or wasmtime embedder answers it from
+    /// `wasi:sockets/ip-name-lookup`.
+    fn resolve(&self, name: &str) -> Option<Pin<Box<dyn Future<Output = crate::dns::Lookup>>>> {
+        let _ = name;
+        None
+    }
 }
 
 /// A datagram an ICMP echo socket received: its bytes, its sender and the hop limit it came
@@ -134,6 +147,12 @@ impl Shared {
     /// Installs the provider's extensions (once, before the kernel opens a socket).
     pub fn set_socket_ext(&self, ext: Option<Rc<dyn SocketExt>>) {
         *self.ext.borrow_mut() = ext;
+    }
+
+    /// Where the DNS stub answers (`--dns-stub`), or nowhere (once, before the kernel opens a
+    /// socket).
+    pub fn set_dns_stub(&self, at: Option<SocketAddr>) {
+        self.dns_stub.set(at);
     }
 
     fn ext(&self) -> Option<Rc<dyn SocketExt>> {
@@ -547,6 +566,12 @@ impl Network for WasiNet {
             .collect()
     }
 
+    /// The DNS stub (`--dns-stub`), over UDP only: TCP to it is refused, as at a port nobody
+    /// listens on.
+    fn serves(&self, addr: SocketAddr, proto: Proto) -> bool {
+        proto == Proto::Udp && self.shared.dns_stub.get() == Some(addr)
+    }
+
     /// The provider's ids of the WASI sockets behind `sock` (one, or two for a dual-stack
     /// wildcard). An idle socket that never bound has none.
     fn checkpoint(&self, sock: &NetRef) -> Result<Vec<u8>, String> {
@@ -554,6 +579,9 @@ impl Network for WasiNet {
             return Err("this network provider cannot checkpoint sockets".to_owned());
         };
         let id = sock.borrow().id;
+        if self.shared.lookups.borrow().contains_key(&id) {
+            return Err("a DNS lookup of the stub is in flight".to_owned());
+        }
         let mut out = Vec::new();
         let no_id = || "the provider has no id for a socket".to_owned();
         match self.shared.entry(id).map(|e| e.handle) {
@@ -1066,6 +1094,48 @@ async fn udp_rx_pump(shared: Rc<Shared>, s: NetRef, u: Rc<UdpSocket>, pump: Rc<N
     }
 }
 
+/// A query `s` sent to the DNS stub at `stub`: answered at once, or once the embedder's lookup
+/// ([`SocketExt::resolve`]) comes back, as a datagram from `stub` on `s`.
+fn stub_query(shared: &Rc<Shared>, s: &NetRef, stub: SocketAddr, data: &[u8]) {
+    let ask = match crate::dns::query(data) {
+        crate::dns::Query::Drop => return,
+        crate::dns::Query::Reply(reply) => {
+            s.borrow_mut().push_datagram(reply, stub);
+            mark(shared, s);
+            return;
+        }
+        crate::dns::Query::Lookup(ask) => ask,
+    };
+    let Some(lookup) = shared.ext().and_then(|e| e.resolve(&ask.name)) else {
+        let reply = crate::dns::answer(&ask, &crate::dns::Lookup::Failed);
+        s.borrow_mut().push_datagram(reply, stub);
+        mark(shared, s);
+        return;
+    };
+    let id = s.borrow().id;
+    *shared.lookups.borrow_mut().entry(id).or_default() += 1;
+    let (shared2, s) = (shared.clone(), s.clone());
+    spawn(shared, async move {
+        let found = lookup.await;
+        let reply = crate::dns::answer(&ask, &found);
+        {
+            let mut l = shared2.lookups.borrow_mut();
+            if let Some(n) = l.get_mut(&id) {
+                *n -= 1;
+                if *n == 0 {
+                    l.remove(&id);
+                }
+            }
+        }
+        // A socket closed meanwhile drops the answer, as Linux drops a datagram for a port
+        // nobody holds any more.
+        if !s.borrow().closed {
+            s.borrow_mut().push_datagram(reply, stub);
+            mark(&shared2, &s);
+        }
+    });
+}
+
 async fn udp_tx_pump(shared: Rc<Shared>, s: NetRef, socks: Vec<Rc<UdpSocket>>, pump: Rc<Notify>) {
     loop {
         let g = pump.generation();
@@ -1084,6 +1154,11 @@ async fn udp_tx_pump(shared: Rc<Shared>, s: NetRef, socks: Vec<Rc<UdpSocket>>, p
         let Some(dst) = to.or(peer) else {
             continue;
         };
+        if shared.dns_stub.get() == Some(dst) {
+            // The stub answers it; nothing leaves the node.
+            stub_query(&shared, &s, dst, &data);
+            continue;
+        }
         let fam = family(&dst);
         let Some(u) = socks.iter().find(|u| u.get_address_family() == fam) else {
             continue;

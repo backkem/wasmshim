@@ -46,6 +46,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--kernel-release`, `--kernel-version`, `--kernel-builder` | `6.6.0`, `#1 SMP PREEMPT`, `linux` | what `uname` and `/proc/version` report |
 | `--iface NAME,mac=..[,mtu=N][,addr=A/P]...` | none | an interface besides `lo` that netlink reports (descriptive only) |
 | `--host-loopback` | off | loopback traffic with no local listener goes to the network |
+| `--dns-stub ADDR[:PORT]` | off | the DNS stub answers the guest's UDP queries to that address (port 53 unless given) from the embedder's name lookup ([below](#the-dns-stub); `net` builds only) |
 
 The exit status is the guest's (128 + signal number for a signal death). The node itself exits
 with 125 for bad options, a missing image or a guest deadlock (every thread blocked, nothing
@@ -118,8 +119,45 @@ An embedder that needs more than the plain node depends on `wasmshim-linux-node`
 
 `net::SocketExt` adds what `wasi:sockets@0.3` lacks: `abort` (RST) and `set_no_delay`,
 `icmp_create` (unprivileged ping sockets), and provider ids plus `reclaim_*` for checkpoints of
-idle and listening sockets. Without it an abort is a FIN, `TCP_NODELAY` is accepted and
-ignored, a ping socket is `EACCES` and socket checkpoints are refused.
+idle and listening sockets, and `resolve` (a name's addresses, for the DNS stub, below). Without
+it an abort is a FIN, `TCP_NODELAY` is accepted and ignored, a ping socket is `EACCES`, socket
+checkpoints are refused and the stub answers `SERVFAIL`.
+
+## The DNS stub
+
+A guest's resolver (musl's, glibc's, busybox's, toybox's) asks the nameserver its
+`/etc/resolv.conf` names, over UDP port 53, and nothing in a node answers there: the image has
+no resolver daemon, and a WASI host's own name lookup (`wasi:sockets/ip-name-lookup`) is a call,
+not a server. With `--dns-stub 127.0.0.53` (and an image whose `/etc/resolv.conf` says
+`nameserver 127.0.0.53`) the node plays the daemon that address names on a Linux machine
+(systemd-resolved's stub listener):
+
+- **The personality** only lets the provider claim the address: `Network::serves(addr, proto)`
+  ([personality.md](personality.md#sockets)). A datagram to a claimed port of this host goes to
+  the provider like one to another host; a guest socket bound there takes precedence; TCP to
+  it is refused.
+- **The stub**, [`dns.rs`](../../components/linux-node/src/dns.rs), is pure: it reads a query
+  and builds the answer (`A`, `AAAA`, `NODATA`, `NXDOMAIN`, `SERVFAIL`, `NOTIMP`, `FORMERR`,
+  `REFUSED`, `BADVERS`, `TC` past 512 bytes or the client's EDNS size, an OPT record echoed;
+  its table of answers is in the module's docs). Any bytes give an answer or nothing.
+- **The provider** (`WasiNet`) hands each query the guest sent to the stub's address to it
+  instead of a WASI socket, asks the embedder's `SocketExt::resolve(name)` for the addresses,
+  and queues the answer on the guest's socket from the stub's address. Nothing leaves the
+  node. A wasmnet or wasmtime embedder answers `resolve` from `wasi:sockets/ip-name-lookup`;
+  wasmnet's netstack resolves `.local` names by multicast DNS behind it.
+
+The answer arrives as any provider event does, collected at the start of a kernel run, so its
+timing and bytes follow the embedder's virtual clock. A socket with a lookup in flight cannot be
+checkpointed. Where it departs from Linux: the stub is part of the node, not a guest process (no
+`/proc` entry, no socket of its own in `ss`), it answers over UDP only (a truncated answer cannot
+be fetched again over TCP; answers fit in 512 bytes unless a name has more than about 30
+addresses), and it caches nothing (TTL 0). Not modelled: DNSSEC, other record types, reverse
+lookups unless the embedder resolves the `arpa` name, search domains (the guest's resolver
+appends them itself).
+
+Not chosen: the stub in the personality (a protocol codec in the layer that models the kernel,
+where on Linux a userspace daemon answers), and the node calling `wasi:sockets/ip-name-lookup`
+itself (a new import of every `net` node; an embedder that wants it serves `resolve` from it).
 
 **Paused start.** `park` receives a `Restorer`: the `Rc<RefCell<Kernel>>` to replace, the loop
 to wake, and `make()`, which mounts a fresh image and builds a frontend and configuration. To

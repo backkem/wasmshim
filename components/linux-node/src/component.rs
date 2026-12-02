@@ -416,6 +416,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     #[cfg(feature = "net")]
     {
         shared.set_socket_ext(ext.socket_ext());
+        shared.set_dns_stub(opts.dns_stub);
         kernel
             .borrow_mut()
             .set_network(Box::new(crate::net::WasiNet::new(shared.clone())));
