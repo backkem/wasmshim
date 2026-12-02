@@ -42,6 +42,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--ns-per-insn N` | 1 | virtual nanoseconds per retired instruction |
 | `--console`, `--console-size COLSxROWS` | off, 80x24 | stdio is a terminal; stdin is raw keystrokes |
 | `--console-hints` | off | an in-band marker on output when a reader waits for input |
+| `--console-rate BYTES` | off | the console's line speed, in bytes a second of the node's clock ([below](#the-consoles-line-speed); needs `--console`) |
 | `--hostname H` | `linux` | `uname -n` |
 | `--kernel-release`, `--kernel-version`, `--kernel-builder` | `6.6.0`, `#1 SMP PREEMPT`, `linux` | what `uname` and `/proc/version` report |
 | `--iface NAME,mac=..[,mtu=N][,addr=A/P]...` | the provider's | an interface besides `lo` that netlink, `/proc/net` and the interface ioctls report (descriptive only); without any, the socket provider's own (`SocketExt::interfaces`, `net` builds) |
@@ -91,13 +92,31 @@ net: install SocketExt, attach the WASI provider; console: attach, spawn the std
 NodeExt::start_devices
 paused? NodeExt::park(Restorer), wait until NodeExt::restored()   else Kernel::spawn
 loop: console input -> NodeExt::before_run -> Kernel::run -> NodeExt::after_run
-      Exited(status) -> stop;  Wait { until } -> wait for the deadline, a socket, input
+      -> --console-rate: drain what the line carried (a writer it frees runs at once)
+      Exited(status) -> stop;  Wait { until } -> wait for the deadline (or the line's), a socket, input
 --stats; exit with the guest's status
 ```
 
 Waiting arms a WASI `wait-until` timer and never cancels it (a timer that fires late causes one
 spurious wake-up). Socket pumps and the console pump are async tasks inside `run` that wake the
 loop through a level-triggered notifier.
+
+### The console's line speed
+
+`--console-rate BYTES` is what a serial console's line speed is. Without it the console takes
+every write whole at the instant it is made: it is infinitely fast, which is where it departs
+from any real terminal, and a guest that writes megabytes in one system call (toybox's `yes`
+writes with large `writev`s; `cat /dev/zero`, `dd bs=4M`) moves them while the guest's clock
+barely moves, since the CPU's pace (`--ns-per-insn`) bounds instructions, not bytes. With it,
+the personality bounds the console's output at `CONSOLE_QUEUE` (4096) bytes
+([personality.md](personality.md), "Terminals"), a writer blocks while they wait (a signal
+ends the wait: `^C` stops `yes`), and after each `Kernel::run` the loop drains what the line
+has carried by then (`ConsoleLine`, a token bucket: the rate, and a burst of 20 ms of it); while
+output waits, the loop's deadline is when the line can carry the next of it, so the node's
+clock moves on while a writer waits. Over any span of the node's clock the host gets at most a
+burst plus the rate times the span. At exit, whatever still waits goes out at once. Off by
+default: a node that does not ask behaves as before. On a deterministic host the bytes come out
+at the same instants every run.
 
 ## Extension points
 

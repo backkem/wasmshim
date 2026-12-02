@@ -440,6 +440,11 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     let console = opts.console.map(|(cols, rows)| {
         kernel.borrow_mut().attach_console(rows, cols);
         kernel.borrow_mut().set_console_hints(opts.console_hints);
+        if opts.console_rate.is_some() {
+            kernel
+                .borrow_mut()
+                .set_console_output_capacity(Some(crate::CONSOLE_QUEUE));
+        }
         let c = std::rc::Rc::new(ConsoleIn::default());
         wit_bindgen::spawn_local(console_pump(c.clone(), shared.clone()));
         c
@@ -481,6 +486,10 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
         }
     }
     let started = monotonic_clock::now();
+    // `--console-rate`: the console's output goes down a line of that speed, on the node's clock.
+    let mut line = opts
+        .console_rate
+        .map(|rate| crate::ConsoleLine::new(rate, device_now()));
     let status = loop {
         if let Some(c) = &console {
             let typed = std::mem::take(&mut *c.data.borrow_mut());
@@ -496,8 +505,30 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
         let console_open = console.as_ref().is_some_and(|c| !c.eof_delivered.get());
         let ran = kernel.borrow_mut().run(&mut host);
         ext.after_run(&mut kernel.borrow_mut());
+        // What the line carries now; a writer it frees runs before time moves on.
+        let mut line_due = None;
+        if let Some(line) = &mut line {
+            let mut k = kernel.borrow_mut();
+            let n = line.take(device_now(), k.console_output_pending());
+            if n > 0 && k.drain_console(n, &mut host) > 0 && !matches!(ran, RunStatus::Exited(_)) {
+                continue;
+            }
+            line_due = line.due(k.console_output_pending());
+        }
+        let ran = match (ran, line_due) {
+            (RunStatus::Wait { until }, Some(due)) => RunStatus::Wait {
+                until: Some(until.map_or(due, |t| t.min(due))),
+            },
+            (ran, _) => ran,
+        };
         match ran {
-            RunStatus::Exited(status) => break status,
+            RunStatus::Exited(status) => {
+                // Whatever still waits for the line goes out at once: nothing is lost at exit.
+                let mut k = kernel.borrow_mut();
+                let pending = k.console_output_pending();
+                k.drain_console(pending, &mut host);
+                break status;
+            }
             // Without a network or a console nothing but time can wake the guest.
             #[cfg(not(feature = "net"))]
             // `t` is on the node's clock: after a restore it differs from the host's.

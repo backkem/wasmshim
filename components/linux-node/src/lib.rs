@@ -70,6 +70,10 @@ pub struct Options {
     pub console: Option<(u16, u16)>,
     /// `--console-hints`: the console signals a waiting reader in band.
     pub console_hints: bool,
+    /// `--console-rate BYTES`: the console's line speed, in bytes a second of the node's clock
+    /// ([`ConsoleLine`]); a writer blocks while [`CONSOLE_QUEUE`] bytes wait. None by default:
+    /// the console takes every write at once.
+    pub console_rate: Option<u64>,
     /// `--dns-stub ADDR`: the DNS stub ([`dns`]) answers the guest's UDP queries to this address
     /// (a bare IP address means port 53) from the embedder's name lookup. Only a build with the
     /// `net` feature accepts it.
@@ -171,6 +175,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         profile_out: None,
         console: None,
         console_hints: false,
+        console_rate: None,
         dns_stub: None,
         env: Vec::new(),
         argv: Vec::new(),
@@ -185,6 +190,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 o.console.get_or_insert(DEFAULT_CONSOLE);
             }
             "--console-hints" => o.console_hints = true,
+            "--console-rate" => o.console_rate = Some(parse_rate(&value("--console-rate")?)?),
             "--console-size" => {
                 o.console = Some(parse_size(&value("--console-size")?)?);
             }
@@ -283,6 +289,9 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     }
     if o.profile_out.is_some() && o.engine != EngineChoice::Profile {
         return Err("--profile-out needs --engine profile".into());
+    }
+    if o.console_rate.is_some() && o.console.is_none() {
+        return Err("--console-rate needs --console".into());
     }
     if o.argv.is_empty() {
         return Err("usage: linux-node [options] [--] PROGRAM [ARGS...]".into());
@@ -761,9 +770,153 @@ impl Lookups {
     }
 }
 
+/// What `--console-rate` bounds the console's output queue at: a writer blocks once this much
+/// waits to go down the line (about Linux's tty output buffer).
+pub const CONSOLE_QUEUE: usize = 4096;
+
+/// The console's line speed (`--console-rate`), on the node's clock: what a serial console's
+/// baud rate is. Without it the console is infinitely fast (every write handed to the host at
+/// once, at the instant it is made), which is where it departs from any real terminal: a guest
+/// that writes megabytes in one system call (`yes`, `cat /dev/zero`) moves them in no time.
+///
+/// A token bucket: the line earns `rate` bytes a second, holds at most a burst of 20 ms of
+/// them, and an idle line earns nothing past that burst. Over any span of the node's clock it
+/// carries at most `burst + rate x span` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsoleLine {
+    rate: u64,
+    burst: u64,
+    /// The node instant the bucket was last filled to.
+    at: u64,
+    /// Earned and not yet spent, in byte-nanoseconds (bytes x 1e9), at most `burst x 1e9`.
+    earned: u128,
+}
+
+const NS: u128 = 1_000_000_000;
+
+impl ConsoleLine {
+    /// A line of `rate` bytes a second (positive), full at node instant `now`.
+    pub fn new(rate: u64, now: u64) -> Self {
+        let rate = rate.max(1);
+        let burst = (rate / 50).max(1);
+        Self {
+            rate,
+            burst,
+            at: now,
+            earned: u128::from(burst) * NS,
+        }
+    }
+
+    /// The most bytes it carries at once (20 ms of its speed).
+    pub fn burst(&self) -> u64 {
+        self.burst
+    }
+
+    fn fill(&mut self, now: u64) {
+        if now > self.at {
+            let more = u128::from(self.rate) * u128::from(now - self.at);
+            self.earned = (self.earned + more).min(u128::from(self.burst) * NS);
+            self.at = now;
+        }
+    }
+
+    /// How many of `pending` bytes go down the line at node instant `now`; they are spent.
+    pub fn take(&mut self, now: u64, pending: usize) -> usize {
+        self.fill(now);
+        let n = (self.earned / NS).min(pending as u128);
+        self.earned -= n * NS;
+        // `n` is at most `pending`, a usize.
+        usize::try_from(n).unwrap_or(pending)
+    }
+
+    /// When the line can next carry the front of `pending` bytes (as much of it as a burst
+    /// holds), as a node instant; `None` with nothing pending.
+    pub fn due(&self, pending: usize) -> Option<u64> {
+        if pending == 0 {
+            return None;
+        }
+        let need = (pending as u128).min(u128::from(self.burst)) * NS;
+        if self.earned >= need {
+            return Some(self.at);
+        }
+        let wait = (need - self.earned).div_ceil(u128::from(self.rate));
+        Some(
+            self.at
+                .saturating_add(u64::try_from(wait).unwrap_or(u64::MAX)),
+        )
+    }
+}
+
+/// `--console-rate`: a positive number of bytes a second.
+pub fn parse_rate(s: &str) -> Result<u64, String> {
+    match s.parse::<u64>() {
+        Ok(0) | Err(_) => Err(format!(
+            "--console-rate: expected a positive number of bytes a second, got {s}"
+        )),
+        Ok(n) => Ok(n),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A console line carries at most `burst + rate x span` bytes over any span, and all of
+    /// what waits, given time; `due` names the instant `take` gives something.
+    #[test]
+    fn a_console_line_keeps_its_speed() {
+        for &(rate, writes) in &[
+            (1_000u64, 7usize),
+            (262_144, 40_000),
+            (3, 1),
+            (1_000_000, 100),
+        ] {
+            let mut line = ConsoleLine::new(rate, 0);
+            let mut now = 0u64;
+            let mut pending = 0usize;
+            let mut carried: Vec<(u64, usize)> = Vec::new();
+            let mut written = 0usize;
+            // A writer that tops the queue up to CONSOLE_QUEUE whenever it can, 200 times.
+            for _ in 0..200 {
+                let add = (CONSOLE_QUEUE - pending).min(writes);
+                pending += add;
+                written += add;
+                let n = line.take(now, pending);
+                pending -= n;
+                if n > 0 {
+                    carried.push((now, n));
+                }
+                // A due instant is when the line gives something (or now, if it can at once).
+                let Some(due) = line.due(pending) else {
+                    now += 1_000_000;
+                    continue;
+                };
+                assert!(due >= now);
+                now = due;
+                let before = line;
+                let n = line.take(now, pending);
+                assert!(n > 0, "due at {now} gives nothing ({before:?})");
+                pending -= n;
+                carried.push((now, n));
+            }
+            for (i, &(t0, _)) in carried.iter().enumerate() {
+                let mut sum = 0u128;
+                for &(t, n) in &carried[i..] {
+                    sum += n as u128;
+                    let span = u128::from(t - t0);
+                    assert!(
+                        sum <= u128::from(line.burst()) + u128::from(rate) * span / NS,
+                        "rate {rate}: {sum} bytes from {t0} to {t}"
+                    );
+                }
+            }
+            let total: usize = carried.iter().map(|c| c.1).sum();
+            assert_eq!(total + pending, written);
+        }
+        assert_eq!(ConsoleLine::new(5, 0).due(0), None);
+        assert!(parse_rate("0").is_err() && parse_rate("x").is_err());
+        assert_eq!(parse_rate("262144"), Ok(262_144));
+    }
 
     fn poll_once<F: std::future::Future>(f: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
         f.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
@@ -874,6 +1027,14 @@ mod tests {
         let o = parse_args(&s(&["--console-size", "132x43", "/bin/sh"])).unwrap();
         assert_eq!(o.console, Some((132, 43)));
         assert!(parse_args(&s(&["--console-size", "80", "/bin/sh"])).is_err());
+        assert_eq!(o.console_rate, None);
+        let o = parse_args(&s(&["--console", "--console-rate", "262144", "/bin/sh"])).unwrap();
+        assert_eq!(o.console_rate, Some(262_144));
+        assert!(
+            parse_args(&s(&["--console-rate", "262144", "/bin/sh"])).is_err(),
+            "needs --console"
+        );
+        assert!(parse_args(&s(&["--console", "--console-rate", "0", "/bin/sh"])).is_err());
         let o = parse_args(&s(&["--engine", "profile", "/bin/sh"])).unwrap();
         assert_eq!(o.engine, EngineChoice::Profile);
         assert_eq!(o.profile_out, None);

@@ -23,6 +23,9 @@ compares the two can tell ([cpu.md](design/cpu.md)).
 - **Standard input without `--console`** is a synchronous host call: a read blocks every guest
   thread, `O_NONBLOCK` is ignored, and `poll` always reports it readable. A program that
   multiplexes stdin with sockets or timers stalls. Use `--console`.
+- **The console is infinitely fast by default**: every write to it is taken whole at once, so
+  a program that writes megabytes in one call (`yes`, `cat /dev/zero`) moves them in no
+  virtual time. `--console-rate` gives it a line speed ([node.md](design/node.md)).
 - **Pid 1 gets every signal.** Linux delivers to pid 1 only the signals it has a handler for;
   here `kill 1` and Ctrl-C end a program that runs as pid 1, which is what most programs here
   do.
