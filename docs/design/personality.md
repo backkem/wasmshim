@@ -94,6 +94,12 @@ ioctls on it are `ENOTTY`.
   syscalls and reports changed sockets through `take_changed`. TCP, UDP and unprivileged ICMP
   echo sockets are supported. `Config::host_loopback` sends loopback traffic that finds no
   local listener to the provider.
+- **Served addresses:** a provider may stand in for a service at an address of this host
+  (`Network::serves(addr, proto)`): a datagram to such a port that no guest socket is bound
+  to goes to the provider, and a `connect` there too, as if to another host; a guest socket
+  bound there takes precedence, as a daemon would. Unclaimed ports behave as before (a lost
+  datagram, `ECONNREFUSED`). The node's DNS stub (`--dns-stub`, [node.md](node.md#the-dns-stub))
+  is one; the personality knows nothing of what is served.
 - **Netlink:** `NETLINK_ROUTE` `RTM_GETLINK`/`RTM_GETADDR` dumps, enough for `getifaddrs`.
 
 `SOCK_RAW` is `EPERM`; other families are `EAFNOSUPPORT`.

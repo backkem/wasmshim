@@ -87,6 +87,8 @@ pub struct Machine {
     /// Seeds the host's entropy (`getrandom`, `AT_RANDOM`, `/dev/urandom`).
     pub seed: u64,
     pub stdin: Vec<u8>,
+    /// A network provider to attach, if any (`Kernel::set_network`).
+    pub network: Option<Box<dyn wasmshim_linux::net::Network>>,
 }
 
 impl Default for Machine {
@@ -100,6 +102,7 @@ impl Default for Machine {
             },
             seed: 1,
             stdin: Vec::new(),
+            network: None,
         }
     }
 }
@@ -116,6 +119,9 @@ impl Machine {
         let next = Rc::new(RefCell::new(None));
         let frontend = ScriptedFrontend { next: next.clone() };
         let mut kernel = Kernel::new(self.config, Arch::Aarch64, Box::new(frontend), vfs);
+        if let Some(net) = self.network {
+            kernel.set_network(net);
+        }
         let mut host = TestHost::new(self.seed, self.stdin);
         // The CPU the kernel makes for the loaded image runs this.
         *next.borrow_mut() = Some(Start::process(Box::new(body)));

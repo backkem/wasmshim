@@ -268,6 +268,20 @@ pub trait Network {
     /// deterministic order.
     fn take_changed(&mut self) -> Vec<u64>;
 
+    /// Whether the provider stands in for a service at `addr`, an address of this host (a
+    /// loopback address, the unspecified address or one of the node's own), for `proto`.
+    ///
+    /// Traffic to this host normally stays in the kernel: a datagram to a port nobody bound is
+    /// lost and a `connect` to one is `ECONNREFUSED`, as on Linux. A port the provider serves
+    /// is instead reached like another host's: datagrams and connections go to the provider.
+    /// A socket a guest binds to the same address and port takes precedence, as a daemon
+    /// listening there would on Linux. The default serves nothing (the node's DNS stub,
+    /// `--dns-stub`, is one such service).
+    fn serves(&self, addr: SocketAddr, proto: Proto) -> bool {
+        let _ = (addr, proto);
+        false
+    }
+
     /// The provider's own record of a quiescent `sock` (idle or listening, nothing queued) for
     /// a checkpoint: opaque bytes [`Network::restore`] understands. A provider
     /// that cannot checkpoint its sockets refuses, and the checkpoint fails loudly.

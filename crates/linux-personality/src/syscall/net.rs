@@ -385,6 +385,20 @@ impl Kernel {
         self.cfg.host_loopback && self.net.is_some()
     }
 
+    /// Does traffic to `to`, a port of this host nobody in the node bound, go to the provider:
+    /// `host_loopback`, or a service the provider stands in for ([`crate::net::Network::serves`])?
+    fn to_provider(&self, to: &SockName, stream: bool) -> bool {
+        let SockName::Inet(a) = to else {
+            return false;
+        };
+        let proto = if stream { Proto::Tcp } else { Proto::Udp };
+        self.host_loopback()
+            || self
+                .net
+                .as_ref()
+                .is_some_and(|n| n.serves(unmap(*a), proto))
+    }
+
     /// A destination the provider can reach: the unspecified address means this host.
     fn concrete(a: SocketAddr, family: u16) -> SocketAddr {
         if a.ip().is_unspecified() {
@@ -836,7 +850,7 @@ impl Kernel {
         }
         let target = match self.lookup_sock(tid, &name, ty != SockType::Dgram) {
             Ok(t) => t,
-            Err(Errno::ECONNREFUSED) if self.host_loopback() => {
+            Err(Errno::ECONNREFUSED) if self.to_provider(&name, ty != SockType::Dgram) => {
                 if let SockName::Inet(a) = name {
                     return self.connect_remote(tid, fd, &s, Self::concrete(a, family), nonblock);
                 }
@@ -1155,7 +1169,9 @@ impl Kernel {
                 }
                 match self.lookup_sock(tid, &name, false) {
                     Ok(t) => Some(t),
-                    Err(Errno::ECONNREFUSED) if family != AF_UNIX && self.host_loopback() => {
+                    Err(Errno::ECONNREFUSED)
+                        if family != AF_UNIX && self.to_provider(&name, false) =>
+                    {
                         if let SockName::Inet(a) = name {
                             let to = unmap(Self::concrete(a, family));
                             return self

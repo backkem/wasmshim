@@ -172,10 +172,10 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 |---|---|
 | `socket` | `AF_UNIX` (stream, datagram, seqpacket); `AF_INET`/`AF_INET6` (stream, datagram, ICMP echo datagram); `AF_NETLINK` (`NETLINK_ROUTE` only). `SOCK_RAW` is `EPERM`; other families `EAFNOSUPPORT`. Non-loopback traffic needs a network provider, else `ENETUNREACH`. |
 | `socketpair` | `AF_UNIX` only (`EOPNOTSUPP` otherwise). |
-| `bind`, `connect`, `accept`, `accept4` | |
+| `bind`, `connect`, `accept`, `accept4` | A `connect` to a port of this host the provider serves (`Network::serves`; the node's DNS stub) goes to the provider. |
 | `listen` | `EOPNOTSUPP` on datagram sockets. |
 | `getsockname`, `getpeername` | |
-| `sendto`, `sendmmsg` | |
+| `sendto`, `sendmmsg` | A datagram to a port of this host nobody bound is lost, as on Linux, unless the provider serves it (`Network::serves`): then it goes to the provider. |
 | `sendmsg` | Ancillary data: `SCM_RIGHTS` on `AF_UNIX`; anything else is `EOPNOTSUPP`. |
 | `recvfrom` | |
 | `recvmsg`, `recvmmsg` | |
