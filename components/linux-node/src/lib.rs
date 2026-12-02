@@ -727,6 +727,40 @@ impl Timers {
     }
 }
 
+/// The DNS stub's lookups in flight ([`dns`]), by the kernel socket that asked: a socket with
+/// one cannot be checkpointed, since a restore would bring back a socket whose answer never
+/// comes.
+#[derive(Default)]
+pub struct Lookups {
+    by_socket: std::cell::RefCell<BTreeMap<u64, usize>>,
+}
+
+impl Lookups {
+    /// Socket `id` asked; its answer is on the way.
+    pub fn begin(&self, id: u64) {
+        *self.by_socket.borrow_mut().entry(id).or_default() += 1;
+    }
+
+    /// One of socket `id`'s answers was queued (or dropped with the socket).
+    pub fn end(&self, id: u64) {
+        let mut l = self.by_socket.borrow_mut();
+        if let Some(n) = l.get_mut(&id) {
+            *n -= 1;
+            if *n == 0 {
+                l.remove(&id);
+            }
+        }
+    }
+
+    /// Why socket `id` cannot be checkpointed now, if it cannot.
+    pub fn blocks_checkpoint(&self, id: u64) -> Option<&'static str> {
+        self.by_socket
+            .borrow()
+            .contains_key(&id)
+            .then_some("a query to the DNS stub is waiting for the embedder's lookup")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,6 +898,28 @@ mod tests {
             let e = parse_args(&s(&["--profile-out", "/out/p", "/bin/sh"])).unwrap_err();
             assert_eq!(e, "--profile-out needs --engine profile");
         }
+    }
+
+    /// A socket with a lookup in flight refuses a checkpoint until every answer it waits for
+    /// is in; other sockets are not affected.
+    #[test]
+    fn a_lookup_in_flight_blocks_its_socket_checkpoint() {
+        let l = Lookups::default();
+        assert_eq!(l.blocks_checkpoint(7), None);
+        l.begin(7);
+        l.begin(7);
+        assert!(
+            l.blocks_checkpoint(7)
+                .is_some_and(|w| w.contains("DNS stub"))
+        );
+        assert_eq!(l.blocks_checkpoint(8), None);
+        l.end(7);
+        assert!(l.blocks_checkpoint(7).is_some());
+        l.end(7);
+        assert_eq!(l.blocks_checkpoint(7), None);
+        // An end without a begin changes nothing.
+        l.end(9);
+        assert_eq!(l.blocks_checkpoint(9), None);
     }
 
     #[test]

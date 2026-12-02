@@ -55,9 +55,8 @@ pub struct Shared {
     ext: RefCell<Option<Rc<dyn SocketExt>>>,
     /// The DNS stub's address (`--dns-stub`), if it answers.
     dns_stub: Cell<Option<SocketAddr>>,
-    /// DNS lookups in flight, by the kernel socket that asked: such a socket cannot be
-    /// checkpointed until its answer is queued.
-    lookups: RefCell<BTreeMap<u64, usize>>,
+    /// The DNS stub's lookups in flight: their sockets cannot be checkpointed.
+    lookups: crate::Lookups,
 }
 
 /// What a socket provider may offer beyond standard `wasi:sockets@0.3`: TCP abort (RST) and
@@ -579,8 +578,8 @@ impl Network for WasiNet {
             return Err("this network provider cannot checkpoint sockets".to_owned());
         };
         let id = sock.borrow().id;
-        if self.shared.lookups.borrow().contains_key(&id) {
-            return Err("a DNS lookup of the stub is in flight".to_owned());
+        if let Some(why) = self.shared.lookups.blocks_checkpoint(id) {
+            return Err(why.to_owned());
         }
         let mut out = Vec::new();
         let no_id = || "the provider has no id for a socket".to_owned();
@@ -1113,20 +1112,12 @@ fn stub_query(shared: &Rc<Shared>, s: &NetRef, stub: SocketAddr, data: &[u8]) {
         return;
     };
     let id = s.borrow().id;
-    *shared.lookups.borrow_mut().entry(id).or_default() += 1;
+    shared.lookups.begin(id);
     let (shared2, s) = (shared.clone(), s.clone());
     spawn(shared, async move {
         let found = lookup.await;
         let reply = crate::dns::answer(&ask, &found);
-        {
-            let mut l = shared2.lookups.borrow_mut();
-            if let Some(n) = l.get_mut(&id) {
-                *n -= 1;
-                if *n == 0 {
-                    l.remove(&id);
-                }
-            }
-        }
+        shared2.lookups.end(id);
         // A socket closed meanwhile drops the answer, as Linux drops a datagram for a port
         // nobody holds any more.
         if !s.borrow().closed {

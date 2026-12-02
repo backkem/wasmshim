@@ -74,6 +74,14 @@ record (`Network::checkpoint`, `checkpoint_provider`).
 - a network provider that cannot checkpoint its sockets;
 - a shared mapping of a file outside the filesystem, or more than 2^15 memory objects.
 
+A provider may also refuse one socket. In `wasmshim-linux-node`, a socket whose query to the DNS
+stub (`--dns-stub`, [node.md](node.md#the-dns-stub)) waits for the embedder's lookup is refused
+until the answer is queued: a restore would bring back a socket whose answer never comes.
+`Kernel::checkpoint` then fails with `cannot checkpoint a socket: a query to the DNS stub is
+waiting for the embedder's lookup`. `checkpoint_blockers` does not name it, since it lists what
+the kernel sees and the lookup is the provider's (its docs say an empty list does not promise
+success); the socket itself looks idle to the kernel, as its datagram has left its queue.
+
 ## Restoring
 
 ```rust
