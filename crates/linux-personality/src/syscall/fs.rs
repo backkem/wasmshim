@@ -1043,6 +1043,15 @@ impl Kernel {
             _ if matches!(file.borrow().kind, FileKind::Tty { .. }) => {
                 self.tty_ioctl(tid, &file, req, arg)
             }
+            // Routes and interfaces, on a socket of any family (`sock_ioctl`).
+            _ if super::ifioctl::is_interface_request(req)
+                && matches!(
+                    file.borrow().kind,
+                    FileKind::Unix(_) | FileKind::Inet(_) | FileKind::Netlink(_)
+                ) =>
+            {
+                self.interface_ioctl(tid, req, arg)
+            }
             // The host's streams are captured, not terminals: every TTY request is ENOTTY.
             ioctl::TCGETS
             | ioctl::TCSETS

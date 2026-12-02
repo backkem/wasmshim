@@ -100,7 +100,10 @@ ioctls on it are `ENOTTY`.
   bound there takes precedence, as a daemon would. Unclaimed ports behave as before (a lost
   datagram, `ECONNREFUSED`). The node's DNS stub (`--dns-stub`, [node.md](node.md#the-dns-stub))
   is one; the personality knows nothing of what is served.
-- **Netlink:** `NETLINK_ROUTE` `RTM_GETLINK`/`RTM_GETADDR` dumps, enough for `getifaddrs`.
+- **Netlink:** `NETLINK_ROUTE` `RTM_GETLINK`/`RTM_GETADDR`/`RTM_GETROUTE` dumps, enough for
+  `getifaddrs`, `ip addr` and `ip route`/`route`. The routes are the main table's subnet routes of
+  the configured addresses (no gateway is known, so no default route). The interfaces are
+  `Config::interfaces` (the node's `--iface`).
 
 `SOCK_RAW` is `EPERM`; other families are `EAFNOSUPPORT`.
 
@@ -109,7 +112,9 @@ ioctls on it are `ENOTTY`.
 [`procfs.rs`](../../crates/linux-personality/src/procfs.rs) generates files from live state when
 they are opened: `cpuinfo`, `meminfo`, `stat`, `uptime`, `version`, `loadavg`, `filesystems`,
 `mounts`, `sys/kernel/*`, `sys/vm/*`, and per process `cmdline`, `comm`, `environ`, `auxv`,
-`maps`, `mounts`, `stat`, `statm`, `status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`.
+`maps`, `mounts`, `stat`, `statm`, `status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`; and
+`net/dev`, `net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`;
+the counters are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`).
 [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA
 node, transparent huge page settings.
 

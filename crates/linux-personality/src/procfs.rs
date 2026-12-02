@@ -6,6 +6,7 @@
 //! behave for one `read` loop). `self` and `thread-self` resolve to the caller.
 
 use std::fmt::Write as _;
+use std::net::IpAddr;
 
 use wasmshim_cpu::Perms;
 use wasmshim_linux_abi::Errno;
@@ -15,6 +16,7 @@ use wasmshim_linux_abi::structs::Stat;
 use crate::fd::FileKind;
 use crate::kernel::{Kernel, Pid, ThreadState, Tid};
 use crate::mm::VmaKind;
+use crate::objects::netlink::{self, NetInterface};
 
 /// A generated node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +45,89 @@ fn dir(names: &[&str]) -> ProcNode {
             .map(|n| (n.as_bytes().to_vec(), dtype::DT_REG))
             .collect(),
     )
+}
+
+/// `/proc/net/dev`: every interface, `lo` first, with its counters (not modelled: all zero).
+/// The layout is `dev_seq_show`'s (net/core/net-procfs.c).
+fn net_dev(ifaces: &[NetInterface]) -> String {
+    let mut s = String::from(
+        "Inter-|   Receive                                                |  Transmit\n \
+         face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
+    );
+    for (_, f, _) in netlink::all(ifaces) {
+        let _ = writeln!(
+            s,
+            "{:>6}:{:>8} {:>7} {:>4} {:>4} {:>4} {:>5} {:>10} {:>9} {:>8} {:>7} {:>4} {:>4} {:>4} {:>5} {:>7} {:>10}",
+            f.name, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        );
+    }
+    s
+}
+
+/// An IPv4 address as `/proc/net/route` prints it: the network-order word as a host-order
+/// (little-endian) number, `%08X`.
+fn route_hex(a: std::net::Ipv4Addr) -> String {
+    format!("{:08X}", u32::from_le_bytes(a.octets()))
+}
+
+/// `/proc/net/route`: the IPv4 routes of the main table ([`netlink::routes`]), each line padded
+/// to 127 columns (`fib_route_seq_show`, net/ipv4/fib_trie.c).
+fn net_route(ifaces: &[NetInterface]) -> String {
+    /// `RTF_UP`.
+    const RTF_UP: u32 = 0x1;
+    let mut s = format!(
+        "{:<127}\n",
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT"
+    );
+    for r in netlink::routes(ifaces) {
+        let IpAddr::V4(dst) = r.dst else { continue };
+        let mask = u32::MAX
+            .checked_shl(32 - u32::from(r.dst_len.min(32)))
+            .unwrap_or(0);
+        let line = format!(
+            "{}\t{}\t{}\t{:04X}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.name,
+            route_hex(dst),
+            route_hex(std::net::Ipv4Addr::UNSPECIFIED),
+            RTF_UP,
+            0,
+            0,
+            r.metric.unwrap_or(0),
+            route_hex(mask.into()),
+            0,
+            0,
+            0
+        );
+        let _ = writeln!(s, "{line:<127}");
+    }
+    s
+}
+
+/// `/proc/net/if_inet6`: every IPv6 address, `lo`'s first (`if6_seq_show`, net/ipv6/addrconf.c):
+/// the address in 32 hex digits, the interface index, the prefix length, the scope
+/// (`IPV6_ADDR_LOOPBACK` 0x10, `IPV6_ADDR_LINKLOCAL` 0x20, global 0x00), the flags
+/// (`IFA_F_PERMANENT`) and the name.
+fn net_if_inet6(ifaces: &[NetInterface]) -> String {
+    let mut s = String::new();
+    for (index, f, _) in netlink::all(ifaces) {
+        for &(addr, len) in &f.addrs {
+            let IpAddr::V6(a) = addr else { continue };
+            let scope = if a.is_loopback() {
+                0x10
+            } else if a.segments()[0] & 0xffc0 == 0xfe80 {
+                0x20
+            } else {
+                0x00
+            };
+            let hex: String = a.octets().iter().map(|b| format!("{b:02x}")).collect();
+            let _ = writeln!(
+                s,
+                "{hex} {index:02x} {len:02x} {scope:02x} 80 {:>8}",
+                f.name
+            );
+        }
+    }
+    s
 }
 
 impl ProcNode {
@@ -175,6 +260,7 @@ impl Kernel {
                     entries.push((n.as_bytes().to_vec(), dtype::DT_REG));
                 }
                 entries.push((b"sys".to_vec(), dtype::DT_DIR));
+                entries.push((b"net".to_vec(), dtype::DT_DIR));
                 for pid in self.procs.keys() {
                     entries.push((pid.to_string().into_bytes(), dtype::DT_DIR));
                 }
@@ -182,6 +268,10 @@ impl Kernel {
             }
             ["self"] | ["thread-self"] => Err(Errno::ENOENT), // expanded by proc_target
             ["mounts"] => Ok(ProcNode::Link(b"self/mounts".to_vec())),
+            ["net"] => Ok(dir(&["dev", "route", "if_inet6"])),
+            ["net", "dev"] => file(net_dev(&self.cfg.interfaces)),
+            ["net", "route"] => file(net_route(&self.cfg.interfaces)),
+            ["net", "if_inet6"] => file(net_if_inet6(&self.cfg.interfaces)),
             ["cpuinfo"] => file(format!(
                 "processor\t: 0\nBogoMIPS\t: 2000.00\nFeatures\t: {}\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd08\nCPU revision\t: 3\n\n",
                 self.arch.cpuinfo_features()

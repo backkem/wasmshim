@@ -8,6 +8,7 @@ mod flock;
 pub(crate) use flock::description_id;
 mod fs;
 mod futex;
+mod ifioctl;
 mod itimer;
 mod mem;
 mod misc;

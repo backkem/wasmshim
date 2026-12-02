@@ -5,10 +5,11 @@
 //!
 //! A request is a sequence of `nlmsghdr` messages written with `sendto`/`sendmsg`/`write`;
 //! answers are queued as datagrams and read back with `recvmsg`/`recvfrom`/`read`. Implemented:
-//! `RTM_GETLINK` and `RTM_GETADDR` dumps (`NLM_F_DUMP`), which answer with one `RTM_NEWLINK`
-//! per interface (one `RTM_NEWADDR` per address) and then `NLMSG_DONE`. Any other request is
-//! answered with `NLMSG_ERROR` `EOPNOTSUPP`, or `EINVAL` for a malformed one. Nothing changes the
-//! interfaces, so there are no notifications (multicast groups are accepted and stay silent).
+//! `RTM_GETLINK`, `RTM_GETADDR` and `RTM_GETROUTE` dumps (`NLM_F_DUMP`), which answer with one
+//! `RTM_NEWLINK` per interface (one `RTM_NEWADDR` per address, one `RTM_NEWROUTE` per route of
+//! the main table, [`routes`]) and then `NLMSG_DONE`. Any other request is answered with
+//! `NLMSG_ERROR` `EOPNOTSUPP`, or `EINVAL` for a malformed one. Nothing changes the interfaces,
+//! so there are no notifications (multicast groups are accepted and stay silent).
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
@@ -25,6 +26,8 @@ const RTM_NEWLINK: u16 = 16;
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
+const RTM_NEWROUTE: u16 = 24;
+const RTM_GETROUTE: u16 = 26;
 const NLM_F_MULTI: u16 = 0x2;
 
 const NLM_F_DUMP: u16 = 0x300;
@@ -56,6 +59,117 @@ const RT_SCOPE_LINK: u8 = 253;
 const RT_SCOPE_HOST: u8 = 254;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_PRIORITY: u16 = 6;
+const RTA_PREFSRC: u16 = 7;
+const RTA_TABLE: u16 = 15;
+const RT_TABLE_MAIN: u8 = 254;
+const RTPROT_KERNEL: u8 = 2;
+const RTN_UNICAST: u8 = 1;
+/// The metric the kernel gives an IPv6 prefix route (`IP6_RT_PRIO_ADDRCONF`).
+const IP6_RT_PRIO: u32 = 256;
+
+/// A route of the main table, as Linux makes one for an address it configures: the address's
+/// subnet on its interface (`fib_add_ifaddr`, `addrconf_prefix_route`). No gateway is known, so
+/// there is no default route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    /// The network: the address with its host bits cleared.
+    pub dst: IpAddr,
+    pub dst_len: u8,
+    /// The interface index (`lo` is 1).
+    pub index: u32,
+    pub name: String,
+    /// IPv4: the address the route was made for (`src` in `ip route`); IPv6 has none.
+    pub prefsrc: Option<IpAddr>,
+    /// `RT_SCOPE_LINK` for an IPv4 subnet route, `RT_SCOPE_UNIVERSE` for IPv6.
+    pub scope: u8,
+    /// IPv6: [`IP6_RT_PRIO`]; IPv4: none (0).
+    pub metric: Option<u32>,
+}
+
+/// `addr` with the bits past `len` cleared.
+fn network(addr: IpAddr, len: u8) -> IpAddr {
+    match addr {
+        IpAddr::V4(a) => {
+            let mask = u32::MAX
+                .checked_shl(32 - u32::from(len.min(32)))
+                .unwrap_or(0);
+            IpAddr::V4((u32::from(a) & mask).into())
+        }
+        IpAddr::V6(a) => {
+            let mask = u128::MAX
+                .checked_shl(128 - u32::from(len.min(128)))
+                .unwrap_or(0);
+            IpAddr::V6((u128::from(a) & mask).into())
+        }
+    }
+}
+
+/// The main table: IPv4 routes first, then IPv6, each in interface and address order, without
+/// duplicates. As on Linux, the loopback's IPv4 routes live in the local table (not listed
+/// here), and its IPv6 `::1/128` in the main one.
+pub fn routes(ifaces: &[NetInterface]) -> Vec<Route> {
+    let mut out: Vec<Route> = Vec::new();
+    for want_v4 in [true, false] {
+        for (index, f, lo) in all(ifaces) {
+            for &(addr, len) in &f.addrs {
+                if addr.is_ipv4() != want_v4 || (lo && addr.is_ipv4()) {
+                    continue;
+                }
+                let r = Route {
+                    dst: network(addr, len),
+                    dst_len: len,
+                    index,
+                    name: f.name.clone(),
+                    prefsrc: addr.is_ipv4().then_some(addr),
+                    scope: if addr.is_ipv4() {
+                        RT_SCOPE_LINK
+                    } else {
+                        RT_SCOPE_UNIVERSE
+                    },
+                    metric: (!addr.is_ipv4()).then_some(IP6_RT_PRIO),
+                };
+                if !out
+                    .iter()
+                    .any(|o| o.dst == r.dst && o.dst_len == r.dst_len && o.index == r.index)
+                {
+                    out.push(r);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An `rtmsg` and its attributes for `r`.
+fn route_body(r: &Route) -> Vec<u8> {
+    let mut b = vec![
+        if r.dst.is_ipv4() { AF_INET } else { AF_INET6 },
+        r.dst_len,
+        0, // rtm_src_len
+        0, // rtm_tos
+        RT_TABLE_MAIN,
+        RTPROT_KERNEL,
+        r.scope,
+        RTN_UNICAST,
+    ];
+    b.extend_from_slice(&0u32.to_le_bytes()); // rtm_flags
+    attr(&mut b, RTA_TABLE, &u32::from(RT_TABLE_MAIN).to_le_bytes());
+    match r.dst {
+        IpAddr::V4(a) => attr(&mut b, RTA_DST, &a.octets()),
+        IpAddr::V6(a) => attr(&mut b, RTA_DST, &a.octets()),
+    }
+    if let Some(m) = r.metric {
+        attr(&mut b, RTA_PRIORITY, &m.to_le_bytes());
+    }
+    if let Some(IpAddr::V4(src)) = r.prefsrc {
+        attr(&mut b, RTA_PREFSRC, &src.octets());
+    }
+    attr(&mut b, RTA_OIF, &r.index.to_le_bytes());
+    b
+}
 
 /// One network interface as the node presents it (`lo` is always index 1, and implicit).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,7 +290,7 @@ fn message(ty: u16, flags: u16, seq: u32, port: u32, body: &[u8]) -> Vec<u8> {
 }
 
 /// `lo` (index 1) and the configured interfaces (index 2, 3, ...).
-fn all(ifaces: &[NetInterface]) -> Vec<(u32, NetInterface, bool)> {
+pub(crate) fn all(ifaces: &[NetInterface]) -> Vec<(u32, NetInterface, bool)> {
     let lo = NetInterface {
         name: "lo".into(),
         mac: [0; 6],
@@ -313,6 +427,33 @@ impl Netlink {
                         &0i32.to_le_bytes(),
                     ));
                 }
+                RTM_GETROUTE if dump => {
+                    // `rtmsg`'s family byte asks for one family only.
+                    let family = h.get(16).copied().filter(|_| len > 16).unwrap_or(0);
+                    let mut datagram = Vec::new();
+                    for r in routes(ifaces) {
+                        let fam = if r.dst.is_ipv4() { AF_INET } else { AF_INET6 };
+                        if family == 0 || family == fam {
+                            datagram.extend(message(
+                                RTM_NEWROUTE,
+                                NLM_F_MULTI,
+                                seq,
+                                self.port,
+                                &route_body(&r),
+                            ));
+                        }
+                    }
+                    if !datagram.is_empty() {
+                        self.queue.push_back(datagram);
+                    }
+                    self.queue.push_back(message(
+                        NLMSG_DONE,
+                        NLM_F_MULTI,
+                        seq,
+                        self.port,
+                        &0i32.to_le_bytes(),
+                    ));
+                }
                 _ => self.error(seq, &h[..16], Errno::EOPNOTSUPP),
             }
             // `len` is at least a header, so every message moves `at` forward.
@@ -422,6 +563,61 @@ mod tests {
         nl.request(&request(RTM_GETADDR, AF_INET6), &[eth0()])
             .unwrap();
         assert_eq!(messages(&nl.queue[0]).len(), 2);
+    }
+
+    /// `ip route` / toybox `route`: the subnet of each address, then `NLMSG_DONE` (a reader
+    /// that gets an error instead waits for the `NLMSG_DONE` forever).
+    #[test]
+    fn dumps_routes_by_family() {
+        let mut nl = Netlink::default();
+        nl.request(&request(RTM_GETROUTE, 0), &[eth0()]).unwrap();
+        let r = messages(&nl.queue[0]);
+        // 10.0.0.0/24 dev eth0 src 10.0.0.2; ::1 dev lo; fd00::/64 dev eth0.
+        assert_eq!(r.len(), 3);
+        assert!(r.iter().all(|m| m.0 == RTM_NEWROUTE));
+        assert_eq!(
+            &r[0].4[..8],
+            &[
+                AF_INET,
+                24,
+                0,
+                0,
+                RT_TABLE_MAIN,
+                RTPROT_KERNEL,
+                RT_SCOPE_LINK,
+                RTN_UNICAST
+            ]
+        );
+        assert!(r[0].4.windows(4).any(|w| w == [10, 0, 0, 0]));
+        assert!(r[0].4.windows(4).any(|w| w == [10, 0, 0, 2]), "prefsrc");
+        assert_eq!(&r[1].4[..2], &[AF_INET6, 128]);
+        assert_eq!(&r[2].4[..2], &[AF_INET6, 64]);
+        assert_eq!(messages(&nl.queue[1])[0].0, NLMSG_DONE);
+        let mut v6 = Netlink::default();
+        v6.request(&request(RTM_GETROUTE, AF_INET6), &[eth0()])
+            .unwrap();
+        assert_eq!(messages(&v6.queue[0]).len(), 2);
+    }
+
+    #[test]
+    fn routes_are_subnets_without_duplicates() {
+        let f = NetInterface::parse(
+            "eth0,mac=02:00:00:00:00:02,addr=10.0.0.160/24,addr=10.0.0.161/24,addr=192.168.1.9/0",
+        )
+        .unwrap();
+        let r = routes(&[f]);
+        let v4: Vec<(IpAddr, u8)> = r
+            .iter()
+            .filter(|r| r.dst.is_ipv4())
+            .map(|r| (r.dst, r.dst_len))
+            .collect();
+        assert_eq!(
+            v4,
+            [
+                (IpAddr::V4([10, 0, 0, 0].into()), 24),
+                (IpAddr::V4([0, 0, 0, 0].into()), 0)
+            ]
+        );
     }
 
     #[test]

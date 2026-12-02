@@ -57,7 +57,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `lseek` | |
 | `dup`, `dup3` | |
 | `fcntl` | `F_DUPFD`(`_CLOEXEC`), `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL`, POSIX and OFD locks, `F_SETOWN`/`F_GETOWN` (recorded; `SIGIO` is never sent), `F_ADD_SEALS`/`F_GET_SEALS`, `F_GETPIPE_SZ` (65536 on a pipe, `EBADF` otherwise). Anything else (`F_SETPIPE_SZ`, leases, `F_NOTIFY`) is `EINVAL`. |
-| `ioctl` | `FIOCLEX`, `FIONCLEX`, `FIOASYNC`, `FIONBIO`, `FIONREAD`; terminal requests on terminals; hidraw and framebuffer requests on those devices. Anything else is `ENOTTY`, as is every terminal request on host stdio. |
+| `ioctl` | `FIOCLEX`, `FIONCLEX`, `FIOASYNC`, `FIONBIO`, `FIONREAD`; terminal requests on terminals; hidraw and framebuffer requests on those devices; on a socket of any family the interface requests `SIOCGIFCONF`, `SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFDSTADDR`, `SIOCGIFBRDADDR`, `SIOCGIFNETMASK`, `SIOCGIFMETRIC`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFTXQLEN`, `SIOCGIFMAP` (netdevice(7); the counters are not modelled), while every request that changes an interface or a route (`SIOCSIF*`, `SIOCADDRT`, `SIOCDELRT`) is `EPERM`: the interfaces are the provider's. Anything else is `ENOTTY`, as is every terminal request on host stdio. |
 | `flock` | |
 | `pipe2` | A blocking write larger than `PIPE_BUF` (4096) returns a short count instead of blocking. |
 | `getdents64` | |
