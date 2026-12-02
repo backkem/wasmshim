@@ -5,7 +5,8 @@
 //! (systemd-resolved's stub listener); a guest image here has no daemon of its own, so the node
 //! plays it. Guest resolvers (musl's, glibc's, busybox's and toybox's) send a standard query to the
 //! nameserver `/etc/resolv.conf` names; the stub answers `A` and `AAAA` from
-//! [`crate::net::SocketExt::resolve`], nothing else, and never sends anything on.
+//! `SocketExt::resolve` (in `net.rs`, built with the `net` feature), nothing else, and never
+//! sends anything on.
 //!
 //! This module is pure: bytes in, bytes out. The queries come from the guest and are untrusted:
 //! any bytes give an answer or nothing, never a panic.
