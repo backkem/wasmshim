@@ -21,6 +21,11 @@ use crate::{Cpu, syscall_frame};
 /// A branch target outside the page (in `ti`).
 const FAR: u16 = u16::MAX;
 
+/// Addressing of the memory operations: `[rn, #imm]`, `[rn, #imm]!` and `[rn], #imm`.
+const OFFSET: u8 = 0;
+const PRE: u8 = 1;
+const POST: u8 = 2;
+
 /// One execution-ready operation (16 bytes). Register fields hold [`Reg`] numbers (31 is ZR,
 /// 32 is SP, as in [`Inst`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,8 +70,32 @@ pub(crate) enum Op {
         rd: Reg,
         rm: Reg,
     },
-    /// `rd = rn + rm` (64-bit, no shift, no flags).
+    /// `rd = rn + (rm << lsl)` (64-bit, no flags).
     AddR {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        lsl: u8,
+    },
+    /// `rd = rn - (rm << lsl)` (64-bit, no flags).
+    SubR {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        lsl: u8,
+    },
+    /// `rd = rn & rm` / `|` / `^` (64-bit, unshifted, no flags).
+    AndR {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    OrrR {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    EorR {
         rd: Reg,
         rn: Reg,
         rm: Reg,
@@ -89,19 +118,38 @@ pub(crate) enum Op {
         rn: Reg,
         imm: u64,
     },
-    /// `LDR` (zero-extending, general register) from `[rn, #imm]`, `bytes` 1, 2, 4 or 8.
+    /// `LDR` (zero-extending, general register) of `bytes` 1, 2, 4 or 8, addressed by `rn`,
+    /// `imm` and `wb` ([`OFFSET`], [`PRE`] or [`POST`]).
     Ldr {
         bytes: u8,
         rt: Reg,
         rn: Reg,
-        imm: i64,
+        wb: u8,
+        imm: i32,
     },
-    /// `STR` (general register) to `[rn, #imm]`.
+    /// `STR` (general register), addressed as [`Op::Ldr`].
     Str {
         bytes: u8,
         rt: Reg,
         rn: Reg,
-        imm: i64,
+        wb: u8,
+        imm: i32,
+    },
+    /// `LDP` of two 64-bit general registers, addressed as [`Op::Ldr`].
+    Ldp {
+        rt: Reg,
+        rt2: Reg,
+        rn: Reg,
+        wb: u8,
+        imm: i32,
+    },
+    /// `STP` of two 64-bit general registers.
+    Stp {
+        rt: Reg,
+        rt2: Reg,
+        rn: Reg,
+        wb: u8,
+        imm: i32,
     },
     /// `B` (`ti`: the target's slot, or [`FAR`]).
     B {
@@ -151,6 +199,17 @@ fn slot_of(pc: u64, target: u64) -> u16 {
     } else {
         FAR
     }
+}
+
+/// `mode` as (`wb`, `imm`) for the memory operations, if it is not a register offset.
+fn addressing(mode: AddrMode) -> Option<(u8, i32)> {
+    let (wb, imm) = match mode {
+        AddrMode::Offset(imm) => (OFFSET, imm),
+        AddrMode::PreIndex(imm) => (PRE, imm),
+        AddrMode::PostIndex(imm) => (POST, imm),
+        AddrMode::Register { .. } => return None,
+    };
+    Some((wb, i32::try_from(imm).ok()?))
 }
 
 /// The operation for `inst` at `pc`.
@@ -220,14 +279,35 @@ pub(crate) fn lower(inst: Inst, pc: u64) -> Op {
         }
         Inst::AddSubShifted {
             sf: true,
-            sub: false,
+            sub,
             set_flags: false,
+            rd,
+            rn,
+            rm,
+            shift: Shift::Lsl,
+            amount: lsl,
+        } => {
+            if sub {
+                Op::SubR { rd, rn, rm, lsl }
+            } else {
+                Op::AddR { rd, rn, rm, lsl }
+            }
+        }
+        Inst::LogicShifted {
+            sf: true,
+            op,
+            invert: false,
             rd,
             rn,
             rm,
             amount: 0,
             ..
-        } => Op::AddR { rd, rn, rm },
+        } => match op {
+            LogicOp::And => Op::AndR { rd, rn, rm },
+            LogicOp::Orr => Op::OrrR { rd, rn, rm },
+            LogicOp::Eor => Op::EorR { rd, rn, rm },
+            LogicOp::Ands => Op::Generic,
+        },
         Inst::AddSubShifted {
             sf,
             sub: true,
@@ -250,19 +330,54 @@ pub(crate) fn lower(inst: Inst, pc: u64) -> Op {
             _ => Op::Generic,
         },
         Inst::LoadStore {
-            op: MemOp::Load,
+            op: op @ (MemOp::Load | MemOp::Store),
             bytes,
             rt,
             rn,
-            mode: AddrMode::Offset(imm),
-        } if bytes <= 8 => Op::Ldr { bytes, rt, rn, imm },
-        Inst::LoadStore {
-            op: MemOp::Store,
-            bytes,
+            mode,
+        } if bytes <= 8 => match addressing(mode) {
+            Some((wb, imm)) if op == MemOp::Load => Op::Ldr {
+                bytes,
+                rt,
+                rn,
+                wb,
+                imm,
+            },
+            Some((wb, imm)) => Op::Str {
+                bytes,
+                rt,
+                rn,
+                wb,
+                imm,
+            },
+            None => Op::Generic,
+        },
+        Inst::LoadStorePair {
+            load,
+            vector: false,
+            signed: false,
+            bytes: 8,
             rt,
+            rt2,
             rn,
-            mode: AddrMode::Offset(imm),
-        } if bytes <= 8 => Op::Str { bytes, rt, rn, imm },
+            mode,
+        } => match addressing(mode) {
+            Some((wb, imm)) if load => Op::Ldp {
+                rt,
+                rt2,
+                rn,
+                wb,
+                imm,
+            },
+            Some((wb, imm)) => Op::Stp {
+                rt,
+                rt2,
+                rn,
+                wb,
+                imm,
+            },
+            None => Op::Generic,
+        },
         Inst::Branch { link, offset } => {
             let target = rel(offset);
             let ti = slot_of(pc, target);
@@ -412,6 +527,25 @@ impl Cpu {
                 continue;
             }};
         }
+        // The address of a memory operation at `i`, and its base after write-back; faults if
+        // the base is a misaligned SP.
+        macro_rules! address {
+            ($rn:expr, $wb:expr, $imm:expr) => {{
+                let base = self.x[usize::from($rn)];
+                if $rn == SP && base & 0xf != 0 {
+                    fault!(Fault::Alignment {
+                        pc: pc_of(i),
+                        addr: base
+                    });
+                }
+                let moved = base.wrapping_add($imm as i64 as u64);
+                if $wb == POST {
+                    (base, moved)
+                } else {
+                    (moved, moved)
+                }
+            }};
+        }
         // After a store: if code changed, the next instruction must see it.
         macro_rules! stored {
             () => {{
@@ -473,8 +607,26 @@ impl Cpu {
                     let v = self.x[usize::from(rm)] as u32;
                     self.set_reg(rd, u64::from(v));
                 }
-                Op::AddR { rd, rn, rm } => {
-                    let v = self.x[usize::from(rn)].wrapping_add(self.x[usize::from(rm)]);
+                Op::AddR { rd, rn, rm, lsl } => {
+                    let y = self.x[usize::from(rm)] << lsl;
+                    let v = self.x[usize::from(rn)].wrapping_add(y);
+                    self.set_reg(rd, v);
+                }
+                Op::SubR { rd, rn, rm, lsl } => {
+                    let y = self.x[usize::from(rm)] << lsl;
+                    let v = self.x[usize::from(rn)].wrapping_sub(y);
+                    self.set_reg(rd, v);
+                }
+                Op::AndR { rd, rn, rm } => {
+                    let v = self.x[usize::from(rn)] & self.x[usize::from(rm)];
+                    self.set_reg(rd, v);
+                }
+                Op::OrrR { rd, rn, rm } => {
+                    let v = self.x[usize::from(rn)] | self.x[usize::from(rm)];
+                    self.set_reg(rd, v);
+                }
+                Op::EorR { rd, rn, rm } => {
+                    let v = self.x[usize::from(rn)] ^ self.x[usize::from(rm)];
                     self.set_reg(rd, v);
                 }
                 Op::SubsR { sf, rd, rn, rm } => {
@@ -491,30 +643,79 @@ impl Cpu {
                     let v = self.x[usize::from(rn)] | imm;
                     self.set_reg(rd, v);
                 }
-                Op::Ldr { bytes, rt, rn, imm } => {
-                    let b = self.x[usize::from(rn)];
-                    if rn == SP && b & 0xf != 0 {
-                        fault!(Fault::Alignment {
-                            pc: pc_of(i),
-                            addr: b
-                        });
-                    }
-                    match read_sized(mem, b.wrapping_add(imm as u64), bytes) {
+                Op::Ldr {
+                    bytes,
+                    rt,
+                    rn,
+                    wb,
+                    imm,
+                } => {
+                    let (addr, after) = address!(rn, wb, imm);
+                    match read_sized(mem, addr, bytes) {
                         Ok(v) => self.set_reg(rt, v),
                         Err(f) => fault!(mem_fault(i, f)),
                     }
-                }
-                Op::Str { bytes, rt, rn, imm } => {
-                    let b = self.x[usize::from(rn)];
-                    if rn == SP && b & 0xf != 0 {
-                        fault!(Fault::Alignment {
-                            pc: pc_of(i),
-                            addr: b
-                        });
+                    if wb != OFFSET {
+                        self.set_reg(rn, after);
                     }
+                }
+                Op::Str {
+                    bytes,
+                    rt,
+                    rn,
+                    wb,
+                    imm,
+                } => {
+                    let (addr, after) = address!(rn, wb, imm);
                     let v = self.x[usize::from(rt)];
-                    if let Err(f) = write_sized(mem, b.wrapping_add(imm as u64), bytes, v) {
+                    if let Err(f) = write_sized(mem, addr, bytes, v) {
                         fault!(mem_fault(i, f));
+                    }
+                    if wb != OFFSET {
+                        self.set_reg(rn, after);
+                    }
+                    stored!();
+                }
+                Op::Ldp {
+                    rt,
+                    rt2,
+                    rn,
+                    wb,
+                    imm,
+                } => {
+                    let (addr, after) = address!(rn, wb, imm);
+                    // Both reads first, the first's fault first (as the decoded path).
+                    let (a, b) = (mem.read_u64(addr), mem.read_u64(addr.wrapping_add(8)));
+                    let a = match a {
+                        Ok(v) => v,
+                        Err(f) => fault!(mem_fault(i, f)),
+                    };
+                    let b = match b {
+                        Ok(v) => v,
+                        Err(f) => fault!(mem_fault(i, f)),
+                    };
+                    self.set_reg(rt, a);
+                    self.set_reg(rt2, b);
+                    if wb != OFFSET {
+                        self.set_reg(rn, after);
+                    }
+                }
+                Op::Stp {
+                    rt,
+                    rt2,
+                    rn,
+                    wb,
+                    imm,
+                } => {
+                    let (addr, after) = address!(rn, wb, imm);
+                    let mut buf = [0u8; 16];
+                    buf[..8].copy_from_slice(&self.x[usize::from(rt)].to_le_bytes());
+                    buf[8..].copy_from_slice(&self.x[usize::from(rt2)].to_le_bytes());
+                    if let Err(f) = mem.write(addr, &buf) {
+                        fault!(mem_fault(i, f));
+                    }
+                    if wb != OFFSET {
+                        self.set_reg(rn, after);
                     }
                     stored!();
                 }
