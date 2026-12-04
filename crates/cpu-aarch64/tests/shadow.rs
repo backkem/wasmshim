@@ -2,7 +2,10 @@
 //! execution-ready operations) against `Cpu::step_one` (one decoded instruction at a time): for
 //! random programs and random budgets, the same events, faults (with their pc), registers,
 //! retired counts and memory. The programs branch inside and across pages, fault, make system
-//! calls and store into their own code.
+//! calls and store into their own code (every store form the shadow has, and some it leaves to
+//! the decoded path). Blocks and page runs, with random entries, counts and stops, run against
+//! their contracts stepped with `Cpu::step_one`. `tests/shadow_cases.rs` holds the directed
+//! cases.
 
 use wasmshim_aarch64::{Cpu, decode};
 use wasmshim_cpu::{
@@ -37,7 +40,12 @@ impl Rng {
         }
     }
     fn src(&mut self) -> u32 {
-        self.below(12) as u32
+        // Register 31 (XZR, or SP where it means SP) now and then.
+        if self.below(8) == 0 {
+            31
+        } else {
+            self.below(12) as u32
+        }
     }
 }
 
@@ -69,7 +77,7 @@ fn instruction(r: &mut Rng, pc: u64) -> u32 {
             let amount = if r.below(2) == 0 {
                 0
             } else {
-                r.below(32) as u32
+                r.below(if sf == 1 { 64 } else { 32 }) as u32
             };
             sf << 31
                 | op << 30
@@ -88,7 +96,7 @@ fn instruction(r: &mut Rng, pc: u64) -> u32 {
             let amount = if r.below(2) == 0 {
                 0
             } else {
-                r.below(32) as u32
+                r.below(if sf == 1 { 64 } else { 32 }) as u32
             };
             sf << 31
                 | opc << 29
@@ -138,7 +146,12 @@ fn instruction(r: &mut Rng, pc: u64) -> u32 {
             let opc = r.below(3) as u32; // store, load, signed load to 64 bits
             let base = [8, 8, 8, 9, 31][r.below(5) as usize];
             let rt = if opc == 0 && base == 9 { 10 } else { rd };
-            let size = if base == 9 { 2 } else { size };
+            // Into code: a word, or a byte, half or two words of the instruction in x10.
+            let size = if base == 9 && r.below(2) == 0 {
+                2
+            } else {
+                size
+            };
             let opc = if opc == 2 && size == 3 { 1 } else { opc };
             size << 30
                 | 0x3900_0000
@@ -153,13 +166,19 @@ fn instruction(r: &mut Rng, pc: u64) -> u32 {
             let opc = r.below(2) as u32;
             if r.below(2) == 0 {
                 let imm9 = (r.below(64) as u32).wrapping_sub(32) & 0x1ff;
+                // Through x11 in the data page, or (stores) through x9 into code.
+                let (base, rt) = if opc == 0 && r.below(4) == 0 {
+                    (9, 10)
+                } else {
+                    (11, rd)
+                };
                 size << 30
                     | 0x3800_0000
                     | opc << 22
                     | imm9 << 12
                     | [0x400, 0xc00][r.below(2) as usize]
-                    | 11 << 5
-                    | rd
+                    | base << 5
+                    | rt
             } else {
                 size << 30 | 0x3820_6800 | opc << 22 | (r.below(8) as u32) << 16 | 8 << 5 | rd
             }
@@ -168,14 +187,11 @@ fn instruction(r: &mut Rng, pc: u64) -> u32 {
         17..=18 => {
             let mode = 1 + r.below(3) as u32;
             let imm7 = (r.below(16) as u32).wrapping_sub(8) & 0x7f;
-            let base = [8, 11, 31][r.below(3) as usize];
-            0xa800_0000
-                | mode << 23
-                | (r.below(2) as u32) << 22
-                | imm7 << 15
-                | r.reg() << 10
-                | base << 5
-                | rd
+            // From the data page, the stack, or (stores) into code from x9.
+            let base = [8, 11, 31, 9][r.below(4) as usize];
+            let load = if base == 9 { 0 } else { r.below(2) as u32 };
+            let (rt, rt2) = if base == 9 { (10, 10) } else { (rd, r.reg()) };
+            0xa800_0000 | mode << 23 | load << 22 | imm7 << 15 | rt2 << 10 | base << 5 | rt
         }
         // B, BL.
         19 => {
