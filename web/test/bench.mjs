@@ -124,11 +124,14 @@ function native(node, args) {
   return { stdout: r.stdout, stderr: lines.filter((l) => l !== timing).join('\n'), exitCode: r.status, virtualNs: /virtual=(\d+)ns/.exec(timing ?? '')?.[1] ?? null };
 }
 
+/** The node's `--stats` lines that depend on which code ran translated, and so on the host. */
+const TIER_LINES = ['[linux] engine: ', '[linux] jit: ', '[linux] dispatch: '];
+
 /** Stderr without the lines that say which code ran translated (the page serves the tier, wasmshim-run declines it). */
 const tierless = (stderr) =>
   stderr
     .split('\n')
-    .filter((l) => !l.startsWith('[linux] engine: ') && !l.startsWith('[linux] jit: '))
+    .filter((l) => !TIER_LINES.some((p) => l.startsWith(p)))
     .join('\n');
 
 const retiredOf = (stderr) => /\[linux\] stats: retired=(\d+)/.exec(stderr)?.[1] ?? null;

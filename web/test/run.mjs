@@ -195,15 +195,19 @@ await step('a program that does not exist: non-zero exit status', async () => {
   return { '/bin/nope': [missing.b.exitCode, missing.b.stderr.trim()], 'toybox nope': [unknown.b.exitCode, unknown.b.stderr.trim()], 'exit 3': exit3.b.exitCode, status: missing.b.status };
 });
 
+/** The node's `--stats` lines that depend on which code ran translated, and so on the host. */
+const TIER_LINES = ['[linux] engine: ', '[linux] jit: ', '[linux] dispatch: '];
+
 /**
  * Stderr without the lines that depend on which code ran translated (`[linux] engine:`,
- * `[linux] jit:`): the page serves the run-time tier and wasmshim-run declines it, and nothing
- * else may differ. The `[linux] stats:` line (retired instructions, virtual time) stays.
+ * `[linux] jit:`, `[linux] dispatch:`): the page serves the run-time tier and wasmshim-run
+ * declines it, and nothing else may differ. The `[linux] stats:` line (retired instructions,
+ * virtual time) and the `[linux] waits` lines stay.
  */
 const tierless = (stderr) =>
   stderr
     .split('\n')
-    .filter((l) => !l.startsWith('[linux] engine: ') && !l.startsWith('[linux] jit: '))
+    .filter((l) => !TIER_LINES.some((p) => l.startsWith(p)))
     .join('\n');
 
 /** `command` at `query` in the page and natively with `--stats`: everything but the tier lines must agree. */
