@@ -20,15 +20,37 @@ const fn mask_bits(esize: u32) -> u64 {
     }
 }
 
+// Elements never straddle the two 64-bit halves, so lanes are read and written within one half:
+// a variable shift of a `u128` is a library call on 32-bit hosts (`__lshrti3`, `__ashlti3`).
 #[inline]
 fn elem(v: u128, esize: u32, i: u32) -> u64 {
-    ((v >> (i * esize)) as u64) & mask_bits(esize)
+    let bit = i * esize;
+    debug_assert!(
+        esize <= 64 && bit + esize <= 128 && (bit & 63) + esize <= 64,
+        "lane {i} of {esize} bits"
+    );
+    let half = if bit >= 64 {
+        (v >> 64) as u64
+    } else {
+        v as u64
+    };
+    (half >> (bit & 63)) & mask_bits(esize)
 }
 
 #[inline]
 fn set_elem(v: &mut u128, esize: u32, i: u32, x: u64) {
-    let m = u128::from(mask_bits(esize)) << (i * esize);
-    *v = (*v & !m) | ((u128::from(x & mask_bits(esize))) << (i * esize));
+    let bit = i * esize;
+    debug_assert!(
+        esize <= 64 && bit + esize <= 128 && (bit & 63) + esize <= 64,
+        "lane {i} of {esize} bits"
+    );
+    let (s, m) = (bit & 63, mask_bits(esize));
+    let put = |h: u64| (h & !(m << s)) | ((x & m) << s);
+    *v = if bit >= 64 {
+        (*v & LOW64) | (u128::from(put((*v >> 64) as u64)) << 64)
+    } else {
+        (*v & !LOW64) | u128::from(put(*v as u64))
+    };
 }
 
 #[inline]
@@ -2012,4 +2034,72 @@ fn vec_buf(n: usize) -> alloc::vec::Vec<u8> {
 /// `2^n` exactly, for fixed-point scales (`n <= 64`).
 fn pow2(n: u32) -> f64 {
     f64::from_bits(u64::from(1023 + n) << 52)
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::*;
+
+    /// Lane `i` of `esize` bits read through a `u128` shift (the plain form the helpers replace).
+    fn elem_wide(v: u128, esize: u32, i: u32) -> u64 {
+        ((v >> (i * esize)) as u64) & mask_bits(esize)
+    }
+
+    fn set_elem_wide(v: &mut u128, esize: u32, i: u32, x: u64) {
+        let m = u128::from(mask_bits(esize)) << (i * esize);
+        *v = (*v & !m) | ((u128::from(x & mask_bits(esize))) << (i * esize));
+    }
+
+    /// Every lane of every element size, on vectors and values chosen to show any bit that lands
+    /// in the wrong place (all zeros, all ones, alternating, each byte numbered, and a spread of
+    /// pseudo-random ones): the half-wise helpers agree with the `u128` form.
+    #[test]
+    fn lanes_read_and_written_by_halves_match_the_wide_form() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut vectors: Vec<u128> = vec![
+            0,
+            u128::MAX,
+            0x5555_5555_5555_5555_5555_5555_5555_5555,
+            u128::from_le_bytes(core::array::from_fn(|i| i as u8 + 1)),
+        ];
+        let mut values: Vec<u64> = vec![0, u64::MAX, 0xaaaa_aaaa_aaaa_aaaa, 0x0102_0304_0506_0708];
+        for _ in 0..64 {
+            vectors.push(u128::from(next()) << 64 | u128::from(next()));
+            values.push(next());
+        }
+        for esize in [8, 16, 32, 64] {
+            for i in 0..128 / esize {
+                for &v in &vectors {
+                    assert_eq!(
+                        elem(v, esize, i),
+                        elem_wide(v, esize, i),
+                        "{esize} {i} {v:#x}"
+                    );
+                    for &x in &values {
+                        let (mut a, mut b) = (v, v);
+                        set_elem(&mut a, esize, i, x);
+                        set_elem_wide(&mut b, esize, i, x);
+                        assert_eq!(a, b, "{esize} {i} {v:#x} {x:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A lane past the vector's 128 bits is a bug in the caller, caught in debug builds.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "lane 16 of 8 bits")]
+    fn a_lane_past_128_bits_is_caught() {
+        elem(0, 8, 16);
+    }
 }
