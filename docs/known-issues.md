@@ -29,6 +29,10 @@ compares the two can tell ([cpu.md](design/cpu.md)).
 - **Pid 1 gets every signal.** Linux delivers to pid 1 only the signals it has a handler for;
   here `kill 1` and Ctrl-C end a program that runs as pid 1, which is what most programs here
   do.
+- **`madvise(MADV_DONTNEED)` on a private file mapping** reads the pages back from the file at
+  the mapping's path, where Linux keeps the mapped file itself. A file replaced at that path
+  after it was mapped reads back as the new one, and one that is gone from it (unlinked, renamed)
+  as zeros.
 - **`io_submit` does the I/O before it checks the ring has room**, and **`epoll_wait` with a
   small buffer** returns low descriptors first every time, so high ones can starve.
 - **`sendfile` from a pipe or socket with an offset pointer** reads the pipe; Linux returns
