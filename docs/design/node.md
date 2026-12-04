@@ -124,6 +124,14 @@ see the same deadlines, retired counts and virtual times. The cost under a real 
 host thread yielding instead of sleeping for at most 1 ms at a time; a guest that sleeps in
 steps of less than 1 ms (polling) now keeps its host thread busy for them.
 
+Measured under a wasmtime embedder with real clocks (Windows), Claude Code 2.1.336 translated
+from a profile. With the default `--ns-per-insn 1`, the share of wall time spent outside Wasm went
+from 45 % to 1.1 % for `claude -p` with a made-up key, and from 52 % to 3.3 % for an
+interactive session: first screen, seven keys, `/exit`. `-p` went from 48 to 51 s to 17.5 and
+17.7 s. In the sitting with the change, `--ns-per-insn 0` (no charge at all) took 17.1 and
+17.5 s, with 1.8 to 2.0 % outside. `--help` took 2.21 to 2.35 s against 2.20 to 2.56 s. The
+before figures are from an earlier sitting on the same machine.
+
 ### The console's line speed
 
 `--console-rate BYTES` is what a serial console's line speed is. Without it the console takes
