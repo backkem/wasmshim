@@ -3,6 +3,8 @@
 //! ```text
 //! [linux] stats: retired=N elapsed=Nns mips=F blob-reads=N blob-bytes=N      (node, --stats)
 //! [linux] engine: translated=N interpreted=N calls=N steps=N blocks=N        (node, --stats, two-tier engine only)
+//! [linux] waits: ... and [linux] waits by time asked: ...                   (node, --stats: the node's waits)
+//! [linux] dispatch: ...                                                    (node, --stats, two-tier engine only)
 //! wasmshim-run: load=Fs (cache hit|compiled|compiled, no cache) instantiate=Fs run=Fs virtual=Nns exit=N|trap
 //! ```
 //!
@@ -111,6 +113,11 @@ pub struct Stderr {
     pub guest: String,
 }
 
+/// Lines of the node that carry nothing the bench reads: the run-time tier's report, and what
+/// `--stats` adds on the node's waits and the dispatcher's counters (host-clock figures and
+/// counters that differ between variants by design).
+const OTHER_NODE_LINES: [&str; 3] = ["[linux] jit: ", "[linux] waits", "[linux] dispatch: "];
+
 /// Splits a run's stderr into the lines `wasmshim-run` and `--stats` print and the guest's.
 /// The last line of each kind counts (a guest could print one that looks like it earlier).
 pub fn stderr(text: &str) -> Result<Stderr> {
@@ -132,7 +139,7 @@ pub fn stderr(text: &str) -> Result<Stderr> {
                 number(rest, "translated", "")?,
                 number(rest, "interpreted", "")?,
             ));
-        } else if !bare.starts_with("[linux] jit: ") {
+        } else if !OTHER_NODE_LINES.iter().any(|p| bare.starts_with(p)) {
             guest.push_str(line);
         }
     }
@@ -199,7 +206,9 @@ mod tests {
         let text = format!(
             "guest says\n[linux] stats: retired=42 elapsed=99ns mips=424.2 blob-reads=1 \
              blob-bytes=2\n[linux] engine: translated=40 interpreted=2 calls=1 steps=0 \
-             blocks=3\n[linux] jit: hot=0\nand more\r\n{TIMING}"
+             blocks=3\n[linux] jit: hot=0\n[linux] waits: yield=1/0ms deadline=0/0ms \
+             input=0/0ms\n[linux] waits by time asked: <=1ms 0: 0/0ms\n[linux] dispatch: \
+             budget-exits=0 fills=0\nand more\r\n{TIMING}"
         );
         let s = stderr(&text).unwrap();
         assert_eq!(s.stats.retired, 42);
