@@ -444,11 +444,13 @@ impl Kernel {
                             .map_or_else(|| format!("syscall_{n}"), |s| s.name().to_owned())
                     },
                 );
+                let exe = self.procs.get(&t.pid).map_or(&[][..], |p| p.exe.as_slice());
                 format!(
-                    "thread {} (pid {}, {:?}): last={last} retired={} {state}",
+                    "thread {} (pid {}, {:?}, {:?}): last={last} retired={} {state}",
                     t.tid,
                     t.pid,
                     String::from_utf8_lossy(&t.name),
+                    String::from_utf8_lossy(exe),
                     t.own_retired()
                 )
             })
