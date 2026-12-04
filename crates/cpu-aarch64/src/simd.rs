@@ -179,7 +179,7 @@ pub enum SimdInst {
         rn: VReg,
         rm: VReg,
     },
-    /// Advanced SIMD vector x indexed element (`MUL`, `FMLA`, ... by element).
+    /// Advanced SIMD vector x indexed element (`MUL`, `FMLA`, `SQDMULH`, ... by element).
     Indexed {
         scalar: bool,
         q: bool,

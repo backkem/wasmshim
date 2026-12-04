@@ -118,6 +118,108 @@ fn rbit_vector_reverses_the_bits_of_every_byte() {
     assert_eq!(one(0x2e60_5820, a, 0), (reversed & ONES, 0)); // rbit v0.8b, v1.8b
 }
 
+/// Halfword lanes, lane 0 first.
+fn h(lanes: [i16; 8]) -> u128 {
+    (0..8).fold(0, |v, i| v | u128::from(lanes[i] as u16) << (16 * i))
+}
+
+/// Word lanes, lane 0 first.
+fn s(lanes: [i32; 4]) -> u128 {
+    (0..4).fold(0, |v, i| v | u128::from(lanes[i] as u32) << (32 * i))
+}
+
+// By element: 0 Q U 01111 size L M Rm opcode H 0 Rn Rd (vector),
+//             01 U 11111 size L M Rm opcode H 0 Rn Rd (scalar); opcode 1100 = SQDMULH,
+// 1101 = SQRDMULH (U = 0). Halfwords (size 01) index H:L:M with Rm in V0-V15, words (size 10)
+// index H:L with M the top bit of Rm. Each result element is SignedSatQ((2 * a * b + round) >>
+// esize, esize), round = 2^(esize-1) for SQRDMULH; FPSR.QC is set when one saturates.
+const SQDMULH_8H: u32 = 0x4f62_c020; // sqdmulh v0.8h, v1.8h, v2.h[2]
+const SQDMULH_4H: u32 = 0x0f62_c020; // sqdmulh v0.4h, v1.4h, v2.h[2]
+const SQRDMULH_8H: u32 = 0x4f62_d020; // sqrdmulh v0.8h, v1.8h, v2.h[2]
+const SQDMULH_4S: u32 = 0x4f82_c820; // sqdmulh v0.4s, v1.4s, v2.s[2]
+const SQRDMULH_4S: u32 = 0x4f82_d820; // sqrdmulh v0.4s, v1.4s, v2.s[2]
+const SQDMULH_2S: u32 = 0x0f82_c020; // sqdmulh v0.2s, v1.2s, v2.s[0]
+const SQDMULH_H: u32 = 0x5f62_c020; // sqdmulh h0, h1, v2.h[2]
+const SQRDMULH_S: u32 = 0x5fa2_d820; // sqrdmulh s0, s1, v2.s[3]
+
+#[test]
+fn sqdmulh_by_element_keeps_the_high_half_of_the_doubled_product() {
+    // By 2^14 (lane 2 of V2; the other lanes must not count): x / 2, rounded down for
+    // SQDMULH and to nearest (ties up) for SQRDMULH.
+    let b = h([0x1111, 0x2222, 0x4000, 0x7fff, -1, -1, -1, -1]);
+    let a = h([16384, -16384, 1, -1, 32767, -32768, 2, 0]);
+    let down = h([8192, -8192, 0, -1, 16383, -16384, 1, 0]);
+    let near = h([8192, -8192, 1, 0, 16384, -16384, 1, 0]);
+    assert_eq!(one(SQDMULH_8H, a, b), (down, 0));
+    assert_eq!(one(SQRDMULH_8H, a, b), (near, 0));
+    // 64-bit vectors clear the upper half.
+    assert_eq!(one(SQDMULH_4H, a, b), (down & ONES, 0));
+    // Words, by 2^30.
+    let b = s([7, 8, 0x4000_0000, 9]);
+    let a = s([0x4000_0000, -0x4000_0000, i32::MAX, i32::MIN]);
+    let down = s([0x2000_0000, -0x2000_0000, 0x3fff_ffff, -0x4000_0000]);
+    let near = s([0x2000_0000, -0x2000_0000, 0x4000_0000, -0x4000_0000]);
+    assert_eq!(one(SQDMULH_4S, a, b), (down, 0));
+    assert_eq!(one(SQRDMULH_4S, a, b), (near, 0));
+}
+
+#[test]
+fn sqdmulh_by_element_saturates_only_the_most_negative_squared() {
+    // By -2^15: -x exactly; only -2^15 * -2^15 overflows, to 0x7fff, and sets QC.
+    let b = h([0, 0, i16::MIN, 0, 0, 0, 0, 0]);
+    let a = h([i16::MIN, 32767, 1, -1, 0, 16384, -16384, i16::MIN]);
+    let neg = h([32767, -32767, -1, 1, 0, -16384, 16384, 32767]);
+    assert_eq!(one(SQDMULH_8H, a, b), (neg, QC));
+    assert_eq!(one(SQRDMULH_8H, a, b), (neg, QC));
+    // In the upper half only: a 64-bit vector does not see it.
+    let a = h([1, 2, 3, 4, i16::MIN, i16::MIN, i16::MIN, i16::MIN]);
+    assert_eq!(one(SQDMULH_4H, a, b), (h([-1, -2, -3, -4, 0, 0, 0, 0]), 0));
+    // Words, in the 2S form a Bun executable stopped on (sqdmulh v2.2s, v1.2s, v0.s[0]).
+    let b = s([i32::MIN, 0, 0, 0]);
+    let a = s([i32::MIN, 1, 5, 6]);
+    assert_eq!(one(SQDMULH_2S, a, b), (s([i32::MAX, -1, 0, 0]), QC));
+}
+
+#[test]
+fn sqdmulh_by_element_scalar_writes_one_element() {
+    // Lane 0 of V1 only; the rest of V0 is cleared.
+    let b = h([0, 0, i16::MIN, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        one(SQDMULH_H, h([i16::MIN, 5, 5, 5, 5, 5, 5, 5]), b),
+        (0x7fff, QC)
+    );
+    let b = h([0, 0, 16384, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        one(SQDMULH_H, h([16384, -1, -1, -1, -1, -1, -1, -1]), b),
+        (0x2000, 0)
+    );
+    // Words, by lane 3: 2^30 * 1 is half an ulp of the high half, which SQRDMULH rounds up.
+    let b = s([0, 0, 0, 0x4000_0000]);
+    assert_eq!(one(SQRDMULH_S, s([1, -1, -1, -1]), b), (1, 0));
+    let b = s([0, 0, 0, i32::MIN]);
+    assert_eq!(
+        one(SQRDMULH_S, s([i32::MIN, 0, 0, 0]), b),
+        (0x7fff_ffff, QC)
+    );
+}
+
+#[test]
+fn sqdmulh_by_element_of_bytes_or_doublewords_is_undefined() {
+    // Size 00 and 11 are unallocated for the integer forms by element.
+    for insn in [0x4f22_c020u32, 0x4fe2_c020, 0x5f22_c020, 0x5fe2_d020] {
+        let mut mem = PagedMemory::new();
+        mem.map(CODE, PAGE_SIZE, Perms::RX).unwrap();
+        mem.poke(CODE, &insn.to_le_bytes()).unwrap();
+        let mut cpu = Cpu::new();
+        cpu.set_pc(CODE);
+        assert_eq!(
+            cpu.run_until_event(&mut mem, 1),
+            Event::Fault(Fault::Undefined { pc: CODE, insn }),
+            "{insn:#010x}"
+        );
+    }
+}
+
 /// JavaScript's ToInt32 of `v` written out directly (ECMA-262 7.1.6), and whether the
 /// conversion is exact in the sense of `FJCVTZS`'s Z flag: an integer in the signed 32-bit
 /// range that is not negative zero.

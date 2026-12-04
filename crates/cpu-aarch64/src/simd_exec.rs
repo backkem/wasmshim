@@ -1665,11 +1665,45 @@ impl Cpu {
             2 => ((u32::from(h) << 1) | u32::from(l), rm | (u8::from(m) << 4)),
             _ => return Err(self.undef(pc)),
         };
+        let esize = 8u32 << size;
+        let y = elem(self.v(reg), esize, index);
+        if matches!(opcode, 0b1100 | 0b1101) && !u {
+            // SQDMULH, SQRDMULH (by element), vector and scalar: the high half of the doubled
+            // product, rounded for SQRDMULH; only -2^(esize-1) squared saturates.
+            let ye = i128::from(sx(y, esize));
+            let round = if opcode == 0b1101 {
+                1i128 << (esize - 1)
+            } else {
+                0
+            };
+            let n = if scalar {
+                1
+            } else if q {
+                128 / esize
+            } else {
+                64 / esize
+            };
+            let mut r = 0u128;
+            let mut sat = false;
+            for i in 0..n {
+                let xe = i128::from(sx(elem(a, esize, i), esize));
+                let (v, s) = saturate((2 * xe * ye + round) >> esize, esize, true);
+                sat |= s;
+                set_elem(&mut r, esize, i, v);
+            }
+            if sat {
+                self.fpsr |= 1 << 27;
+            }
+            if scalar {
+                self.set_scalar(rd, r as u64, esize);
+            } else {
+                self.set_v(rd, r, q);
+            }
+            return Ok(());
+        }
         if scalar {
             return Err(self.undef(pc));
         }
-        let esize = 8u32 << size;
-        let y = elem(self.v(reg), esize, index);
         match opcode {
             0b1000 | 0b0000 | 0b0100 => {
                 if opcode == 0b1000 && u {

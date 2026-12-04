@@ -2368,7 +2368,7 @@ fn vector_by_element() {
     let indexed = |r: &mut Rng| -> u32 {
         let scalar = r.below(4) == 0;
         let base = if scalar { 0x5F00_0000 } else { 0x0F00_0000 };
-        let opcode = [0b1001, 0b1000, 0b0000, 0b0100, 0b0001][r.below(5) as usize];
+        let opcode = [0b1001, 0b1000, 0b0000, 0b0100, 0b0001, 0b1100, 0b1101][r.below(7) as usize];
         base | if scalar { 0 } else { bit(r) << 30 }
             | bit(r) << 29
             | (r.below(4) as u32) << 22
