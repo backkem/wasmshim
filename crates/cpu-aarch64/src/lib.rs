@@ -186,12 +186,7 @@ impl Cpu {
             return self.run_stepped(mem, budget);
         }
         self.normalize_flags();
-        // The cache leaves the CPU for the run, so the page being walked and the registers are
-        // borrowed apart (an empty cache costs no allocation).
-        let mut cache = core::mem::replace(&mut self.cache, CodeCache::new());
-        let event = self.shadow_raw(&mut cache, mem, budget);
-        self.cache = cache;
-        event
+        self.with_cache(|cpu, cache| cpu.shadow_raw(cache, mem, budget))
     }
 
     /// [`Cpu::run_raw`] one instruction at a time, counting each pc in the profile.
@@ -275,10 +270,7 @@ impl Cpu {
     /// budget ran out exactly there) with no event. Keeps the exclusive monitor.
     pub fn run_block(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Option<Event> {
         self.normalize_flags();
-        let mut cache = core::mem::replace(&mut self.cache, CodeCache::new());
-        let event = self.shadow_block(&mut cache, mem, budget);
-        self.cache = cache;
-        event
+        self.with_cache(|cpu, cache| cpu.shadow_block(cache, mem, budget))
     }
 
     /// Runs the blocks of one code page in one call, for an engine whose translated code can be
@@ -298,12 +290,12 @@ impl Cpu {
         budget: u64,
         entries: &[u64; 16],
     ) -> Option<Event> {
-        self.page_loop::<true, false>(mem, budget, entries, &mut [], 0)
+        self.page_loop(mem, budget, entries, &mut [], u64::MAX)
     }
 
     /// [`Cpu::run_page`] for a page with no entry at all (no bit to test after a branch).
     pub fn run_page_plain(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Option<Event> {
-        self.page_loop::<false, false>(mem, budget, &[0; 16], &mut [], 0)
+        self.page_loop(mem, budget, &[0; 16], &mut [], u64::MAX)
     }
 
     /// [`Cpu::run_page`] (with `entries`, or [`Cpu::run_page_plain`] without) that also counts
@@ -320,12 +312,12 @@ impl Cpu {
         stop_at: u64,
     ) -> Option<Event> {
         match entries {
-            Some(e) => self.page_loop::<true, true>(mem, budget, e, counts, stop_at),
-            None => self.page_loop::<false, true>(mem, budget, &[0; 16], counts, stop_at),
+            Some(e) => self.page_loop(mem, budget, e, counts, stop_at),
+            None => self.page_loop(mem, budget, &[0; 16], counts, stop_at),
         }
     }
 
-    fn page_loop<const ENTRIES: bool, const COUNT: bool>(
+    fn page_loop(
         &mut self,
         mem: &mut dyn GuestMemory,
         budget: u64,
@@ -333,20 +325,29 @@ impl Cpu {
         counts: &mut [u16],
         stop_at: u64,
     ) -> Option<Event> {
-        if COUNT && let Some(c) = counts.get_mut(((self.pc >> 2) & 1023) as usize) {
+        if let Some(c) = counts.get_mut(((self.pc >> 2) & 1023) as usize) {
             *c = c.saturating_add(1);
         }
         self.normalize_flags();
-        let mut cache = core::mem::replace(&mut self.cache, CodeCache::new());
         let mut stops = Stops {
             entries,
             counts,
             stop_at,
             budget,
         };
-        let event = self.shadow_page::<ENTRIES, COUNT>(&mut cache, mem, budget, &mut stops);
-        self.cache = cache;
-        event
+        self.with_cache(|cpu, cache| cpu.shadow_page(cache, mem, budget, &mut stops))
+    }
+
+    /// Runs `f` with this CPU's code cache taken out of it, so the page being walked and the
+    /// registers are borrowed apart. The stand-in is an empty cache, which owns no memory: it
+    /// is forgotten, not dropped, when the cache goes back (a drop per call measured 2% of a
+    /// translated node's time).
+    #[inline(always)]
+    fn with_cache<R>(&mut self, f: impl FnOnce(&mut Self, &mut CodeCache) -> R) -> R {
+        let mut cache = core::mem::replace(&mut self.cache, CodeCache::new());
+        let r = f(self, &mut cache);
+        core::mem::forget(core::mem::replace(&mut self.cache, cache));
+        r
     }
 
     /// Clears the exclusive monitor (see [`Cpu::run_raw`]).

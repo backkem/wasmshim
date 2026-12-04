@@ -25,7 +25,7 @@ const fn mask(sf: bool, value: u64) -> u64 {
     if sf { value } else { value as u32 as u64 }
 }
 
-#[inline]
+#[inline(always)]
 fn shift_value(sf: bool, value: u64, shift: Shift, amount: u8) -> u64 {
     let amount = u32::from(amount);
     if sf {
@@ -46,7 +46,7 @@ fn shift_value(sf: bool, value: u64, shift: Shift, amount: u8) -> u64 {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn extend_value(value: u64, extend: Extend, shift: u8) -> u64 {
     let v = match extend {
         Extend::Uxtb => value as u8 as u64,
@@ -129,7 +129,7 @@ impl Cpu {
     }
 
     /// Computes the access address and the write-back value of an addressing mode.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn address(
         &self,
         pc: u64,
@@ -768,7 +768,7 @@ impl Cpu {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn add_sub(&mut self, sf: bool, sub: bool, set_flags: bool, rd: Reg, x: u64, y: u64) {
         let y = if sub { !y } else { y };
         let (r, nzcv) = add_with_carry(sf, x, y, sub);
@@ -778,7 +778,7 @@ impl Cpu {
         self.set(rd, mask(sf, r));
     }
 
-    #[inline]
+    #[inline(always)]
     fn logic(&mut self, sf: bool, op: LogicOp, x: u64, y: u64) -> u64 {
         let r = mask(
             sf,

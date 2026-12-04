@@ -489,9 +489,7 @@ impl Cpu {
             }
             let epoch = cache.epoch();
             let page = cache.page(mem, pc);
-            match self
-                .run_page_shadow::<RAW, false, false>(page, mem, pc, &mut left, epoch, &mut stops)
-            {
+            match self.run_page_shadow::<RAW>(page, mem, pc, &mut left, epoch, &mut stops) {
                 Exit::Fall | Exit::Jump | Exit::Stop => {}
                 Exit::CodeChanged => cache.sync(mem),
                 Exit::Event(event) => return event,
@@ -519,9 +517,7 @@ impl Cpu {
             }
             let epoch = cache.epoch();
             let page = cache.page(mem, pc);
-            match self
-                .run_page_shadow::<BLOCK, false, false>(page, mem, pc, &mut left, epoch, &mut stops)
-            {
+            match self.run_page_shadow::<BLOCK>(page, mem, pc, &mut left, epoch, &mut stops) {
                 // Straight-line code goes on into the next page.
                 Exit::Fall => {}
                 Exit::Jump | Exit::Stop => return None,
@@ -532,10 +528,10 @@ impl Cpu {
     }
 
     /// The page loops ([`Cpu::run_page`] and its kin) on the shadow: one page, stopping at a
-    /// page change, a store that changed code, a branch to an entry marked in `stops`
-    /// (`ENTRIES`), or (`COUNT`) the first block start after `stops.stop_at` instructions,
-    /// counting the block starts it passes in `stops.counts`.
-    pub(crate) fn shadow_page<const ENTRIES: bool, const COUNT: bool>(
+    /// page change, a store that changed code, a block start marked in `stops.entries`, or the
+    /// first block start after `stops.stop_at` instructions, counting the block starts it passes
+    /// in `stops.counts` (no entries, no counts and `u64::MAX`: a plain page run).
+    pub(crate) fn shadow_page(
         &mut self,
         cache: &mut CodeCache,
         mem: &mut dyn GuestMemory,
@@ -553,7 +549,7 @@ impl Cpu {
         }
         let epoch = cache.epoch();
         let page = cache.page(mem, pc);
-        match self.run_page_shadow::<PAGE, ENTRIES, COUNT>(page, mem, pc, &mut left, epoch, stops) {
+        match self.run_page_shadow::<PAGE>(page, mem, pc, &mut left, epoch, stops) {
             Exit::Fall | Exit::Jump | Exit::Stop => None,
             Exit::CodeChanged => {
                 cache.sync(mem);
@@ -567,7 +563,7 @@ impl Cpu {
     /// changed (the code epoch is no longer `epoch`), an event, or a stop of `MODE`; settles
     /// `self.pc`, `self.retired` and `left`.
     #[inline(always)]
-    fn run_page_shadow<const MODE: u8, const ENTRIES: bool, const COUNT: bool>(
+    fn run_page_shadow<const MODE: u8>(
         &mut self,
         page: &mut crate::code_cache::CodePage,
         mem: &mut dyn GuestMemory,
@@ -625,11 +621,11 @@ impl Cpu {
                     return Exit::Stop;
                 }
                 if MODE == PAGE {
-                    if ENTRIES && stops.entries[n / 64] & (1 << (n % 64)) != 0 {
+                    if stops.entries[n / 64] & (1 << (n % 64)) != 0 {
                         self.pc = pc_of(n);
                         return Exit::Stop;
                     }
-                    if COUNT {
+                    {
                         if stops.budget - budget >= stops.stop_at {
                             self.pc = pc_of(n);
                             return Exit::Stop;
@@ -909,10 +905,10 @@ impl Cpu {
                         let n = ((target >> 2) as usize) & (PAGE_INSNS - 1);
                         settle!(i + 1 - start);
                         self.pc = target;
-                        if ENTRIES && stops.entries[n / 64] & (1 << (n % 64)) != 0 {
+                        if stops.entries[n / 64] & (1 << (n % 64)) != 0 {
                             return Exit::Stop;
                         }
-                        if COUNT {
+                        {
                             if stops.budget - budget >= stops.stop_at {
                                 return Exit::Stop;
                             }
