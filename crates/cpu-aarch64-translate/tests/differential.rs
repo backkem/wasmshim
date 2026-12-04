@@ -1045,8 +1045,8 @@ fn simd_three_same_two_misc() {
     class("three same", 23, |r| {
         let opcode = [3u32, 17, 6, 7, 20, 21, 23][r.below(7) as usize];
         let u = r.below(2) as u32;
-        // 64-bit lanes have no unsigned compare or max/min in Wasm SIMD: those step.
-        let size = if matches!(opcode, 6 | 7 | 20 | 21) {
+        // 64-bit lanes have no unsigned max/min in Wasm SIMD: those step.
+        let size = if matches!(opcode, 20 | 21) {
             r.below(3)
         } else {
             r.below(4)

@@ -524,9 +524,6 @@ impl A64 {
             _ => None,
         };
         if let Some(c) = cmp {
-            if lanes == Lanes::D && matches!(c, Cmp::GtU | Cmp::GeU) {
-                return false; // no i64x2 unsigned comparison in Wasm SIMD
-            }
             self.vstore_begin();
             self.vload(rn);
             self.vload(rm);
@@ -590,6 +587,9 @@ impl A64 {
         true
     }
 
+    /// Compares the two v128 on the stack lane by lane (all ones where `c` holds). Every pair of
+    /// comparison and lane size is its own arm, so no lane size falls into another's. Uses
+    /// `L_V0` for unsigned 64-bit lanes: a caller holds nothing there across the call.
     fn compare(&mut self, c: Cmp, lanes: Lanes) {
         let s = self.s();
         match (c, lanes) {
@@ -616,10 +616,26 @@ impl A64 {
             (Cmp::GeS, Lanes::D) => s.i64x2_ge_s(),
             (Cmp::GtU, Lanes::B) => s.i8x16_gt_u(),
             (Cmp::GtU, Lanes::H) => s.i16x8_gt_u(),
-            (Cmp::GtU, _) => s.i32x4_gt_u(),
+            (Cmp::GtU, Lanes::S) => s.i32x4_gt_u(),
             (Cmp::GeU, Lanes::B) => s.i8x16_ge_u(),
             (Cmp::GeU, Lanes::H) => s.i16x8_ge_u(),
-            (Cmp::GeU, _) => s.i32x4_ge_u(),
+            (Cmp::GeU, Lanes::S) => s.i32x4_ge_u(),
+            // Wasm SIMD has no unsigned i64x2 comparison: flip both sign bits and compare signed
+            // (a <u b exactly when a ^ MIN <s b ^ MIN). The second operand waits in `L_V0`.
+            (Cmp::GtU | Cmp::GeU, Lanes::D) => {
+                const SIGNS: i128 = (1 << 63) | (1 << 127);
+                s.local_set(super::L_V0)
+                    .v128_const(SIGNS)
+                    .v128_xor()
+                    .local_get(super::L_V0)
+                    .v128_const(SIGNS)
+                    .v128_xor();
+                if c == Cmp::GtU {
+                    s.i64x2_gt_s()
+                } else {
+                    s.i64x2_ge_s()
+                }
+            }
         };
     }
 
