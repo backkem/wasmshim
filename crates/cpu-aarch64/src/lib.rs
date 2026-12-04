@@ -18,6 +18,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 
 use code_cache::CodeCache;
+use shadow::Stops;
 use wasmshim_cpu::{
     A64Context, CpuContext, DebugCpu, Event, Fault, GuestCpu, GuestMemory, SyscallFrame,
 };
@@ -188,7 +189,7 @@ impl Cpu {
         // The cache leaves the CPU for the run, so the page being walked and the registers are
         // borrowed apart (an empty cache costs no allocation).
         let mut cache = core::mem::replace(&mut self.cache, CodeCache::new());
-        let event = self.run_shadow(&mut cache, mem, budget);
+        let event = self.shadow_raw(&mut cache, mem, budget);
         self.cache = cache;
         event
     }
@@ -273,40 +274,11 @@ impl Cpu {
     /// instruction (taken or not): one basic block. `None` means the block ended (or the
     /// budget ran out exactly there) with no event. Keeps the exclusive monitor.
     pub fn run_block(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Option<Event> {
-        let mut left = budget;
         self.normalize_flags();
-        self.cache.sync(mem);
-        while left > 0 {
-            let pc = self.pc;
-            if pc & 3 != 0 {
-                return Some(Event::Fault(Fault::Alignment { pc, addr: pc }));
-            }
-            let inst = match self.cache.get(mem, pc) {
-                Ok(inst) => inst,
-                Err(fault) => return Some(Event::Fault(fault)),
-            };
-            match self.execute(mem, inst, pc) {
-                Ok(None) => {
-                    if inst.may_write_memory() {
-                        self.cache.sync(mem);
-                    }
-                }
-                Ok(Some(event)) => {
-                    self.retired += 1;
-                    return Some(event);
-                }
-                Err(fault) => {
-                    self.pc = pc;
-                    return Some(Event::Fault(fault));
-                }
-            }
-            self.retired += 1;
-            left -= 1;
-            if inst.is_control_flow() {
-                break;
-            }
-        }
-        None
+        let mut cache = core::mem::replace(&mut self.cache, CodeCache::new());
+        let event = self.shadow_block(&mut cache, mem, budget);
+        self.cache = cache;
+        event
     }
 
     /// Runs the blocks of one code page in one call, for an engine whose translated code can be
@@ -353,7 +325,6 @@ impl Cpu {
         }
     }
 
-    #[inline(always)]
     fn page_loop<const ENTRIES: bool, const COUNT: bool>(
         &mut self,
         mem: &mut dyn GuestMemory,
@@ -362,65 +333,20 @@ impl Cpu {
         counts: &mut [u16],
         stop_at: u64,
     ) -> Option<Event> {
-        let mut left = budget;
-        let page = self.pc >> 12;
         if COUNT && let Some(c) = counts.get_mut(((self.pc >> 2) & 1023) as usize) {
             *c = c.saturating_add(1);
         }
         self.normalize_flags();
-        self.cache.sync(mem);
-        while left > 0 {
-            let pc = self.pc;
-            if pc & 3 != 0 {
-                return Some(Event::Fault(Fault::Alignment { pc, addr: pc }));
-            }
-            let inst = match self.cache.get(mem, pc) {
-                Ok(inst) => inst,
-                Err(fault) => return Some(Event::Fault(fault)),
-            };
-            match self.execute(mem, inst, pc) {
-                Ok(None) => {
-                    if inst.may_write_memory() {
-                        let before = self.cache.epoch();
-                        self.cache.sync(mem);
-                        if self.cache.epoch() != before {
-                            // Code changed somewhere: the engine looks again.
-                            self.retired += 1;
-                            return None;
-                        }
-                    }
-                }
-                Ok(Some(event)) => {
-                    self.retired += 1;
-                    return Some(event);
-                }
-                Err(fault) => {
-                    self.pc = pc;
-                    return Some(Event::Fault(fault));
-                }
-            }
-            self.retired += 1;
-            left -= 1;
-            // A branch, or a fall through the page's end (the next pc's offset is then 0).
-            if inst.is_control_flow() || self.pc & 0xfff == 0 {
-                if self.pc >> 12 != page {
-                    break;
-                }
-                let i = ((self.pc >> 2) & 1023) as usize;
-                if ENTRIES && entries[i / 64] & (1 << (i % 64)) != 0 {
-                    break;
-                }
-                if COUNT && inst.is_control_flow() {
-                    if budget - left >= stop_at {
-                        break;
-                    }
-                    if let Some(c) = counts.get_mut(i) {
-                        *c = c.saturating_add(1);
-                    }
-                }
-            }
-        }
-        None
+        let mut cache = core::mem::replace(&mut self.cache, CodeCache::new());
+        let mut stops = Stops {
+            entries,
+            counts,
+            stop_at,
+            budget,
+        };
+        let event = self.shadow_page::<ENTRIES, COUNT>(&mut cache, mem, budget, &mut stops);
+        self.cache = cache;
+        event
     }
 
     /// Clears the exclusive monitor (see [`Cpu::run_raw`]).

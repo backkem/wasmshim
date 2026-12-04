@@ -5,11 +5,14 @@
 //! target inside the page stored as a slot index. A slot not lowered yet is [`Op::Decode`],
 //! which fetches, decodes and lowers its instruction in place and then runs it.
 //!
-//! [`Cpu::run_shadow`] keeps a cursor on the current page. Straight-line code is the next
-//! slot; only leaving the page goes back to the page lookup. The program counter, the retired
-//! count and the budget are settled from the cursor at branches and exits, not per
-//! instruction, and the budget's end is a stop index on the page, so the run stops on exactly
-//! the instruction the one-at-a-time loop stopped on.
+//! The walk keeps a cursor on the current page, in three modes: [`Cpu::run_raw`] goes on across
+//! pages, [`Cpu::run_block`] stops after a basic block, and the page loops ([`Cpu::run_page`]
+//! and its kin) stop where their contracts say and count block starts. ([`Cpu::step_one`] stays
+//! on the decoded instructions.) Straight-line code is the next slot; only leaving the page
+//! goes back to the page lookup. The program counter, the retired count and the budget are
+//! settled from the cursor at branches and exits, not per instruction, and the budget's end is
+//! a stop index on the page, so a run stops on exactly the instruction a one-at-a-time loop
+//! stops on.
 
 use wasmshim_cpu::{Event, Fault, GuestMemory, MemFault};
 
@@ -20,6 +23,36 @@ use crate::{Cpu, syscall_frame};
 
 /// A branch target outside the page (in `ti`).
 const FAR: u16 = u16::MAX;
+
+/// The modes of the page walk: `run_raw` (on across pages), `run_block` (one basic block),
+/// the page loops (one page, with their stops).
+const RAW: u8 = 0;
+const BLOCK: u8 = 1;
+const PAGE: u8 = 2;
+
+/// What the page loops stop at and count (see [`Cpu::shadow_page`]).
+pub(crate) struct Stops<'a> {
+    /// Entries of translated code, one bit per instruction of the page.
+    pub(crate) entries: &'a [u64; 16],
+    /// Block-start counts, by instruction of the page.
+    pub(crate) counts: &'a mut [u16],
+    /// Stop at the first block start after this many instructions.
+    pub(crate) stop_at: u64,
+    /// The budget of the call.
+    pub(crate) budget: u64,
+}
+
+impl Stops<'_> {
+    /// No stops (the raw and block modes).
+    fn none() -> Self {
+        Stops {
+            entries: &[0; 16],
+            counts: &mut [],
+            stop_at: u64::MAX,
+            budget: 0,
+        }
+    }
+}
 
 /// Addressing of the memory operations: `[rn, #imm]`, `[rn, #imm]!` and `[rn], #imm`.
 const OFFSET: u8 = 0;
@@ -437,13 +470,14 @@ pub(crate) fn lower(inst: Inst, pc: u64) -> Op {
 impl Cpu {
     /// [`Cpu::run_raw`] on the shadow (see the module documentation); `cache` is this CPU's
     /// code cache, taken out of it for the run.
-    pub(crate) fn run_shadow(
+    pub(crate) fn shadow_raw(
         &mut self,
         cache: &mut CodeCache,
         mem: &mut dyn GuestMemory,
         budget: u64,
     ) -> Event {
         let mut left = budget;
+        let mut stops = Stops::none();
         cache.sync(mem);
         loop {
             if left == 0 {
@@ -455,25 +489,92 @@ impl Cpu {
             }
             let epoch = cache.epoch();
             let page = cache.page(mem, pc);
-            match self.run_page_shadow(page, mem, pc, &mut left, epoch) {
-                Exit::Page => {}
+            match self
+                .run_page_shadow::<RAW, false, false>(page, mem, pc, &mut left, epoch, &mut stops)
+            {
+                Exit::Fall | Exit::Jump | Exit::Stop => {}
                 Exit::CodeChanged => cache.sync(mem),
                 Exit::Event(event) => return event,
             }
         }
     }
 
+    /// [`Cpu::run_block`] on the shadow: stops after the first branch, taken or not.
+    pub(crate) fn shadow_block(
+        &mut self,
+        cache: &mut CodeCache,
+        mem: &mut dyn GuestMemory,
+        budget: u64,
+    ) -> Option<Event> {
+        let mut left = budget;
+        let mut stops = Stops::none();
+        cache.sync(mem);
+        loop {
+            if left == 0 {
+                return None;
+            }
+            let pc = self.pc;
+            if pc & 3 != 0 {
+                return Some(Event::Fault(Fault::Alignment { pc, addr: pc }));
+            }
+            let epoch = cache.epoch();
+            let page = cache.page(mem, pc);
+            match self
+                .run_page_shadow::<BLOCK, false, false>(page, mem, pc, &mut left, epoch, &mut stops)
+            {
+                // Straight-line code goes on into the next page.
+                Exit::Fall => {}
+                Exit::Jump | Exit::Stop => return None,
+                Exit::CodeChanged => cache.sync(mem),
+                Exit::Event(event) => return Some(event),
+            }
+        }
+    }
+
+    /// The page loops ([`Cpu::run_page`] and its kin) on the shadow: one page, stopping at a
+    /// page change, a store that changed code, a branch to an entry marked in `stops`
+    /// (`ENTRIES`), or (`COUNT`) the first block start after `stops.stop_at` instructions,
+    /// counting the block starts it passes in `stops.counts`.
+    pub(crate) fn shadow_page<const ENTRIES: bool, const COUNT: bool>(
+        &mut self,
+        cache: &mut CodeCache,
+        mem: &mut dyn GuestMemory,
+        budget: u64,
+        stops: &mut Stops<'_>,
+    ) -> Option<Event> {
+        let mut left = budget;
+        cache.sync(mem);
+        if left == 0 {
+            return None;
+        }
+        let pc = self.pc;
+        if pc & 3 != 0 {
+            return Some(Event::Fault(Fault::Alignment { pc, addr: pc }));
+        }
+        let epoch = cache.epoch();
+        let page = cache.page(mem, pc);
+        match self.run_page_shadow::<PAGE, ENTRIES, COUNT>(page, mem, pc, &mut left, epoch, stops) {
+            Exit::Fall | Exit::Jump | Exit::Stop => None,
+            Exit::CodeChanged => {
+                cache.sync(mem);
+                None
+            }
+            Exit::Event(event) => Some(event),
+        }
+    }
+
     /// Runs `page` from `pc` until the cursor leaves it, the budget `left` is used up, code
-    /// changed (the code epoch is no longer `epoch`) or an event; settles `self.pc`,
-    /// `self.retired` and `left`.
+    /// changed (the code epoch is no longer `epoch`), an event, or a stop of `MODE`; settles
+    /// `self.pc`, `self.retired` and `left`.
     #[inline(always)]
-    fn run_page_shadow(
+    fn run_page_shadow<const MODE: u8, const ENTRIES: bool, const COUNT: bool>(
         &mut self,
         page: &mut crate::code_cache::CodePage,
         mem: &mut dyn GuestMemory,
         pc: u64,
         left: &mut u64,
         epoch: u64,
+        stops: &mut Stops<'_>,
     ) -> Exit {
         let base = pc & !0xfff;
         let mut i = ((pc >> 2) as usize) & (PAGE_INSNS - 1);
@@ -512,19 +613,57 @@ impl Cpu {
             pc: pc_of(i),
             fault,
         };
+        // The branch at `i` ended its block and the next instruction, slot `n` of this page
+        // (`PAGE_INSNS`: the next page), starts one: the block and page modes stop here or count
+        // it, and otherwise the cursor goes on there.
+        macro_rules! block_start {
+            ($n:expr) => {{
+                let n: usize = $n;
+                settle!(i + 1 - start);
+                if MODE == BLOCK || n >= PAGE_INSNS {
+                    self.pc = pc_of(n);
+                    return Exit::Stop;
+                }
+                if MODE == PAGE {
+                    if ENTRIES && stops.entries[n / 64] & (1 << (n % 64)) != 0 {
+                        self.pc = pc_of(n);
+                        return Exit::Stop;
+                    }
+                    if COUNT {
+                        if stops.budget - budget >= stops.stop_at {
+                            self.pc = pc_of(n);
+                            return Exit::Stop;
+                        }
+                        if let Some(c) = stops.counts.get_mut(n) {
+                            *c = c.saturating_add(1);
+                        }
+                    }
+                }
+                i = n;
+                start = i;
+                stop = stop_at(i, budget);
+                continue;
+            }};
+        }
         // A taken branch at `i` to slot `ti` (or, if FAR, to `target`).
         macro_rules! jump {
             ($ti:expr, $target:expr) => {{
                 let (ti, target) = ($ti, $target);
-                settle!(i + 1 - start);
                 if ti == FAR {
+                    settle!(i + 1 - start);
                     self.pc = target;
-                    return Exit::Page;
+                    return Exit::Jump;
                 }
-                i = usize::from(ti);
-                start = i;
-                stop = stop_at(i, budget);
-                continue;
+                block_start!(usize::from(ti))
+            }};
+        }
+        // A branch at `i` not taken: in the block and page modes the next instruction starts a
+        // block.
+        macro_rules! not_taken {
+            () => {{
+                if MODE != RAW {
+                    block_start!(i + 1)
+                }
             }};
         }
         // The address of a memory operation at `i`, and its base after write-back; faults if
@@ -557,7 +696,7 @@ impl Cpu {
 
         loop {
             if i >= stop {
-                leave!(i - start, pc_of(i), Exit::Page);
+                leave!(i - start, pc_of(i), Exit::Fall);
             }
             match page.ops[i & (PAGE_INSNS - 1)] {
                 Op::Decode => {
@@ -727,6 +866,8 @@ impl Cpu {
                 Op::BCond { cond, ti, target } => {
                     if self.cond_holds(cond) {
                         jump!(ti, target)
+                    } else {
+                        not_taken!()
                     }
                 }
                 Op::Cbz {
@@ -740,6 +881,8 @@ impl Cpu {
                     let v = if sf { v } else { v as u32 as u64 };
                     if (v != 0) == nonzero {
                         jump!(ti, target)
+                    } else {
+                        not_taken!()
                     }
                 }
                 Op::Tbz {
@@ -751,12 +894,39 @@ impl Cpu {
                 } => {
                     if ((self.x[usize::from(rt)] >> bit) & 1 != 0) == nonzero {
                         jump!(ti, target)
+                    } else {
+                        not_taken!()
                     }
                 }
                 Op::Br { link, rn } => {
                     let target = self.x[usize::from(rn)];
                     if link {
                         self.x[30] = pc_of(i + 1);
+                    }
+                    if MODE == PAGE && target & 3 != 0 && slot_of(base, target) != FAR {
+                        // As the decoded page loop does: a misaligned target in this page is a
+                        // block start (checked and counted at its slot) that then faults.
+                        let n = ((target >> 2) as usize) & (PAGE_INSNS - 1);
+                        settle!(i + 1 - start);
+                        self.pc = target;
+                        if ENTRIES && stops.entries[n / 64] & (1 << (n % 64)) != 0 {
+                            return Exit::Stop;
+                        }
+                        if COUNT {
+                            if stops.budget - budget >= stops.stop_at {
+                                return Exit::Stop;
+                            }
+                            if let Some(c) = stops.counts.get_mut(n) {
+                                *c = c.saturating_add(1);
+                            }
+                        }
+                        if budget == 0 {
+                            return Exit::Stop;
+                        }
+                        return Exit::Event(Event::Fault(Fault::Alignment {
+                            pc: target,
+                            addr: target,
+                        }));
                     }
                     // A target in this page (and aligned) stays on the cursor.
                     let ti = if target & 3 == 0 {
@@ -794,10 +964,14 @@ impl Cpu {
     }
 }
 
-/// How a page run ended.
+/// How a page run ended (`self.pc` is where to go on).
 enum Exit {
-    /// The cursor left the page (or the budget ran out): look up the page of `self.pc`.
-    Page,
+    /// Straight-line code ran off the page, or the budget ran out.
+    Fall,
+    /// A taken branch left the page.
+    Jump,
+    /// A stop of the block or page mode.
+    Stop,
     /// A store changed code: sync the cache, then go on at `self.pc`.
     CodeChanged,
     /// An event or a fault (`self.pc` set as the event requires).

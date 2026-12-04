@@ -4,7 +4,7 @@
 //! retired counts and memory. The programs branch inside and across pages, fault, make system
 //! calls and store into their own code.
 
-use wasmshim_aarch64::Cpu;
+use wasmshim_aarch64::{Cpu, decode};
 use wasmshim_cpu::{
     CpuContext, Event, Fault, GuestCpu, GuestMemory, PAGE_SIZE, PagedMemory, Perms,
 };
@@ -414,4 +414,137 @@ fn a_guest_that_rewrites_its_code_runs_right() {
         assert_eq!(cpu.x(0), 55, "budget {budget}");
         assert_eq!(cpu.retired(), 10 * 5 + 1);
     }
+}
+
+/// Whether the instruction at the cpu's pc is a branch (what ends a block), read before it runs.
+fn at_branch(cpu: &Cpu, mem: &PagedMemory) -> bool {
+    let mut word = [0u8; 4];
+    mem.read(cpu.pc(), &mut word).is_ok() && decode(u32::from_le_bytes(word)).is_control_flow()
+}
+
+/// `run_block` as single steps: up to the first branch, taken or not.
+fn block_stepped(cpu: &mut Cpu, mem: &mut PagedMemory, budget: u64) -> Option<Event> {
+    for _ in 0..budget {
+        let branch = at_branch(cpu, mem);
+        let (event, _) = cpu.step_one(mem);
+        if !matches!(event, Event::Yield) {
+            return Some(event);
+        }
+        if branch {
+            break;
+        }
+    }
+    None
+}
+
+/// The page loops' contract (`run_page`, `run_page_plain`, `run_page_counting`) as single
+/// steps: one page, until a store changes code, a block start at a marked entry, or (counting)
+/// the first block start after `stop_at` instructions; every block start passed is counted.
+fn page_stepped(
+    cpu: &mut Cpu,
+    mem: &mut PagedMemory,
+    budget: u64,
+    entries: &[u64; 16],
+    counts: Option<(&mut [u16], u64)>,
+) -> Option<Event> {
+    let mut counts = counts;
+    if let Some((c, _)) = counts.as_mut()
+        && let Some(c) = c.get_mut(((cpu.pc() >> 2) & 1023) as usize)
+    {
+        *c = c.saturating_add(1);
+    }
+    let page = cpu.pc() >> 12;
+    let mut left = budget;
+    while left > 0 {
+        let branch = at_branch(cpu, mem);
+        let (event, code_changed) = cpu.step_one(mem);
+        if !matches!(event, Event::Yield) {
+            return Some(event);
+        }
+        if code_changed {
+            return None;
+        }
+        left -= 1;
+        if branch || cpu.pc() & 0xfff == 0 {
+            if cpu.pc() >> 12 != page {
+                break;
+            }
+            let i = ((cpu.pc() >> 2) & 1023) as usize;
+            if entries[i / 64] & (1 << (i % 64)) != 0 {
+                break;
+            }
+            if let Some((c, stop_at)) = counts.as_mut()
+                && branch
+            {
+                if budget - left >= *stop_at {
+                    break;
+                }
+                if let Some(c) = c.get_mut(i) {
+                    *c = c.saturating_add(1);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `run_block` and the page loops on the shadow against their contracts run as single steps,
+/// with random entries, counts and stops: the same events, state, memory and counts.
+#[test]
+fn blocks_and_page_runs_on_the_shadow_keep_their_contracts() {
+    let mut seen = [0u64; 5];
+    for seed in 0..48 {
+        let (mut c1, mut m1) = machine(seed);
+        let (mut c2, mut m2) = machine(seed);
+        let mut r = Rng(seed ^ 0xb10c);
+        let mut calls = 0;
+        while c1.retired() < 40_000 && calls < 6000 {
+            calls += 1;
+            let budget = match r.below(4) {
+                0 => 1 + r.below(4),
+                1 => 1 + r.below(64),
+                _ => 1 + r.below(3000),
+            };
+            let mut entries = [0u64; 16];
+            for _ in 0..r.below(64) {
+                let i = r.below(1024);
+                entries[(i / 64) as usize] |= 1 << (i % 64);
+            }
+            let stop_at = r.below(200);
+            let (mut k1, mut k2) = (vec![0u16; 1024], vec![0u16; 1024]);
+            let mode = r.below(5);
+            seen[mode as usize] += 1;
+            let (got, want) = match mode {
+                0 => (
+                    c1.run_block(&mut m1, budget),
+                    block_stepped(&mut c2, &mut m2, budget),
+                ),
+                1 => (
+                    c1.run_page_plain(&mut m1, budget),
+                    page_stepped(&mut c2, &mut m2, budget, &[0; 16], None),
+                ),
+                2 => (
+                    c1.run_page(&mut m1, budget, &entries),
+                    page_stepped(&mut c2, &mut m2, budget, &entries, None),
+                ),
+                3 => (
+                    c1.run_page_counting(&mut m1, budget, None, &mut k1, stop_at),
+                    page_stepped(&mut c2, &mut m2, budget, &[0; 16], Some((&mut k2, stop_at))),
+                ),
+                _ => (
+                    c1.run_page_counting(&mut m1, budget, Some(&entries), &mut k1, stop_at),
+                    page_stepped(&mut c2, &mut m2, budget, &entries, Some((&mut k2, stop_at))),
+                ),
+            };
+            let what = format!("seed {seed}, call {calls}, mode {mode}, budget {budget}");
+            assert_eq!(got, want, "{what}");
+            assert!(k1 == k2, "{what}: counts");
+            same(&c1, &c2, &m1, &m2, &what);
+            if let Some(e) = &got {
+                resume(&mut c1, e);
+                resume(&mut c2, e);
+            }
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 1000), "{seen:?}");
 }
