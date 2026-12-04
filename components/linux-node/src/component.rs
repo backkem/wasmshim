@@ -491,6 +491,9 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
         .console_rate
         .map(|rate| crate::ConsoleLine::new(rate, device_now()));
     let (mut next_tick, mut next_threads) = (0u64, 0u64);
+    // Waits by why: a yield between quanta, until a deadline (a guest timer or the quantum's
+    // charge), for input only. Each: how many, and nanoseconds of the host's clock.
+    let mut waited = [(0u64, 0u64); 3];
     let status = loop {
         if let Some(c) = &console {
             let typed = std::mem::take(&mut *c.data.borrow_mut());
@@ -516,8 +519,12 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
                     let s = t.borrow().stats;
                     (s.insns_jit, s.insns_interp, s.steps)
                 });
+                let w = waited.map(|(_, ns)| ns / 1_000_000);
                 host.diag(&format!(
-                    "tick: t={now} retired={retired} translated={jit} interpreted={interp} steps={steps}"
+                    "tick: t={now} retired={retired} translated={jit} interpreted={interp} steps={steps} waited-ms=yield:{}/deadline:{}/input:{}",
+                    w[0],
+                    w[1],
+                    w[2]
                 ));
                 // Each second: the live threads (retired, last syscall, state) and the
                 // syscalls entered so far, so a timeline shows which thread ran and how.
@@ -566,7 +573,18 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
             RunStatus::Wait { until: Some(t) } if console.is_none() && !hid_open => {
                 monotonic_clock::wait_until(host_time(t)).await
             }
-            RunStatus::Wait { until } => wait(&shared, until, console_open || hid_open).await,
+            RunStatus::Wait { until } => {
+                // `--stats`: how long the node waited, by why (`waited`).
+                let (before, now) = (monotonic_clock::now(), device_now());
+                let kind = match until {
+                    Some(t) if t <= now => 0,
+                    Some(_) => 1,
+                    None => 2,
+                };
+                wait(&shared, until, console_open || hid_open).await;
+                waited[kind].0 += 1;
+                waited[kind].1 += monotonic_clock::now().saturating_sub(before);
+            }
         }
     };
     if opts.stats {
@@ -580,6 +598,16 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
             retired as f64 * 1e3 / elapsed.max(1) as f64,
             traffic.get().0,
             traffic.get().1
+        ));
+        // The node's waits, by why (host clock: real under stock wasmtime).
+        host.diag(&format!(
+            "waits: yield={}/{}ms deadline={}/{}ms input={}/{}ms",
+            waited[0].0,
+            waited[0].1 / 1_000_000,
+            waited[1].0,
+            waited[1].1 / 1_000_000,
+            waited[2].0,
+            waited[2].1 / 1_000_000
         ));
         if let Some(tier) = tier {
             // Engine counters (wall-clock only; never guest-visible).
