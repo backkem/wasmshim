@@ -5,6 +5,7 @@
 mod support;
 
 use support::*;
+use wasmshim_linux_abi::consts::madvise::MADV_DONTNEED;
 use wasmshim_linux_abi::consts::map::*;
 use wasmshim_linux_abi::consts::open::*;
 use wasmshim_linux_abi::consts::prot::*;
@@ -226,6 +227,114 @@ fn a_private_file_mapping_reads_the_file() {
         // The descriptor may be closed: the mapping stays.
         g.close(fd);
         assert_eq!(g.bytes(m, 3usize), b"XYZ");
+    });
+}
+
+#[test]
+fn madvise_dontneed_reads_a_private_file_mapping_back_from_the_file() {
+    // MADV_DONTNEED drops what was written to private memory: anonymous pages read back as
+    // zeros, the pages of a private file mapping as the file (Linux refaults them).
+    run(|g| {
+        let rw = PROT_READ | PROT_WRITE;
+        let fd = g.open("/data/big", O_RDONLY);
+        let m = g.mmap(0, 3 * PAGE, rw, MAP_PRIVATE, fd, 0) as u64;
+        let a = g.mmap(0, PAGE, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as u64;
+        g.close(fd);
+        let file: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        g.write_mem(m, b"first page");
+        g.write_mem(m + PAGE + 7, b"second page");
+        g.write_mem(a, b"anonymous");
+        // The second page only (and a range that starts in a mapping's middle).
+        assert_eq!(
+            g.syscall(Sysno::madvise, &[m + PAGE, PAGE, MADV_DONTNEED]),
+            0
+        );
+        assert_eq!(g.bytes(m, 10usize), b"first page");
+        assert_eq!(g.bytes(m + PAGE, PAGE as usize), file[4096..8192]);
+        // Then the whole mapping: the file's bytes, and zeros past its end as at mmap time.
+        assert_eq!(g.syscall(Sysno::madvise, &[m, 3 * PAGE, MADV_DONTNEED]), 0);
+        assert_eq!(g.bytes(m, file.len()), file);
+        assert_eq!(
+            g.bytes(m + file.len() as u64, 3 * PAGE as usize - file.len()),
+            vec![0; 3 * PAGE as usize - file.len()]
+        );
+        assert_eq!(g.syscall(Sysno::madvise, &[a, PAGE, MADV_DONTNEED]), 0);
+        assert_eq!(g.bytes(a, 9usize), [0; 9]);
+    });
+}
+
+/// A static AArch64 executable with a writable segment at 0x500000: 16 bytes of data from file
+/// offset 0x1000 (`p_filesz`), and two more pages of `.bss` (`p_memsz` 0x3000). The file goes on
+/// past the segment's bytes (0xaa to 0x3000), as an executable's other sections do.
+fn bss_program() -> Vec<u8> {
+    let mut e = vec![0u8; 0x3000];
+    let mut put = |at: usize, bytes: &[u8]| e[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, b"\x7fELF\x02\x01\x01");
+    put(16, &2u16.to_le_bytes()); // ET_EXEC
+    put(18, &183u16.to_le_bytes()); // EM_AARCH64
+    put(20, &1u32.to_le_bytes());
+    put(24, &0x40_00b0u64.to_le_bytes()); // e_entry: the svc below
+    put(32, &64u64.to_le_bytes()); // e_phoff
+    put(52, &64u16.to_le_bytes());
+    put(54, &56u16.to_le_bytes());
+    put(56, &2u16.to_le_bytes()); // e_phnum
+    // Text: the headers and an svc, read and execute.
+    for (at, v) in [(64, 1u64 | 5 << 32), (80, 0x40_0000), (88, 0x40_0000)] {
+        put(at, &v.to_le_bytes());
+    }
+    for (at, v) in [(96, 0xb4u64), (104, 0xb4), (112, 0x1000)] {
+        put(at, &v.to_le_bytes());
+    }
+    // Data and .bss, read and write.
+    for (at, v) in [(120, 1u64 | 6 << 32), (128, 0x1000), (136, 0x50_0000)] {
+        put(at, &v.to_le_bytes());
+    }
+    for (at, v) in [(144, 0x50_0000u64), (152, 16), (160, 0x3000), (168, 0x1000)] {
+        put(at, &v.to_le_bytes());
+    }
+    put(0xb0, &0xd400_0001u32.to_le_bytes()); // svc #0
+    put(0x1000, b"file data bytes!");
+    e[0x1010..].fill(0xaa);
+    e
+}
+
+#[test]
+fn madvise_dontneed_reads_a_segment_back_from_the_file_and_its_bss_as_zeros() {
+    // The pages a segment's file bytes fill are a mapping of the file, the rest of its .bss
+    // anonymous (fs/binfmt_elf.c): MADV_DONTNEED reads the first back from the file (the bytes
+    // past p_filesz in the same page too, as on Linux) and the second as zeros.
+    run(|g| {
+        let fd = g.openat(AT_FDCWD, "/tmp/bss", O_CREAT | O_WRONLY, 0o755);
+        g.write_all(fd, &bss_program());
+        g.close(fd);
+        let r = g.execve("/tmp/bss", &["bss"], |n| {
+            let data = 0x50_0000;
+            assert_eq!(n.bytes(data, 16usize), b"file data bytes!");
+            assert_eq!(n.bytes(data + 16, 4usize), [0; 4], "past p_filesz at load");
+            assert_eq!(n.bytes(data + PAGE, 4usize), [0; 4], ".bss at load");
+            let maps = {
+                let fd = n.open("/proc/self/maps", O_RDONLY);
+                String::from_utf8(n.read_vec(fd, 4096)).unwrap()
+            };
+            assert!(maps.contains("00500000-00501000 rw-p 00001000"), "{maps}");
+            assert!(
+                maps.contains("00501000-00503000 rw-p 00000000 00:00 0\n"),
+                "{maps}"
+            );
+            n.write_mem(data, b"written");
+            n.write_mem(data + PAGE, b"in the bss");
+            n.write_mem(data + 2 * PAGE, b"in the bss");
+            assert_eq!(
+                n.syscall(Sysno::madvise, &[data, 3 * PAGE, MADV_DONTNEED]),
+                0
+            );
+            assert_eq!(n.bytes(data, 16usize), b"file data bytes!");
+            assert_eq!(n.bytes(data + 16, 4usize), [0xaa; 4]);
+            assert_eq!(n.bytes(data + PAGE, 10usize), [0; 10]);
+            assert_eq!(n.bytes(data + 2 * PAGE, 10usize), [0; 10]);
+            n.exit(0);
+        });
+        unreachable!("execve returned {r}");
     });
 }
 

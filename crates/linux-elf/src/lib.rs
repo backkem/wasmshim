@@ -310,6 +310,9 @@ pub struct Mapping {
     pub perms: Perms,
     /// File offset of `start`.
     pub offset: u64,
+    /// The end of the pages filled from the file (at most `end`): after it, the rest of the
+    /// segment's `.bss` is anonymous zeros, as Linux maps it (`set_brk` in fs/binfmt_elf.c).
+    pub file_end: u64,
 }
 
 /// What [`load`] produced.
@@ -437,6 +440,7 @@ pub fn load_with(
             end,
             perms: ph.perms(),
             offset: ph.offset & !PAGE_MASK,
+            file_end: start.saturating_add(page_up(data)).min(end),
         });
         segs.push(Seg {
             start,

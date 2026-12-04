@@ -101,7 +101,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `mmap` | Deterministic top-down placement, no randomisation. `MAP_SHARED` mappings share pages with the file's `read`/`write`. |
 | `munmap`, `mprotect` | |
 | `mremap` | `MREMAP_FIXED` and `MREMAP_DONTUNMAP` are `EINVAL`. |
-| `madvise` | `MADV_DONTNEED`/`MADV_FREE` zero private pages, including private file mappings (the file contents are not restored); `MADV_REMOVE` punches shared mappings; other valid advice returns 0 without effect, unknown advice is `EINVAL`. |
+| `madvise` | `MADV_DONTNEED` drops private pages: anonymous ones read back as zeros, those of a private file mapping (ELF segments included) as the file, found again by its path; `MADV_FREE` zeroes private pages; `MADV_REMOVE` punches shared mappings; other valid advice returns 0 without effect, unknown advice is `EINVAL`. |
 | `msync` | Checks its arguments; shared mappings are their objects, so there is nothing to write. |
 | `mlock`, `mlock2`, `munlock`, `mlockall`, `munlockall` | Return 0 without effect. |
 | `membarrier` | Returns 0 without effect (one CPU). |

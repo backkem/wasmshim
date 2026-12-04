@@ -15,6 +15,32 @@ use crate::vfs::{Node, ROOT};
 
 const MAX_SHEBANG_DEPTH: usize = 4;
 
+/// Records the segments `load_with` mapped: the pages filled from the file as a mapping of
+/// `path`, and the rest of a segment's `.bss` as anonymous memory, as Linux maps them
+/// (fs/binfmt_elf.c). The page holding the end of the file's bytes stays with the file.
+fn record_segments(
+    mm: &mut crate::mm::AddressSpace,
+    mappings: &[wasmshim_linux_elf::Mapping],
+    path: &[u8],
+) {
+    for m in mappings {
+        if m.file_end > m.start {
+            mm.record(
+                m.start,
+                m.file_end,
+                m.perms,
+                VmaKind::File {
+                    path: path.to_vec(),
+                    offset: m.offset,
+                },
+            );
+        }
+        if m.end > m.file_end {
+            mm.record(m.file_end, m.end, m.perms, VmaKind::Anon);
+        }
+    }
+}
+
 /// Where `execveat` finds the program, instead of the path from the cwd.
 #[derive(Clone, Debug)]
 pub(crate) struct ExecStart {
@@ -149,17 +175,7 @@ impl Kernel {
                 .realpath(start_dir, &looked_up)
                 .unwrap_or(looked_up),
         };
-        for m in &image.mappings {
-            mm.record(
-                m.start,
-                m.end,
-                m.perms,
-                VmaKind::File {
-                    path: canonical.clone(),
-                    offset: m.offset,
-                },
-            );
-        }
+        record_segments(&mut mm, &image.mappings, &canonical);
         let (entry, base) = match &interp {
             Some((ipath, ibytes, ifile)) => {
                 let ielf = wasmshim_linux_elf::Elf::parse_prefix(ibytes, ifile.len())
@@ -177,20 +193,11 @@ impl Kernel {
                     &mut |s, e| ifile.pages(s, e),
                 )
                 .map_err(|_| Errno::ELIBBAD)?;
-                for m in &loaded.mappings {
-                    mm.record(
-                        m.start,
-                        m.end,
-                        m.perms,
-                        VmaKind::File {
-                            path: self
-                                .vfs
-                                .realpath(ROOT, ipath)
-                                .unwrap_or_else(|_| ipath.clone()),
-                            offset: m.offset,
-                        },
-                    );
-                }
+                let ipath = self
+                    .vfs
+                    .realpath(ROOT, ipath)
+                    .unwrap_or_else(|_| ipath.clone());
+                record_segments(&mut mm, &loaded.mappings, &ipath);
                 (loaded.entry, loaded.bias)
             }
             None => (image.entry, 0),

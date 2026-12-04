@@ -516,8 +516,12 @@ impl Kernel {
             .collect();
         match advice {
             madvise::MADV_DONTNEED | madvise::MADV_FREE => {
-                // Anonymous private memory reads back as zeros afterwards; shared memory keeps
-                // its contents (they live in the object).
+                // Private memory loses what was written to it: Linux zaps the range
+                // (mm/madvise.c, `madvise_dontneed_single_vma`) and the next fault maps it again.
+                // Anonymous memory reads back as zeros; a private file mapping (an ELF segment,
+                // a private mmap of a file) as the file's bytes (mm/memory.c, `do_read_fault`),
+                // the file found again by its path. Shared memory keeps its contents (they live
+                // in the object).
                 for v in pieces {
                     let s = v.start.max(addr);
                     let e = v.end.min(end);
@@ -525,7 +529,20 @@ impl Kernel {
                     if matches!(v.kind, VmaKind::Shared { .. } | VmaKind::Vdso) {
                         continue;
                     }
-                    mm.mem.map(s, e - s, v.perms).map_err(|_| Errno::EINVAL)?;
+                    let file = match &v.kind {
+                        VmaKind::File { path, offset } if advice == madvise::MADV_DONTNEED => self
+                            .vfs
+                            .resolve(crate::vfs::ROOT, path, true)
+                            .and_then(|ino| self.vfs.file_contents(ino))
+                            .ok()
+                            .map(|c| c.pages(offset + (s - v.start), c.len())),
+                        _ => None,
+                    };
+                    match file {
+                        Some(pages) => mm.mem.map_source(s, e - s, v.perms, pages, 0),
+                        None => mm.mem.map(s, e - s, v.perms),
+                    }
+                    .map_err(|_| Errno::EINVAL)?;
                 }
             }
             madvise::MADV_REMOVE => {
