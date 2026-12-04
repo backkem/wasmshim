@@ -657,7 +657,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
             ));
             // The rest of the dispatcher's counters, and the TLB fills translated code asked for.
             host.diag(&format!(
-                "engine: budget-exits={} exit-jumps={} absent={} absent-translated={} stale={} current={} epoch-moves={} fills={}",
+                "dispatch: budget-exits={} exit-jumps={} absent={} absent-translated={} stale={} current={} epoch-moves={} fills={}",
                 s.budget_exits,
                 s.exit_jumps,
                 s.jumps_absent,
@@ -671,7 +671,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
             // most stepped shapes.
             #[cfg(feature = "step-stats")]
             for (name, n) in crate::step_stats() {
-                host.diag(&format!("engine: {name} {n}"));
+                host.diag(&format!("step-stats: {name} {n}"));
             }
         }
         if let Some(p) = crate::profile() {
