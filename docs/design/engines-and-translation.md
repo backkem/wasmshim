@@ -49,10 +49,13 @@ only leaving the page goes back to the page lookup. The pc, the retired count an
 are settled at taken branches and exits, not per instruction; the budget's end is a stop
 index on the page, so a run stops on exactly the instruction a one-at-a-time loop stops on. A
 store that moves the code epoch leaves the page, and the page is revalidated before the next
-instruction, as before. `run_block`, the page loops of the two-tier engine, `step_one` and the
-`profile` feature stay on the decoded instructions. `tests/shadow.rs` runs random programs
-(branches inside and across pages, faults of every kind, system calls, stores into their own
-code) with random budgets against `step_one`. The shadow costs 16 KiB per cached page beside
+instruction, as before. `run_block` and the two-tier engine's page loops walk the shadow too, in
+modes of the same walk: a block stops after its first branch, taken or not, and a page run
+checks its entries, counts and counting stop at each block start. `step_one` (translated code's
+`jit_step`) and the `profile` feature stay on the decoded instructions. `tests/shadow.rs` runs
+random programs (branches inside and across pages, faults of every kind, system calls, stores
+into their own code) with random budgets against `step_one`, and blocks and page runs with
+random entries, counts and stops against their contracts stepped with `step_one`. The shadow costs 16 KiB per cached page beside
 the decoded page's 24 KiB.
 
 Measured interpreted (`--engine interp`), before and after, on Claude Code 2.1.336 (`--help`:
@@ -70,7 +73,8 @@ Measured interpreted (`--engine interp`), before and after, on Claude Code 2.1.3
 
 All in one sitting, the order rotated per round, on a machine shared with other work. On
 `--help`, the shadow with operations for the branches only (below) took 10.03 s; with fewer
-operations (single loads and stores at an offset only, no pairs, no register logic), 7.85 s; with pairs and write-back too (what is built), 7.37 s.
+operations (single loads and stores at an offset only, no pairs, no register logic), 7.85 s;
+with pairs and write-back too (what is built), 7.37 s.
 
 Before the shadow, a sampled profile (`wasmshim-run --sample`) put 49% of the time in
 `run_raw` itself (the loop, the lookup, the match and the arithmetic inlined in it), 17% in
@@ -85,6 +89,47 @@ memory accessors and `code_epoch` together about 44%, and entering a page 2% (on
 instruction in 23 leaves its page). In the instruction mix, loads and stores are 38% of
 instructions, branches 19% (10% taken: straight runs average 10 instructions), and
 flag-setting instructions 10%; a compare followed by `B.cond` is 6% of all pairs.
+
+**The shadow under the two-tier engine.** On a translated node the interpreter runs what the
+translations do not hold: code the JavaScript engine writes at run time, pages a profile
+missed, and the rest of a block after a memory access translated code left to it. Measured
+with Claude Code translated from a profile of a `claude -p` run, before the shadow and with it
+on every interpreter path but `step_one`, in one sitting each:
+
+| run | before | after |
+|---|---|---|
+| `--help` translated (`wasmshim-run`, virtual clock), median of 5 | 1.91 s | 1.92 s |
+| typed keys (11 keys into Claude Code's prompt, real clock), 3 runs each: interpreter share of busy time | 62–64% | 56–57% |
+| the same: interpreted instructions a second (outside `jit_step`) | 58 M | 67 M |
+| the same: all instructions a second while busy | 307 M | 328 M |
+| the same: echo of a key, median of 33 (quartiles) | 3.7 s (0.8–4.7) | 1.1 s (0.5–2.0) |
+| the same: the node's memory at most | 347–349 MiB | 394–403 MiB |
+| `cargo xtask bench`, translated, `run` of later runs | within 1% | `fork-wait` +2% |
+
+Typed keys run on a real clock, so a run does as much background work as its wall time lets
+it: the slower runs retired more instructions (22–26 G against 16–21 G), and the echo
+latencies are less a measure of the interpreter than the instruction rates are. On
+`--help` translated nothing moved: the interpreter is about 30% of its time before and after,
+but only a third of that is the walk. The rest is work the first run of code does, which the
+shadow does not change: the engine filling its tables for translated code (`set_entry`),
+file-backed pages read in, pages entered and decoded (and now lowered), and `code_epoch`
+after each store, here through the engine's memory. That run interprets 9.4 M instructions in
+311,000 calls (30 per call). Under typed keys the page loops carry most of the interpreted
+time (45–49 of the 62–64% before, 37–39 of 56–57% after), `jit_step` 7–8% and `run_block`
+and `run_raw` the rest; `step_one`
+stays on the decoded instructions because translated `--help` spends 0.05% in it. A fresh
+process's cache allocates 40 KiB per page instead of 24 KiB, which is the 2% on `fork-wait`.
+
+**What the cache costs per thread.** Each `Cpu` (each guest thread) has its own cache: up to
+1024 pages of 24 KiB of decoded instructions and 16 KiB of shadow, 40 MiB at most, emptied
+when it fills and never copied by `fork` or `clone`. With typed keys the node's peak memory
+went up by about 50 MiB. Threads of one process could share one cache: the cache is keyed
+by page number and checked against `code_version`, which belongs to the address space, and the
+node runs one guest thread at a time, so a cache per address space (`Rc<RefCell<CodeCache>>`
+handed to the threads that share it) would see the same versions. Processes cannot share it
+by page number (a version is per address space), only by content, as the ahead-of-time
+translations are found. Not built.
+
 
 ## `wasmshim-translate`: the ISA-neutral half
 
