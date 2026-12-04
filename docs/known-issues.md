@@ -43,6 +43,14 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   returns success.
 - **Netlink:** a malformed message is answered with an error where Linux drops it, and the
   replies to one large write of dump requests are not bounded by a receive buffer.
+- **`/proc` is found only by a path that names it from the root** (or from an open `/proc`
+  directory). A relative path that reaches it from the VFS (`proc/self/status` with the working
+  directory at `/`, or `..` back up out of a directory reached through `/proc/self/fd/<n>/`) is
+  `ENOENT`. A symlink in the VFS whose target is under `/proc` (`log -> /dev/stdout`,
+  `d -> /proc/self/fd/3`) is followed by `open` only; `stat` and the other calls get `ENOENT`.
+- **The link of a directory removed while open** (`readlink /proc/self/fd/<n>`) reads `/`, where
+  Linux gives its old path followed by ` (deleted)`. Paths through the link still reach the
+  removed directory, as on Linux.
 
 ## Limits that can be got around
 
