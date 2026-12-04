@@ -21,6 +21,9 @@ use crate::exec::{add_with_carry, read_sized, write_sized};
 use crate::inst::*;
 use crate::{Cpu, syscall_frame};
 
+// A page's shadow is 1024 of these: 16 KiB.
+const _: () = assert!(core::mem::size_of::<Op>() == 16);
+
 /// A branch target outside the page (in `ti`).
 const FAR: u16 = u16::MAX;
 
@@ -51,6 +54,20 @@ impl Stops<'_> {
             stop_at: u64::MAX,
             budget: 0,
         }
+    }
+
+    /// A block starts at slot `n` of the page with `left` of the budget left: `true` if the page
+    /// run stops before it (a marked entry, or `stop_at` instructions run); otherwise it is
+    /// counted.
+    #[inline(always)]
+    fn stop_at_block(&mut self, n: usize, left: u64) -> bool {
+        if self.entries[n / 64] & (1 << (n % 64)) != 0 || self.budget - left >= self.stop_at {
+            return true;
+        }
+        if let Some(c) = self.counts.get_mut(n) {
+            *c = c.saturating_add(1);
+        }
+        false
     }
 }
 
@@ -368,7 +385,7 @@ pub(crate) fn lower(inst: Inst, pc: u64) -> Op {
             rt,
             rn,
             mode,
-        } if bytes <= 8 => match addressing(mode) {
+        } => match addressing(mode) {
             Some((wb, imm)) if op == MemOp::Load => Op::Ldr {
                 bytes,
                 rt,
@@ -581,7 +598,7 @@ impl Cpu {
         let mut stop = stop_at(i, budget);
         let pc_of = |i: usize| base.wrapping_add((i as u64) << 2);
 
-        // `n` instructions of the current run retired; the cursor goes to `at`.
+        // `n` more instructions of the current run retired.
         macro_rules! settle {
             ($n:expr) => {{
                 let n = $n as u64;
@@ -620,20 +637,9 @@ impl Cpu {
                     self.pc = pc_of(n);
                     return Exit::Stop;
                 }
-                if MODE == PAGE {
-                    if stops.entries[n / 64] & (1 << (n % 64)) != 0 {
-                        self.pc = pc_of(n);
-                        return Exit::Stop;
-                    }
-                    {
-                        if stops.budget - budget >= stops.stop_at {
-                            self.pc = pc_of(n);
-                            return Exit::Stop;
-                        }
-                        if let Some(c) = stops.counts.get_mut(n) {
-                            *c = c.saturating_add(1);
-                        }
-                    }
+                if MODE == PAGE && stops.stop_at_block(n, budget) {
+                    self.pc = pc_of(n);
+                    return Exit::Stop;
                 }
                 i = n;
                 start = i;
@@ -713,7 +719,9 @@ impl Cpu {
                             }
                         }
                         Ok(Some(event)) => {
-                            // `execute` set the pc.
+                            // Only `SVC` makes an event, and it has an operation of its own;
+                            // an instruction that made one here would end the run as `SVC`
+                            // does (`execute` set the pc).
                             settle!(i + 1 - start);
                             return Exit::Event(event);
                         }
@@ -723,60 +731,60 @@ impl Cpu {
                 Op::Const { rd, value } => self.x[usize::from(rd)] = value,
                 Op::AddI { rd, rn, imm } => {
                     let v = self.x[usize::from(rn)].wrapping_add(imm);
-                    self.set_reg(rd, v);
+                    self.set(rd, v);
                 }
                 Op::AddI32 { rd, rn, imm } => {
                     let v = (self.x[usize::from(rn)] as u32).wrapping_add(imm);
-                    self.set_reg(rd, u64::from(v));
+                    self.set(rd, u64::from(v));
                 }
                 Op::SubsI { sf, rd, rn, imm } => {
                     let (r, nzcv) = add_with_carry(sf, self.x[usize::from(rn)], !imm, true);
-                    self.set_nzcv_bits(nzcv);
-                    self.set_reg(rd, if sf { r } else { r as u32 as u64 });
+                    self.set_flags(nzcv);
+                    self.set(rd, if sf { r } else { r as u32 as u64 });
                 }
                 Op::Mov { rd, rm } => {
                     let v = self.x[usize::from(rm)];
-                    self.set_reg(rd, v);
+                    self.set(rd, v);
                 }
                 Op::Mov32 { rd, rm } => {
                     let v = self.x[usize::from(rm)] as u32;
-                    self.set_reg(rd, u64::from(v));
+                    self.set(rd, u64::from(v));
                 }
                 Op::AddR { rd, rn, rm, lsl } => {
                     let y = self.x[usize::from(rm)] << lsl;
                     let v = self.x[usize::from(rn)].wrapping_add(y);
-                    self.set_reg(rd, v);
+                    self.set(rd, v);
                 }
                 Op::SubR { rd, rn, rm, lsl } => {
                     let y = self.x[usize::from(rm)] << lsl;
                     let v = self.x[usize::from(rn)].wrapping_sub(y);
-                    self.set_reg(rd, v);
+                    self.set(rd, v);
                 }
                 Op::AndR { rd, rn, rm } => {
                     let v = self.x[usize::from(rn)] & self.x[usize::from(rm)];
-                    self.set_reg(rd, v);
+                    self.set(rd, v);
                 }
                 Op::OrrR { rd, rn, rm } => {
                     let v = self.x[usize::from(rn)] | self.x[usize::from(rm)];
-                    self.set_reg(rd, v);
+                    self.set(rd, v);
                 }
                 Op::EorR { rd, rn, rm } => {
                     let v = self.x[usize::from(rn)] ^ self.x[usize::from(rm)];
-                    self.set_reg(rd, v);
+                    self.set(rd, v);
                 }
                 Op::SubsR { sf, rd, rn, rm } => {
                     let (x, y) = (self.x[usize::from(rn)], self.x[usize::from(rm)]);
                     let (r, nzcv) = add_with_carry(sf, x, !y, true);
-                    self.set_nzcv_bits(nzcv);
-                    self.set_reg(rd, if sf { r } else { r as u32 as u64 });
+                    self.set_flags(nzcv);
+                    self.set(rd, if sf { r } else { r as u32 as u64 });
                 }
                 Op::AndI { rd, rn, imm } => {
                     let v = self.x[usize::from(rn)] & imm;
-                    self.set_reg(rd, v);
+                    self.set(rd, v);
                 }
                 Op::OrrI { rd, rn, imm } => {
                     let v = self.x[usize::from(rn)] | imm;
-                    self.set_reg(rd, v);
+                    self.set(rd, v);
                 }
                 Op::Ldr {
                     bytes,
@@ -787,11 +795,11 @@ impl Cpu {
                 } => {
                     let (addr, after) = address!(rn, wb, imm);
                     match read_sized(mem, addr, bytes) {
-                        Ok(v) => self.set_reg(rt, v),
+                        Ok(v) => self.set(rt, v),
                         Err(f) => fault!(mem_fault(i, f)),
                     }
                     if wb != OFFSET {
-                        self.set_reg(rn, after);
+                        self.set(rn, after);
                     }
                 }
                 Op::Str {
@@ -807,7 +815,7 @@ impl Cpu {
                         fault!(mem_fault(i, f));
                     }
                     if wb != OFFSET {
-                        self.set_reg(rn, after);
+                        self.set(rn, after);
                     }
                     stored!();
                 }
@@ -829,10 +837,10 @@ impl Cpu {
                         Ok(v) => v,
                         Err(f) => fault!(mem_fault(i, f)),
                     };
-                    self.set_reg(rt, a);
-                    self.set_reg(rt2, b);
+                    self.set(rt, a);
+                    self.set(rt2, b);
                     if wb != OFFSET {
-                        self.set_reg(rn, after);
+                        self.set(rn, after);
                     }
                 }
                 Op::Stp {
@@ -850,7 +858,7 @@ impl Cpu {
                         fault!(mem_fault(i, f));
                     }
                     if wb != OFFSET {
-                        self.set_reg(rn, after);
+                        self.set(rn, after);
                     }
                     stored!();
                 }
@@ -905,18 +913,7 @@ impl Cpu {
                         let n = ((target >> 2) as usize) & (PAGE_INSNS - 1);
                         settle!(i + 1 - start);
                         self.pc = target;
-                        if stops.entries[n / 64] & (1 << (n % 64)) != 0 {
-                            return Exit::Stop;
-                        }
-                        {
-                            if stops.budget - budget >= stops.stop_at {
-                                return Exit::Stop;
-                            }
-                            if let Some(c) = stops.counts.get_mut(n) {
-                                *c = c.saturating_add(1);
-                            }
-                        }
-                        if budget == 0 {
+                        if stops.stop_at_block(n, budget) || budget == 0 {
                             return Exit::Stop;
                         }
                         return Exit::Event(Event::Fault(Fault::Alignment {
@@ -944,20 +941,6 @@ impl Cpu {
             i += 1;
         }
     }
-
-    #[inline(always)]
-    fn set_reg(&mut self, r: Reg, value: u64) {
-        self.x[usize::from(r)] = value;
-        self.x[usize::from(ZR)] = 0;
-    }
-
-    #[inline(always)]
-    fn set_nzcv_bits(&mut self, nzcv: u8) {
-        self.n = nzcv & 8 != 0;
-        self.z = nzcv & 4 != 0;
-        self.c = nzcv & 2 != 0;
-        self.v = nzcv & 1 != 0;
-    }
 }
 
 /// How a page run ended (`self.pc` is where to go on).
@@ -980,4 +963,434 @@ enum Exit {
 fn stop_at(i: usize, budget: u64) -> usize {
     let room = (PAGE_INSNS - i) as u64;
     i + budget.min(room) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode;
+
+    const PC: u64 = 0x1_0400;
+
+    /// What each instruction lowers to: the specialised operations, and the forms that must
+    /// stay with `execute`.
+    #[test]
+    fn what_each_instruction_lowers_to() {
+        let m1 = 1u64.wrapping_neg();
+        let cases: &[(&str, u32, Op)] = &[
+            // Constants.
+            (
+                "adr x1, .+8",
+                0x1000_0041,
+                Op::Const {
+                    rd: 1,
+                    value: PC + 8,
+                },
+            ),
+            (
+                "adrp x1, .+0x1000",
+                0xb000_0001,
+                Op::Const {
+                    rd: 1,
+                    value: (PC & !0xfff) + 0x1000,
+                },
+            ),
+            ("adr xzr, .+8", 0x1000_005f, Op::Generic),
+            (
+                "movz x2, #5, lsl #16",
+                0xd2a0_00a2,
+                Op::Const {
+                    rd: 2,
+                    value: 5 << 16,
+                },
+            ),
+            (
+                "movn w2, #0",
+                0x1280_0002,
+                Op::Const {
+                    rd: 2,
+                    value: 0xffff_ffff,
+                },
+            ),
+            (
+                "movn x2, #0",
+                0x9280_0002,
+                Op::Const {
+                    rd: 2,
+                    value: u64::MAX,
+                },
+            ),
+            ("movz xzr, #1", 0xd280_003f, Op::Generic),
+            ("movk x2, #1", 0xf280_0022, Op::Generic),
+            // Arithmetic.
+            (
+                "add x0, sp, #16",
+                0x9100_43e0,
+                Op::AddI {
+                    rd: 0,
+                    rn: SP,
+                    imm: 16,
+                },
+            ),
+            (
+                "sub sp, sp, #32",
+                0xd100_83ff,
+                Op::AddI {
+                    rd: SP,
+                    rn: SP,
+                    imm: 32u64.wrapping_neg(),
+                },
+            ),
+            (
+                "sub w0, w1, #1",
+                0x5100_0420,
+                Op::AddI32 {
+                    rd: 0,
+                    rn: 1,
+                    imm: m1 as u32,
+                },
+            ),
+            (
+                "cmp x1, #5",
+                0xf100_143f,
+                Op::SubsI {
+                    sf: true,
+                    rd: ZR,
+                    rn: 1,
+                    imm: 5,
+                },
+            ),
+            (
+                "subs w0, w1, #5",
+                0x7100_1420,
+                Op::SubsI {
+                    sf: false,
+                    rd: 0,
+                    rn: 1,
+                    imm: 5,
+                },
+            ),
+            ("adds x0, x1, #5", 0xb100_1420, Op::Generic),
+            ("mov x0, x1", 0xaa01_03e0, Op::Mov { rd: 0, rm: 1 }),
+            ("mov w0, w1", 0x2a01_03e0, Op::Mov32 { rd: 0, rm: 1 }),
+            ("orr x0, xzr, x1, lsl #1", 0xaa01_07e0, Op::Generic),
+            (
+                "add x0, x1, x2",
+                0x8b02_0020,
+                Op::AddR {
+                    rd: 0,
+                    rn: 1,
+                    rm: 2,
+                    lsl: 0,
+                },
+            ),
+            (
+                "add x0, x1, x2, lsl #63",
+                0x8b02_fc20,
+                Op::AddR {
+                    rd: 0,
+                    rn: 1,
+                    rm: 2,
+                    lsl: 63,
+                },
+            ),
+            (
+                "sub x0, x1, x2, lsl #32",
+                0xcb02_8020,
+                Op::SubR {
+                    rd: 0,
+                    rn: 1,
+                    rm: 2,
+                    lsl: 32,
+                },
+            ),
+            ("add x0, x1, x2, lsr #1", 0x8b42_0420, Op::Generic),
+            ("add w0, w1, w2", 0x0b02_0020, Op::Generic),
+            (
+                "add x0, xzr, xzr",
+                0x8b1f_03e0,
+                Op::AddR {
+                    rd: 0,
+                    rn: ZR,
+                    rm: ZR,
+                    lsl: 0,
+                },
+            ),
+            (
+                "cmp x1, x2",
+                0xeb02_003f,
+                Op::SubsR {
+                    sf: true,
+                    rd: ZR,
+                    rn: 1,
+                    rm: 2,
+                },
+            ),
+            (
+                "cmp w1, w2",
+                0x6b02_003f,
+                Op::SubsR {
+                    sf: false,
+                    rd: ZR,
+                    rn: 1,
+                    rm: 2,
+                },
+            ),
+            ("cmp x1, x2, lsl #1", 0xeb02_043f, Op::Generic),
+            (
+                "and x0, x1, x2",
+                0x8a02_0020,
+                Op::AndR {
+                    rd: 0,
+                    rn: 1,
+                    rm: 2,
+                },
+            ),
+            (
+                "orr x0, x1, x2",
+                0xaa02_0020,
+                Op::OrrR {
+                    rd: 0,
+                    rn: 1,
+                    rm: 2,
+                },
+            ),
+            (
+                "eor x0, x1, x2",
+                0xca02_0020,
+                Op::EorR {
+                    rd: 0,
+                    rn: 1,
+                    rm: 2,
+                },
+            ),
+            ("tst x1, x2", 0xea02_003f, Op::Generic),
+            ("bic x0, x1, x2", 0x8a22_0020, Op::Generic),
+            ("and w0, w1, w2", 0x0a02_0020, Op::Generic),
+            (
+                "and x0, x1, #0xff",
+                0x9240_1c20,
+                Op::AndI {
+                    rd: 0,
+                    rn: 1,
+                    imm: 0xff,
+                },
+            ),
+            (
+                "orr sp, x1, #0xff",
+                0xb240_1c3f,
+                Op::OrrI {
+                    rd: SP,
+                    rn: 1,
+                    imm: 0xff,
+                },
+            ),
+            ("eor x0, x1, #0xff", 0xd240_1c20, Op::Generic),
+            ("and w0, w1, #0xff", 0x1200_1c20, Op::Generic),
+            // Loads and stores.
+            (
+                "ldr x0, [x1, #8]",
+                0xf940_0420,
+                Op::Ldr {
+                    bytes: 8,
+                    rt: 0,
+                    rn: 1,
+                    wb: OFFSET,
+                    imm: 8,
+                },
+            ),
+            (
+                "ldrb w0, [sp, #3]",
+                0x3940_0fe0,
+                Op::Ldr {
+                    bytes: 1,
+                    rt: 0,
+                    rn: SP,
+                    wb: OFFSET,
+                    imm: 3,
+                },
+            ),
+            (
+                "ldr x0, [x1, #-8]!",
+                0xf85f_8c20,
+                Op::Ldr {
+                    bytes: 8,
+                    rt: 0,
+                    rn: 1,
+                    wb: PRE,
+                    imm: -8,
+                },
+            ),
+            (
+                "ldr x1, [x1], #8",
+                0xf840_8421,
+                Op::Ldr {
+                    bytes: 8,
+                    rt: 1,
+                    rn: 1,
+                    wb: POST,
+                    imm: 8,
+                },
+            ),
+            (
+                "str w0, [x1, #4]",
+                0xb900_0420,
+                Op::Str {
+                    bytes: 4,
+                    rt: 0,
+                    rn: 1,
+                    wb: OFFSET,
+                    imm: 4,
+                },
+            ),
+            (
+                "str x0, [sp, #-16]!",
+                0xf81f_0fe0,
+                Op::Str {
+                    bytes: 8,
+                    rt: 0,
+                    rn: SP,
+                    wb: PRE,
+                    imm: -16,
+                },
+            ),
+            (
+                "strh wzr, [x1]",
+                0x7900_003f,
+                Op::Str {
+                    bytes: 2,
+                    rt: ZR,
+                    rn: 1,
+                    wb: OFFSET,
+                    imm: 0,
+                },
+            ),
+            ("ldr x0, [x1, x2]", 0xf862_6820, Op::Generic),
+            ("ldrsw x0, [x1]", 0xb980_0020, Op::Generic),
+            ("ldr q0, [x1]", 0x3dc0_0020, Op::Generic),
+            ("ldr x0, literal", 0x5800_0040, Op::Generic),
+            (
+                "ldp x0, x1, [sp], #16",
+                0xa8c1_07e0,
+                Op::Ldp {
+                    rt: 0,
+                    rt2: 1,
+                    rn: SP,
+                    wb: POST,
+                    imm: 16,
+                },
+            ),
+            (
+                "stp x29, x30, [sp, #-16]!",
+                0xa9bf_7bfd,
+                Op::Stp {
+                    rt: 29,
+                    rt2: 30,
+                    rn: SP,
+                    wb: PRE,
+                    imm: -16,
+                },
+            ),
+            (
+                "ldp x2, x3, [x2]",
+                0xa940_0c42,
+                Op::Ldp {
+                    rt: 2,
+                    rt2: 3,
+                    rn: 2,
+                    wb: OFFSET,
+                    imm: 0,
+                },
+            ),
+            ("ldp w0, w1, [x2]", 0x2940_0440, Op::Generic),
+            ("ldpsw x0, x1, [x2]", 0x6940_0440, Op::Generic),
+            ("ldp q0, q1, [x2]", 0xad40_0440, Op::Generic),
+            // Branches.
+            (
+                "b .+8",
+                0x1400_0002,
+                Op::B {
+                    ti: 0x102,
+                    target: PC + 8,
+                },
+            ),
+            (
+                "b .-0x404",
+                0x17ff_feff,
+                Op::B {
+                    ti: FAR,
+                    target: PC - 0x404,
+                },
+            ),
+            (
+                "bl .+0x1000",
+                0x9400_0400,
+                Op::Bl {
+                    ti: FAR,
+                    target: PC + 0x1000,
+                },
+            ),
+            (
+                "b.ne .+8",
+                0x5400_0041,
+                Op::BCond {
+                    cond: Cond(1),
+                    ti: 0x102,
+                    target: PC + 8,
+                },
+            ),
+            (
+                "cbz xzr, .+8",
+                0xb400_005f,
+                Op::Cbz {
+                    sf: true,
+                    nonzero: false,
+                    rt: ZR,
+                    ti: 0x102,
+                    target: PC + 8,
+                },
+            ),
+            (
+                "cbnz w1, .+8",
+                0x3500_0041,
+                Op::Cbz {
+                    sf: false,
+                    nonzero: true,
+                    rt: 1,
+                    ti: 0x102,
+                    target: PC + 8,
+                },
+            ),
+            (
+                "tbnz x1, #63, .+8",
+                0xb7f8_0041,
+                Op::Tbz {
+                    nonzero: true,
+                    rt: 1,
+                    bit: 63,
+                    ti: 0x102,
+                    target: PC + 8,
+                },
+            ),
+            ("br x5", 0xd61f_00a0, Op::Br { link: false, rn: 5 }),
+            ("blr x30", 0xd63f_03c0, Op::Br { link: true, rn: 30 }),
+            (
+                "ret",
+                0xd65f_03c0,
+                Op::Br {
+                    link: false,
+                    rn: 30,
+                },
+            ),
+            ("svc #0", 0xd400_0001, Op::Svc),
+            // The rest.
+            ("brk #0", 0xd420_0000, Op::Generic),
+            ("udf", 0, Op::Generic),
+            ("csel x0, x1, x2, eq", 0x9a82_0020, Op::Generic),
+            ("ldxr x0, [x1]", 0xc85f_7c20, Op::Generic),
+        ];
+        for (name, word, want) in cases {
+            assert_eq!(lower(decode(*word), PC), *want, "{name} ({word:#010x})");
+        }
+    }
 }

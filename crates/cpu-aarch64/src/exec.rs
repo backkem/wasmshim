@@ -61,7 +61,7 @@ pub(crate) fn extend_value(value: u64, extend: Extend, shift: u8) -> u64 {
 }
 
 /// `AddWithCarry` from the Arm ARM: returns the result and NZCV in bits 3:0.
-#[inline]
+#[inline(always)]
 pub(crate) fn add_with_carry(sf: bool, x: u64, y: u64, carry: bool) -> (u64, u8) {
     if sf {
         let (r1, c1) = x.overflowing_add(y);
@@ -95,14 +95,14 @@ impl Cpu {
         self.x[usize::from(r)]
     }
 
-    #[inline]
-    fn set(&mut self, r: Reg, value: u64) {
+    #[inline(always)]
+    pub(crate) fn set(&mut self, r: Reg, value: u64) {
         self.x[usize::from(r)] = value;
         self.x[usize::from(ZR)] = 0;
     }
 
-    #[inline]
-    fn set_flags(&mut self, nzcv: u8) {
+    #[inline(always)]
+    pub(crate) fn set_flags(&mut self, nzcv: u8) {
         self.n = nzcv & 8 != 0;
         self.z = nzcv & 4 != 0;
         self.c = nzcv & 2 != 0;
@@ -154,8 +154,9 @@ impl Cpu {
         })
     }
 
-    // Inlined into both interpreter loops (`run_raw`, `run_block`): as a call it costs about a
-    // third of the interpreter's speed.
+    // Inlined into the shadow's walk (its `Op::Generic`) and into `step_one`: as a call it cost
+    // about a third of the interpreter's speed when the hot loop ran every instruction through
+    // it.
     #[inline(always)]
     pub(crate) fn execute(&mut self, mem: &mut dyn GuestMemory, inst: Inst, pc: u64) -> Step {
         let mem_fault = |fault: MemFault| Fault::Memory { pc, fault };
