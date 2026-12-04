@@ -490,6 +490,9 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     let mut line = opts
         .console_rate
         .map(|rate| crate::ConsoleLine::new(rate, device_now()));
+    // `--stats` and `--stats-every` time the node's waits; a run without them reads no clock
+    // for it.
+    let measuring = opts.stats || opts.stats_every.is_some();
     let (mut next_tick, mut next_threads) = (0u64, 0u64);
     // Waits by why: a yield between quanta, until a deadline (a guest timer or the quantum's
     // charge), for input only. Each: how many, and nanoseconds of the host's clock.
@@ -574,6 +577,10 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
             // `t` is on the node's clock: after a restore it differs from the host's.
             RunStatus::Wait { until: Some(t) } if console.is_none() && !hid_open => {
                 monotonic_clock::wait_until(host_time(t)).await
+            }
+            // Not measuring: the wait as it is, with no clock read around it.
+            RunStatus::Wait { until } if !measuring => {
+                wait(&shared, until, console_open || hid_open).await
             }
             RunStatus::Wait { until } => {
                 // `--stats`: how long the node waited, by why (`waited`).
