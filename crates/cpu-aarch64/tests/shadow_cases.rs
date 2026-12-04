@@ -537,3 +537,44 @@ fn every_store_form_into_code_that_already_ran_is_seen_by_the_next_instruction()
         assert_eq!(c.retired(), 10, "{name}: two rounds");
     }
 }
+
+/// Copies of a CPU share its code cache while they run on the same address space, and a copy
+/// on another address space (a fork's duplicated memory) runs that space's code, never what
+/// the cache held for the first.
+#[test]
+fn copies_share_a_cache_on_one_address_space_and_never_across_two() {
+    let run = |cpu: &mut Cpu, mem: &mut PagedMemory| -> u64 {
+        cpu.set_pc(CODE);
+        let e = cpu.run_raw(mem, 100);
+        assert!(syscall(&e), "{e:?}");
+        cpu.x(0)
+    };
+    let (mut a, mut m) = machine(&[movw(1, 2, 0, 1, 0), SVC], &|_, _| {});
+    assert_eq!(run(&mut a, &mut m), 1);
+    // A thread: the same memory. A store by one is seen by the other.
+    let mut b = a.clone();
+    assert_eq!(run(&mut b, &mut m), 1);
+    m.poke(CODE, &movw(1, 2, 0, 2, 0).to_le_bytes()).unwrap();
+    assert_eq!(run(&mut a, &mut m), 2);
+    assert_eq!(run(&mut b, &mut m), 2);
+    // A fork: the memory duplicated, then each side changes its own code.
+    let mut child = a.clone();
+    let mut forked = PagedMemory::new();
+    forked.map(CODE, 2 * PAGE_SIZE, Perms::RWX).unwrap();
+    forked
+        .poke(
+            CODE,
+            &[movw(1, 2, 0, 3, 0), SVC].map(u32::to_le_bytes).concat(),
+        )
+        .unwrap();
+    assert_eq!(run(&mut child, &mut forked), 3);
+    assert_eq!(run(&mut a, &mut m), 2);
+    assert_eq!(run(&mut child, &mut forked), 3);
+    assert_eq!(run(&mut b, &mut m), 2);
+    // And through the trait's copy (what fork and clone call).
+    let mut boxed = a.duplicate();
+    boxed.set_pc(CODE);
+    assert!(syscall(&boxed.run_until_event(&mut forked, 100)));
+    let CpuContext::A64(ctx) = boxed.context();
+    assert_eq!(ctx.x[0], 3);
+}
