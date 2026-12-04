@@ -30,7 +30,8 @@ The first argument that is not an option starts the guest's `argv`.
 | `--image NAME` | `rootfs` | blob holding the root filesystem |
 | `--env K=V` (repeatable) | `PATH=...`, `HOME=/root`, `TERM=dumb`, `LANG=C` | guest environment (any `--env` replaces the defaults) |
 | `--trace` | off | one line per syscall on stderr, prefixed `[linux] ` |
-| `--stats` | off | retired instructions, elapsed time, MIPS and blob traffic at exit |
+| `--stats` | off | retired instructions, elapsed time, MIPS and blob traffic at exit; with the two-tier engine, its dispatcher's counters (`engine:` lines; with `step-stats`, also steps by class and shape and the most interpreted blocks and pages) |
+| `--stats-every MS` | off | a `tick:` line on stderr at most every `MS` milliseconds of the host's monotonic clock while the guest runs: the clock (ns), retired instructions, and the engine's translated, interpreted and stepped counts so far; nothing while the guest waits. For timelines of a run under a real clock |
 | `--engine auto\|interp\|dbt\|profile` | `auto` | `auto` is `dbt` when translations are linked or the run-time tier is on |
 | `--profile-out PATH` | none | with `--engine profile`: write the profile file there when the guest exits (`profile-out` builds only) |
 | `--jit-threshold N` | none | a block trigger besides the policy's page trigger: interpreted executions of a block before its page is translated; 0 turns the run-time tier off (`jit` builds only) |

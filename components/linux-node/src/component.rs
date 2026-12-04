@@ -490,6 +490,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     let mut line = opts
         .console_rate
         .map(|rate| crate::ConsoleLine::new(rate, device_now()));
+    let mut next_tick = 0u64;
     let status = loop {
         if let Some(c) = &console {
             let typed = std::mem::take(&mut *c.data.borrow_mut());
@@ -505,6 +506,21 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
         let console_open = console.as_ref().is_some_and(|c| !c.eof_delivered.get());
         let ran = kernel.borrow_mut().run(&mut host);
         ext.after_run(&mut kernel.borrow_mut());
+        // `--stats-every MS`: a timeline of the guest's work on the host's clock.
+        if let Some(every) = opts.stats_every {
+            let now = monotonic_clock::now();
+            if now >= next_tick {
+                next_tick = now.saturating_add(every.saturating_mul(1_000_000));
+                let retired = kernel.borrow().retired();
+                let (jit, interp, steps) = tier.as_ref().map_or((0, 0, 0), |t| {
+                    let s = t.borrow().stats;
+                    (s.insns_jit, s.insns_interp, s.steps)
+                });
+                host.diag(&format!(
+                    "tick: t={now} retired={retired} translated={jit} interpreted={interp} steps={steps}"
+                ));
+            }
+        }
         // What the line carries now; a writer it frees runs before time moves on.
         let mut line_due = None;
         if let Some(line) = &mut line {
@@ -557,6 +573,24 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
                 "engine: translated={} interpreted={} calls={} steps={} blocks={}",
                 s.insns_jit, s.insns_interp, s.jit_calls, s.steps, s.interp_blocks
             ));
+            // The rest of the dispatcher's counters, and the TLB fills translated code asked for.
+            host.diag(&format!(
+                "engine: budget-exits={} exit-jumps={} absent={} absent-translated={} stale={} current={} epoch-moves={} fills={}",
+                s.budget_exits,
+                s.exit_jumps,
+                s.jumps_absent,
+                s.jumps_absent_translated,
+                s.jumps_stale,
+                s.jumps_current,
+                s.epoch_moves,
+                wasmshim_aarch64_engine::dispatch::fills()
+            ));
+            // Feature `step-stats`: steps by class, the most interpreted blocks and pages, the
+            // most stepped shapes.
+            #[cfg(feature = "step-stats")]
+            for (name, n) in crate::step_stats() {
+                host.diag(&format!("engine: {name} {n}"));
+            }
         }
         if let Some(p) = crate::profile() {
             // `--engine profile`: what the profile holds (heat: the block entries counted in

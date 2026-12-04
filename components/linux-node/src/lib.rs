@@ -41,6 +41,10 @@ pub struct Options {
     pub image: String,
     /// Print retired instructions, virtual time and MIPS to stderr at exit.
     pub stats: bool,
+    /// `--stats-every MS` (measuring): also a `tick` line on stderr at most every `MS`
+    /// milliseconds of the host's monotonic clock while the guest runs: the clock, the retired
+    /// instructions and the engine's split so far. Idle stretches print nothing.
+    pub stats_every: Option<u64>,
     /// The execution engine (`--engine`).
     pub engine: EngineChoice,
     /// `--jit-threshold N`: a block trigger besides the policy's, the interpreted executions
@@ -166,6 +170,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         },
         image: "rootfs".into(),
         stats: false,
+        stats_every: None,
         engine: EngineChoice::Auto,
         jit_threshold: None,
         jit_max_records: DEFAULT_JIT_MAX_RECORDS,
@@ -186,6 +191,13 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         match a.as_str() {
             "--trace" => o.config.trace = true,
             "--stats" => o.stats = true,
+            "--stats-every" => {
+                o.stats_every = Some(
+                    value("--stats-every")?
+                        .parse()
+                        .map_err(|e| format!("--stats-every: {e}"))?,
+                );
+            }
             "--console" => {
                 o.console.get_or_insert(DEFAULT_CONSOLE);
             }
