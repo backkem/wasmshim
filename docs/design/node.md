@@ -118,9 +118,16 @@ in `pause` ([`lib.rs`](../../components/linux-node/src/lib.rs)):
 
 The node tells the clocks apart without asking the host (`ClockKind`): a virtual clock
 (`wasmshim-run`'s, the page's) moves only while every task of the node waits, so a clock that
-moved across one `Kernel::run` is real, and is taken as real from then on. Until then, and
-always under a virtual clock, the node waits exactly as it did before, so deterministic hosts
-see the same deadlines, retired counts and virtual times. The cost under a real clock is the
+moved across one `Kernel::run` is taken as real. Until then, and always under a virtual clock, the
+node waits exactly as it did before, so deterministic hosts see the same deadlines, retired
+counts and virtual times. The guess is checked at each yield it causes: if the clock has not
+moved across a yield for a deadline still ahead, it does not run by itself, and the node takes
+it as virtual for the rest of the run and waits on host timers, as before. On a host whose clock
+moves while the node computes but stands still while it yields (a clock charged per host call,
+or by fuel), the node therefore yields once and then behaves as it always did; it cannot spin on
+a clock that stands still. The verdict is not undone by a later run that sees the clock move,
+which would let such a clock creep to each deadline one run and one yield at a time. A real
+clock too coarse to move across a yield loses the yields the same way, and nothing else. The cost under a real clock is the
 host thread yielding instead of sleeping for at most 1 ms at a time; a guest that sleeps in
 steps of less than 1 ms (polling) now keeps its host thread busy for them.
 

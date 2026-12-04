@@ -820,23 +820,44 @@ pub(crate) fn pause(until: Option<u64>, now: u64, real_clock: bool) -> Pause {
 ///
 /// A virtual clock (`wasmshim-run`'s, the page's) moves only while every task of the node
 /// waits. So if the clock moved across a stretch in which the node did not wait (one
-/// `Kernel::run`), it is real, and stays known as real for the rest of the run. A real clock
-/// that has not been seen to move yet is taken as virtual: the node then waits on timers, as it
-/// always did.
+/// `Kernel::run`), it is taken as real. A real clock that has not been seen to move yet is
+/// taken as virtual: the node then waits on timers, as it always did.
+///
+/// The guess is checked at every yield it causes. A yield for a deadline still ahead after which
+/// the clock has not moved ([`Self::yielded`]) means the clock does not run by itself: it is
+/// taken as virtual from then on, for the rest of the run, and the node waits on timers as it
+/// did before. So the node yields at most once, ever, on a clock that stands still. The
+/// verdict is final, not undone by the next run that sees the clock move: a host whose clock
+/// moves while the node runs but not while it yields (a clock charged per host call, or by fuel)
+/// would otherwise alternate one run and one yield, creeping to the deadline a host call at a
+/// time. A real clock too coarse to move across a yield loses short-deadline yields for the run
+/// the same way, and only those.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClockKind {
     real: bool,
+    /// Seen to stand still across a yield: never taken as real again.
+    refuted: bool,
 }
 
 impl ClockKind {
     /// The clock read `before` and `after` a stretch in which the node did not wait.
     pub(crate) fn observe(&mut self, before: u64, after: u64) {
-        if after > before {
+        if after > before && !self.refuted {
             self.real = true;
         }
     }
 
-    /// `true` once the clock has been seen to move while the node did not wait.
+    /// The clock read `before` and `after` a yield for a deadline that was still ahead: if it
+    /// did not move, the clock is not taken as real again in this run.
+    pub(crate) fn yielded(&mut self, before: u64, after: u64) {
+        if after <= before {
+            self.real = false;
+            self.refuted = true;
+        }
+    }
+
+    /// `true` while the clock is taken as real: seen to move while the node did not wait, and
+    /// never seen to stand still across a yield.
     pub(crate) fn real(self) -> bool {
         self.real
     }
@@ -959,6 +980,59 @@ mod tests {
             assert_eq!(pause(Some(0), now, real_clock), Pause::Yield);
             assert_eq!(pause(None, now, real_clock), Pause::Events);
         }
+    }
+
+    /// The run loop's choices for one deadline `ahead` of the clock, against a clock that moves
+    /// `in_run` across each `Kernel::run` and `in_yield` across each yield: how many yields
+    /// it made before the deadline was due or the loop chose a timer, and whether it chose one.
+    fn waits_for(ahead: u64, in_run: u64, in_yield: u64) -> (u32, bool) {
+        let mut clock = ClockKind::default();
+        let (mut now, mut yields) = (0u64, 0u32);
+        loop {
+            let before = now;
+            now += in_run;
+            clock.observe(before, now);
+            match pause(Some(ahead), now, clock.real()) {
+                Pause::Yield if ahead <= now => return (yields, false),
+                Pause::Yield => {
+                    yields += 1;
+                    let before = now;
+                    now += in_yield;
+                    clock.yielded(before, now);
+                }
+                Pause::Until(_) => return (yields, true),
+                Pause::Events => unreachable!("a deadline was given"),
+            }
+        }
+    }
+
+    /// The node never spins on a clock that stands still across a yield. A clock that moves
+    /// inside a run but not across a yield (charged per host call, or by fuel) is yielded to
+    /// once and then waited on with a timer, as before the yields existed; a virtual clock,
+    /// which moves in neither, is never yielded to; a real clock is yielded to until the
+    /// deadline is due.
+    #[test]
+    fn a_clock_that_stands_still_across_a_yield_gets_a_timer() {
+        for ahead in [10, 50_000, SHORT_WAIT_NS] {
+            assert_eq!(
+                waits_for(ahead, 1, 0),
+                (1, true),
+                "moves only in runs, {ahead} ahead"
+            );
+            assert_eq!(waits_for(ahead, 0, 0), (0, true), "virtual, {ahead} ahead");
+            let (yields, timer) = waits_for(ahead, 3, 5);
+            assert!(
+                !timer && yields >= 1,
+                "real, {ahead} ahead: {yields} yields"
+            );
+        }
+        // Refuted for the run: a later run that sees the clock move does not make it real.
+        let mut clock = ClockKind::default();
+        clock.observe(0, 1);
+        clock.yielded(1, 1);
+        clock.observe(1, 2);
+        assert!(!clock.real());
+        assert_eq!(pause(Some(10), 2, clock.real()), Pause::Until(10));
     }
 
     /// A clock is known as real once it moved across a stretch in which the node did not
