@@ -782,6 +782,66 @@ impl Lookups {
     }
 }
 
+/// Under a real clock, a deadline at most this far ahead is waited out by yielding to the host,
+/// not on a host timer ([`pause`]). A quantum's charge is at most `quantum x ns_per_insn`
+/// (100 µs with the defaults); a host timer may take ten milliseconds and more to fire.
+pub(crate) const SHORT_WAIT_NS: u64 = 1_000_000;
+
+/// How the run loop waits for the kernel's deadline ([`pause`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pause {
+    /// Let the host and the node's pumps run, and come back at once.
+    Yield,
+    /// Sleep on a host timer until this node instant (or until an event comes first).
+    Until(u64),
+    /// No deadline: wait for input, a socket or a device.
+    Events,
+}
+
+/// How to wait for `until` (a node instant, or none) at node instant `now`.
+///
+/// A deadline that is due is a yield. A future deadline is a host timer, unless the clock is
+/// real (`real_clock`, [`ClockKind`]) and the deadline is at most [`SHORT_WAIT_NS`] ahead: then
+/// it is a yield too, and the loop comes back, finds the deadline still ahead or past, and
+/// yields again or runs. Such a deadline is nearly always the charge of a quantum that
+/// translated code retired faster than `ns_per_insn` paces it. Yielding keeps that pace, where a
+/// timer would oversleep it by the host timer's granularity. A virtual clock moves only when the
+/// node waits, so there every future deadline stays a timer, as before.
+pub(crate) fn pause(until: Option<u64>, now: u64, real_clock: bool) -> Pause {
+    match until {
+        Some(t) if t <= now => Pause::Yield,
+        Some(t) if real_clock && t - now <= SHORT_WAIT_NS => Pause::Yield,
+        Some(t) => Pause::Until(t),
+        None => Pause::Events,
+    }
+}
+
+/// Whether the node's clock is real, as the run loop has seen it.
+///
+/// A virtual clock (`wasmshim-run`'s, the page's) moves only while every task of the node
+/// waits. So if the clock moved across a stretch in which the node did not wait (one
+/// `Kernel::run`), it is real, and stays known as real for the rest of the run. A real clock
+/// that has not been seen to move yet is taken as virtual: the node then waits on timers, as it
+/// always did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClockKind {
+    real: bool,
+}
+
+impl ClockKind {
+    /// The clock read `before` and `after` a stretch in which the node did not wait.
+    pub(crate) fn observe(&mut self, before: u64, after: u64) {
+        if after > before {
+            self.real = true;
+        }
+    }
+
+    /// `true` once the clock has been seen to move while the node did not wait.
+    pub(crate) fn real(self) -> bool {
+        self.real
+    }
+}
+
 /// What `--console-rate` bounds the console's output queue at: a writer blocks once this much
 /// waits to go down the line (about Linux's tty output buffer).
 pub const CONSOLE_QUEUE: usize = 4096;
@@ -872,6 +932,52 @@ pub fn parse_rate(s: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under a virtual clock every future deadline is a host timer, whatever its distance: the
+    /// node waits exactly as it did before real clocks were told apart. Under a real clock a
+    /// deadline up to `SHORT_WAIT_NS` ahead is a yield, a farther one a timer; a due deadline
+    /// is a yield under both, and no deadline waits for events under both.
+    #[test]
+    fn short_deadlines_yield_only_under_a_real_clock() {
+        let now = 5_000_000_000u64;
+        for ahead in [1, 1_000, 100_000, SHORT_WAIT_NS, SHORT_WAIT_NS + 1, 1 << 40] {
+            let t = now + ahead;
+            assert_eq!(
+                pause(Some(t), now, false),
+                Pause::Until(t),
+                "virtual, {ahead} ahead"
+            );
+            let real = if ahead <= SHORT_WAIT_NS {
+                Pause::Yield
+            } else {
+                Pause::Until(t)
+            };
+            assert_eq!(pause(Some(t), now, true), real, "real, {ahead} ahead");
+        }
+        for real_clock in [false, true] {
+            assert_eq!(pause(Some(now), now, real_clock), Pause::Yield);
+            assert_eq!(pause(Some(0), now, real_clock), Pause::Yield);
+            assert_eq!(pause(None, now, real_clock), Pause::Events);
+        }
+    }
+
+    /// A clock is known as real once it moved across a stretch in which the node did not
+    /// wait, and stays so; one that never moved there (a virtual clock) is never taken as real.
+    #[test]
+    fn a_clock_is_real_once_it_moves_while_the_node_runs() {
+        let mut virtual_clock = ClockKind::default();
+        for t in [0, 0, 7, 7, 1 << 40] {
+            virtual_clock.observe(t, t);
+        }
+        assert!(!virtual_clock.real());
+        let mut real = ClockKind::default();
+        real.observe(10, 10);
+        assert!(!real.real());
+        real.observe(10, 11);
+        assert!(real.real());
+        real.observe(20, 20);
+        assert!(real.real());
+    }
 
     /// A console line carries at most `burst + rate x span` bytes over any span, and all of
     /// what waits, given time; `due` names the instant `take` gives something.

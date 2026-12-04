@@ -102,6 +102,28 @@ Waiting arms a WASI `wait-until` timer and never cancels it (a timer that fires 
 spurious wake-up). Socket pumps and the console pump are async tasks inside `run` that wake the
 loop through a level-triggered notifier.
 
+### Pacing under a real clock
+
+Most deadlines `Kernel::run` returns are the charge of the quantum just run
+([substrate.md](substrate.md), "The scheduler"). Under a real clock translated code can finish
+a quantum before its charge is paid, and the deadline is then microseconds ahead. A host timer
+for it sleeps for the host's timer granularity instead: under wasmtime on Windows such waits
+took 9.4 ms on average, half the wall time of translated runs. So the loop decides how to wait
+in `pause` ([`lib.rs`](../../components/linux-node/src/lib.rs)):
+
+- a due deadline: a yield (let the host and the pumps run, then `Kernel::run` again);
+- under a real clock, a deadline at most `SHORT_WAIT_NS` (1 ms) ahead: a yield too, again and
+  again until it is due, so the guest keeps the pace `--ns-per-insn` sets without oversleeping;
+- any other deadline: a host timer, as before; no deadline: wait for input, sockets, devices.
+
+The node tells the clocks apart without asking the host (`ClockKind`): a virtual clock
+(`wasmshim-run`'s, the page's) moves only while every task of the node waits, so a clock that
+moved across one `Kernel::run` is real, and is taken as real from then on. Until then, and
+always under a virtual clock, the node waits exactly as it did before, so deterministic hosts
+see the same deadlines, retired counts and virtual times. The cost under a real clock is the
+host thread yielding instead of sleeping for at most 1 ms at a time; a guest that sleeps in
+steps of less than 1 ms (polling) now keeps its host thread busy for them.
+
 ### The console's line speed
 
 `--console-rate BYTES` is what a serial console's line speed is. Without it the console takes

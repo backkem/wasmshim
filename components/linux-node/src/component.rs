@@ -15,7 +15,7 @@ use std::rc::Rc;
 use wasip3::clocks::{monotonic_clock, system_clock};
 use wasmshim_linux::{Arch, BlobError, Config, Frontend, Host, Kernel, RunStatus, Spawn, vfs::Vfs};
 
-use crate::{CachedBlob, Options, parse_args};
+use crate::{CachedBlob, Options, Pause, parse_args};
 
 #[cfg(not(feature = "blob-words"))]
 wit_bindgen::generate!({ world: "node-host", path: "../../wit/linux-host" });
@@ -299,14 +299,14 @@ async fn console_pump(console: std::rc::Rc<ConsoleIn>, shared: std::rc::Rc<Loop>
 /// Waits until the kernel has something to do: its deadline passed, a socket changed (`net`
 /// builds), or console input arrived. Timers are spawned and never cancelled: an event that
 /// ends the wait early leaves its timer running, and it later causes one spurious wake.
-async fn wait(shared: &std::rc::Rc<Loop>, until: Option<u64>, inputs_open: bool) {
+async fn wait(shared: &std::rc::Rc<Loop>, until: Option<u64>, inputs_open: bool, real_clock: bool) {
     let now = device_now();
     let seen = shared.wake.generation();
-    match until {
-        // A pure yield (the quantum's charge is already paid under a real clock): let the
-        // pumps and the host run.
-        Some(t) if t <= now => wit_bindgen::yield_async().await,
-        Some(t) => {
+    match crate::pause(until, now, real_clock) {
+        // A pure yield (the deadline is due, or under a real clock nearly due: the quantum's
+        // charge, see `pause`): let the pumps and the host run.
+        Pause::Yield => wit_bindgen::yield_async().await,
+        Pause::Until(t) => {
             if shared.timers.arm(now, t) {
                 let s = shared.clone();
                 wit_bindgen::spawn_local(async move {
@@ -318,8 +318,8 @@ async fn wait(shared: &std::rc::Rc<Loop>, until: Option<u64>, inputs_open: bool)
             shared.wake.changed(seen).await;
         }
         // Blocked on sockets, the console or devices only: wait for them.
-        None if shared.busy() || inputs_open => shared.wake.changed(seen).await,
-        None => fail(DEADLOCK),
+        Pause::Events if shared.busy() || inputs_open => shared.wake.changed(seen).await,
+        Pause::Events => fail(DEADLOCK),
     }
 }
 
@@ -499,6 +499,9 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     let mut waited = [(0u64, 0u64); 3];
     // Deadline waits by the time asked (up to 1, 4, 16 ms, more): how many, asked, taken (ns).
     let mut asked = [(0u64, 0u64, 0u64); 4];
+    // Whether the clock is real (it moved while the node ran): then short deadlines are
+    // yields, not host timers (`pause`).
+    let mut clock = crate::ClockKind::default();
     let status = loop {
         if let Some(c) = &console {
             let typed = std::mem::take(&mut *c.data.borrow_mut());
@@ -512,7 +515,9 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
         }
         ext.before_run(&mut kernel.borrow_mut());
         let console_open = console.as_ref().is_some_and(|c| !c.eof_delivered.get());
+        let before = device_now();
         let ran = kernel.borrow_mut().run(&mut host);
+        clock.observe(before, device_now());
         ext.after_run(&mut kernel.borrow_mut());
         // `--stats-every MS`: a timeline of the guest's work on the host's clock.
         if let Some(every) = opts.stats_every {
@@ -576,21 +581,24 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
             #[cfg(not(feature = "net"))]
             // `t` is on the node's clock: after a restore it differs from the host's.
             RunStatus::Wait { until: Some(t) } if console.is_none() && !hid_open => {
-                monotonic_clock::wait_until(host_time(t)).await
+                match (clock.real(), crate::pause(Some(t), device_now(), true)) {
+                    (true, Pause::Yield) => wit_bindgen::yield_async().await,
+                    _ => monotonic_clock::wait_until(host_time(t)).await,
+                }
             }
             // Not measuring: the wait as it is, with no clock read around it.
             RunStatus::Wait { until } if !measuring => {
-                wait(&shared, until, console_open || hid_open).await
+                wait(&shared, until, console_open || hid_open, clock.real()).await
             }
             RunStatus::Wait { until } => {
                 // `--stats`: how long the node waited, by why (`waited`).
                 let (before, now) = (monotonic_clock::now(), device_now());
-                let kind = match until {
-                    Some(t) if t <= now => 0,
-                    Some(_) => 1,
-                    None => 2,
+                let kind = match crate::pause(until, now, clock.real()) {
+                    Pause::Yield => 0,
+                    Pause::Until(_) => 1,
+                    Pause::Events => 2,
                 };
-                wait(&shared, until, console_open || hid_open).await;
+                wait(&shared, until, console_open || hid_open, clock.real()).await;
                 let took = monotonic_clock::now().saturating_sub(before);
                 waited[kind].0 += 1;
                 waited[kind].1 += took;

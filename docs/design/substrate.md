@@ -49,8 +49,27 @@ the host), `ns_per_insn` (virtual nanoseconds charged per retired instruction, 0
 Compute is charged as virtual time. After each quantum of retired instructions `run` returns
 `Status::Wait { until }` with the instant at which that work is paid for; until then the CPU is
 busy (`busy_until`) and a call that arrives early returns at once. Under a virtual clock the
-host jumps to `until`. Under a real clock `until` is usually already past and the return is a
-plain yield, so other work on the host can run.
+host jumps to `until`. Under a real clock `until` is past when the CPU ran slower than
+`ns_per_insn` paces it (the interpreter always does), and the return is a plain yield, so other
+work on the host can run. Translated code can retire a quantum faster than its charge, and then
+`until` is a few microseconds ahead.
+
+**Pacing under a real clock.** A host timer for so short a wait sleeps for the timer's
+granularity, not for the wait: measured under wasmtime on Windows, waits that asked for 16 µs
+on average took 9.4 ms, and they were half the wall time of translated runs of a large program.
+So the node waits for a deadline at most 1 ms ahead by yielding to the host and running `run`
+again, once it knows its clock is real ([node.md](node.md), "Pacing under a real clock"). The
+substrate does not change: `run`, the charge and `busy_until` are the same under every clock, so
+a virtual-clock host sees the same deadlines, retired counts and virtual times as before, and
+the guest's CPU-time clocks still count `retired x ns_per_insn`. Not chosen:
+- *Carrying the charge as a debt* and waiting only past a threshold: the substrate would differ
+  between clocks, and a virtual clock's times depend on where the charge is paid.
+- *A pacing mode that skips the charge's wait*: the guest's CPU would no longer have the pace
+  `ns_per_insn` gives it, and translated code would let it run faster than configured. With
+  yields the pace holds, at the price of the host thread yielding for the rest of a quantum
+  that translated code finished early (at most `quantum x ns_per_insn`, 100 µs with the
+  defaults).
+- *`--ns-per-insn 0`*: it turns the charge off, and with it the CPU-time clocks.
 
 `Status::Exited` means `Personality::finished` returned true. `Status::Wait { until: None }`
 means every task is blocked with no deadline: unless the embedder has a source of wake-ups
