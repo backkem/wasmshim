@@ -62,7 +62,7 @@ pub(crate) fn extend_value(value: u64, extend: Extend, shift: u8) -> u64 {
 
 /// `AddWithCarry` from the Arm ARM: returns the result and NZCV in bits 3:0.
 #[inline]
-fn add_with_carry(sf: bool, x: u64, y: u64, carry: bool) -> (u64, u8) {
+pub(crate) fn add_with_carry(sf: bool, x: u64, y: u64, carry: bool) -> (u64, u8) {
     if sf {
         let (r1, c1) = x.overflowing_add(y);
         let (r, c2) = r1.overflowing_add(u64::from(carry));

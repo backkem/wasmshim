@@ -29,6 +29,7 @@ mod decode;
 mod exec;
 mod fp;
 mod inst;
+mod shadow;
 pub mod simd;
 mod simd_exec;
 
@@ -179,8 +180,22 @@ impl Cpu {
     /// that split one `run_until_event` into many steps (the DBT's interpreter tier), which
     /// must then call [`Cpu::clear_monitor`] once at the end.
     pub fn run_raw(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Event {
-        // (The interpreter's hot loop: kept a plain, single-instantiation loop. A generic
-        // version shared with `run_block` cost a third of its speed in inlining.)
+        #[cfg(feature = "profile")]
+        if self.profile.is_some() {
+            return self.run_stepped(mem, budget);
+        }
+        self.normalize_flags();
+        // The cache leaves the CPU for the run, so the page being walked and the registers are
+        // borrowed apart (an empty cache costs no allocation).
+        let mut cache = core::mem::replace(&mut self.cache, CodeCache::new());
+        let event = self.run_shadow(&mut cache, mem, budget);
+        self.cache = cache;
+        event
+    }
+
+    /// [`Cpu::run_raw`] one instruction at a time, counting each pc in the profile.
+    #[cfg(feature = "profile")]
+    fn run_stepped(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Event {
         let mut left = budget;
         self.normalize_flags();
         self.cache.sync(mem);
@@ -196,7 +211,6 @@ impl Cpu {
                 Ok(inst) => inst,
                 Err(fault) => break Event::Fault(fault),
             };
-            #[cfg(feature = "profile")]
             if let Some(p) = &self.profile {
                 *p.borrow_mut().entry(pc).or_default() += 1;
             }

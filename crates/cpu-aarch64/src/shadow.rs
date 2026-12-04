@@ -1,0 +1,612 @@
+//! The shadow: the interpreter's hot loop walks a code page's execution-ready operations.
+//!
+//! Beside each cached page of decoded instructions ([`crate::code_cache`]) lies one [`Op`] per
+//! instruction: the operation chosen, its registers and immediates resolved, and a branch
+//! target inside the page stored as a slot index. A slot not lowered yet is [`Op::Decode`],
+//! which fetches, decodes and lowers its instruction in place and then runs it.
+//!
+//! [`Cpu::run_shadow`] keeps a cursor on the current page. Straight-line code is the next
+//! slot; only leaving the page goes back to the page lookup. The program counter, the retired
+//! count and the budget are settled from the cursor at branches and exits, not per
+//! instruction, and the budget's end is a stop index on the page, so the run stops on exactly
+//! the instruction the one-at-a-time loop stopped on.
+
+use wasmshim_cpu::{Event, Fault, GuestMemory, MemFault};
+
+use crate::code_cache::{CodeCache, PAGE_INSNS};
+use crate::exec::{add_with_carry, read_sized, write_sized};
+use crate::inst::*;
+use crate::{Cpu, syscall_frame};
+
+/// A branch target outside the page (in `ti`).
+const FAR: u16 = u16::MAX;
+
+/// One execution-ready operation (16 bytes). Register fields hold [`Reg`] numbers (31 is ZR,
+/// 32 is SP, as in [`Inst`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Op {
+    /// Not lowered yet: fetch, decode and lower in place, then run.
+    Decode,
+    /// No specialised form: [`Cpu::execute`] on the page's decoded instruction. Never a
+    /// branch.
+    Generic,
+    /// `rd = value` (`ADR`, `ADRP`, `MOVZ`, `MOVN`; `rd` is never ZR).
+    Const {
+        rd: Reg,
+        value: u64,
+    },
+    /// `rd = rn + imm` (64-bit `ADD`/`SUB` immediate without flags; a subtraction's
+    /// immediate is negated).
+    AddI {
+        rd: Reg,
+        rn: Reg,
+        imm: u64,
+    },
+    /// `rd = (rn + imm) as u32` (32-bit).
+    AddI32 {
+        rd: Reg,
+        rn: Reg,
+        imm: u32,
+    },
+    /// `SUBS` (`CMP`) with an immediate.
+    SubsI {
+        sf: bool,
+        rd: Reg,
+        rn: Reg,
+        imm: u64,
+    },
+    /// `rd = rm` (`MOV` register, 64-bit: `ORR rd, xzr, rm`).
+    Mov {
+        rd: Reg,
+        rm: Reg,
+    },
+    /// `rd = rm as u32`.
+    Mov32 {
+        rd: Reg,
+        rm: Reg,
+    },
+    /// `rd = rn + rm` (64-bit, no shift, no flags).
+    AddR {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    /// `SUBS` (`CMP`) with an unshifted register.
+    SubsR {
+        sf: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    /// `rd = rn & imm` / `|` / `^` (64-bit logical immediate, no flags).
+    AndI {
+        rd: Reg,
+        rn: Reg,
+        imm: u64,
+    },
+    OrrI {
+        rd: Reg,
+        rn: Reg,
+        imm: u64,
+    },
+    /// `LDR` (zero-extending, general register) from `[rn, #imm]`, `bytes` 1, 2, 4 or 8.
+    Ldr {
+        bytes: u8,
+        rt: Reg,
+        rn: Reg,
+        imm: i64,
+    },
+    /// `STR` (general register) to `[rn, #imm]`.
+    Str {
+        bytes: u8,
+        rt: Reg,
+        rn: Reg,
+        imm: i64,
+    },
+    /// `B` (`ti`: the target's slot, or [`FAR`]).
+    B {
+        ti: u16,
+        target: u64,
+    },
+    /// `BL`.
+    Bl {
+        ti: u16,
+        target: u64,
+    },
+    /// `B.cond`.
+    BCond {
+        cond: Cond,
+        ti: u16,
+        target: u64,
+    },
+    /// `CBZ`/`CBNZ`.
+    Cbz {
+        sf: bool,
+        nonzero: bool,
+        rt: Reg,
+        ti: u16,
+        target: u64,
+    },
+    /// `TBZ`/`TBNZ`.
+    Tbz {
+        nonzero: bool,
+        rt: Reg,
+        bit: u8,
+        ti: u16,
+        target: u64,
+    },
+    /// `BR`/`RET` (`link == false`) and `BLR`.
+    Br {
+        link: bool,
+        rn: Reg,
+    },
+    /// `SVC`.
+    Svc,
+}
+
+/// The slot of `target` if it lies in `pc`'s page, else [`FAR`].
+fn slot_of(pc: u64, target: u64) -> u16 {
+    if target >> 12 == pc >> 12 {
+        ((target >> 2) & (PAGE_INSNS as u64 - 1)) as u16
+    } else {
+        FAR
+    }
+}
+
+/// The operation for `inst` at `pc`.
+pub(crate) fn lower(inst: Inst, pc: u64) -> Op {
+    let rel = |offset: i64| pc.wrapping_add(offset as u64);
+    match inst {
+        Inst::Adr { rd, imm, page } if rd != ZR => Op::Const {
+            rd,
+            value: (if page { pc & !0xfff } else { pc }).wrapping_add(imm as u64),
+        },
+        Inst::MovWide {
+            sf,
+            op: op @ (MovOp::Z | MovOp::N),
+            rd,
+            imm16,
+            shift,
+        } if rd != ZR => {
+            let imm = u64::from(imm16) << shift;
+            let v = if op == MovOp::N { !imm } else { imm };
+            Op::Const {
+                rd,
+                value: if sf { v } else { v as u32 as u64 },
+            }
+        }
+        Inst::AddSubImm {
+            sf,
+            sub,
+            set_flags: false,
+            rd,
+            rn,
+            imm,
+        } => {
+            let imm = if sub { imm.wrapping_neg() } else { imm };
+            if sf {
+                Op::AddI { rd, rn, imm }
+            } else {
+                Op::AddI32 {
+                    rd,
+                    rn,
+                    imm: imm as u32,
+                }
+            }
+        }
+        Inst::AddSubImm {
+            sf,
+            sub: true,
+            set_flags: true,
+            rd,
+            rn,
+            imm,
+        } => Op::SubsI { sf, rd, rn, imm },
+        Inst::LogicShifted {
+            sf,
+            op: LogicOp::Orr,
+            invert: false,
+            rd,
+            rn: ZR,
+            rm,
+            amount: 0,
+            ..
+        } => {
+            if sf {
+                Op::Mov { rd, rm }
+            } else {
+                Op::Mov32 { rd, rm }
+            }
+        }
+        Inst::AddSubShifted {
+            sf: true,
+            sub: false,
+            set_flags: false,
+            rd,
+            rn,
+            rm,
+            amount: 0,
+            ..
+        } => Op::AddR { rd, rn, rm },
+        Inst::AddSubShifted {
+            sf,
+            sub: true,
+            set_flags: true,
+            rd,
+            rn,
+            rm,
+            amount: 0,
+            ..
+        } => Op::SubsR { sf, rd, rn, rm },
+        Inst::LogicImm {
+            sf: true,
+            op,
+            rd,
+            rn,
+            imm,
+        } => match op {
+            LogicOp::And => Op::AndI { rd, rn, imm },
+            LogicOp::Orr => Op::OrrI { rd, rn, imm },
+            _ => Op::Generic,
+        },
+        Inst::LoadStore {
+            op: MemOp::Load,
+            bytes,
+            rt,
+            rn,
+            mode: AddrMode::Offset(imm),
+        } if bytes <= 8 => Op::Ldr { bytes, rt, rn, imm },
+        Inst::LoadStore {
+            op: MemOp::Store,
+            bytes,
+            rt,
+            rn,
+            mode: AddrMode::Offset(imm),
+        } if bytes <= 8 => Op::Str { bytes, rt, rn, imm },
+        Inst::Branch { link, offset } => {
+            let target = rel(offset);
+            let ti = slot_of(pc, target);
+            if link {
+                Op::Bl { ti, target }
+            } else {
+                Op::B { ti, target }
+            }
+        }
+        Inst::BranchCond { cond, offset } => {
+            let target = rel(offset);
+            Op::BCond {
+                cond,
+                ti: slot_of(pc, target),
+                target,
+            }
+        }
+        Inst::CompareBranch {
+            sf,
+            nonzero,
+            rt,
+            offset,
+        } => {
+            let target = rel(offset);
+            Op::Cbz {
+                sf,
+                nonzero,
+                rt,
+                ti: slot_of(pc, target),
+                target,
+            }
+        }
+        Inst::TestBranch {
+            nonzero,
+            rt,
+            bit,
+            offset,
+        } => {
+            let target = rel(offset);
+            Op::Tbz {
+                nonzero,
+                rt,
+                bit,
+                ti: slot_of(pc, target),
+                target,
+            }
+        }
+        Inst::BranchReg { op, rn } => Op::Br {
+            link: op == BranchRegOp::Blr,
+            rn,
+        },
+        Inst::Svc { .. } => Op::Svc,
+        _ => Op::Generic,
+    }
+}
+
+impl Cpu {
+    /// [`Cpu::run_raw`] on the shadow (see the module documentation); `cache` is this CPU's
+    /// code cache, taken out of it for the run.
+    pub(crate) fn run_shadow(
+        &mut self,
+        cache: &mut CodeCache,
+        mem: &mut dyn GuestMemory,
+        budget: u64,
+    ) -> Event {
+        let mut left = budget;
+        cache.sync(mem);
+        loop {
+            if left == 0 {
+                return Event::Yield;
+            }
+            let pc = self.pc;
+            if pc & 3 != 0 {
+                return Event::Fault(Fault::Alignment { pc, addr: pc });
+            }
+            let epoch = cache.epoch();
+            let page = cache.page(mem, pc);
+            match self.run_page_shadow(page, mem, pc, &mut left, epoch) {
+                Exit::Page => {}
+                Exit::CodeChanged => cache.sync(mem),
+                Exit::Event(event) => return event,
+            }
+        }
+    }
+
+    /// Runs `page` from `pc` until the cursor leaves it, the budget `left` is used up, code
+    /// changed (the code epoch is no longer `epoch`) or an event; settles `self.pc`,
+    /// `self.retired` and `left`.
+    #[inline(always)]
+    fn run_page_shadow(
+        &mut self,
+        page: &mut crate::code_cache::CodePage,
+        mem: &mut dyn GuestMemory,
+        pc: u64,
+        left: &mut u64,
+        epoch: u64,
+    ) -> Exit {
+        let base = pc & !0xfff;
+        let mut i = ((pc >> 2) as usize) & (PAGE_INSNS - 1);
+        // The current straight run started at slot `start` with `budget` left; it ends at
+        // `stop` at the latest (the page's end or the budget's).
+        let mut start = i;
+        let mut budget = *left;
+        let mut stop = stop_at(i, budget);
+        let pc_of = |i: usize| base.wrapping_add((i as u64) << 2);
+
+        // `n` instructions of the current run retired; the cursor goes to `at`.
+        macro_rules! settle {
+            ($n:expr) => {{
+                let n = $n as u64;
+                self.retired += n;
+                budget -= n;
+                *left = budget;
+            }};
+        }
+        // Leaves the page: `done` instructions of the run retired, the next pc is `next`.
+        macro_rules! leave {
+            ($done:expr, $next:expr, $exit:expr) => {{
+                settle!($done);
+                self.pc = $next;
+                return $exit;
+            }};
+        }
+        // The instruction at `i` faulted: it did not retire, the pc stays on it.
+        macro_rules! fault {
+            ($fault:expr) => {{
+                let fault = $fault;
+                leave!(i - start, pc_of(i), Exit::Event(Event::Fault(fault)))
+            }};
+        }
+        let mem_fault = |i: usize, fault: MemFault| Fault::Memory {
+            pc: pc_of(i),
+            fault,
+        };
+        // A taken branch at `i` to slot `ti` (or, if FAR, to `target`).
+        macro_rules! jump {
+            ($ti:expr, $target:expr) => {{
+                let (ti, target) = ($ti, $target);
+                settle!(i + 1 - start);
+                if ti == FAR {
+                    self.pc = target;
+                    return Exit::Page;
+                }
+                i = usize::from(ti);
+                start = i;
+                stop = stop_at(i, budget);
+                continue;
+            }};
+        }
+        // After a store: if code changed, the next instruction must see it.
+        macro_rules! stored {
+            () => {{
+                if mem.code_epoch() != epoch {
+                    leave!(i + 1 - start, pc_of(i + 1), Exit::CodeChanged);
+                }
+            }};
+        }
+
+        loop {
+            if i >= stop {
+                leave!(i - start, pc_of(i), Exit::Page);
+            }
+            match page.ops[i & (PAGE_INSNS - 1)] {
+                Op::Decode => {
+                    let pc = pc_of(i);
+                    match page.inst(mem, i, pc) {
+                        Ok(inst) => page.ops[i & (PAGE_INSNS - 1)] = lower(inst, pc),
+                        Err(f) => fault!(f),
+                    }
+                    continue;
+                }
+                Op::Generic => {
+                    let inst = page.decoded(i);
+                    let pc = pc_of(i);
+                    match self.execute(mem, inst, pc) {
+                        Ok(None) => {
+                            if inst.may_write_memory() {
+                                stored!();
+                            }
+                        }
+                        Ok(Some(event)) => {
+                            // `execute` set the pc.
+                            settle!(i + 1 - start);
+                            return Exit::Event(event);
+                        }
+                        Err(f) => fault!(f),
+                    }
+                }
+                Op::Const { rd, value } => self.x[usize::from(rd)] = value,
+                Op::AddI { rd, rn, imm } => {
+                    let v = self.x[usize::from(rn)].wrapping_add(imm);
+                    self.set_reg(rd, v);
+                }
+                Op::AddI32 { rd, rn, imm } => {
+                    let v = (self.x[usize::from(rn)] as u32).wrapping_add(imm);
+                    self.set_reg(rd, u64::from(v));
+                }
+                Op::SubsI { sf, rd, rn, imm } => {
+                    let (r, nzcv) = add_with_carry(sf, self.x[usize::from(rn)], !imm, true);
+                    self.set_nzcv_bits(nzcv);
+                    self.set_reg(rd, if sf { r } else { r as u32 as u64 });
+                }
+                Op::Mov { rd, rm } => {
+                    let v = self.x[usize::from(rm)];
+                    self.set_reg(rd, v);
+                }
+                Op::Mov32 { rd, rm } => {
+                    let v = self.x[usize::from(rm)] as u32;
+                    self.set_reg(rd, u64::from(v));
+                }
+                Op::AddR { rd, rn, rm } => {
+                    let v = self.x[usize::from(rn)].wrapping_add(self.x[usize::from(rm)]);
+                    self.set_reg(rd, v);
+                }
+                Op::SubsR { sf, rd, rn, rm } => {
+                    let (x, y) = (self.x[usize::from(rn)], self.x[usize::from(rm)]);
+                    let (r, nzcv) = add_with_carry(sf, x, !y, true);
+                    self.set_nzcv_bits(nzcv);
+                    self.set_reg(rd, if sf { r } else { r as u32 as u64 });
+                }
+                Op::AndI { rd, rn, imm } => {
+                    let v = self.x[usize::from(rn)] & imm;
+                    self.set_reg(rd, v);
+                }
+                Op::OrrI { rd, rn, imm } => {
+                    let v = self.x[usize::from(rn)] | imm;
+                    self.set_reg(rd, v);
+                }
+                Op::Ldr { bytes, rt, rn, imm } => {
+                    let b = self.x[usize::from(rn)];
+                    if rn == SP && b & 0xf != 0 {
+                        fault!(Fault::Alignment {
+                            pc: pc_of(i),
+                            addr: b
+                        });
+                    }
+                    match read_sized(mem, b.wrapping_add(imm as u64), bytes) {
+                        Ok(v) => self.set_reg(rt, v),
+                        Err(f) => fault!(mem_fault(i, f)),
+                    }
+                }
+                Op::Str { bytes, rt, rn, imm } => {
+                    let b = self.x[usize::from(rn)];
+                    if rn == SP && b & 0xf != 0 {
+                        fault!(Fault::Alignment {
+                            pc: pc_of(i),
+                            addr: b
+                        });
+                    }
+                    let v = self.x[usize::from(rt)];
+                    if let Err(f) = write_sized(mem, b.wrapping_add(imm as u64), bytes, v) {
+                        fault!(mem_fault(i, f));
+                    }
+                    stored!();
+                }
+                Op::B { ti, target } => jump!(ti, target),
+                Op::Bl { ti, target } => {
+                    self.x[30] = pc_of(i + 1);
+                    jump!(ti, target)
+                }
+                Op::BCond { cond, ti, target } => {
+                    if self.cond_holds(cond) {
+                        jump!(ti, target)
+                    }
+                }
+                Op::Cbz {
+                    sf,
+                    nonzero,
+                    rt,
+                    ti,
+                    target,
+                } => {
+                    let v = self.x[usize::from(rt)];
+                    let v = if sf { v } else { v as u32 as u64 };
+                    if (v != 0) == nonzero {
+                        jump!(ti, target)
+                    }
+                }
+                Op::Tbz {
+                    nonzero,
+                    rt,
+                    bit,
+                    ti,
+                    target,
+                } => {
+                    if ((self.x[usize::from(rt)] >> bit) & 1 != 0) == nonzero {
+                        jump!(ti, target)
+                    }
+                }
+                Op::Br { link, rn } => {
+                    let target = self.x[usize::from(rn)];
+                    if link {
+                        self.x[30] = pc_of(i + 1);
+                    }
+                    // A target in this page (and aligned) stays on the cursor.
+                    let ti = if target & 3 == 0 {
+                        slot_of(base, target)
+                    } else {
+                        FAR
+                    };
+                    jump!(ti, target)
+                }
+                Op::Svc => {
+                    let next = pc_of(i + 1);
+                    leave!(
+                        i + 1 - start,
+                        next,
+                        Exit::Event(Event::Syscall(syscall_frame(&self.x, next)))
+                    );
+                }
+            }
+            i += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn set_reg(&mut self, r: Reg, value: u64) {
+        self.x[usize::from(r)] = value;
+        self.x[usize::from(ZR)] = 0;
+    }
+
+    #[inline(always)]
+    fn set_nzcv_bits(&mut self, nzcv: u8) {
+        self.n = nzcv & 8 != 0;
+        self.z = nzcv & 4 != 0;
+        self.c = nzcv & 2 != 0;
+        self.v = nzcv & 1 != 0;
+    }
+}
+
+/// How a page run ended.
+enum Exit {
+    /// The cursor left the page (or the budget ran out): look up the page of `self.pc`.
+    Page,
+    /// A store changed code: sync the cache, then go on at `self.pc`.
+    CodeChanged,
+    /// An event or a fault (`self.pc` set as the event requires).
+    Event(Event),
+}
+
+/// The slot a run starting at slot `i` with `budget` left stops at: the page's end or the
+/// budget's, whichever comes first.
+#[inline(always)]
+fn stop_at(i: usize, budget: u64) -> usize {
+    let room = (PAGE_INSNS - i) as u64;
+    i + budget.min(room) as usize
+}

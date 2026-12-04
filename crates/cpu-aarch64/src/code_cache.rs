@@ -1,5 +1,6 @@
-//! The decoded-instruction cache: one lazily filled array of decoded instructions per guest
-//! code page.
+//! The decoded-instruction cache: per guest code page, a lazily filled array of decoded
+//! instructions and, beside it, the page's shadow: one execution-ready operation per
+//! instruction, which the interpreter's hot loop walks ([`crate::shadow`]).
 //!
 //! * A page entry remembers the page's [`GuestMemory::code_version`] when it was filled. When
 //!   the memory's [`GuestMemory::code_epoch`] moves (a write to code, an `mprotect` that adds or
@@ -18,17 +19,18 @@ use alloc::vec::Vec;
 
 use wasmshim_cpu::{Fault, GuestMemory};
 
+use crate::shadow::Op;
 use crate::{Inst, decode};
 
-const PAGE_SHIFT: u32 = 12;
+pub(crate) const PAGE_SHIFT: u32 = 12;
 /// Instructions per 4 KiB page.
-const PAGE_INSNS: usize = 1024;
-/// Pages kept before the whole cache is dropped (bounded memory: about 25 MiB).
+pub(crate) const PAGE_INSNS: usize = 1024;
+/// Pages kept before the whole cache is dropped (bounded memory: about 41 MiB).
 const MAX_PAGES: usize = 1024;
 /// Direct-mapped `vpn -> slot` index in front of the map.
 const INDEX_LEN: usize = 256;
 
-struct CodePage {
+pub(crate) struct CodePage {
     vpn: u64,
     /// The page's code version when its instructions were decoded.
     version: u64,
@@ -36,7 +38,37 @@ struct CodePage {
     checked: u32,
     /// One bit per instruction: decoded yet?
     decoded: [u64; PAGE_INSNS / 64],
-    insts: Box<[Inst]>,
+    insts: Box<[Inst; PAGE_INSNS]>,
+    /// The shadow: [`Op::Decode`] where the instruction has not been lowered yet.
+    pub(crate) ops: Box<[Op; PAGE_INSNS]>,
+}
+
+impl CodePage {
+    /// The decoded instruction at index `i` of this page (at `pc`): from the cache, or fetched
+    /// and decoded now.
+    #[inline(always)]
+    pub(crate) fn inst(
+        &mut self,
+        mem: &mut dyn GuestMemory,
+        i: usize,
+        pc: u64,
+    ) -> Result<Inst, Fault> {
+        let i = i & (PAGE_INSNS - 1);
+        if self.decoded[i / 64] & (1 << (i % 64)) != 0 {
+            return Ok(self.insts[i]);
+        }
+        let word = mem.fetch(pc).map_err(|fault| Fault::Memory { pc, fault })?;
+        let inst = decode(word);
+        self.insts[i] = inst;
+        self.decoded[i / 64] |= 1 << (i % 64);
+        Ok(inst)
+    }
+
+    /// The decoded instruction at index `i`, known to be decoded (its shadow slot is lowered).
+    #[inline(always)]
+    pub(crate) fn decoded(&self, i: usize) -> Inst {
+        self.insts[i & (PAGE_INSNS - 1)]
+    }
 }
 
 /// See the module documentation. Cloning yields an empty cache (it is only a cache).
@@ -47,7 +79,8 @@ pub(crate) struct CodeCache {
     generation: u32,
     pages: Vec<CodePage>,
     map: BTreeMap<u64, u32>,
-    index: Box<[(u64, u32)]>,
+    /// Empty until the first page is entered (so an empty cache costs no allocation).
+    index: Vec<(u64, u32)>,
     /// The page execution is in (`vpn`, slot), or `u64::MAX`.
     cur_vpn: u64,
     cur: u32,
@@ -60,13 +93,13 @@ impl Clone for CodeCache {
 }
 
 impl CodeCache {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             epoch: u64::MAX,
             generation: 0,
             pages: Vec::new(),
             map: BTreeMap::new(),
-            index: alloc::vec![(u64::MAX, 0); INDEX_LEN].into_boxed_slice(),
+            index: Vec::new(),
             cur_vpn: u64::MAX,
             cur: 0,
         }
@@ -92,26 +125,27 @@ impl CodeCache {
     /// The decoded instruction at `pc` (4-byte aligned).
     #[inline(always)]
     pub(crate) fn get(&mut self, mem: &mut dyn GuestMemory, pc: u64) -> Result<Inst, Fault> {
+        let page = self.page(mem, pc);
+        page.inst(mem, (pc >> 2) as usize, pc)
+    }
+
+    /// The page holding `pc`, made current (and revalidated if code may have changed).
+    #[inline(always)]
+    pub(crate) fn page(&mut self, mem: &dyn GuestMemory, pc: u64) -> &mut CodePage {
         let vpn = pc >> PAGE_SHIFT;
         if vpn != self.cur_vpn {
             self.enter(mem, vpn, pc);
         }
-        let i = ((pc >> 2) as usize) & (PAGE_INSNS - 1);
-        let page = &mut self.pages[self.cur as usize];
-        if page.decoded[i / 64] & (1 << (i % 64)) != 0 {
-            return Ok(page.insts[i]);
-        }
-        let word = mem.fetch(pc).map_err(|fault| Fault::Memory { pc, fault })?;
-        let inst = decode(word);
-        page.insts[i] = inst;
-        page.decoded[i / 64] |= 1 << (i % 64);
-        Ok(inst)
+        &mut self.pages[self.cur as usize]
     }
 
     /// Makes `vpn`'s page current: finds or creates its slot and revalidates it if code may
     /// have changed since it was last checked.
     #[cold]
     fn enter(&mut self, mem: &dyn GuestMemory, vpn: u64, pc: u64) {
+        if self.index.is_empty() {
+            self.index = alloc::vec![(u64::MAX, 0); INDEX_LEN];
+        }
         let hash = (vpn as usize) & (INDEX_LEN - 1);
         let slot = match self.index[hash] {
             (v, s) if v == vpn => Some(s),
@@ -125,6 +159,7 @@ impl CodeCache {
                     if version != page.version {
                         page.version = version;
                         page.decoded = [0; PAGE_INSNS / 64];
+                        page.ops.fill(Op::Decode);
                     }
                     page.checked = self.generation;
                 }
@@ -142,7 +177,8 @@ impl CodeCache {
                     version: mem.code_version(pc),
                     checked: self.generation,
                     decoded: [0; PAGE_INSNS / 64],
-                    insts: alloc::vec![Inst::Undefined; PAGE_INSNS].into_boxed_slice(),
+                    insts: Box::new([Inst::Undefined; PAGE_INSNS]),
+                    ops: Box::new([Op::Decode; PAGE_INSNS]),
                 });
                 self.map.insert(vpn, s);
                 s
