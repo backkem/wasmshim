@@ -490,7 +490,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     let mut line = opts
         .console_rate
         .map(|rate| crate::ConsoleLine::new(rate, device_now()));
-    let mut next_tick = 0u64;
+    let (mut next_tick, mut next_threads) = (0u64, 0u64);
     let status = loop {
         if let Some(c) = &console {
             let typed = std::mem::take(&mut *c.data.borrow_mut());
@@ -519,6 +519,21 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
                 host.diag(&format!(
                     "tick: t={now} retired={retired} translated={jit} interpreted={interp} steps={steps}"
                 ));
+                // Each second: the live threads (retired, last syscall, state) and the
+                // syscalls entered so far, so a timeline shows which thread ran and how.
+                if now >= next_threads {
+                    next_threads = now.saturating_add(1_000_000_000);
+                    let k = kernel.borrow();
+                    for line in k.thread_report() {
+                        host.diag(&format!("threads: t={now} {line}"));
+                    }
+                    let calls: Vec<String> = k
+                        .syscall_report()
+                        .into_iter()
+                        .map(|(name, n, blocked)| format!("{name}={n}/{blocked}"))
+                        .collect();
+                    host.diag(&format!("syscalls: t={now} {}", calls.join(" ")));
+                }
             }
         }
         // What the line carries now; a writer it frees runs before time moves on.

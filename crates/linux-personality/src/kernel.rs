@@ -455,6 +455,23 @@ impl Kernel {
             .collect()
     }
 
+    /// Syscalls entered so far, by name, with how many of them blocked: the profile counters
+    /// (`wasmshim_kernel::stats`), for diagnostics.
+    pub fn syscall_report(&self) -> Vec<(String, u64, u64)> {
+        self.core
+            .stats
+            .sys
+            .iter()
+            .map(|(n, s)| {
+                let name = self
+                    .arch
+                    .sysno(*n)
+                    .map_or_else(|| format!("syscall_{n}"), |s| s.name().to_owned());
+                (name, s.entries, s.blocks)
+            })
+            .collect()
+    }
+
     /// Number of live processes.
     pub fn process_count(&self) -> usize {
         self.procs.len()
