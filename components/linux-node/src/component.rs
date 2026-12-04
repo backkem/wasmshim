@@ -494,6 +494,8 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     // Waits by why: a yield between quanta, until a deadline (a guest timer or the quantum's
     // charge), for input only. Each: how many, and nanoseconds of the host's clock.
     let mut waited = [(0u64, 0u64); 3];
+    // Deadline waits by the time asked (up to 1, 4, 16 ms, more): how many, asked, taken (ns).
+    let mut asked = [(0u64, 0u64, 0u64); 4];
     let status = loop {
         if let Some(c) = &console {
             let typed = std::mem::take(&mut *c.data.borrow_mut());
@@ -582,8 +584,22 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
                     None => 2,
                 };
                 wait(&shared, until, console_open || hid_open).await;
+                let took = monotonic_clock::now().saturating_sub(before);
                 waited[kind].0 += 1;
-                waited[kind].1 += monotonic_clock::now().saturating_sub(before);
+                waited[kind].1 += took;
+                // A deadline wait: what it asked for against what it took, by what it asked.
+                if let (1, Some(t)) = (kind, until) {
+                    let asked_ns = t.saturating_sub(now);
+                    let b = match asked_ns {
+                        0..=1_000_000 => 0,
+                        1_000_001..=4_000_000 => 1,
+                        4_000_001..=16_000_000 => 2,
+                        _ => 3,
+                    };
+                    asked[b].0 += 1;
+                    asked[b].1 += asked_ns;
+                    asked[b].2 += took;
+                }
             }
         }
     };
@@ -608,6 +624,22 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
             waited[1].1 / 1_000_000,
             waited[2].0,
             waited[2].1 / 1_000_000
+        ));
+        let ms = |ns: u64| ns as f64 / 1e6;
+        host.diag(&format!(
+            "waits by time asked: <=1ms {}: {:.0}/{:.0}ms, <=4ms {}: {:.0}/{:.0}ms, <=16ms {}: {:.0}/{:.0}ms, more {}: {:.0}/{:.0}ms (asked/taken)",
+            asked[0].0,
+            ms(asked[0].1),
+            ms(asked[0].2),
+            asked[1].0,
+            ms(asked[1].1),
+            ms(asked[1].2),
+            asked[2].0,
+            ms(asked[2].1),
+            ms(asked[2].2),
+            asked[3].0,
+            ms(asked[3].1),
+            ms(asked[3].2)
         ));
         if let Some(tier) = tier {
             // Engine counters (wall-clock only; never guest-visible).
