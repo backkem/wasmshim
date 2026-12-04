@@ -248,9 +248,11 @@ pub unsafe fn dispatch(
                         tier.stats.budget_exits += 1;
                         tier.stats.last_cut_translated = 1;
                         let before = (*cpu).retired();
+                        let at = (*cpu).pc();
                         let ev = (*cpu).run_raw(&mut *mem, *left);
                         let ran = (*cpu).retired() - before;
                         tier.stats.insns_interp += ran;
+                        note_interpreted(&*mem, at, ran);
                         *left -= ran;
                         break Stop::Event(ev);
                     }
@@ -261,6 +263,7 @@ pub unsafe fn dispatch(
                         // rest of its block runs interpreted, the next block translated).
                         tier.stats.steps += 1;
                         let before = (*cpu).retired();
+                        let at = (*cpu).pc();
                         (*mem).first_read.set(None);
                         (*mem).filling.set(true);
                         let ev = (*cpu).run_raw(&mut *mem, 1);
@@ -274,6 +277,7 @@ pub unsafe fn dispatch(
                         }
                         let ran = (*cpu).retired() - before;
                         tier.stats.insns_interp += ran;
+                        note_interpreted(&*mem, at, ran);
                         *left -= ran;
                         if !matches!(ev, Event::Yield) {
                             break Stop::Event(ev);
@@ -290,6 +294,7 @@ pub unsafe fn dispatch(
                             (*mem).filling.set(false);
                             let ran = (*cpu).retired() - before;
                             tier.stats.insns_interp += ran;
+                            note_interpreted(&*mem, at, ran);
                             *left -= ran;
                             if let Some(ev) = ev {
                                 break Stop::Event(ev);
@@ -396,6 +401,7 @@ pub unsafe fn dispatch(
             };
             let ran = (*cpu).retired() - before;
             tier.stats.insns_interp += ran;
+            note_interpreted(&*mem, pc, ran);
             if tier.page_insns > 0 {
                 (*mem).page_add(pc, ran);
             }
@@ -655,4 +661,91 @@ fn frame(cpu: &Cpu) -> SyscallFrame {
         pc: cpu.pc(),
         args: [cpu.x(0), cpu.x(1), cpu.x(2), cpu.x(3), cpu.x(4), cpu.x(5)],
     }
+}
+
+// ---- What a translated run still interpreted ----
+
+/// The default floor of [`record_interpreted`]: a code page is kept once this many of its
+/// instructions ran interpreted.
+pub const INTERPRETED_FLOOR: u64 = 10_000;
+
+/// One code page that ran interpreted (one version of it, in one address space): its interpreted
+/// instructions, and its bytes once they passed the floor.
+struct Interpreted {
+    insns: u64,
+    bytes: Option<alloc::vec::Vec<u8>>,
+}
+
+/// (address space, page number, code version).
+type PageId = (u64, u64, u64);
+
+/// The recorder: off (`None`) unless [`record_interpreted`] turned it on.
+struct Recorder {
+    floor: u64,
+    pages: alloc::collections::BTreeMap<PageId, Interpreted>,
+}
+
+instance_state! {
+    fn recorder_cell() -> *mut Option<Recorder> = None;
+}
+
+/// Turns on the record of what runs interpreted: every code page in which at least `floor`
+/// instructions ran in the interpreter, for [`interpreted_profile`]. Off by default; its cost
+/// when on is one map lookup per interpreted run.
+pub fn record_interpreted(floor: u64) {
+    // SAFETY: one thread reaches the cell (`state`), and no reference into it is live.
+    unsafe {
+        *recorder_cell() = Some(Recorder {
+            floor: floor.max(1),
+            pages: alloc::collections::BTreeMap::new(),
+        });
+    }
+}
+
+/// Counts `ran` instructions interpreted from `pc` (when recording).
+fn note_interpreted(mem: &EngineMem, pc: u64, ran: u64) {
+    use wasmshim_cpu::GuestMemory;
+    // SAFETY: one thread reaches the cell (`state`); nothing here re-enters the engine.
+    let Some(r) = (unsafe { &mut *recorder_cell() }) else {
+        return;
+    };
+    if ran == 0 {
+        return;
+    }
+    let id = (mem.space(), pc >> 12, mem.mem.code_version(pc));
+    let p = r.pages.entry(id).or_insert(Interpreted {
+        insns: 0,
+        bytes: None,
+    });
+    p.insns += ran;
+    if p.bytes.is_none() && p.insns >= r.floor {
+        // Shared pages have no stable bytes (`page_bytes` is `None`): they stay unrecorded.
+        p.bytes = mem.mem.page_bytes(pc).map(<[u8]>::to_vec);
+    }
+}
+
+/// What ran interpreted since [`record_interpreted`], as a profile: each code page that passed
+/// the floor, whole (every block start a linear sweep of its bytes finds,
+/// `wasmshim_translate::aot::static_entries`), with its interpreted instructions as heat. A
+/// translated run interprets what its translations do not cover: blocks a profile did not
+/// record, often because the profiled run (on the slower profiling engine) did not take the
+/// branch that reaches them. Merged with that profile ([`Profile::merge`]) it gives a
+/// translation that covers them. `None` when not recording.
+pub fn interpreted_profile() -> Option<crate::profile::Profile> {
+    // SAFETY: one thread reaches the cell (`state`), and no reference into it is live.
+    let r = unsafe { (*recorder_cell()).as_ref() }?;
+    let mut profile = crate::profile::Profile::default();
+    for p in r.pages.values() {
+        let Some(bytes) = &p.bytes else { continue };
+        for offset in
+            wasmshim_translate::aot::static_entries::<wasmshim_aarch64_translate::A64>(bytes)
+        {
+            profile.record(bytes, offset);
+        }
+        *profile
+            .heat
+            .entry(wasmshim_aarch64_translate::aot::page_key(bytes))
+            .or_default() += p.insns;
+    }
+    Some(profile)
 }

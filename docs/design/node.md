@@ -33,7 +33,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--stats` | off | retired instructions, elapsed time, MIPS and blob traffic at exit, and the node's waits by why (`waits:`: yields, between quanta and, under a real clock, for a deadline at most 1 ms ahead ([below](#pacing-under-a-real-clock)); waits for a deadline on a host timer; waits for input only; how many and how long on the host's clock); with the two-tier engine, its split of the instructions (`engine:`) and its dispatcher's counters (`dispatch:`; with `step-stats`, `step-stats:` lines: steps by class and shape and the most interpreted blocks and pages) |
 | `--stats-every MS` | off | a `tick:` line on stderr at most every `MS` milliseconds of the host's monotonic clock while the guest runs: the clock (ns), retired instructions, and the engine's translated, interpreted and stepped counts so far; each second also a `threads:` line per live thread (instructions retired, last syscall, what it waits for) and a `syscalls:` line (entries and blocked entries so far, by name); nothing while the guest waits. For timelines of a run under a real clock |
 | `--engine auto\|interp\|dbt\|profile` | `auto` | `auto` is `dbt` when translations are linked or the run-time tier is on |
-| `--profile-out PATH` | none | with `--engine profile`: write the profile file there when the guest exits (`profile-out` builds only) |
+| `--profile-out PATH` | none | write a profile file there when the guest exits (`profile-out` builds only): with `--engine profile`, the blocks the run showed hot; with the two-tier engine, the code pages it still ran in the interpreter, whole ([engines-and-translation.md](engines-and-translation.md), "What a translated run still interprets"). Not with `--engine interp` |
 | `--jit-threshold N` | none | a block trigger besides the policy's page trigger: interpreted executions of a block before its page is translated; 0 turns the run-time tier off (`jit` builds only) |
 | `--jit-max-records N` | 65536 | the run-time tier's live records (page states and cached translations) in the node's memory, about 165 bytes each; past it, idle translations are evicted (at least 2; `jit` builds only) |
 | `--jit-max-funcs N` | 1048576 | live translated functions in the host's table (with a host that honours `release`, also its compiled code); past it, idle translations are evicted (at least 2; `jit` builds only) |
@@ -63,7 +63,7 @@ that could wake one).
 | `blob-words` | reads the image through `blob-words`; for a node composed with its image provider |
 | `jit` | the run-time translation tier over `translate:jit`; the core module exports its function table and `linux_jit_step`/`linux_jit_fill` |
 | `step-stats` | diagnostics: engine slow-path steps by class and shape in the engine counters (slower) |
-| `profile-out` | tooling: `--profile-out PATH` writes the profile of an `--engine profile` run when the guest exits, through `wasi:filesystem` (`cargo xtask build --profiler` builds it into `target/profiler/`) |
+| `profile-out` | tooling: `--profile-out PATH` writes the profile of an `--engine profile` run, or of what a translated run interpreted, when the guest exits, through `wasi:filesystem` (`cargo xtask build --profiler` builds it into `target/profiler/`) |
 
 **The profiling node.** The node's contract is WASI plus `linux:host`, and the plain node
 writes nothing but its standard streams. A profile is tooling output, so it leaves through a

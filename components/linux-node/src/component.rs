@@ -338,7 +338,8 @@ async fn yield_checked(until: Option<u64>, now: u64, clock: &mut crate::ClockKin
     }
 }
 
-/// Writes the profile file of this `--engine profile` run to `path` (feature `profile-out`), a
+/// Writes the profile file of this run (`--engine profile`, or the pages the two-tier engine
+/// interpreted) to `path` (feature `profile-out`), a
 /// file in a directory the host preopened.
 ///
 /// Through `wasi:filesystem@0.2` directly, with positional writes only: each is one `write`
@@ -348,7 +349,10 @@ async fn yield_checked(until: Option<u64>, now: u64, clock: &mut crate::ClockKin
 #[cfg(all(feature = "profile-out", target_family = "wasm"))]
 fn write_profile(path: &str) -> Result<(), String> {
     use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
-    let bytes = crate::profile().unwrap_or_default().encode();
+    let bytes = crate::profile()
+        .or_else(wasmshim_aarch64_engine::dispatch::interpreted_profile)
+        .unwrap_or_default()
+        .encode();
     let (dir, file) = wasip2::filesystem::preopens::get_directories()
         .into_iter()
         .find_map(|(dir, name)| {
@@ -425,6 +429,18 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
 
     let mut host = WasiHost { ext: ext.clone() };
     let (frontend, tier) = crate::frontend(opts.engine);
+    // `--profile-out` on the two-tier engine: record the code pages it interprets.
+    #[cfg(feature = "profile-out")]
+    if opts.profile_out.is_some() && opts.engine != crate::EngineChoice::Profile {
+        if tier.is_none() {
+            fail(
+                "--profile-out: this node runs no translated code (no translations linked); use --engine profile",
+            );
+        }
+        wasmshim_aarch64_engine::dispatch::record_interpreted(
+            wasmshim_aarch64_engine::dispatch::INTERPRETED_FLOOR,
+        );
+    }
     // Shared so control calls can read it while `run` waits; never borrowed across an await.
     let mut cfg = opts.config.to_config();
     provider_interfaces(ext.as_ref(), &mut cfg);
@@ -698,9 +714,12 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
                 host.diag(&format!("step-stats: {name} {n}"));
             }
         }
-        if let Some(p) = crate::profile() {
+        if let Some(p) =
+            crate::profile().or_else(wasmshim_aarch64_engine::dispatch::interpreted_profile)
+        {
             // `--engine profile`: what the profile holds (heat: the block entries counted in
-            // its pages).
+            // its pages). `--profile-out` on the two-tier engine: the pages it interpreted
+            // (heat: their interpreted instructions).
             host.diag(&format!(
                 "profile: pages={} entries={} heat={}",
                 p.pages.len(),

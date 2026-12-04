@@ -65,10 +65,11 @@ pub struct Options {
     /// bytes in hex, then its entries), the input to time the translator with. Only a build with
     /// the `jit-model` feature accepts it.
     pub jit_log: bool,
-    /// `--profile-out PATH`: when the guest exits, write the profile of this `--engine
-    /// profile` run there (a WASI path), as a profile file
-    /// (`wasmshim_aarch64_engine::profile::format`). Only a build with the `profile-out`
-    /// feature accepts it.
+    /// `--profile-out PATH`: when the guest exits, write a profile there (a WASI path), as a
+    /// profile file (`wasmshim_aarch64_engine::profile::format`): with `--engine profile`, the
+    /// blocks the run showed hot; with the two-tier engine, the code pages it still ran in the
+    /// interpreter, whole (`wasmshim_aarch64_engine::dispatch::interpreted_profile`). Only a
+    /// build with the `profile-out` feature accepts it.
     pub profile_out: Option<String>,
     /// `--console`: stdio is a terminal of this size (columns, rows).
     pub console: Option<(u16, u16)>,
@@ -299,8 +300,11 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             }
         }
     }
-    if o.profile_out.is_some() && o.engine != EngineChoice::Profile {
-        return Err("--profile-out needs --engine profile".into());
+    if o.profile_out.is_some() && o.engine == EngineChoice::Interp {
+        return Err(
+            "--profile-out needs --engine profile, or the two-tier engine (which writes the \n             pages it interpreted)"
+                .into(),
+        );
     }
     if o.console_rate.is_some() && o.console.is_none() {
         return Err("--console-rate needs --console".into());
@@ -1233,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_out_needs_the_feature_and_the_profiling_engine() {
+    fn profile_out_needs_the_feature_and_a_recording_engine() {
         let profiled = parse_args(&s(&[
             "--engine",
             "profile",
@@ -1248,8 +1252,22 @@ mod tests {
             assert!(e.contains("without the `profile-out` feature"), "{e}");
         }
         if cfg!(feature = "profile-out") {
-            let e = parse_args(&s(&["--profile-out", "/out/p", "/bin/sh"])).unwrap_err();
-            assert_eq!(e, "--profile-out needs --engine profile");
+            // The two-tier engine records what it interpreted; the interpreter alone has
+            // nothing to record.
+            let auto = parse_args(&s(&["--profile-out", "/out/p", "/bin/sh"])).unwrap();
+            assert_eq!(auto.profile_out.as_deref(), Some("/out/p"));
+            let e = parse_args(&s(&[
+                "--engine",
+                "interp",
+                "--profile-out",
+                "/out/p",
+                "/bin/sh",
+            ]))
+            .unwrap_err();
+            assert!(
+                e.starts_with("--profile-out needs --engine profile, or the two-tier"),
+                "{e}"
+            );
         }
     }
 

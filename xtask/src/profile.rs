@@ -263,7 +263,11 @@ pub fn node(root: &Path, set: &Set, max_pages: Option<usize>, build: bool) -> Re
         root,
         &Request {
             recipe: set.recipe.to_owned(),
-            source: Source::Profiles { files, max_pages },
+            source: Source::Profiles {
+                files,
+                max_pages,
+                whole: false,
+            },
             out: Some(dir),
             features: set.features.iter().map(|f| (*f).to_owned()).collect(),
         },
