@@ -38,6 +38,54 @@ are cached per code page and revalidated by page version
 blocks `run_raw` (keeps the monitor), `run_block` (one basic block) and `step_one` (one
 instruction, reporting whether it wrote into code). Coverage is in [cpu.md](cpu.md).
 
+**The shadow.** `run_raw` does not look up each instruction. Beside a cached page's decoded
+instructions lies its shadow ([`shadow.rs`](../../crates/cpu-aarch64/src/shadow.rs)): one
+16-byte operation per instruction, with the operation chosen, its registers and immediates
+resolved, and a branch target in the same page stored as a slot number. `ADR`, `ADRP`, `MOVZ`
+and `MOVN` become constants. A slot not lowered yet decodes and lowers itself in place and
+then runs; an instruction without an operation of its own runs through the decoded path
+(`execute`). The loop walks a cursor along the page: straight-line code is the next slot, and
+only leaving the page goes back to the page lookup. The pc, the retired count and the budget
+are settled at taken branches and exits, not per instruction; the budget's end is a stop
+index on the page, so a run stops on exactly the instruction a one-at-a-time loop stops on. A
+store that moves the code epoch leaves the page, and the page is revalidated before the next
+instruction, as before. `run_block`, the page loops of the two-tier engine, `step_one` and the
+`profile` feature stay on the decoded instructions. `tests/shadow.rs` runs random programs
+(branches inside and across pages, faults of every kind, system calls, stores into their own
+code) with random budgets against `step_one`. The shadow costs 16 KiB per cached page beside
+the decoded page's 24 KiB.
+
+Measured interpreted (`--engine interp`), before and after, on Claude Code 2.1.336 (`--help`:
+522 M instructions) and the bench programs, with `wasmshim-run` on a Ryzen 9 5900X under Windows:
+
+| run | before | after | speed-up |
+|---|---|---|---|
+| `--help`, seconds (median of 5; range) | 10.23 (10.06–12.35) | 7.37 (7.29–7.47) | 1.39x |
+| `--help`, instructions a second | 51 M | 71 M | |
+| `--version` (15.7 M instructions), seconds | 0.345 | 0.291 | 1.19x |
+| `cargo xtask bench`, `run` of later runs: `shell-loop` | 1.364 | 0.931 | 1.47x |
+| `sort` | 1.263 | 0.844 | 1.50x |
+| `sha256sum` | 2.018 | 1.542 | 1.31x |
+| `fork-wait` | 2.171 | 1.660 | 1.31x |
+
+All in one sitting, the order rotated per round, on a machine shared with other work. On
+`--help`, the shadow with operations for the branches only (below) took 10.03 s; with fewer
+operations (single loads and stores at an offset only, no pairs, no register logic), 7.85 s; with pairs and write-back too (what is built), 7.37 s.
+
+Before the shadow, a sampled profile (`wasmshim-run --sample`) put 49% of the time in
+`run_raw` itself (the loop, the lookup, the match and the arithmetic inlined in it), 17% in
+`load_store` (a call per load and store), 29% in `PagedMemory`'s accessors and 5% in
+`code_epoch`, the check after every store. A first shadow that gave only the branches
+operations of their own and ran everything else through `execute` was no faster than the old
+loop: the per-instruction bookkeeping it removes (the budget, the alignment check, the page
+compare and decoded bit, the pc and count stores) costs about what its second dispatch adds.
+The gain comes from the operations themselves: no `Inst` copied and unpacked, no address-mode
+or size match, no call per memory access. After it, `run_shadow` is half the time, the
+memory accessors and `code_epoch` together about 44%, and entering a page 2% (one
+instruction in 23 leaves its page). In the instruction mix, loads and stores are 38% of
+instructions, branches 19% (10% taken: straight runs average 10 instructions), and
+flag-setting instructions 10%; a compare followed by `B.cond` is 6% of all pairs.
+
 ## `wasmshim-translate`: the ISA-neutral half
 
 [`wasmshim-translate`](../../crates/translate-kit/src/lib.rs) knows no guest ISA, OS or host:
