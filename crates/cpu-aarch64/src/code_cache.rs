@@ -177,8 +177,8 @@ impl CodeCache {
                     version: mem.code_version(pc),
                     checked: self.generation,
                     decoded: [0; PAGE_INSNS / 64],
-                    insts: Box::new([Inst::Undefined; PAGE_INSNS]),
-                    ops: Box::new([Op::Decode; PAGE_INSNS]),
+                    insts: page_array(Inst::Undefined),
+                    ops: page_array(Op::Decode),
                 });
                 self.map.insert(vpn, s);
                 s
@@ -188,5 +188,15 @@ impl CodeCache {
         self.index[hash] = (vpn, slot);
         self.cur_vpn = vpn;
         self.cur = slot;
+    }
+}
+
+/// `PAGE_INSNS` copies of `value`, written in place on the heap (an array built by value would
+/// pass through the stack).
+fn page_array<T: Copy>(value: T) -> Box<[T; PAGE_INSNS]> {
+    let slice = alloc::vec![value; PAGE_INSNS].into_boxed_slice();
+    match slice.try_into() {
+        Ok(array) => array,
+        Err(_) => unreachable!("a vector of PAGE_INSNS elements"),
     }
 }
