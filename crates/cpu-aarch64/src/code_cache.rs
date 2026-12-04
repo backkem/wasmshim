@@ -25,7 +25,7 @@ use crate::{Inst, decode};
 pub(crate) const PAGE_SHIFT: u32 = 12;
 /// Instructions per 4 KiB page.
 pub(crate) const PAGE_INSNS: usize = 1024;
-/// Pages kept before the whole cache is dropped (bounded memory: about 41 MiB).
+/// Pages kept before the whole cache is dropped (bounded memory: about 40 MiB, 40 KiB a page).
 const MAX_PAGES: usize = 1024;
 /// Direct-mapped `vpn -> slot` index in front of the map.
 const INDEX_LEN: usize = 256;
@@ -71,8 +71,10 @@ impl CodePage {
     }
 }
 
-/// See the module documentation. Cloning yields an empty cache (it is only a cache).
+/// See the module documentation.
 pub(crate) struct CodeCache {
+    /// The address of the memory object (the address space) the cache last ran on; 0: none.
+    space: usize,
     /// The memory's code epoch when the cache last looked.
     epoch: u64,
     /// Bumped whenever the epoch moved: pages whose `checked` differs must be revalidated.
@@ -86,15 +88,10 @@ pub(crate) struct CodeCache {
     cur: u32,
 }
 
-impl Clone for CodeCache {
-    fn clone(&self) -> Self {
-        Self::new()
-    }
-}
-
 impl CodeCache {
     pub(crate) const fn new() -> Self {
         Self {
+            space: 0,
             epoch: u64::MAX,
             generation: 0,
             pages: Vec::new(),
@@ -102,6 +99,24 @@ impl CodeCache {
             index: Vec::new(),
             cur_vpn: u64::MAX,
             cur: 0,
+        }
+    }
+
+    /// The address space the cache last ran on (see [`CodeCache::adopt`]).
+    #[inline(always)]
+    pub(crate) fn space(&self) -> usize {
+        self.space
+    }
+
+    /// The cache runs on the address space `space` now. Another space than last time: forget the
+    /// epoch it saw and the current page, so every page is checked against its code version
+    /// before it runs again.
+    #[inline(always)]
+    pub(crate) fn adopt(&mut self, space: usize) {
+        if space != self.space {
+            self.space = space;
+            self.epoch = u64::MAX;
+            self.cur_vpn = u64::MAX;
         }
     }
 

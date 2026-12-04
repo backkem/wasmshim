@@ -16,6 +16,8 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
+use core::cell::RefCell;
 
 use code_cache::CodeCache;
 use shadow::Stops;
@@ -73,7 +75,8 @@ pub struct Cpu {
     /// Address reserved by the last load-exclusive, or [`NO_MONITOR`].
     monitor: u64,
     retired: u64,
-    cache: CodeCache,
+    /// Shared by the threads of one address space (see [`Cpu::with_cache`]).
+    cache: Rc<RefCell<CodeCache>>,
     /// Per-PC execution counts, shared by every copy of this CPU (feature `profile`).
     #[cfg(feature = "profile")]
     pub profile: Option<alloc::rc::Rc<core::cell::RefCell<alloc::collections::BTreeMap<u64, u64>>>>,
@@ -107,7 +110,7 @@ impl Cpu {
             counter: 0,
             monitor: NO_MONITOR,
             retired: 0,
-            cache: CodeCache::new(),
+            cache: Rc::new(RefCell::new(CodeCache::new())),
             #[cfg(feature = "profile")]
             profile: None,
         }
@@ -186,15 +189,20 @@ impl Cpu {
             return self.run_stepped(mem, budget);
         }
         self.normalize_flags();
-        self.with_cache(|cpu, cache| cpu.shadow_raw(cache, mem, budget))
+        self.with_cache(mem, |cpu, cache, mem| cpu.shadow_raw(cache, mem, budget))
     }
 
     /// [`Cpu::run_raw`] one instruction at a time, counting each pc in the profile.
     #[cfg(feature = "profile")]
     fn run_stepped(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Event {
-        let mut left = budget;
         self.normalize_flags();
-        self.cache.sync(mem);
+        self.with_cache(mem, |cpu, cache, mem| cpu.stepped(cache, mem, budget))
+    }
+
+    #[cfg(feature = "profile")]
+    fn stepped(&mut self, cache: &mut CodeCache, mem: &mut dyn GuestMemory, budget: u64) -> Event {
+        let mut left = budget;
+        cache.sync(mem);
         loop {
             if left == 0 {
                 break Event::Yield;
@@ -203,7 +211,7 @@ impl Cpu {
             if pc & 3 != 0 {
                 break Event::Fault(Fault::Alignment { pc, addr: pc });
             }
-            let inst = match self.cache.get(mem, pc) {
+            let inst = match cache.get(mem, pc) {
                 Ok(inst) => inst,
                 Err(fault) => break Event::Fault(fault),
             };
@@ -214,7 +222,7 @@ impl Cpu {
                 Ok(None) => {
                     if inst.may_write_memory() {
                         // A store into code is visible to the very next instruction.
-                        self.cache.sync(mem);
+                        cache.sync(mem);
                     }
                 }
                 Ok(Some(event)) => {
@@ -237,13 +245,18 @@ impl Cpu {
     /// caller wrapping `run_raw` read it four times.
     pub fn step_one(&mut self, mem: &mut dyn GuestMemory) -> (Event, bool) {
         self.normalize_flags();
-        self.cache.sync(mem);
-        let before = self.cache.epoch();
+        self.with_cache(mem, |cpu, cache, mem| cpu.step_in(cache, mem))
+    }
+
+    #[inline(always)]
+    fn step_in(&mut self, cache: &mut CodeCache, mem: &mut dyn GuestMemory) -> (Event, bool) {
+        cache.sync(mem);
+        let before = cache.epoch();
         let pc = self.pc;
         if pc & 3 != 0 {
             return (Event::Fault(Fault::Alignment { pc, addr: pc }), false);
         }
-        let inst = match self.cache.get(mem, pc) {
+        let inst = match cache.get(mem, pc) {
             Ok(inst) => inst,
             Err(fault) => return (Event::Fault(fault), false),
         };
@@ -261,8 +274,8 @@ impl Cpu {
                 Event::Fault(fault)
             }
         };
-        self.cache.sync(mem);
-        (event, self.cache.epoch() != before)
+        cache.sync(mem);
+        (event, cache.epoch() != before)
     }
 
     /// Runs at most `budget` instructions, stopping after the first control-flow
@@ -270,7 +283,7 @@ impl Cpu {
     /// budget ran out exactly there) with no event. Keeps the exclusive monitor.
     pub fn run_block(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Option<Event> {
         self.normalize_flags();
-        self.with_cache(|cpu, cache| cpu.shadow_block(cache, mem, budget))
+        self.with_cache(mem, |cpu, cache, mem| cpu.shadow_block(cache, mem, budget))
     }
 
     /// Runs the blocks of one code page in one call, for an engine whose translated code can be
@@ -335,19 +348,42 @@ impl Cpu {
             stop_at,
             budget,
         };
-        self.with_cache(|cpu, cache| cpu.shadow_page(cache, mem, budget, &mut stops))
+        self.with_cache(mem, |cpu, cache, mem| {
+            cpu.shadow_page(cache, mem, budget, &mut stops)
+        })
     }
 
-    /// Runs `f` with this CPU's code cache taken out of it, so the page being walked and the
-    /// registers are borrowed apart. The stand-in is an empty cache, which owns no memory: it
-    /// is forgotten, not dropped, when the cache goes back (a drop per call measured 2% of a
-    /// translated node's time).
+    /// Runs `f` with this CPU's code cache, borrowed apart from the registers (the cache sits
+    /// behind its own `Rc`, so the page being walked and `self` do not alias).
+    ///
+    /// The threads of one address space share one cache: a copy of a CPU (`fork`, `clone`)
+    /// shares its cache, and a copy that then runs on another address space (a `fork`, which
+    /// duplicated the memory) leaves it for a fresh one. An address space is told apart by the
+    /// address of its memory object, which lives as long as the space. That only decides what is
+    /// shared: entries are still checked against the memory's code epoch and each page's code
+    /// version, so a cache that meets another space is revalidated page by page, never trusted.
     #[inline(always)]
-    fn with_cache<R>(&mut self, f: impl FnOnce(&mut Self, &mut CodeCache) -> R) -> R {
-        let mut cache = core::mem::replace(&mut self.cache, CodeCache::new());
-        let r = f(self, &mut cache);
-        core::mem::forget(core::mem::replace(&mut self.cache, cache));
-        r
+    fn with_cache<R>(
+        &mut self,
+        mem: &mut dyn GuestMemory,
+        f: impl FnOnce(&mut Self, &mut CodeCache, &mut dyn GuestMemory) -> R,
+    ) -> R {
+        let space = core::ptr::from_ref::<dyn GuestMemory>(mem).cast::<()>() as usize;
+        if Rc::strong_count(&self.cache) > 1
+            && self.cache.try_borrow().map_or(true, |c| c.space() != space)
+        {
+            self.cache = Rc::new(RefCell::new(CodeCache::new()));
+        }
+        let shared = Rc::clone(&self.cache);
+        let Ok(mut cache) = shared.try_borrow_mut() else {
+            // Only a run inside a run could find it borrowed, and none does: still right, with
+            // a cache of its own for this call.
+            let mut own = CodeCache::new();
+            own.adopt(space);
+            return f(self, &mut own, mem);
+        };
+        cache.adopt(space);
+        f(self, &mut cache, mem)
     }
 
     /// Clears the exclusive monitor (see [`Cpu::run_raw`]).
