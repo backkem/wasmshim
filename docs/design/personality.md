@@ -131,6 +131,16 @@ the counters are zero, and `/proc/net` is a directory, where Linux has a link to
 [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA
 node, transparent huge page settings.
 
+`/proc` is not in the VFS: a path that names it from the root, or from an open `/proc` directory,
+is recognised before the VFS walks it (`Kernel::proc_walk`). Its magic links, `fd/<n>`, `cwd`,
+`root` and `exe` of a process or a thread, are followed in the middle of a path as Linux follows
+them: to the open file, not to a path. `/proc/self/fd/<n>/name` (and `/dev/fd/<n>/name`) goes on
+in the directory descriptor `<n>` holds, even after it was renamed or removed, for every call
+that takes a path (`open`, `stat`, `mkdir`, `rename`, `execve`, `bind` ...). A descriptor that
+is not a directory is `ENOTDIR`, one that is not open `ENOENT`, and `..` behind the link is the
+directory's parent. As the last component a link is still the link: `lstat` shows it,
+`O_NOFOLLOW` refuses it, and opening it reopens the file.
+
 ## Limits
 
 `Config::limits` ([`Limits`](../../crates/linux-personality/src/kernel.rs)) bounds what a guest

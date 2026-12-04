@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use wasmshim_cpu::{GuestCpu, PAGE_SIZE, Perms};
 use wasmshim_linux_abi::Errno;
-use wasmshim_linux_abi::consts::{auxv, signal};
+use wasmshim_linux_abi::consts::{at, auxv, signal};
 use wasmshim_linux_abi::structs::KernelSigaction;
 
 use crate::host::Host;
@@ -96,17 +96,17 @@ impl Kernel {
                     ino
                 }
                 Some(ExecStart { dir, follow, .. }) => {
-                    start_dir = dir;
-                    let ino = self.vfs.resolve(dir, &lookup, follow)?;
+                    (start_dir, looked_up) = self.exec_walk(caller, dir, lookup)?;
+                    let ino = self.vfs.resolve(start_dir, &looked_up, follow)?;
                     if !follow && matches!(self.vfs.inode(ino).node, Node::Symlink(_)) {
                         return Err(Errno::ELOOP);
                     }
                     ino
                 }
                 None => {
-                    start_dir = cwd;
+                    (start_dir, looked_up) = self.exec_walk(caller, cwd, lookup)?;
                     exe_name = None;
-                    self.vfs.resolve(cwd, &lookup, true)?
+                    self.vfs.resolve(start_dir, &looked_up, true)?
                 }
             };
             let inode = self.vfs.inode(ino);
@@ -313,6 +313,22 @@ impl Kernel {
 const MAX_HEAD: u64 = 1 << 20;
 
 impl Kernel {
+    /// Where `execve` walks `path` from: `dir`, or for an absolute path through one of
+    /// `/proc`'s magic links (`/proc/self/fd/<n>/prog`), the directory it leads to, with the
+    /// rest of the path. `caller` is `None` for the first program, which names no `/proc` path.
+    fn exec_walk(
+        &self,
+        caller: Option<Tid>,
+        dir: crate::vfs::Ino,
+        path: Vec<u8>,
+    ) -> Result<(crate::vfs::Ino, Vec<u8>), Errno> {
+        let Some(tid) = caller.filter(|_| path.starts_with(b"/")) else {
+            return Ok((dir, path));
+        };
+        let (dir, rest) = self.walk_start(tid, at::AT_FDCWD as u64, &path)?;
+        Ok((dir, rest.into_owned()))
+    }
+
     /// What `/proc/self/exe`, `/proc/thread-self/exe` or `/proc/<pid>/exe` (as seen by process
     /// `pid`) points at: that process's executable. `None` for any other path.
     fn proc_exe_alias(&self, pid: Pid, path: &[u8]) -> Option<Vec<u8>> {

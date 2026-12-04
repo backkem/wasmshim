@@ -15,6 +15,7 @@ use crate::fd::{FileKind, FileRef};
 use crate::host::Host;
 use crate::kernel::{Kernel, Tid, WaitKey};
 use crate::pipe::{PIPE_CAPACITY, PipeRef};
+use crate::procfs::ProcPath;
 use crate::uaccess::{MAX_IO, read_bytes, read_cstr_max, write_bytes};
 use crate::vfs::{Ino, Node, Restrict, Walked};
 
@@ -723,8 +724,15 @@ impl Kernel {
     /// `RESOLVE_NO_MAGICLINKS`: a `/proc` "magic link" (`/proc/<pid>/fd/<n>`, `exe`, `cwd`,
     /// `root`) that the open would follow is `ELOOP`.
     fn check_magic_link(&self, tid: Tid, dirfd: u64, path: &[u8], flags: u64) -> Result<(), Errno> {
-        let Some(proc_path) = self.proc_target(tid, dirfd, path) else {
-            return Ok(());
+        // The walk refuses one in the middle of the path itself; the last is decided here.
+        let walked = match Self::dev_alias(path, flags & open::O_NOFOLLOW == 0) {
+            Some(alias) => self.proc_walk_with(tid, at::AT_FDCWD as u64, &alias, false),
+            None => self.proc_walk_with(tid, dirfd, path, false),
+        };
+        let proc_path = match walked {
+            None | Some(Ok(ProcPath::Vfs { .. })) => return Ok(()),
+            Some(Err(e)) => return Err(e),
+            Some(Ok(ProcPath::Node(p))) => p,
         };
         let text = String::from_utf8_lossy(&proc_path).into_owned();
         let parts: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).collect();

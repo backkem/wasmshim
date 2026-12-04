@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use std::rc::Rc;
 
 use wasmshim_linux_abi::Errno;
-use wasmshim_linux_abi::consts::{open, signal};
+use wasmshim_linux_abi::consts::{at, open, signal};
 use wasmshim_linux_abi::structs::{Iovec, Timespec};
 
 use super::SysResult;
@@ -530,8 +530,8 @@ impl Kernel {
             SockName::Inet(_) => return Err(Errno::ENETUNREACH),
             SockName::Unix(p) if p.first() == Some(&0) => UnixName::Abstract(p.clone()),
             SockName::Unix(p) => {
-                let cwd = self.procs[&self.pid_of(tid)].cwd;
-                let ino = self.vfs.resolve(cwd, p, true)?;
+                let (dir, p) = self.walk_start(tid, at::AT_FDCWD as u64, p)?;
+                let ino = self.vfs.resolve(dir, &p, true)?;
                 if !matches!(self.vfs.inode(ino).node, Node::Socket) {
                     return Err(Errno::ECONNREFUSED);
                 }
@@ -700,8 +700,8 @@ impl Kernel {
                 (SockName::Unix(p), key)
             }
             SockName::Unix(p) => {
-                let cwd = self.procs[&self.pid_of(tid)].cwd;
-                let (dir, base) = self.vfs.resolve_parent(cwd, &p)?;
+                let (dir, rest) = self.walk_start(tid, at::AT_FDCWD as u64, &p)?;
+                let (dir, base) = self.vfs.resolve_parent(dir, &rest)?;
                 if self.vfs.lookup(dir, &base).is_ok() {
                     return Err(Errno::EADDRINUSE);
                 }

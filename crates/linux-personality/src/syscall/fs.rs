@@ -1,5 +1,7 @@
 //! File and filesystem syscalls.
 
+use std::borrow::Cow;
+
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::{access, at, fcntl, ioctl, mode, open, rwf, seek};
 use wasmshim_linux_abi::structs::{Dirent64, Iovec, Stat, Statx, Timespec};
@@ -9,6 +11,7 @@ use crate::fd::{FileKind, FileRef, OpenFile, Stdio, open_file};
 use crate::host::Host;
 use crate::kernel::{Kernel, Tid};
 use crate::objects::ObjectWait;
+use crate::procfs::ProcPath;
 use crate::uaccess::{MAX_IO, io_len, read_array, read_bytes, read_path, write_bytes, write_u64};
 use crate::vfs::{Device, Ino, Node, ROOT};
 
@@ -106,6 +109,27 @@ impl Kernel {
         }
     }
 
+    /// Where the walk of `(dirfd, path)` starts and what it walks from there: `path` from
+    /// [`Self::start_dir`], or, for a path through one of `/proc`'s magic links
+    /// (`/proc/self/fd/<n>/name`, `/dev/fd/<n>/name`, `/proc/self/cwd/name`), the directory the
+    /// link leads to and the rest of the path ([`Kernel::proc_walk`]).
+    pub(crate) fn walk_start<'p>(
+        &self,
+        tid: Tid,
+        dirfd: u64,
+        path: &'p [u8],
+    ) -> Result<(Ino, Cow<'p, [u8]>), Errno> {
+        let walked = match Self::dev_alias(path, false) {
+            Some(alias) => self.proc_walk(tid, at::AT_FDCWD as u64, &alias),
+            None => self.proc_walk(tid, dirfd, path),
+        };
+        match walked {
+            Some(Ok(ProcPath::Vfs { dir, rest })) => Ok((dir, Cow::Owned(rest))),
+            Some(Err(e)) => Err(e),
+            _ => Ok((self.start_dir(tid, dirfd, path)?, Cow::Borrowed(path))),
+        }
+    }
+
     pub(super) fn read_path_arg(&self, tid: Tid, ptr: u64) -> Result<Vec<u8>, Errno> {
         read_path(self.mm(tid).borrow_mut().mem.as_mut(), ptr)
     }
@@ -133,7 +157,7 @@ impl Kernel {
                 _ => None,
             });
         }
-        let dir = self.start_dir(tid, dirfd, &path)?;
+        let (dir, path) = self.walk_start(tid, dirfd, &path)?;
         self.vfs
             .resolve(dir, &path, flags & at::AT_SYMLINK_NOFOLLOW == 0)
             .map(Some)
@@ -141,7 +165,7 @@ impl Kernel {
 
     fn parent_at(&self, tid: Tid, dirfd: u64, path_ptr: u64) -> Result<(Ino, Vec<u8>), Errno> {
         let path = self.read_path_arg(tid, path_ptr)?;
-        let dir = self.start_dir(tid, dirfd, &path)?;
+        let (dir, path) = self.walk_start(tid, dirfd, &path)?;
         self.vfs.resolve_parent(dir, &path)
     }
 
@@ -773,7 +797,10 @@ impl Kernel {
         if flags & open::O_TMPFILE == open::O_TMPFILE {
             return Err(Errno::EOPNOTSUPP);
         }
-        let dir = self.start_dir(tid, dirfd, &path)?;
+        let (dir, path) = match self.walk_start(tid, dirfd, &path)? {
+            (dir, Cow::Owned(rest)) => (dir, rest),
+            (dir, Cow::Borrowed(_)) => (dir, path),
+        };
         let follow = flags & open::O_NOFOLLOW == 0;
         // A symlink chain that leaves the VFS for /proc (`access.log -> /dev/stdout`).
         if let Ok(crate::vfs::Resolved::Escape(rest)) = self.vfs.resolve_escape(dir, &path, follow)
@@ -1353,9 +1380,11 @@ impl Kernel {
     ) -> SysResult {
         // An existing path (including "/", which has no parent entry) is EEXIST.
         let full = self.read_path_arg(tid, path)?;
-        let base = self.start_dir(tid, dirfd, &full)?;
-        if !full.is_empty() && self.vfs.resolve(base, &full, false).is_ok() {
-            return Err(Errno::EEXIST);
+        if !full.is_empty() {
+            let (base, rest) = self.walk_start(tid, dirfd, &full)?;
+            if self.vfs.resolve(base, &rest, false).is_ok() {
+                return Err(Errno::EEXIST);
+            }
         }
         let (dir, name) = self.parent_at(tid, dirfd, path)?;
         let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
