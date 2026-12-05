@@ -46,12 +46,10 @@ pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] |
 pub enum Source {
     /// A sweep of the image's programs (all of them when empty, or the files at these paths).
     Sweep(Vec<String>),
-    /// Profile files, merged, with at most `max_pages` of their hottest pages; with `whole`, each
-    /// kept page gets every block start a sweep finds in it, not only the entries recorded.
+    /// Profile files, merged, with at most `max_pages` of their hottest pages.
     Profiles {
         files: Vec<PathBuf>,
         max_pages: Option<usize>,
-        whole: bool,
     },
 }
 
@@ -74,13 +72,11 @@ impl Request {
             bail!(USAGE);
         };
         let (mut paths, mut files, mut max_pages, mut profiles) = (vec![], vec![], None, false);
-        let mut whole = false;
         let mut out = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--profile" => profiles = true,
-                "--whole-pages" => whole = true,
                 "--max-pages" => {
                     let n = it.next().context("--max-pages needs a number")?;
                     let n: usize = n.parse().with_context(|| format!("--max-pages {n}"))?;
@@ -97,15 +93,10 @@ impl Request {
         }
         let source = match (profiles, paths.is_empty()) {
             (false, _) if max_pages.is_some() => bail!("--max-pages needs --profile"),
-            (false, _) if whole => bail!("--whole-pages needs --profile"),
             (false, _) => Source::Sweep(paths),
             (true, false) => bail!("PATH and --profile exclude each other; {USAGE}"),
             (true, true) if files.is_empty() => bail!("--profile needs a file"),
-            (true, true) => Source::Profiles {
-                files,
-                max_pages,
-                whole,
-            },
+            (true, true) => Source::Profiles { files, max_pages },
         };
         Ok(Request {
             recipe: name.clone(),
@@ -186,19 +177,12 @@ impl Source {
                 let what = format!("{} files, {} code pages", swept.files, swept.pages);
                 Ok((pages, what))
             }
-            Source::Profiles {
-                files,
-                max_pages,
-                whole,
-            } => {
+            Source::Profiles { files, max_pages } => {
                 let profile = read_profiles(files)?;
                 if profile.pages.is_empty() {
                     bail!("the profiles hold no pages");
                 }
-                let (mut pages, kept) = hottest(&profile, *max_pages);
-                if *whole {
-                    whole_pages(&mut pages);
-                }
+                let (pages, kept) = hottest(&profile, *max_pages);
                 let mut what = format!(
                     "{} profile{}, {} hot pages",
                     files.len(),
@@ -247,20 +231,6 @@ pub fn hottest(profile: &Profile, max: Option<usize>) -> (Vec<PageProfile>, Kept
         total: profile.pages.keys().map(heat).sum(),
     };
     (ranked.into_iter().map(|(_, p)| p.clone()).collect(), kept)
-}
-
-/// `--whole-pages`: each page's entries become every block start a sweep finds in it
-/// (`static_entries`) as well as the ones a profile recorded. A profile names the blocks its run
-/// took; a translated run at full speed can take others in the same pages (the profiling run is
-/// slower, and timing changes the paths a program takes), and those run interpreted.
-pub fn whole_pages(pages: &mut [PageProfile]) {
-    for p in pages {
-        let mut all = static_entries::<A64>(&p.bytes);
-        all.extend_from_slice(&p.entries);
-        all.sort_unstable();
-        all.dedup();
-        p.entries = all;
-    }
 }
 
 /// `e_machine` of an AArch64 file.
@@ -410,37 +380,6 @@ mod tests {
     use super::*;
     use wasmshim_image_pack::tar::TarWriter;
 
-    /// `--whole-pages` keeps a page's recorded entries and adds every block start a sweep
-    /// finds: here the fall-through after a conditional branch and the branch's target, which a
-    /// run that always took the branch (or never did) would not have recorded.
-    #[test]
-    fn whole_pages_add_the_static_block_starts() {
-        // nop; b.eq +8; nop; nop; ret
-        let code: [u32; 5] = [
-            0xd503_201f,
-            0x5400_0040,
-            0xd503_201f,
-            0xd503_201f,
-            0xd65f_03c0,
-        ];
-        let mut bytes = vec![0u8; PAGE];
-        for (i, w) in code.iter().enumerate() {
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        let mut pages = vec![PageProfile {
-            bytes: bytes.clone(),
-            entries: vec![0, 16],
-        }];
-        whole_pages(&mut pages);
-        let mut want = static_entries::<A64>(&bytes);
-        want.extend([0, 16]);
-        want.sort_unstable();
-        want.dedup();
-        assert_eq!(pages[0].entries, want);
-        // The fall-through (8) and the target (12) of `b.eq` are block starts.
-        assert!(want.contains(&8) && want.contains(&12), "{want:?}");
-    }
-
     /// A minimal AArch64 ELF64 executable: one executable segment of `code` at file offset
     /// 0x1000 and address 0x41000.
     fn elf(code: &[u32]) -> Vec<u8> {
@@ -585,7 +524,6 @@ mod tests {
             Source::Profiles {
                 files: ["a", "b", "c"].map(PathBuf::from).into(),
                 max_pages: Some(8),
-                whole: false,
             }
         );
         for (bad, why) in [
@@ -599,10 +537,6 @@ mod tests {
             (
                 &["toybox", "--max-pages", "3"][..],
                 "--max-pages needs --profile",
-            ),
-            (
-                &["toybox", "--whole-pages"][..],
-                "--whole-pages needs --profile",
             ),
             (
                 &["toybox", "--profile", "a", "--max-pages", "0"][..],
@@ -700,7 +634,6 @@ mod tests {
         let source = Source::Profiles {
             files: vec![a.clone(), b.clone()],
             max_pages: Some(1),
-            whole: false,
         };
         let (pages, what) = source.pages(Path::new("unused.tar"), "toybox").unwrap();
         assert_eq!(pages.len(), 1);
@@ -726,7 +659,6 @@ mod tests {
         let none = Source::Profiles {
             files: vec![empty],
             max_pages: None,
-            whole: false,
         };
         let e = none.pages(Path::new("unused.tar"), "toybox").unwrap_err();
         assert_eq!(e.to_string(), "the profiles hold no pages");

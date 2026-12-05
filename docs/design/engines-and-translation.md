@@ -525,7 +525,7 @@ cleared between runs) and [`atomics.rs`](../../crates/linux-host-wasmtime/tests/
   instructions translated, each above a floor. The speed-up depends on the program: loops of
   guest instructions gain most, fork and exec little. The numbers, and how to read them, are
   in [benchmarks.md](../benchmarks.md).
-- `cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--whole-pages]` builds the node from
+- `cargo xtask aot <recipe> --profile FILE... [--max-pages N]` builds the node from
   **profiles** instead, into `target/aot/<recipe>-profile/`: only the pages and blocks profiled
   runs showed hot, which gives a smaller object than a sweep of a large image. It never
   replaces the swept node in `target/aot/<recipe>/` (what `cargo xtask bench` measures as
@@ -533,9 +533,7 @@ cleared between runs) and [`atomics.rs`](../../crates/linux-host-wasmtime/tests/
   `--max-pages N` keeps the `N` pages with the most heat (ties by key). The cap counts pages
   because heat is counted per page: the cut is a prefix of the heat ranking, the same pages
   whatever the translator makes of them, and the summary line prints the share of the heat kept
-  and the size, so a size goal is met by choosing `N`. `--whole-pages` gives each kept page
-  every block start the sweep finds in it, as well as the entries recorded
-  ([below](#what-a-translated-run-still-interprets)). A profile comes from a run of the
+  and the size, so a size goal is met by choosing `N`. A profile comes from a run of the
   profiling node:
 
   ```sh
@@ -627,7 +625,9 @@ The second node took one more run on the first (the same keys, 109 s, and a scri
 on that program: 516 and 337 pages recorded) and 17 s of translation. It covers pages the
 profiles never held (50 of them), which the third cannot. The third needs no second run, but
 translates every block of every profiled page: a node three times the size, which wasmtime takes
-nine and a half minutes to compile.
+nine and a half minutes to compile. It was built for this measurement only; `cargo xtask aot`
+has no option for it.
+
 ## Limits
 
 - Engine state is global to the engine instance (translated code calls back through symbols that
