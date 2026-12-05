@@ -729,8 +729,9 @@ fn note_interpreted(mem: &EngineMem, pc: u64, ran: u64) {
 /// `wasmshim_translate::aot::static_entries`), with its interpreted instructions as heat. A
 /// translated run interprets what its translations do not cover: blocks a profile did not
 /// record, often because the profiled run (on the slower profiling engine) did not take the
-/// branch that reaches them. Merged with that profile ([`Profile::merge`]) it gives a
-/// translation that covers them. `None` when not recording.
+/// branch that reaches them. Merged with that profile
+/// ([`Profile::merge`](crate::profile::Profile::merge)) it gives a translation that covers them.
+/// `None` when not recording.
 pub fn interpreted_profile() -> Option<crate::profile::Profile> {
     // SAFETY: one thread reaches the cell (`state`), and no reference into it is live.
     let r = unsafe { (*recorder_cell()).as_ref() }?;
