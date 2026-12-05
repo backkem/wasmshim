@@ -302,7 +302,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     }
     if o.profile_out.is_some() && o.engine == EngineChoice::Interp {
         return Err(
-            "--profile-out needs --engine profile, or the two-tier engine (which writes the \n             pages it interpreted)"
+            "--profile-out needs --engine profile, or the two-tier engine (which writes the pages it interpreted)"
                 .into(),
         );
     }

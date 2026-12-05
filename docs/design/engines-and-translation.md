@@ -525,7 +525,7 @@ cleared between runs) and [`atomics.rs`](../../crates/linux-host-wasmtime/tests/
   instructions translated, each above a floor. The speed-up depends on the program: loops of
   guest instructions gain most, fork and exec little. The numbers, and how to read them, are
   in [benchmarks.md](../benchmarks.md).
-- `cargo xtask aot <recipe> --profile FILE... [--max-pages N]` builds the node from
+- `cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--whole-pages]` builds the node from
   **profiles** instead, into `target/aot/<recipe>-profile/`: only the pages and blocks profiled
   runs showed hot, which gives a smaller object than a sweep of a large image. It never
   replaces the swept node in `target/aot/<recipe>/` (what `cargo xtask bench` measures as
@@ -533,7 +533,9 @@ cleared between runs) and [`atomics.rs`](../../crates/linux-host-wasmtime/tests/
   `--max-pages N` keeps the `N` pages with the most heat (ties by key). The cap counts pages
   because heat is counted per page: the cut is a prefix of the heat ranking, the same pages
   whatever the translator makes of them, and the summary line prints the share of the heat kept
-  and the size, so a size goal is met by choosing `N`. A profile comes from a run of the
+  and the size, so a size goal is met by choosing `N`. `--whole-pages` gives each kept page
+  every block start the sweep finds in it, as well as the entries recorded
+  ([below](#what-a-translated-run-still-interprets)). A profile comes from a run of the
   profiling node:
 
   ```sh
@@ -581,6 +583,51 @@ cleared between runs) and [`atomics.rs`](../../crates/linux-host-wasmtime/tests/
   holds the engine as a core module in its own store). A host that answers `unsupported` turns
   the tier off in the engine: no more counting and no translations made for nothing.
 
+## What a translated run still interprets
+
+A profile names the blocks its run entered, and a page's translation has entries only for those.
+The profile is taken on the profiling node, which interprets everything and is about ten times
+slower than translated code, and a program whose paths depend on time (an interactive program
+polling its input, a runtime with timers) takes other branches at full speed. The blocks it
+reaches then run in the interpreter, though their page is translated. Typed into at full speed,
+an interactive JavaScript program (Claude Code 2.1.336, a 200 MB executable of the Bun runtime)
+on a node translated from its profiles ran a tenth of its instructions interpreted, and that was
+half of its busy time. Most of it started where a conditional branch falls through, at offsets
+no profile named; a profile that records every block entered once, not sixteen times, changed
+nothing.
+
+The node finds those pages itself. With the `profile-out` feature, `--profile-out PATH` on the
+two-tier engine (no `--engine profile`) turns on a record in the dispatcher
+(`dispatch::record_interpreted`): each run of the interpreter counts its instructions against
+the code page where it started (by address space, page and code version). A page is kept once
+`INTERPRETED_FLOOR` (10,000) of its instructions ran interpreted, and its bytes are copied then;
+a shared page without stable bytes is not kept. When the guest exits, the node writes them as a
+profile (`dispatch::interpreted_profile`): each kept page whole, with every block start the
+linear sweep finds in it (`static_entries`), and its interpreted instructions as heat. Merged
+with the first profiles, it gives the node again with those pages covered. The record costs
+nothing when off (a test of one cell per interpreted run) and one map lookup per interpreted
+run when on. `--engine interp` refuses `--profile-out`: it has nothing translated to miss.
+
+```sh
+wasmshim-run ... node-translated.wasm --profile-out interpreted.profile ...   # at full speed
+cargo xtask aot <recipe> --profile first.profile --profile interpreted.profile
+```
+
+Measured on that program, typed into twice per node with 24 keys at full speed (its JIT off;
+the echo is from a key typed to the key on the screen, with the node's one CPU shared by all
+its threads):
+
+| node | pages | blocks | Wasm | node size | first compile (wasmtime) | translated while typing | interpreter's share of busy time | echo (median) |
+|---|---|---|---|---|---|---|---|---|
+| from three profiles | 6,721 | 291,553 | 109,278 KiB | 163.8 MB | 20 s | 89.4 to 89.5% | 46 to 47% | 0.16 to 0.21 s |
+| and the pages a translated run interpreted | 6,771 | 409,000 | 141,084 KiB | 197.6 MB | 34 s | 99.7 to 99.8% | 12 to 14% | 0.10 to 0.16 s |
+| every block start of every profiled page | 6,721 | 1,803,506 | 522,406 KiB | 599.9 MB | 567 s | 98.9 to 99.4% | 15 to 18% | 0.10 to 0.12 s |
+
+The second node took one more run on the first (the same keys, 109 s, and a scripted run, 26 s,
+on that program: 516 and 337 pages recorded) and 17 s of translation. It covers pages the
+profiles never held (50 of them), which the third cannot. The third needs no second run, but
+translates every block of every profiled page: a node three times the size, which wasmtime takes
+nine and a half minutes to compile.
 ## Limits
 
 - Engine state is global to the engine instance (translated code calls back through symbols that
