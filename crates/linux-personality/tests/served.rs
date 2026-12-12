@@ -55,6 +55,12 @@ impl Network for Echo {
         }
         s.remote = Some(addr);
         s.state = NetState::Connected;
+        // As a host's stack picks a source by route: the loopback for a loopback peer.
+        if let Some(local) = s.local.filter(|l| l.ip().is_unspecified())
+            && addr.ip().is_loopback()
+        {
+            s.local = Some(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), local.port()));
+        }
         Ok(())
     }
 

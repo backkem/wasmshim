@@ -1229,7 +1229,10 @@ impl Kernel {
             };
             (b.family, bound)
         };
-        if bound.is_some_and(|l| is_loopback(l.ip())) && to.is_none_or(|t| !is_loopback(t.ip())) {
+        // A socket bound to the loopback reaches only the loopback; with no address, the
+        // destination is the connected peer's.
+        let dest = to.or_else(|| Self::remote_peer(s));
+        if bound.is_some_and(|l| is_loopback(l.ip())) && dest.is_none_or(|t| !is_loopback(t.ip())) {
             return Err(Errno::EINVAL);
         }
         if self.net.is_none() {
