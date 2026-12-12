@@ -182,8 +182,10 @@ node's own failures (bad options, no image, a guest deadlock) as an `Err`. An em
 programs in answer to requests of its own (a device that runs one tool with fixed arguments, say)
 calls it once per program, in the same instance; each call boots a fresh machine. Files that
 outlive a program are the embedder's to seed in `attach` and read back in `after_run`, through the
-kernel's `vfs`. Not checked by a test of this repository: the node's glue (`component.rs`) is not
-built for native tests, and nothing here runs the node as a component; its first user checks it.
+kernel's `vfs`. Checked by
+`crates/linux-run/tests/run_program.rs`: a test embedder (`components/run-program-check`) runs a
+program of its own twice in one instance, then on a terminal with a line typed after it waits,
+and meets the node's own failures as errors, under `wasmshim-run`.
 
 `net::SocketExt` adds what `wasi:sockets@0.3` lacks: `abort` (RST) and `set_no_delay`,
 `icmp_create` (unprivileged ping sockets), `interfaces` (what netlink reports, when no `--iface`

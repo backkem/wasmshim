@@ -35,7 +35,7 @@ tree, and the first to change:
 - the `/dev/fb<n>` and `/dev/hidraw<n>` devices;
 - the debug and inspection hooks (`wasmshim_linux::debug`, the substrate's probes and stops);
 - `NodeExt` and `net::SocketExt`, the node's extension points, including its paused start for
-  a restore;
+  a restore, and `run_program` with `Stdio`, an embedder's own programs and their streams;
 - the node's `jit`, `blob-words` and `step-stats` features;
 - `EngineInstance` and the core-module tier of `wasmshim-wasmtime`.
 

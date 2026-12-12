@@ -1625,6 +1625,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmshim-run-program-check"
+version = "0.0.0"
+dependencies = [
+ "wasip3",
+ "wasmshim-aarch64-translate",
+ "wasmshim-linux",
+ "wasmshim-linux-node",
+ "wit-bindgen 0.61.1",
+]
+
+[[package]]
 name = "wasmshim-snapshot"
 version = "0.0.0"
 dependencies = [

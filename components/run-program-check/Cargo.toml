@@ -1,0 +1,26 @@
+[package]
+name = "wasmshim-run-program-check"
+version = "0.0.0"
+description = "A test embedder of the node: runs programs of its own with run_program, its standard streams its own (NodeExt::stdio). Built and run by wasmshim-run's test tests/run_program.rs; not a product."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A wasm32-wasip2 component exporting wasi:cli/run@0.3.0, which embeds the node as a library
+# (no `export`, no `net`) and imports linux:host/blob for the image. Natively it is empty.
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasmshim-linux-node = { path = "../linux-node", default-features = false }
+wasmshim-linux.workspace = true
+wasip3.workspace = true
+wit-bindgen = { workspace = true, features = ["async-spawn"] }
+
+[build-dependencies]
+wasmshim-aarch64-translate.workspace = true
+
+[lints]
+workspace = true

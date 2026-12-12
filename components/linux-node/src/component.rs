@@ -179,6 +179,8 @@ pub trait NodeExt {
 }
 
 /// A program's standard streams as its embedder serves them ([`NodeExt::stdio`]).
+///
+/// **Embedder surface, unstable**, as [`NodeExt`] is.
 pub trait Stdio {
     /// The program wrote `data` to its standard output, or with `err` to its standard error
     /// (with `--console`, both are the console's output).
@@ -468,6 +470,8 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
 /// What should outlive a program the embedder seeds in [`NodeExt::attach`] and reads back in
 /// [`NodeExt::after_run`] (the kernel's `vfs`); its standard streams are the embedder's with
 /// [`NodeExt::stdio`].
+///
+/// **Embedder surface, unstable**, as [`NodeExt`] is.
 pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, String> {
     let opts = parse_args(args)?;
     // The run-time tier before the engine is chosen: `auto` takes the two-tier engine when it
