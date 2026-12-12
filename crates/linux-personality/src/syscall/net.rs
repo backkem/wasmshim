@@ -1113,7 +1113,8 @@ impl Kernel {
     }
 
     /// Sends on an in-kernel socket (a UDP datagram for another host goes to its network half).
-    fn local_send(
+    /// `write` and its kin come here too, with no destination and no descriptions.
+    pub(super) fn local_send(
         &mut self,
         tid: Tid,
         s: &UnixRef,

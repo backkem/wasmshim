@@ -207,3 +207,68 @@ fn a_guest_listener_comes_first() {
     });
     assert!(seen.is_empty(), "{seen:?}");
 }
+
+/// `write` and `read` on a socket `connect`ed to a served port: the datagram goes where `sendto`
+/// sends it, and the answer is read back. Go's resolver does exactly this. Before, `write` took
+/// the in-kernel path, which knows only a peer in this node, and failed `EDESTADDRREQ`. On an
+/// unconnected socket `write` still fails so, as on Linux (`udp(7)`).
+#[test]
+fn write_and_read_on_a_connected_socket() {
+    let seen = with_provider(|g| {
+        let fd = udp(g);
+        assert_eq!(g.write_all(fd, b"early"), -i64::from(Errno::EDESTADDRREQ.0));
+        let to = sin(g, SERVED);
+        assert_eq!(g.syscall(Sysno::connect, &[fd as u64, to, 16]), 0);
+        assert_eq!(g.write_all(fd, b"query"), 5);
+        assert_eq!(g.read_vec(fd, 64), b"QUERY");
+    });
+    assert_eq!(seen, [(b"query".to_vec(), SocketAddr::V4(SERVED))]);
+}
+
+/// `writev` gathers its buffers into one datagram to the default peer, and `sendmsg` with no
+/// address sends to it too.
+#[test]
+fn writev_and_sendmsg_on_a_connected_socket() {
+    let seen = with_provider(|g| {
+        let fd = udp(g);
+        let to = sin(g, SERVED);
+        assert_eq!(g.syscall(Sysno::connect, &[fd as u64, to, 16]), 0);
+        let (a, b) = (g.put(b"gath"), g.put(b"ered"));
+        let mut iov = Vec::new();
+        for (base, len) in [(a, 4u64), (b, 4)] {
+            iov.extend_from_slice(&base.to_le_bytes());
+            iov.extend_from_slice(&len.to_le_bytes());
+        }
+        let iov = g.put(&iov);
+        assert_eq!(g.syscall(Sysno::writev, &[fd as u64, iov, 2]), 8);
+        assert_eq!(g.read_vec(fd, 64), b"GATHERED");
+        // struct msghdr: name, namelen (and padding), iov, iovlen, control, controllen, flags.
+        let one = g.put(&[a.to_le_bytes(), 4u64.to_le_bytes()].concat());
+        let mut msg = [0u8; 56];
+        msg[16..24].copy_from_slice(&one.to_le_bytes());
+        msg[24..32].copy_from_slice(&1u64.to_le_bytes());
+        let msg = g.put(&msg);
+        assert_eq!(g.syscall(Sysno::sendmsg, &[fd as u64, msg, 0]), 4);
+        assert_eq!(recv_from(g, fd, 0), Ok((b"GATH".to_vec(), SERVED)));
+    });
+    assert_eq!(
+        seen,
+        [
+            (b"gathered".to_vec(), SocketAddr::V4(SERVED)),
+            (b"gath".to_vec(), SocketAddr::V4(SERVED)),
+        ]
+    );
+}
+
+/// A socket `connect`ed to another host is the same: `write` reaches that host.
+#[test]
+fn write_on_a_socket_connected_to_another_host() {
+    let far = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 53);
+    let seen = with_provider(move |g| {
+        let fd = udp(g);
+        let to = sin(g, far);
+        assert_eq!(g.syscall(Sysno::connect, &[fd as u64, to, 16]), 0);
+        assert_eq!(g.write_all(fd, b"far"), 3);
+    });
+    assert_eq!(seen, [(b"far".to_vec(), SocketAddr::V4(far))]);
+}

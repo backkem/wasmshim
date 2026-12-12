@@ -265,20 +265,9 @@ impl Kernel {
         b.borrow_mut().state = UnixState::Connected;
     }
 
-    /// Sends on a socket: stream bytes or one message. `to` is an explicit destination for
-    /// unconnected datagram sockets.
-    pub(crate) fn unix_send(
-        &mut self,
-        s: &UnixRef,
-        data: &[u8],
-        to: Option<UnixRef>,
-        nonblock: bool,
-    ) -> Result<usize, Errno> {
-        self.unix_send_with(s, data, to, nonblock, Vec::new())
-    }
-
-    /// [`Kernel::unix_send`] passing descriptions (`SCM_RIGHTS`): they arrive with the first
-    /// byte (stream) or with the message. On failure they are released.
+    /// Sends on a socket: stream bytes or one message, passing descriptions (`SCM_RIGHTS`): they
+    /// arrive with the first byte (stream) or with the message. On failure they are released.
+    /// `to` is an explicit destination for unconnected datagram sockets.
     pub(crate) fn unix_send_with(
         &mut self,
         s: &UnixRef,
