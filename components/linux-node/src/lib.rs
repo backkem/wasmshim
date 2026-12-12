@@ -15,7 +15,10 @@ mod jit;
 pub mod net;
 
 #[cfg(not(test))]
-pub use component::{Loop, NodeExt, Plain, Restorer, SHIFT, blob_read, blob_size, device_now, run};
+pub use component::{
+    Loop, NodeExt, Plain, Restorer, SHIFT, Stdio, blob_read, blob_size, device_now, run,
+    run_program,
+};
 
 use std::collections::BTreeMap;
 

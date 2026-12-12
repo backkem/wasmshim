@@ -169,6 +169,34 @@ pub trait NodeExt {
         let _ = (stop, at);
         wasmshim_kernel::debug::Resume::default()
     }
+
+    /// The program's standard streams, served by the embedder in place of `wasi:cli`'s: for an
+    /// embedder that runs programs of its own ([`run_program`]) and reads what they write. The
+    /// default (`None`) is `wasi:cli`'s stdin, stdout and stderr.
+    fn stdio(&self) -> Option<Rc<dyn Stdio>> {
+        None
+    }
+}
+
+/// A program's standard streams as its embedder serves them ([`NodeExt::stdio`]).
+pub trait Stdio {
+    /// The program wrote `data` to its standard output, or with `err` to its standard error
+    /// (with `--console`, both are the console's output).
+    fn write(&self, err: bool, data: &[u8]);
+
+    /// The program reads its standard input (without `--console`): fill `buf` at once and say
+    /// how much; 0 is the end of the input. The default: no input at all.
+    fn read(&self, buf: &mut [u8]) -> usize {
+        let _ = buf;
+        0
+    }
+
+    /// With `--console`: what was typed since the last call, and whether the input has ended.
+    /// The run loop asks on each pass; an embedder with new input wakes it ([`Loop`]'s `wake`,
+    /// handed to [`NodeExt::start_devices`]). The default: nothing typed, the input ended.
+    fn typed(&self) -> (Vec<u8>, bool) {
+        (Vec::new(), true)
+    }
 }
 
 /// The plain node: no extensions.
@@ -176,9 +204,11 @@ pub struct Plain;
 
 impl NodeExt for Plain {}
 
-/// The personality's view of the outside world: WASI 0.3 clocks and random, std stdio.
+/// The personality's view of the outside world: WASI 0.3 clocks and random, std stdio (or the
+/// embedder's, [`NodeExt::stdio`]).
 struct WasiHost {
     ext: Rc<dyn NodeExt>,
+    stdio: Option<Rc<dyn Stdio>>,
 }
 
 impl Host for WasiHost {
@@ -200,6 +230,9 @@ impl Host for WasiHost {
         buf[..n].copy_from_slice(&bytes[..n]);
     }
     fn stdout(&mut self, data: &[u8]) {
+        if let Some(io) = &self.stdio {
+            return io.write(false, data);
+        }
         // std's stdout is line-buffered: flush, or a prompt without a newline ("# ") would wait
         // for the next newline (a console host sees nothing until a key is typed).
         let mut out = std::io::stdout();
@@ -207,9 +240,15 @@ impl Host for WasiHost {
         let _ = out.flush();
     }
     fn stderr(&mut self, data: &[u8]) {
+        if let Some(io) = &self.stdio {
+            return io.write(true, data);
+        }
         let _ = std::io::stderr().write_all(data);
     }
     fn stdin(&mut self, buf: &mut [u8]) -> usize {
+        if let Some(io) = &self.stdio {
+            return io.read(buf);
+        }
         std::io::stdin().read(buf).unwrap_or(0)
     }
     fn diag(&mut self, line: &str) {
@@ -304,7 +343,7 @@ async fn wait(
     until: Option<u64>,
     inputs_open: bool,
     clock: &mut crate::ClockKind,
-) {
+) -> Result<(), String> {
     let now = device_now();
     let seen = shared.wake.generation();
     match crate::pause(until, now, clock.real()) {
@@ -324,8 +363,9 @@ async fn wait(
         }
         // Blocked on sockets, the console or devices only: wait for them.
         Pause::Events if shared.busy() || inputs_open => shared.wake.changed(seen).await,
-        Pause::Events => fail(DEADLOCK),
+        Pause::Events => return Err(DEADLOCK.into()),
     }
+    Ok(())
 }
 
 /// Yields to the host for a deadline `until` at node instant `now`. If the deadline is still ahead
@@ -393,14 +433,43 @@ impl wasip3::exports::cli::run::Guest for Node {
 
 /// The node: parses the command line, mounts the image, boots the program (or waits for a
 /// restore, [`NodeExt::paused`]) and runs the machine until it exits. The result is what
-/// `wasi:cli/run` returns.
+/// `wasi:cli/run` returns: a program's failure exits the component with its status (or, for one
+/// app of a composed component, [`NodeExt::composed`], is returned), and the node's own failure
+/// exits it with 125.
 #[allow(clippy::result_unit_err)]
 pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     let args: Vec<String> = wasip3::cli::environment::get_arguments()
         .into_iter()
         .skip(1)
         .collect();
-    let opts = parse_args(&args).unwrap_or_else(|e| fail(&e));
+    let code = match run_program(ext.clone(), &args).await {
+        Ok(code) => code,
+        Err(e) => fail(&e),
+    };
+    if code != 0 {
+        if ext.composed() {
+            // One app of a composed component returns its failure instead of calling `exit`,
+            // which would trap the whole component.
+            let _ = writeln!(std::io::stderr(), "[linux] exit status {code}");
+            return Err(());
+        }
+        wasip3::cli::exit::exit_with_code(code);
+    }
+    Ok(())
+}
+
+/// Runs one program to its end and answers its exit status as a shell reports it (`128 + n`
+/// for a signal `n`): from `args`, the node's options and then the program, as its command line
+/// takes them. The node's own failures (bad options, no image, a guest deadlock) are an `Err`
+/// with their words; nothing here exits the component.
+///
+/// For an embedder that runs programs of its own, one after another or side by side, in the
+/// same instance: each call boots a fresh machine (its own kernel, image mount and sockets).
+/// What should outlive a program the embedder seeds in [`NodeExt::attach`] and reads back in
+/// [`NodeExt::after_run`] (the kernel's `vfs`); its standard streams are the embedder's with
+/// [`NodeExt::stdio`].
+pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, String> {
+    let opts = parse_args(args)?;
     // The run-time tier before the engine is chosen: `auto` takes the two-tier engine when it
     // is on.
     #[cfg(feature = "jit")]
@@ -412,7 +481,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     );
 
     let image = opts.image.clone();
-    let size = blob_size(&image).unwrap_or_else(|e| fail(&format!("image {image:?}: {e}")));
+    let size = blob_size(&image).map_err(|e| format!("image {image:?}: {e}"))?;
     let name = image.clone();
     // Host reads of the image (count, bytes), for `--stats`.
     let traffic = std::rc::Rc::new(std::cell::Cell::new((0u64, 0u64)));
@@ -423,18 +492,21 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
         blob_read(&name, offset, len)
     });
     let mut vfs = Vfs::new();
-    if let Err(e) = vfs.mount_image(Box::new(cached)) {
-        fail(&format!("image {image:?}: {e}"));
-    }
+    vfs.mount_image(Box::new(cached))
+        .map_err(|e| format!("image {image:?}: {e}"))?;
 
-    let mut host = WasiHost { ext: ext.clone() };
+    let stdio = ext.stdio();
+    let mut host = WasiHost {
+        ext: ext.clone(),
+        stdio: stdio.clone(),
+    };
     let (frontend, tier) = crate::frontend(opts.engine);
     // `--profile-out` on the two-tier engine: record the code pages it interprets.
     #[cfg(feature = "profile-out")]
     if opts.profile_out.is_some() && opts.engine != crate::EngineChoice::Profile {
         if tier.is_none() {
-            fail(
-                "--profile-out: this node runs no translated code (no translations linked); use --engine profile",
+            return Err(
+                "--profile-out: this node runs no translated code (no translations linked); use --engine profile".into(),
             );
         }
         wasmshim_aarch64_engine::dispatch::record_interpreted(
@@ -467,7 +539,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
             .set_network(Box::new(crate::net::WasiNet::new(shared.clone())));
     }
     // With `--console`, stdio is a terminal; its input is a raw byte stream read from
-    // wasi:cli/stdin by a pump task.
+    // wasi:cli/stdin by a pump task, or typed by the embedder ([`Stdio::typed`]).
     let console = opts.console.map(|(cols, rows)| {
         kernel.borrow_mut().attach_console(rows, cols);
         kernel.borrow_mut().set_console_hints(opts.console_hints);
@@ -477,13 +549,13 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
                 .set_console_output_capacity(Some(crate::CONSOLE_QUEUE));
         }
         let c = std::rc::Rc::new(ConsoleIn::default());
-        wit_bindgen::spawn_local(console_pump(c.clone(), shared.clone()));
+        if stdio.is_none() {
+            wit_bindgen::spawn_local(console_pump(c.clone(), shared.clone()));
+        }
         c
     });
     // Devices, before the first program starts.
-    let hid_open = ext
-        .start_devices(&kernel, &shared)
-        .unwrap_or_else(|e| fail(&e));
+    let hid_open = ext.start_devices(&kernel, &shared)?;
     // A node built paused does not boot; a restore replaces its machine, and the loop below
     // runs the restored machine.
     if ext.paused() {
@@ -513,7 +585,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     } else {
         let spawned = kernel.borrow_mut().spawn(&spawn, &mut host);
         if let Err(e) = spawned {
-            fail(&format!("{}: {e}", opts.argv[0]));
+            return Err(format!("{}: {e}", opts.argv[0]));
         }
     }
     let started = monotonic_clock::now();
@@ -535,6 +607,14 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     let mut clock = crate::ClockKind::default();
     let status = loop {
         if let Some(c) = &console {
+            // The embedder's console: what it typed since the last pass.
+            if let Some(io) = &stdio {
+                let (typed, ended) = io.typed();
+                c.data.borrow_mut().extend_from_slice(&typed);
+                if ended {
+                    c.eof.set(true);
+                }
+            }
             let typed = std::mem::take(&mut *c.data.borrow_mut());
             if !typed.is_empty() {
                 kernel.borrow_mut().console_input(&typed, &mut host);
@@ -620,7 +700,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
             }
             // Not measuring: the wait as it is, with no clock read around it.
             RunStatus::Wait { until } if !measuring => {
-                wait(&shared, until, console_open || hid_open, &mut clock).await
+                wait(&shared, until, console_open || hid_open, &mut clock).await?
             }
             RunStatus::Wait { until } => {
                 // `--stats`: how long the node waited, by why (`waited`).
@@ -630,7 +710,7 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
                     Pause::Until(_) => 1,
                     Pause::Events => 2,
                 };
-                wait(&shared, until, console_open || hid_open, &mut clock).await;
+                wait(&shared, until, console_open || hid_open, &mut clock).await?;
                 let took = monotonic_clock::now().saturating_sub(before);
                 waited[kind].0 += 1;
                 waited[kind].1 += took;
@@ -754,19 +834,9 @@ pub async fn run(ext: Rc<dyn NodeExt>) -> Result<(), ()> {
     if let Some(path) = &opts.profile_out
         && let Err(e) = write_profile(path)
     {
-        fail(&format!("--profile-out {path}: {e}"));
+        return Err(format!("--profile-out {path}: {e}"));
     }
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    let code = status.shell_code();
-    if code != 0 {
-        if ext.composed() {
-            // One app of a composed component returns its failure instead of calling `exit`,
-            // which would trap the whole component.
-            host.diag(&format!("exit status {code}"));
-            return Err(());
-        }
-        wasip3::cli::exit::exit_with_code(code);
-    }
-    Ok(())
+    Ok(status.shell_code())
 }

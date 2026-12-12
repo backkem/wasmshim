@@ -95,7 +95,7 @@ paused? NodeExt::park(Restorer), wait until NodeExt::restored()   else Kernel::s
 loop: console input -> NodeExt::before_run -> Kernel::run -> NodeExt::after_run
       -> --console-rate: drain what the line carried (a writer it frees runs at once)
       Exited(status) -> stop;  Wait { until } -> wait for the deadline (or the line's), a socket, input
---stats; exit with the guest's status
+--stats; exit with the guest's status (run_program: answer it)
 ```
 
 Waiting arms a WASI `wait-until` timer and never cancels it (a timer that fires late causes one
@@ -173,6 +173,17 @@ An embedder that needs more than the plain node depends on `wasmshim-linux-node`
 | `drew_random(words)` | entropy accounting: called before each draw, 8-byte words rounded up per call, so a restore can position a seeded stream |
 | `composed()` | `run` returns `Err(())` on failure instead of calling `exit`, which would end a whole composed component |
 | `stop(&Stop, &mut StopTarget)` | the debugger ([debug-hooks.md](debug-hooks.md)) |
+| `stdio()` | the program's standard streams as a `Stdio` of the embedder's: what it writes, what it reads (none by default), and with `--console` what is typed (the embedder wakes the loop when it has more); `None` is `wasi:cli`'s |
+
+**Programs of the embedder's own.** `run` takes its command line from `wasi:cli` and ends the
+component with the program's status. `run_program(ext, args)` is the same run with the command
+line given and nothing exited: it answers the program's status (`128 + n` for a signal), and the
+node's own failures (bad options, no image, a guest deadlock) as an `Err`. An embedder that runs
+programs in answer to requests of its own (a device that runs one tool with fixed arguments, say)
+calls it once per program, in the same instance; each call boots a fresh machine. Files that
+outlive a program are the embedder's to seed in `attach` and read back in `after_run`, through the
+kernel's `vfs`. Not checked by a test of this repository: the node's glue (`component.rs`) is not
+built for native tests, and nothing here runs the node as a component; its first user checks it.
 
 `net::SocketExt` adds what `wasi:sockets@0.3` lacks: `abort` (RST) and `set_no_delay`,
 `icmp_create` (unprivileged ping sockets), `interfaces` (what netlink reports, when no `--iface`
