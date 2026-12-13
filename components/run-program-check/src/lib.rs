@@ -1,6 +1,6 @@
 //! A test embedder of the node: it runs programs of its own with
-//! [`wasmshim_linux_node::run_program`], one after another in one instance, its standard streams
-//! served by [`wasmshim_linux_node::Stdio`]. Built for wasm32-wasip2 and run under `wasmshim-run`
+//! `wasmshim_linux_node::run_program`, one after another in one instance, its standard streams
+//! served by `wasmshim_linux_node::Stdio`. Built for wasm32-wasip2 and run under `wasmshim-run`
 //! by `crates/linux-run/tests/run_program.rs`, with an image whose `/prog` reads its standard input
 //! once, writes what it read and exits with its count. Prints `ok <what>` for each check that holds
 //! and `FAIL <what>: <why>` for each that does not; its run fails if any did.

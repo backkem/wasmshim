@@ -20,6 +20,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test
 cargo xtask build         # the node builds and validates as a component
 cargo xtask check-deps    # the layers still point one way
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace   # the docs build, links included
 ```
 
 ## What we look for
