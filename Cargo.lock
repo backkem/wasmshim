@@ -1579,6 +1579,13 @@ name = "wasmshim-linux-abi"
 version = "0.0.0"
 
 [[package]]
+name = "wasmshim-linux-binder"
+version = "0.0.0"
+dependencies = [
+ "wasmshim-linux-abi",
+]
+
+[[package]]
 name = "wasmshim-linux-elf"
 version = "0.0.0"
 dependencies = [

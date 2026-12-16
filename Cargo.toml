@@ -25,6 +25,7 @@ wasmshim-aarch64 = { path = "crates/cpu-aarch64" }
 wasmshim-linux-abi = { path = "crates/linux-abi" }
 wasmshim-linux-elf = { path = "crates/linux-elf" }
 wasmshim-linux = { path = "crates/linux-personality" }
+wasmshim-linux-binder = { path = "crates/linux-binder" }
 wasmshim-aarch64-translate = { path = "crates/cpu-aarch64-translate" }
 wasmshim-translate = { path = "crates/translate-kit" }
 wasmshim-cpu-remote = { path = "crates/guest-cpu-remote" }
