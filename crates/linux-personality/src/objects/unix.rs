@@ -15,6 +15,9 @@ use super::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, EPOLLRDNORM, EPOL
 use crate::fd::FileRef;
 use crate::kernel::{Kernel, Pid};
 
+/// The address family of local sockets.
+const AF_UNIX: u16 = 1;
+
 /// Per-socket receive capacity (Linux's default `SO_RCVBUF` for AF_UNIX).
 pub(crate) const UNIX_BUF: usize = 212_992;
 
@@ -145,7 +148,7 @@ impl UnixSocket {
 
     /// An AF_INET/AF_INET6 stream on the in-kernel loopback: TCP's semantics, not AF_UNIX's.
     pub(crate) fn is_tcp(&self) -> bool {
-        self.family != 1 && self.ty == SockType::Stream
+        self.family != AF_UNIX && self.ty == SockType::Stream
     }
 
     pub(crate) fn queued(&self) -> usize {
@@ -209,6 +212,9 @@ impl UnixSocket {
                 }
                 let hup = if self.is_tcp() {
                     self.reset || (self.read_shut && self.write_shut)
+                } else if self.ty == SockType::Dgram {
+                    // A datagram socket hangs up only when shut both ways (`unix_dgram_poll`).
+                    self.read_shut && self.write_shut
                 } else {
                     self.peer_gone || (self.read_shut && self.write_shut)
                 };
@@ -326,10 +332,23 @@ impl Kernel {
                         touch(self, s);
                         return Ok(data.len());
                     }
+                    if ty == SockType::Dgram {
+                        let had_one = b.peer_gone || !b.peer.ptr_eq(&Weak::new());
+                        let local = b.family == AF_UNIX;
+                        if had_one && local {
+                            // Told once; then it has no peer (`unix_dgram_sendmsg`).
+                            b.peer = Weak::new();
+                            b.peer_gone = false;
+                        }
+                        return Err(match (had_one, local) {
+                            (true, _) => Errno::ECONNREFUSED,
+                            (false, true) => Errno::ENOTCONN,
+                            (false, false) => Errno::EDESTADDRREQ,
+                        });
+                    }
                     return Err(match (&b.state, b.peer_gone) {
                         (_, true) => Errno::EPIPE,
                         (UnixState::Connected, false) => Errno::EPIPE,
-                        _ if ty == SockType::Dgram => Errno::EDESTADDRREQ,
                         _ => Errno::ENOTCONN,
                     });
                 }
@@ -528,10 +547,18 @@ impl Kernel {
             }
         }
         if let Some(p) = peer {
+            let dgram = s.borrow().ty == SockType::Dgram;
             {
                 let mut pb = p.borrow_mut();
-                pb.read_shut = true;
-                pb.peer_gone = true;
+                if !dgram {
+                    pb.read_shut = true;
+                    pb.peer_gone = true;
+                } else if pb.peer.upgrade().is_some_and(|q| Rc::ptr_eq(&q, s)) {
+                    // Linux (`unix_release_sock`): a datagram socket's close shuts nothing of
+                    // the socket it sent to, which may hear from others; one that sent back
+                    // to it learns at its next send (`ECONNREFUSED`).
+                    pb.peer_gone = true;
+                }
             }
             touch(self, &p);
         }
