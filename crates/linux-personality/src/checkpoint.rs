@@ -51,7 +51,7 @@ pub use wasmshim_snapshot::Snapshot;
 /// The snapshot container's kind for a Linux machine.
 pub const SNAPSHOT_KIND: &str = "linux";
 /// The body's version: bumped when what the body holds changes meaning.
-pub const SNAPSHOT_VERSION: u64 = 5;
+pub const SNAPSHOT_VERSION: u64 = 6;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
@@ -208,6 +208,10 @@ impl Ckpt for VmaKind {
                 offset.save(w);
             }
             Self::Vdso => 4u8.save(w),
+            Self::AnonNamed { name } => {
+                6u8.save(w);
+                name.save(w);
+            }
             Self::Shared {
                 obj,
                 offset,
@@ -243,6 +247,9 @@ impl Ckpt for VmaKind {
                     may_write: Ckpt::load(r)?,
                 }
             }
+            6 => Self::AnonNamed {
+                name: Ckpt::load(r)?,
+            },
             _ => return Err(CkptError::new("bad mapping kind")),
         })
     }
@@ -2047,6 +2054,7 @@ mod tests {
         {
             let mut mm = p1.mm.borrow_mut();
             mm.map(0x10000, 0x14000, Perms::RW, VmaKind::Anon).unwrap();
+            mm.set_anon_name(0x12000, 0x13000, Some(b"named")).unwrap();
             mm.mem.write_u64(0x11008, 0xfeed).unwrap();
             let lib = k.vfs.resolve(ROOT, b"/lib/libx.so", true).unwrap();
             let contents = k.vfs.file_contents(lib).unwrap();
@@ -2113,6 +2121,21 @@ mod tests {
         assert!(
             d.core.tasks[&1].tagged_addr && !d.core.tasks[&2].tagged_addr,
             "each thread keeps its tagged-address ABI"
+        );
+        assert_eq!(
+            d.procs[&1]
+                .mm
+                .borrow()
+                .vma_at(0x12000)
+                .map(|v| (v.start, v.end, v.kind.clone())),
+            Some((
+                0x12000,
+                0x13000,
+                VmaKind::AnonNamed {
+                    name: b"named".to_vec()
+                }
+            )),
+            "a named mapping keeps its name"
         );
 
         {

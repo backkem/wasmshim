@@ -367,7 +367,7 @@ impl Kernel {
                 end: v.end,
                 perms: v.perms,
                 kind: match &v.kind {
-                    VmaKind::Anon => MappingKind::Anon,
+                    VmaKind::Anon | VmaKind::AnonNamed { .. } => MappingKind::Anon,
                     VmaKind::Heap => MappingKind::Heap,
                     VmaKind::Stack => MappingKind::Stack,
                     VmaKind::Vdso => MappingKind::Vdso,

@@ -613,6 +613,12 @@ pub mod prctl {
     pub const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
     /// The one control bit a kernel without MTE takes.
     pub const PR_TAGGED_ADDR_ENABLE: u64 = 1;
+    /// Settings of a range of mappings (`PR_SET_VMA`, `"SVMA"`), and the one setting there is:
+    /// a name for anonymous memory, shown in `/proc/<pid>/maps` as `[anon:<name>]`.
+    pub const PR_SET_VMA: u64 = 0x5356_4d41;
+    pub const PR_SET_VMA_ANON_NAME: u64 = 0;
+    /// The longest name, its NUL included (`ANON_VMA_NAME_MAX_LEN`).
+    pub const ANON_VMA_NAME_MAX_LEN: usize = 80;
 }
 
 /// `preadv2`/`pwritev2` flags.

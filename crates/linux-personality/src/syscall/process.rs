@@ -182,10 +182,69 @@ impl Kernel {
                 write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), arg, &name)?;
                 Ok(0)
             }
+            prctl::PR_SET_VMA => self.set_vma_anon_name(tid, arg, args[1], args[2], args[3]),
             prctl::PR_SET_PDEATHSIG | prctl::PR_SET_DUMPABLE => Ok(0),
             prctl::PR_GET_DUMPABLE => Ok(1),
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    /// `prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, start, len, name)`, as kernel/sys.c's
+    /// `prctl_set_vma` and `madvise_set_anon_name` check it: the name first (`EFAULT`, or
+    /// `EINVAL` for one of 80 bytes or more or with a character a name may not hold), then the
+    /// range (`EINVAL` for a start not on a page, a length that wraps; nothing to do for none).
+    /// A null name takes the names away.
+    fn set_vma_anon_name(
+        &mut self,
+        tid: Tid,
+        what: u64,
+        start: u64,
+        len: u64,
+        name: u64,
+    ) -> SysResult {
+        const PAGE_MASK: u64 = wasmshim_cpu::PAGE_SIZE - 1;
+        if what != prctl::PR_SET_VMA_ANON_NAME {
+            return Err(Errno::EINVAL);
+        }
+        let mm = self.mm(tid);
+        let name = if name == 0 {
+            None
+        } else {
+            let n = crate::uaccess::read_cstr_max(
+                mm.borrow().mem.as_ref(),
+                name,
+                prctl::ANON_VMA_NAME_MAX_LEN,
+            )
+            .map_err(|e| {
+                if e == Errno::ENAMETOOLONG {
+                    Errno::EINVAL
+                } else {
+                    e
+                }
+            })?;
+            // mm/madvise.c's `is_valid_name_char`.
+            let valid = |c: &u8| (0x20..0x7f).contains(c) && !b"[]\\$`".contains(c);
+            if !n.iter().all(valid) {
+                return Err(Errno::EINVAL);
+            }
+            Some(n)
+        };
+        if start & PAGE_MASK != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let len_up = len.wrapping_add(PAGE_MASK) & !PAGE_MASK;
+        if len != 0 && len_up == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let end = start.wrapping_add(len_up);
+        if end < start {
+            return Err(Errno::EINVAL);
+        }
+        if end == start {
+            return Ok(0);
+        }
+        mm.borrow_mut().set_anon_name(start, end, name.as_deref())?;
+        Ok(0)
     }
 
     pub(super) fn sys_prlimit64(

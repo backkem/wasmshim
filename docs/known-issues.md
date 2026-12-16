@@ -53,6 +53,9 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   where Linux's exception return drops it (bits 63:56 become copies of bit 55). A signal
   handler's address and a `sigreturn`'s PC drop it here too
   ([personality.md](design/personality.md#tagged-addresses)).
+- **Shared anonymous memory takes no name:** `prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME)` on a
+  `MAP_SHARED | MAP_ANONYMOUS` mapping is `EBADF`. Linux since 6.2 names it, shown as
+  `[anon_shmem:<name>]`.
 - **`O_PATH` through `/proc/self/fd/<n>` of a pipe** counts as an open end of the pipe, so a
   reader sees no end of file while that descriptor stays open. On Linux it does not count.
 - **The link of a directory removed while open** (`readlink /proc/self/fd/<n>`) reads `/`, where

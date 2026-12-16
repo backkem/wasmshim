@@ -125,7 +125,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `getgroups`, `setgroups` | |
 | `capget` | Root's capabilities: effective while the effective uid is 0, permitted while any of the real, effective or saved uids is 0. |
 | `capset` | Returns 0 without effect. |
-| `prctl` | `PR_SET_NAME`, `PR_GET_NAME` (per thread; the first thread's is the process's `comm`), `PR_GET_DUMPABLE` (1); `PR_SET_TAGGED_ADDR_CTRL` and `PR_GET_TAGGED_ADDR_CTRL` with `PR_TAGGED_ADDR_ENABLE` alone (no MTE: its bits are `EINVAL`), per thread ([personality.md](design/personality.md#tagged-addresses)); `PR_SET_PDEATHSIG` and `PR_SET_DUMPABLE` accepted without effect; anything else is `EINVAL`. |
+| `prctl` | `PR_SET_NAME`, `PR_GET_NAME` (per thread; the first thread's is the process's `comm`), `PR_GET_DUMPABLE` (1); `PR_SET_TAGGED_ADDR_CTRL` and `PR_GET_TAGGED_ADDR_CTRL` with `PR_TAGGED_ADDR_ENABLE` alone (no MTE: its bits are `EINVAL`), per thread ([personality.md](design/personality.md#tagged-addresses)); `PR_SET_VMA` with `PR_SET_VMA_ANON_NAME`, private anonymous memory only; `PR_SET_PDEATHSIG` and `PR_SET_DUMPABLE` accepted without effect; anything else is `EINVAL`. |
 | `prlimit64`, `getrlimit` | Fixed values (`RLIMIT_NOFILE` 1024, `RLIMIT_NPROC` 4096, `RLIMIT_STACK` 8 MiB, `RLIMIT_CORE` 0, others unlimited); a new limit is ignored. |
 | `setrlimit` | Returns 0 without effect. |
 | `getrusage` | Only `ru_utime`, of the calling thread, whatever `who` says. |

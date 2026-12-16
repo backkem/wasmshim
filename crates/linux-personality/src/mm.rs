@@ -50,6 +50,10 @@ pub const fn page_up(x: u64) -> u64 {
 pub enum VmaKind {
     /// Anonymous memory.
     Anon,
+    /// Anonymous memory a program named (`prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME)`): printable
+    /// ASCII but for `[`, `]`, `\\`, `$` and `` ` ``, at most 79 bytes. Shown as `[anon:<name>]`;
+    /// it merges only with mappings of the same name, as Linux's do.
+    AnonNamed { name: Vec<u8> },
     /// The program break area.
     Heap,
     /// The main thread's stack.
@@ -320,6 +324,43 @@ impl AddressSpace {
             }),
             _ => false,
         }
+    }
+
+    /// Names the anonymous memory of `[start, end)` (page-aligned, `start < end`), or takes its
+    /// name away (`None`), as Linux's `madvise_set_anon_name` walks the range: mappings are
+    /// changed in order until one is a file's or shared memory's (`EBADF`, the ones before it
+    /// changed); a part of the range no mapping covers is `ENOMEM` once the rest is done. The
+    /// break area, the stack and the vDSO keep showing their own names, as on Linux.
+    pub fn set_anon_name(
+        &mut self,
+        start: u64,
+        end: u64,
+        name: Option<&[u8]>,
+    ) -> Result<(), Errno> {
+        let pieces: Vec<(u64, u64, Perms, VmaKind)> = self
+            .vmas()
+            .filter(|v| v.end > start && v.start < end)
+            .map(|v| (v.start.max(start), v.end.min(end), v.perms, v.kind.clone()))
+            .collect();
+        let mut at = start;
+        let mut unmapped = false;
+        for (s, e, perms, kind) in pieces {
+            unmapped |= s > at;
+            at = e;
+            let named = match (kind, name) {
+                (VmaKind::Anon | VmaKind::AnonNamed { .. }, Some(n)) => {
+                    VmaKind::AnonNamed { name: n.to_vec() }
+                }
+                (VmaKind::Anon | VmaKind::AnonNamed { .. }, None) => VmaKind::Anon,
+                (VmaKind::Heap | VmaKind::Stack | VmaKind::Vdso, _) => continue,
+                (VmaKind::File { .. } | VmaKind::Shared { .. }, _) => return Err(Errno::EBADF),
+            };
+            self.space.record(s, e, perms, named);
+        }
+        if unmapped || at < end {
+            return Err(Errno::ENOMEM);
+        }
+        Ok(())
     }
 }
 
