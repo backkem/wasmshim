@@ -14,7 +14,7 @@ use alloc::rc::Rc;
 use wasmshim_aarch64_translate::abi::TLB_ENTRIES;
 use wasmshim_cpu::{
     Access, GuestMemory, MapError, MemFault, PAGE_SIZE, PageSource, PagedMemory, Perms,
-    SharedMemory,
+    SharedMemory, TAG_MASK, untagged,
 };
 
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
@@ -156,6 +156,9 @@ pub struct EngineMem {
     /// While `filling`: the first address a read reached (the dispatcher clears it before an
     /// `EXIT_MEM` step and reads it after, for `EXIT_MEM_WRITE`).
     pub(crate) first_read: Cell<Option<u64>>,
+    /// Top-byte ignore is on ([`GuestMemory::set_top_byte_ignore`], kept by `mem` too): a
+    /// fill may then be for a tagged address, and makes its entry under the tag.
+    tbi: bool,
     /// TLB indices that may be non-empty.
     filled: RefCell<Vec<u32>>,
     map: BTreeMap<u64, Tr>,
@@ -243,6 +246,7 @@ impl EngineMem {
             tlb: (0..2 * TLB).map(|_| Cell::new(EMPTY)).collect(),
             filling: Cell::new(false),
             first_read: Cell::new(None),
+            tbi: false,
             filled: RefCell::new(Vec::new()),
             map: BTreeMap::new(),
             // An empty slot is a "no translation" entry for pc `u64::MAX`: a guest may branch
@@ -359,6 +363,25 @@ impl EngineMem {
     //
     // Invalidation costs what was filled, not the TLB's size: `filled` lists the indices that
     // were set since they were last emptied (with duplicates; compacted when it grows).
+    //
+    // Tagged addresses (top-byte ignore): an entry is made under the address translated code
+    // asked for, tag included, so its inline check (the whole tag word) stays as it is and a
+    // tagged access hits an entry of its own tag. The index ignores the tag (`tlb_index` reads
+    // bits 12–33 only), so every alias of a page shares one slot: a page's entry, whatever its
+    // tag, is found where its untagged address is, and the code below compares pages untagged.
+
+    /// The address `addr` reaches, if a fill may be made for it: a tagged one only while the
+    /// top byte is ignored (as the interpreter would reach it).
+    #[inline]
+    fn reach(&self, addr: u64) -> Option<u64> {
+        if addr & TAG_MASK == 0 {
+            Some(addr)
+        } else if self.tbi {
+            Some(untagged(addr))
+        } else {
+            None
+        }
+    }
 
     fn set_entry(&self, write: bool, addr: u64, host: usize) {
         let page = addr & !PAGE_MASK;
@@ -380,14 +403,15 @@ impl EngineMem {
     }
 
     fn fill_read(&self, addr: u64) {
-        if let Some(host) = self.mem.host_read_page(addr) {
+        if let Some(host) = self.reach(addr).and_then(|at| self.mem.host_read_page(at)) {
             self.set_entry(false, addr, host);
         }
     }
 
     /// A write entry, and the read entry for the same (now private, resident) page.
     fn fill_write(&mut self, addr: u64) {
-        if let Some(host) = self.mem.host_write_page(addr) {
+        let Some(at) = self.reach(addr) else { return };
+        if let Some(host) = self.mem.host_write_page(at) {
             self.set_write_entries(addr, host);
         }
     }
@@ -398,10 +422,20 @@ impl EngineMem {
     /// view) gets no entry: its stores take the slow path, and its loads reach the interpreter,
     /// which honours the view. Every change of read permission drops both entries (`protect`,
     /// `map`, `unmap`, [`GuestMemory::set_watch`]).
+    ///
+    /// The read entry keeps its tag if it holds the page already: a loop that loads through
+    /// one tag and stores through another (two pointers to one page) then keeps both entries,
+    /// where taking the store's tag would make every load miss again.
     fn set_write_entries(&self, addr: u64, host: usize) {
-        if self.mem.check(addr, 1, Access::Read).is_ok() {
+        if self.mem.check(untagged(addr), 1, Access::Read).is_ok() {
             self.set_entry(true, addr, host);
-            self.set_entry(false, addr, host);
+            let held = self.tlb[vpn_index(addr)].get().tag;
+            let read = if untagged(held) == untagged(addr) & !PAGE_MASK {
+                held
+            } else {
+                addr
+            };
+            self.set_entry(false, read, host);
         }
     }
 
@@ -411,23 +445,25 @@ impl EngineMem {
     /// private or resident, as the store that follows would make it anyway). A write fill, like
     /// a write entry, also stands for "readable": translated atomics read and write through
     /// it. A page that may be written but not read (a debugger's watch view) gets `None`, and
-    /// the interpreter executes the access.
+    /// the interpreter executes the access. A tagged `addr` is filled under its tag.
     pub fn fill_for_jit(&mut self, addr: u64, write: bool) -> Option<usize> {
+        let at = self.reach(addr)?;
         if write {
-            if self.mem.check(addr, 1, Access::Read).is_err() {
+            if self.mem.check(at, 1, Access::Read).is_err() {
                 return None;
             }
-            let host = self.mem.host_write_page(addr)?;
+            let host = self.mem.host_write_page(at)?;
             self.set_write_entries(addr, host);
             Some(host)
         } else {
-            let host = self.mem.host_read_page(addr)?;
+            let host = self.mem.host_read_page(at)?;
             self.set_entry(false, addr, host);
             Some(host)
         }
     }
 
-    /// Drops the filled entries whose page satisfies `drop` (`writes`: in the write table too).
+    /// Drops the filled entries whose page, untagged, satisfies `drop` (`writes`: in the write
+    /// table too).
     fn drop_where(&self, writes: bool, drop: impl Fn(u64) -> bool) {
         let mut filled = self.filled.borrow_mut();
         filled.retain(|&i| {
@@ -436,7 +472,7 @@ impl EngineMem {
             if e.tag == u64::MAX {
                 return false;
             }
-            if (writes || i < TLB) && drop(e.tag) {
+            if (writes || i < TLB) && drop(untagged(e.tag)) {
                 self.tlb[i].set(EMPTY);
                 return false;
             }
@@ -444,22 +480,24 @@ impl EngineMem {
         });
     }
 
-    /// Drops the entries of `[addr, addr+len)` (`writes`: in the write table too).
+    /// Drops the entries of `[addr, addr+len)` under any tag (`writes`: in the write table
+    /// too).
     fn invalidate(&mut self, addr: u64, len: u64, writes: bool) {
+        let addr = untagged(addr);
         let first = addr & !PAGE_MASK;
         let end = addr.saturating_add(len).saturating_add(PAGE_MASK) & !PAGE_MASK;
         let pages = (end - first) >> 12;
         if pages as usize > self.filled.borrow().len() {
-            self.drop_where(writes, |tag| tag >= first && tag < end);
+            self.drop_where(writes, |page| page >= first && page < end);
             return;
         }
         for p in 0..pages {
             let page = first + (p << 12);
             let i = vpn_index(page);
-            if self.tlb[i].get().tag == page {
+            if untagged(self.tlb[i].get().tag) == page {
                 self.tlb[i].set(EMPTY);
             }
-            if writes && self.tlb[TLB + i].get().tag == page {
+            if writes && untagged(self.tlb[TLB + i].get().tag) == page {
                 self.tlb[TLB + i].set(EMPTY);
             }
         }
@@ -491,7 +529,7 @@ impl EngineMem {
             if e.tag == u64::MAX {
                 return false;
             }
-            if self.mem.is_shared(e.tag) {
+            if self.mem.is_shared(untagged(e.tag)) {
                 self.tlb[i].set(EMPTY);
                 return false;
             }
@@ -1242,6 +1280,13 @@ impl GuestMemory for EngineMem {
         ok
     }
 
+    /// The TLB keeps its entries either way: only translated code reads them, and it runs
+    /// only while the CPU has the top byte ignored.
+    fn set_top_byte_ignore(&mut self, on: bool) -> bool {
+        self.tbi = on;
+        self.mem.set_top_byte_ignore(on)
+    }
+
     fn address_limit(&self) -> u64 {
         self.mem.address_limit()
     }
@@ -1339,25 +1384,31 @@ impl EngineMem {
     /// * A failed write drops the read entries of the pages it touched, and so does a write
     ///   over more than [`REFRESH_PAGES`] pages (cheaper than deriving each).
     ///
+    /// An entry of the page under another tag than the write's is the same page's: it is
+    /// derived again under its own tag.
+    ///
     /// While translated code's slow path runs, refill both entries.
     #[inline]
     fn after_write(&mut self, addr: u64, len: u64, ok: bool) {
         if (addr & PAGE_MASK) + len <= PAGE_SIZE {
             let i = vpn_index(addr);
-            if self.tlb[i].get().tag == addr & !PAGE_MASK {
-                match self.mem.host_read_page(addr) {
-                    Some(host) if ok => self.set_entry(false, addr, host),
+            let page = untagged(addr) & !PAGE_MASK;
+            let e = self.tlb[i].get();
+            if untagged(e.tag) == page {
+                match self.mem.host_read_page(page) {
+                    Some(host) if ok => self.set_entry(false, e.tag, host),
                     _ => self.tlb[i].set(EMPTY),
                 }
             }
         } else if ok && len <= REFRESH_PAGES * PAGE_SIZE {
-            let first = addr & !PAGE_MASK;
-            let end = addr.saturating_add(len);
+            let first = untagged(addr) & !PAGE_MASK;
+            let end = untagged(addr).saturating_add(len);
             for page in (first..end).step_by(PAGE_SIZE as usize) {
                 let i = vpn_index(page);
-                if self.tlb[i].get().tag == page {
+                let e = self.tlb[i].get();
+                if untagged(e.tag) == page {
                     match self.mem.host_read_page(page) {
-                        Some(host) => self.set_entry(false, page, host),
+                        Some(host) => self.set_entry(false, e.tag, host),
                         None => self.tlb[i].set(EMPTY),
                     }
                 }
@@ -1448,6 +1499,53 @@ mod tests {
         let mut paged = PagedMemory::new();
         paged.map(DATA, PAGE_SIZE, perms).unwrap();
         EngineMem::new(paged)
+    }
+
+    const T2: u64 = 2 << 56;
+    const T5: u64 = 5 << 56;
+
+    /// A fill for a tagged address is made under the tag, only while the top byte is ignored;
+    /// a store through another tag keeps it (under its own tag, at the page's new host
+    /// address); unmapping, protecting and poking the untagged page drop it.
+    #[test]
+    fn tagged_entries_are_made_under_their_tag_and_go_with_their_page() {
+        let mut m = one_page(Perms::RW);
+        assert_eq!(m.fill_for_jit(DATA | T2, false), None, "top byte counts");
+        assert!(!m.set_top_byte_ignore(true));
+        assert!(m.fill_for_jit(DATA | T2, false).is_some());
+        assert!(holds(&m, false, DATA | T2));
+        assert!(!holds(&m, false, DATA), "not under another tag");
+        // A store through tag 5 (the page becomes resident: a new host address).
+        m.write_u64(DATA | T5 | 8, 1).unwrap();
+        assert!(holds(&m, false, DATA | T2), "kept under its tag");
+        assert_eq!(read_entry(&m, DATA | T2), fill_host(&m, DATA));
+        // A write fill under another tag: the write entry under it, the read entry kept under
+        // its own (at the page's host address).
+        assert!(m.fill_for_jit(DATA | T5, true).is_some());
+        assert!(holds(&m, true, DATA | T5) && holds(&m, false, DATA | T2));
+        assert_eq!(read_entry(&m, DATA | T2), fill_host(&m, DATA));
+        // Gone with the page, whatever the tag.
+        m.protect(DATA, PAGE_SIZE, Perms::R).unwrap();
+        assert!(!holds(&m, true, DATA | T5) && !holds(&m, false, DATA | T2));
+        assert!(m.fill_for_jit(DATA | T2, false).is_some());
+        m.poke(DATA, &[1]).unwrap();
+        assert!(!holds(&m, false, DATA | T2));
+        assert!(m.fill_for_jit(DATA | T2, false).is_some());
+        m.unmap(DATA, PAGE_SIZE).unwrap();
+        assert!(!holds(&m, false, DATA | T2));
+        // While filling (the interpreter on translated code's behalf), tagged accesses fill.
+        m.map(DATA, PAGE_SIZE, Perms::RW).unwrap();
+        m.filling.set(true);
+        m.read_u64(DATA | T2).unwrap();
+        m.write_u64(DATA | T5, 3).unwrap();
+        m.filling.set(false);
+        assert!(
+            holds(&m, true, DATA | T5),
+            "{:#x}",
+            m.tlb[TLB + vpn_index(DATA)].get().tag
+        );
+        assert!(m.set_top_byte_ignore(false));
+        assert_eq!(m.fill_for_jit(DATA | T2, false), None);
     }
 
     #[test]

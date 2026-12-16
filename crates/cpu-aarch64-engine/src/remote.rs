@@ -258,6 +258,10 @@ impl Engine {
                 let r = self.mem(at(0)).protect(at(1), at(2), perms_of(at(3)));
                 self.values.push(map_error_code(r));
             }
+            service::SET_TOP_BYTE_IGNORE => {
+                let was = self.mem(at(0)).set_top_byte_ignore(at(1) != 0);
+                self.values.push(u64::from(was));
+            }
             service::SET_WATCH => {
                 let input = core::mem::take(&mut self.input);
                 let pages: Vec<(u64, wasmshim_cpu::Perms)> = input[..input_len]
@@ -526,8 +530,19 @@ impl Engine {
             }
         }
     }
-    /// `RUN`: the shared dispatcher, until an event or a compile request.
+    /// `RUN`: the shared dispatcher, until an event or a compile request, with the address
+    /// space's top-byte ignore on while it runs (`wasmshim_aarch64::ignoring_top_byte`).
     fn dispatch(&mut self) -> Outcome {
+        let mem_id = self.run.as_ref().expect("a run in progress").mem;
+        let was = self.mem(u64::from(mem_id)).set_top_byte_ignore(true);
+        let outcome = self.dispatch_tbi();
+        if !was {
+            self.mem(u64::from(mem_id)).set_top_byte_ignore(false);
+        }
+        outcome
+    }
+
+    fn dispatch_tbi(&mut self) -> Outcome {
         let (cpu_id, mem_id, mut left) = {
             let r = self.run.as_ref().expect("a run in progress");
             (r.cpu, r.mem, r.left)

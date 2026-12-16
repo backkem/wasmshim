@@ -233,6 +233,11 @@ pub unsafe fn dispatch(
                 match code {
                     jit::EXIT_JUMP => {
                         tier.stats.exit_jumps += 1;
+                        // An indirect branch leaves its register as it was: the PC it sets
+                        // never holds a tag (`branch_target`). A chain entry is only ever
+                        // found for an untagged target, so a tagged one always comes here.
+                        let target = wasmshim_aarch64::branch_target((*cpu).pc());
+                        (*cpu).set_pc(target);
                         match (*mem).chain_state((*cpu).pc()) {
                             ChainState::Absent => {
                                 tier.stats.jumps_absent += 1;

@@ -293,7 +293,7 @@ impl Cpu {
                 }
             }
             Inst::BranchReg { op, rn } => {
-                let target = self.get(rn);
+                let target = crate::branch_target(self.get(rn));
                 if op == BranchRegOp::Blr {
                     self.set(30, next);
                 }
@@ -655,7 +655,9 @@ impl Cpu {
                         // leaves the reservation as it was (a precise fault), so the instruction
                         // can run again (a debugger's watch trap). Without a debugger
                         // the fault returns from `run_until_event`, which clears it anyway.
-                        let ok = self.monitor == addr;
+                        // The monitor marks the location, not the pointer: a tag (bits 63:56)
+                        // does not take part.
+                        let ok = (self.monitor ^ addr) << 8 == 0;
                         if ok {
                             write_sized(mem, addr, bytes, self.get(rt)).map_err(mem_fault)?;
                             if pair {

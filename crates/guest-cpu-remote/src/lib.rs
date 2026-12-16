@@ -204,6 +204,9 @@ pub mod service {
     /// translations, instructions translated, retranslations]`: the run-time tier's counters
     /// and what it holds in the engine's memory (never guest-visible).
     pub const TIER_STATS: u32 = 33;
+    /// `(mem, on) -> [was on]`: [`wasmshim_cpu::GuestMemory::set_top_byte_ignore`] (an engine
+    /// without it answers nothing: off).
+    pub const SET_TOP_BYTE_IGNORE: u32 = 34;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
@@ -693,6 +696,12 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
             .call(service::SET_WATCH, &[self.id], &input, |r| {
                 r.values.first() == Some(&1)
             })
+    }
+
+    fn set_top_byte_ignore(&mut self, on: bool) -> bool {
+        self.remote
+            .value(service::SET_TOP_BYTE_IGNORE, &[self.id, u64::from(on)])
+            == 1
     }
 
     fn address_limit(&self) -> u64 {

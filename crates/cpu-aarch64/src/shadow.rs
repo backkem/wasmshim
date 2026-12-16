@@ -903,7 +903,7 @@ impl Cpu {
                     }
                 }
                 Op::Br { link, rn } => {
-                    let target = self.x[usize::from(rn)];
+                    let target = crate::branch_target(self.x[usize::from(rn)]);
                     if link {
                         self.x[30] = pc_of(i + 1);
                     }

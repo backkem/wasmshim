@@ -40,6 +40,23 @@ its AES map hashing, crypto, CRC32 and atomics, V8 `FJCVTZS`. Off until implemen
 `MIDR_EL1` stays Cortex-A72, which has neither LSE nor SHA-512; nothing cross-checks the two,
 because programs read MIDR only through `CPUID`.
 
+## Tagged addresses
+
+Linux runs user code with top-byte-ignore on (`TCR_EL1.TBI0` set, `TBID0` clear), and so does
+this CPU in both tiers: every data access (loads, stores, pairs, SIMD structures, exclusives,
+LSE atomics, `DC ZVA`, page-crossing accesses) ignores bits 63:56 of its address, so a pointer
+with a tag in its top byte reaches the untagged page. A fault names the address as the
+program used it, tag included (Linux's `FAR_EL1`; the personality decides what a signal
+shows); a debugger's watchpoint matches it by its untagged address. The exclusive monitor
+compares the low 56 bits: a store exclusive through another tag of the reserved address
+succeeds. A PC never holds a tag: a branch to a register (`BR`, `BLR`, `RET`) goes to its
+value with bits 63:56 replaced by copies of bit 55 (the Arm ARM's `BranchAddr`), so a tagged
+pointer to code runs at the untagged address and one with bit 55 set faults at an address
+whose top byte is all ones. The setting is the memory's (`GuestMemory::set_top_byte_ignore`,
+[engines-and-translation.md](engines-and-translation.md#the-wasmshim-cpu-contract)): a CPU
+turns it on for each run and restores it after. There is no MTE: `AT_HWCAP2` does not
+advertise it and the tag is never checked.
+
 ## Integer instructions
 
 Implemented:

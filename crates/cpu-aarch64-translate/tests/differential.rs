@@ -66,9 +66,9 @@ fn initial(rng: &mut Rng) -> A64Context {
     }
     // Some registers point into the data page, so memory classes hit it.
     for r in [1, 2, 3] {
-        ctx.x[r] = (DATA + rng.below(PAGE_SIZE / 2)) & !7;
+        ctx.x[r] = (DATA + rng.below(PAGE_SIZE / 2)) & !7 | tag();
     }
-    ctx.sp = DATA + 0x800;
+    ctx.sp = (DATA + 0x800) | tag();
     ctx.pc = CODE;
     ctx.flags = rng.below(16) << 28;
     ctx.tp = rng.next();
@@ -100,6 +100,8 @@ fn interp(words: &[u32], ctx: &A64Context, data: &[u8], budget: u64) -> Outcome 
     mem.poke(DATA, data).unwrap();
     let mut cpu = Cpu::new();
     cpu.set_context(&CpuContext::A64(ctx.clone()));
+    // Linux runs user space with the top byte ignored (TBI0), as every run does.
+    mem.set_top_byte_ignore(true);
     let event = cpu.run_raw(&mut mem, budget);
     let retired = cpu.retired();
     let mut out = vec![0; PAGE_SIZE as usize];
@@ -186,7 +188,7 @@ fn jit_run(
                 // the host address); otherwise every fill fails.
                 let addr = addr as u64;
                 if !FILLS.with(|f| f.get())
-                    || addr & !0xfff != DATA
+                    || wasmshim_cpu::untagged(addr) & !0xfff != DATA
                     || (addr & 0xfff) + size as u64 > 0x1000
                 {
                     return 0;
@@ -201,7 +203,8 @@ fn jit_run(
                 };
                 for &t in tables {
                     let e = W_TLB + t as usize + idx * 16;
-                    m[e..e + 8].copy_from_slice(&DATA.to_le_bytes());
+                    // Under the access's tag, as the engine's fill makes it.
+                    m[e..e + 8].copy_from_slice(&(addr & !0xfff).to_le_bytes());
                     m[e + 8..e + 12].copy_from_slice(&addend.to_le_bytes());
                 }
                 (W_DATA as u64 + (addr - DATA)) as i32
@@ -244,6 +247,10 @@ fn jit_run(
         instance,
     };
     j.write_cpu(ctx);
+    if let Some(m) = MONITOR.with(|m| m.get()) {
+        let at = W_CPU + layout::MONITOR;
+        j.memory.data_mut(&mut j.store)[at..at + 8].copy_from_slice(&m.to_le_bytes());
+    }
     let mem = j.memory.data_mut(&mut j.store);
     mem[W_DATA..W_DATA + data.len()].copy_from_slice(data);
     // TLB: every entry empty, then the data page in both tables (and the code page for reads).
@@ -255,7 +262,8 @@ fn jit_run(
         for table in [abi::TLB_READ, abi::TLB_WRITE] {
             let idx = abi::tlb_index(DATA) as usize;
             let e = W_TLB + table as usize + idx * 16;
-            mem[e..e + 8].copy_from_slice(&DATA.to_le_bytes());
+            let tag = ENTRY_TAG.with(|t| t.get()).unwrap_or_else(tag);
+            mem[e..e + 8].copy_from_slice(&(DATA | tag).to_le_bytes());
             let addend = (W_DATA as u32).wrapping_sub(DATA as u32);
             mem[e + 8..e + 12].copy_from_slice(&addend.to_le_bytes());
         }
@@ -302,6 +310,24 @@ thread_local! {
     static JIT_OPTS: std::cell::Cell<Option<Options>> = const { std::cell::Cell::new(None) };
     /// When set (the code at `CODE`), the `jit_step` stub executes the instruction.
     static EXEC_STEPS: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
+    /// The tag (bits 63:56) of the data pointers `initial` makes, and of the TLB's entries.
+    static TAG: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// When set, the TLB's preset entries are under this tag instead of [`TAG`].
+    static ENTRY_TAG: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// When set, translated code starts with this exclusive monitor.
+    static MONITOR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The current data pointer tag ([`TAG`]).
+fn tag() -> u64 {
+    TAG.with(|t| t.get())
+}
+
+/// Runs `f` with data pointers tagged `tag` (a byte) and the TLB's entries under that tag.
+fn tagged(tag: u64, f: impl FnOnce()) {
+    TAG.with(|t| t.set(tag << 56));
+    f();
+    TAG.with(|t| t.set(0));
 }
 
 /// `jit_step` in executing mode: one interpreted instruction at `pc`, 0 when it retired.
@@ -317,6 +343,7 @@ fn exec_step(m: &mut [u8], words: &[u32], pc: u64) -> i32 {
     mem.poke(DATA, &data).unwrap();
     let mut cpu = Cpu::new();
     cpu.set_context(&CpuContext::A64(ctx));
+    mem.set_top_byte_ignore(true);
     let (event, _) = cpu.step_one(&mut mem);
     if !matches!(event, Event::Yield) {
         let at = W_CPU + layout::PC;
@@ -986,6 +1013,119 @@ fn lse_atomics_after_a_fill() {
     JIT_OPTS.with(|o| o.set(None));
 }
 
+/// Tagged addresses (top-byte ignore): the memory classes again with tagged data pointers in
+/// x1..x3 and SP, the TLB's entries under the tag as the engine fills them (and with fills):
+/// loads, stores, pairs, post-index, exclusives, LSE atomics, vector structures, and every
+/// miss leaving the region. Translated code checks its entries as it always does; the tag
+/// reaches it only through the entry.
+#[test]
+fn tagged_accesses_hit_entries_made_under_their_tag() {
+    for t in [0x02, 0x80, 0xff] {
+        tagged(t, || {
+            loads_and_stores_hit_the_tlb();
+            loads_and_stores_after_a_fill();
+            exclusives_and_acquire_release();
+            lse_atomics();
+            lse_atomics_after_a_fill();
+            vector_structure_loads_and_stores();
+            every_miss_outside_a_loop_leaves_with_nothing_of_the_access_run();
+        });
+    }
+}
+
+/// An access through another tag than its page's entry (an alias of the same page) misses:
+/// the region leaves at it with nothing of it run, and the interpreter, going on from there,
+/// ends where it ends alone. So an entry never stands for another tag's accesses.
+#[test]
+fn an_access_under_another_tag_than_the_entry_s_leaves_the_region() {
+    let mut rng = Rng(78);
+    for _ in 0..200 {
+        let (access, entry) =
+            [(0x02u64, 0x00u64), (0x00, 0x02), (0x02, 0x03), (0xff, 0x7f)][rng.below(4) as usize];
+        let rt = 4 + rng.below(8) as u32;
+        let size = 2 + rng.below(2) as u32;
+        let words = [
+            0x9100_0400, // add x0, x0, #1
+            size << 30
+                | 0b111001 << 24
+                | (rng.below(2) as u32) << 22
+                | (rng.below(64) as u32) << 10
+                | (1 + rng.below(3) as u32) << 5
+                | rt,
+        ];
+        let data: Vec<u8> = (0..PAGE_SIZE).map(|_| rng.next() as u8).collect();
+        let mut out = None;
+        tagged(access, || {
+            let ctx = initial(&mut rng);
+            let a = interp(&words, &ctx, &data, 2);
+            ENTRY_TAG.with(|t| t.set(Some(entry << 56)));
+            let b = jit(&words, &ctx, &data, 2, true);
+            ENTRY_TAG.with(|t| t.set(None));
+            out = Some((a, b, ctx));
+        });
+        let (a, b, ctx) = out.expect("ran");
+        assert_eq!(a.exit, 0, "{words:x?}");
+        assert!(b.steps.is_empty(), "no jit_step: {words:x?}");
+        assert!(side_exit(b.exit), "a miss: {words:x?}");
+        assert_eq!(b.ctx.pc, CODE + 4, "at the access: {words:x?}");
+        assert_eq!(b.left, 1, "{words:x?}");
+        assert_eq!(b.data, data, "the access did not run: {words:x?}");
+        assert_eq!(b.ctx.x[0], ctx.x[0].wrapping_add(1));
+        let c = interp(&words, &b.ctx, &b.data, b.left as u64);
+        assert_eq!(a.ctx, c.ctx, "{words:x?}");
+        assert_eq!(a.data, c.data, "{words:x?}");
+    }
+}
+
+/// The exclusive monitor marks a location, not a pointer: `LDXR` through one tag and `STXR`
+/// through another to the same location succeeds, to another location fails, in the
+/// interpreter and in translated code (started with the monitor the `LDXR` left).
+#[test]
+fn a_store_exclusive_through_another_tag_finds_the_reservation() {
+    for (load_tag, store_tag) in [(0x02u64, 0x05u64), (0x00, 0xff), (0x80, 0x00), (0x07, 0x07)] {
+        for other in [false, true] {
+            let mut rng = Rng(79);
+            let mut ctx = initial(&mut rng);
+            let at = DATA + 0x100;
+            ctx.x[1] = (at + if other { 8 } else { 0 }) | load_tag << 56;
+            ctx.x[2] = at | store_tag << 56;
+            ctx.x[5] = 0x1122_3344_5566_7788;
+            let data: Vec<u8> = (0..PAGE_SIZE).map(|_| rng.next() as u8).collect();
+            // ldxr x0, [x1]; stxr w4, x5, [x2]
+            let words = [0xc85f_7c20u32, 0xc804_7c45];
+            let a = interp(&words, &ctx, &data, 2);
+            assert_eq!(a.exit, 0);
+            assert_eq!(a.ctx.x[4], u64::from(other), "the interpreter's status");
+            // Translated: the store exclusive alone, after the load the interpreter ran.
+            let after_load = interp(&words, &ctx, &data, 1);
+            let region = Region {
+                blocks: vec![Block {
+                    pc: CODE + 4,
+                    insts: vec![decode(words[1])],
+                }],
+                nest: None,
+            };
+            MONITOR.with(|m| m.set(Some(ctx.x[1])));
+            tagged(store_tag, || {
+                let b = jit_region(
+                    &region,
+                    Options::default(),
+                    &after_load.ctx,
+                    &after_load.data,
+                    1,
+                    true,
+                );
+                let case = format!("{load_tag:#x} {store_tag:#x} other location {other}");
+                assert!(b.steps.is_empty(), "inline: {case}");
+                assert_eq!(b.exit, abi::EXIT_JUMP, "{case}");
+                assert_eq!(a.ctx.x, b.ctx.x, "{case}");
+                assert_eq!(a.data, b.data, "{case}");
+            });
+            MONITOR.with(|m| m.set(None));
+        }
+    }
+}
+
 /// `CRC32{C}{B,H,W,X}` run inline (a helper per polynomial), mixed with adds: no step, the
 /// interpreter's registers.
 #[test]
@@ -1195,6 +1335,8 @@ fn interp2(
     }
     let mut cpu = Cpu::new();
     cpu.set_context(&CpuContext::A64(ctx.clone()));
+    // Linux runs user space with the top byte ignored (TBI0), as every run does.
+    mem.set_top_byte_ignore(true);
     let event = cpu.run_raw(&mut mem, budget);
     let retired = cpu.retired();
     let mut out = vec![0; PAGE_SIZE as usize];

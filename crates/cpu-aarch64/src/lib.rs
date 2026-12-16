@@ -47,6 +47,30 @@ pub const COUNTER_FREQUENCY: u64 = 1_000_000_000;
 /// start at this address).
 pub const NO_MONITOR: u64 = u64::MAX;
 
+/// The PC a branch to `target` sets: with top-byte ignore on for instruction addresses (as
+/// Linux sets TCR_EL1, TBI0 without TBID0), the Arm ARM's `BranchAddr` replaces bits 63:56 by
+/// copies of bit 55. A PC never holds a tag. `ERET` does the same, so a PC set from outside (a
+/// context, a signal handler) goes through it too.
+pub const fn branch_target(target: u64) -> u64 {
+    ((target << 8) as i64 >> 8) as u64
+}
+
+/// Runs `f` on `mem` with its top-byte ignore on ([`GuestMemory::set_top_byte_ignore`]), and
+/// puts the setting back after: Linux runs user space with TBI0 set, so every data access
+/// the CPU makes ignores bits 63:56 of its address. Every way into guest code goes through
+/// it (`run_until_event`, `run_debug`, an engine's run); [`Cpu::run_raw`] alone does not.
+pub fn ignoring_top_byte<R>(
+    mem: &mut dyn GuestMemory,
+    f: impl FnOnce(&mut dyn GuestMemory) -> R,
+) -> R {
+    let was = mem.set_top_byte_ignore(true);
+    let r = f(mem);
+    if !was {
+        mem.set_top_byte_ignore(false);
+    }
+    r
+}
+
 /// One A64 hardware thread. `#[repr(C)]`: see [`layout`].
 #[derive(Clone)]
 #[repr(C)]
@@ -182,7 +206,8 @@ impl Cpu {
     }
     /// Runs like [`GuestCpu::run_until_event`] but keeps the exclusive monitor: for engines
     /// that split one `run_until_event` into many steps (the DBT's interpreter tier), which
-    /// must then call [`Cpu::clear_monitor`] once at the end.
+    /// must then call [`Cpu::clear_monitor`] once at the end. Nor does it turn the top-byte
+    /// ignore on: the engine does, once per run ([`ignoring_top_byte`]).
     pub fn run_raw(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Event {
         #[cfg(feature = "profile")]
         if self.profile.is_some() {
@@ -430,7 +455,7 @@ impl Cpu {
 }
 impl DebugCpu for Cpu {
     fn run_debug(&mut self, mem: &mut dyn GuestMemory, budget: u64, breaks: &[u64]) -> Event {
-        self.run_debug_raw(mem, budget, breaks)
+        ignoring_top_byte(mem, |mem| self.run_debug_raw(mem, budget, breaks))
     }
 
     fn clear_monitor(&mut self) {
@@ -440,7 +465,7 @@ impl DebugCpu for Cpu {
 
 impl GuestCpu for Cpu {
     fn run_until_event(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Event {
-        let event = self.run_raw(mem, budget);
+        let event = ignoring_top_byte(mem, |mem| self.run_raw(mem, budget));
         self.monitor = NO_MONITOR;
         event
     }

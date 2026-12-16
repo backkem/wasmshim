@@ -302,6 +302,31 @@ reads dropped the entry, and the next iteration's load missed again. AES-GCM ove
 record, whose loop body is one block of about 200 instructions, ran a third of its time in
 the interpreter that way.
 
+**Tagged addresses.** Data accesses ignore the top byte of their address (Linux runs user
+code with `TCR_EL1.TBI0` set: [cpu.md](cpu.md#tagged-addresses)), so `0x02007ffe1000a740`, a
+pointer Bionic's allocator (Scudo) tags, reads the page at `0x7ffe1000a000`. Translated code
+does not mask anything: an entry is made under the tag of the access that filled it (its
+`tag` field is the access's page with its top byte), and the inline check compares all 64
+bits as before, so an access under that tag hits and one under another misses once and fills.
+`tlb_index` reads only address bits 12 to 33, so every tag of a page shares the page's one
+slot; the engine treats the slot's entry as the page's, whatever its tag: a fill checks and
+maps the untagged page, and dropping (`unmap`, `protect`, a watch, a poke, a fork's
+write entries) and the refresh after a store compare entries by their untagged page. A refresh
+keeps the entry's tag, and a write fill keeps the read entry's tag when it holds the page
+already: a loop that loads through one pointer and stores through another of another tag
+keeps both entries (taking the store's tag made every load of such a loop miss). Rejected:
+masking the top byte in every check (an `i64.and` with a constant in every access of every
+translation, which untagged programs would pay for in size and time), and a CPU that hands
+the memory untagged addresses (faults and watchpoints must name the address the program
+used, and the entry must still be checked against what the code computes). Code that uses one
+or two tags per page, as an allocator's callers do, runs translated: a hosted-engine test
+(`linux-host-wasmtime/tests/tagged.rs`) runs an in-place loop whose loads and stores carry
+tags, the same or two different ones, 200 times in both tiers with at most 6 interpreter
+steps. A branch to a tagged register (`BR`, `BLR`, `RET`) drops the tag in both tiers as the
+Arm ARM's `BranchAddr` does (bits 63:56 become copies of bit 55); `EXIT_JUMP` applies the same
+to the PC translated code hands back. The exclusive monitor compares the low 56 bits, so a
+store exclusive through another tag of the reserved address succeeds. `TRANSLATOR_VERSION` 21.
+
 **Execute permission.** Translations are found by content, but a page gets them only while it
 is executable (the ahead-of-time lookup, `install_page` and the run-time tier's `hot_page`
 check), and they run only while the page's code version is the one they were installed at.

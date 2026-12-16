@@ -450,6 +450,11 @@ impl Pair {
         self.emem.write(addr, bytes).unwrap();
     }
 
+    pub fn unmap(&mut self, addr: u64) {
+        self.imem.unmap(addr, PAGE_SIZE).unwrap();
+        self.emem.unmap(addr, PAGE_SIZE).unwrap();
+    }
+
     pub fn protect(&mut self, addr: u64, perms: Perms) {
         self.imem.protect(addr, PAGE_SIZE, perms).unwrap();
         self.emem.protect(addr, PAGE_SIZE, perms).unwrap();

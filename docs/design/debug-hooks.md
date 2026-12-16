@@ -73,7 +73,9 @@ range. The two-tier engine interprets one instruction at a time while breakpoint
 (a region is never stopped mid-way); only wall time differs. Watchpoints need no such mode:
 translated code keeps running, and its TLB never lets it past the view (a watched access
 misses and reaches the interpreter, which raises the same fault; see
-[engines-and-translation.md](engines-and-translation.md), "Read and write permission").
+[engines-and-translation.md](engines-and-translation.md), "Read and write permission"). A
+tagged access (a pointer with a tag in its top byte, which the CPU ignores) is matched by its
+untagged address; the event's `fault` names the address as the program used it.
 
 ## The Linux view
 

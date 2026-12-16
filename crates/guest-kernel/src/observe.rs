@@ -401,9 +401,11 @@ pub(crate) fn is_watch_fault(
     fault: &MemFault,
 ) -> bool {
     fault.kind == MemFaultKind::Protection
-        && view.iter().any(|(p, _)| *p == fault.addr & !(PAGE - 1))
+        && view
+            .iter()
+            .any(|(p, _)| *p == wasmshim_cpu::untagged(fault.addr) & !(PAGE - 1))
         && mem
-            .perms(fault.addr)
+            .perms(wasmshim_cpu::untagged(fault.addr))
             .is_some_and(|g| g.allows(fault.access))
 }
 
@@ -448,7 +450,9 @@ pub(crate) fn watch_hit<P: Personality>(
             obs.snapshots
                 .insert((w.id, pid.unwrap_or(0)), new[i].clone());
         }
-        let inside = fault.addr >= w.start && fault.addr < w.start.saturating_add(w.len);
+        // A tagged access (top-byte ignore) reaches the untagged address.
+        let at = wasmshim_cpu::untagged(fault.addr);
+        let inside = at >= w.start && at < w.start.saturating_add(w.len);
         let hit = match fault.access {
             Access::Write => w.deny.write() && (inside || old[i] != new[i]),
             Access::Read => w.deny.read() && inside,

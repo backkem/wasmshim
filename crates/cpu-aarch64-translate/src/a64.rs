@@ -1596,12 +1596,16 @@ impl A64 {
                     e.store_int_at(bytes, 0);
                 }
                 ExclusiveOp::StoreExclusive => {
-                    // ok = monitor == addr; the monitor is cleared either way.
+                    // ok = the monitor marks this location (its tag, bits 63:56, does not
+                    // take part); the monitor is cleared either way.
                     e.s()
                         .local_get(P_CPU)
                         .i64_load(mem(monitor, 3))
                         .local_get(L_A)
-                        .i64_eq()
+                        .i64_xor()
+                        .i64_const(8)
+                        .i64_shl()
+                        .i64_eqz()
                         .local_set(L_W0)
                         .local_get(P_CPU)
                         .i64_const(wasmshim_aarch64::NO_MONITOR as i64)

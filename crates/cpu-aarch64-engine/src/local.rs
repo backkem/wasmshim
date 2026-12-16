@@ -84,9 +84,11 @@ impl DbtCpu {
 impl DebugCpu for DbtCpu {
     fn run_debug(&mut self, mem: &mut dyn GuestMemory, budget: u64, breaks: &[u64]) -> Event {
         if breaks.is_empty() {
-            self.run_engine(mem, budget)
+            wasmshim_aarch64::ignoring_top_byte(mem, |mem| self.run_engine(mem, budget))
         } else {
-            self.cpu.run_debug_raw(mem, budget, breaks)
+            wasmshim_aarch64::ignoring_top_byte(mem, |mem| {
+                self.cpu.run_debug_raw(mem, budget, breaks)
+            })
         }
     }
 
@@ -97,7 +99,7 @@ impl DebugCpu for DbtCpu {
 
 impl GuestCpu for DbtCpu {
     fn run_until_event(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Event {
-        let event = self.run_engine(mem, budget);
+        let event = wasmshim_aarch64::ignoring_top_byte(mem, |mem| self.run_engine(mem, budget));
         self.cpu.clear_monitor();
         event
     }

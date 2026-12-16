@@ -222,9 +222,11 @@ impl ProfCpu {
 impl DebugCpu for ProfCpu {
     fn run_debug(&mut self, mem: &mut dyn GuestMemory, budget: u64, breaks: &[u64]) -> Event {
         if breaks.is_empty() {
-            self.run(mem, budget)
+            wasmshim_aarch64::ignoring_top_byte(mem, |mem| self.run(mem, budget))
         } else {
-            self.cpu.run_debug_raw(mem, budget, breaks)
+            wasmshim_aarch64::ignoring_top_byte(mem, |mem| {
+                self.cpu.run_debug_raw(mem, budget, breaks)
+            })
         }
     }
 
@@ -235,7 +237,7 @@ impl DebugCpu for ProfCpu {
 
 impl GuestCpu for ProfCpu {
     fn run_until_event(&mut self, mem: &mut dyn GuestMemory, budget: u64) -> Event {
-        let event = self.run(mem, budget);
+        let event = wasmshim_aarch64::ignoring_top_byte(mem, |mem| self.run(mem, budget));
         self.cpu.clear_monitor();
         event
     }
