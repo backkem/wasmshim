@@ -79,6 +79,9 @@ enum Backing {
     /// A framebuffer (`/dev/fb<n>`): its screen memory, private or shared alike
     /// (as `fb_mmap` maps the device memory whatever the flags), and its size.
     Fb { n: u32, path: Vec<u8> },
+    /// A binder device's buffer area (driver process `id`): read-only, its own object.
+    #[cfg(feature = "binder")]
+    Binder { id: u64, path: Vec<u8> },
     /// A regular file: its inode, the path `/proc/<pid>/maps` shows, and whether a shared
     /// mapping of it may ever be writable (`VM_MAYWRITE`).
     File {
@@ -160,6 +163,12 @@ impl Kernel {
                     path: f.path.clone(),
                 });
             }
+            #[cfg(feature = "binder")]
+            FileKind::Binder { id, .. } => {
+                self.binder_mmap_check(tid, &file, id, prot_)?;
+                let path = f.path.clone();
+                return Ok(Backing::Binder { id, path });
+            }
             FileKind::Inode { ino, device: None } if !self.vfs.inode(ino).is_dir() => ino,
             _ => return Err(Errno::ENODEV),
         };
@@ -229,6 +238,8 @@ impl Kernel {
         let object = match &backing {
             Backing::Anon if shared => Some(self.new_mem_object(None, Some(len))?),
             Backing::File { ino, .. } if shared => Some(self.file_object(*ino)?),
+            #[cfg(feature = "binder")]
+            Backing::Binder { .. } => Some(self.new_mem_object(None, Some(len))?),
             Backing::Fb { n, .. } => {
                 let (obj, size) = self.fb_object(*n)?;
                 if off.checked_add(len).is_none_or(|end| end > size) {
@@ -293,6 +304,14 @@ impl Kernel {
                 mm.map_shared(start, end, perms, &obj, off, path, true)?
             }
             (Backing::Fb { .. }, None) => return Err(Errno::ENODEV),
+            #[cfg(feature = "binder")]
+            (Backing::Binder { id, path }, Some(obj)) => {
+                // `VM_MAYWRITE` cleared: never writable, whatever mprotect asks.
+                mm.map_shared(start, end, perms, &obj, 0, path, false)?;
+                self.binder_mapped(id, start, len, obj);
+            }
+            #[cfg(feature = "binder")]
+            (Backing::Binder { .. }, None) => return Err(Errno::ENODEV),
             (
                 Backing::File {
                     path, may_write, ..

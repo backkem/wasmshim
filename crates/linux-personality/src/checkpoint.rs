@@ -52,7 +52,11 @@ pub use wasmshim_snapshot::Snapshot;
 /// The snapshot container's kind for a Linux machine.
 pub const SNAPSHOT_KIND: &str = "linux";
 /// The body's version: bumped when what the body holds changes meaning.
+#[cfg(not(feature = "binder"))]
 pub const SNAPSHOT_VERSION: u64 = 8;
+/// The body's version with the binder driver: version 8's, and the driver's state after it.
+#[cfg(feature = "binder")]
+pub const SNAPSHOT_VERSION: u64 = 9;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
@@ -701,6 +705,11 @@ impl Saver<'_> {
                     Ok(())
                 })?;
             }
+            #[cfg(feature = "binder")]
+            FileKind::Binder { id, ino } => {
+                16u8.save(w);
+                (*id, *ino).save(w);
+            }
             FileKind::HidRaw(h) => {
                 14u8.save(w);
                 self.rc(w, h, |_, w| {
@@ -1111,6 +1120,11 @@ impl Loader<'_> {
                     overflowed: Ckpt::load(r)?,
                 })))
             })?),
+            #[cfg(feature = "binder")]
+            16 => {
+                let (id, ino) = Ckpt::load(r)?;
+                FileKind::Binder { id, ino }
+            }
             15 => FileKind::Userfaultfd(self.rc(r, |_, r| {
                 let (id, mm, features) = Ckpt::load(r)?;
                 Ok(Rc::new(RefCell::new(
@@ -1489,6 +1503,35 @@ impl Kernel {
             (f.index, f.at, f.vblank).save(&mut w);
             (f.y, f.height).save(&mut w);
             w.bytes(&f.pixels);
+        }
+        // The binder driver (version 9, with the feature): its state, the descriptions it holds
+        // in flight and the processes' areas (by identity: the mappings of them share them),
+        // then the binderfs instances.
+        #[cfg(feature = "binder")]
+        {
+            let b = &self.binder;
+            let d = b
+                .driver
+                .as_ref()
+                .ok_or_else(|| CkptError::new("the binder driver in the middle of a call"))?;
+            let saved = d.save();
+            w.bytes(&saved.bytes);
+            (saved.files.len() as u64).save(&mut w);
+            for f in saved.files {
+                s.file(&mut w, f)?;
+            }
+            (saved.areas.len() as u64).save(&mut w);
+            for a in saved.areas {
+                s.mem_object(&mut w, &a.0)?;
+            }
+            (b.instances.len() as u64).save(&mut w);
+            for (control, i) in &b.instances {
+                (*control, i.root).save(&mut w);
+                i.max.save(&mut w);
+                i.nodes.save(&mut w);
+                i.stats.save(&mut w);
+                crate::vfs::ckpt::save_time(&i.born, &mut w);
+            }
         }
         // The provider's own record, required once a provider socket was saved.
         let provider = match s.net.map(|n| n.checkpoint_provider()) {
@@ -1879,6 +1922,43 @@ impl Kernel {
                 height,
                 pixels: r.bytes()?.to_vec(),
             });
+        }
+        #[cfg(feature = "binder")]
+        {
+            let bytes = r.bytes()?.to_vec();
+            let mut files = Vec::new();
+            for _ in 0..u64::load(r)? {
+                files.push(l.file(r)?);
+            }
+            let mut areas = Vec::new();
+            for _ in 0..u64::load(r)? {
+                areas.push(crate::binder::BinderArea(l.mem_object(r)?));
+            }
+            let driver = wasmshim_linux_binder::Binder::load(&bytes, files, areas)
+                .map_err(|e| CkptError(format!("the binder driver: {e}")))?;
+            k.binder.driver = Some(driver);
+            for _ in 0..u64::load(r)? {
+                let (control, root) = Ckpt::load(r)?;
+                let max = Ckpt::load(r)?;
+                let nodes = Ckpt::load(r)?;
+                let stats = Ckpt::load(r)?;
+                let born = crate::vfs::ckpt::load_time(r)?;
+                if !l.vfs.exists(root) || !l.vfs.inode(root).is_dir() {
+                    return Err(CkptError::new(
+                        "a binderfs instance whose root is not a directory",
+                    ));
+                }
+                k.binder.instances.insert(
+                    control,
+                    crate::binder::Instance {
+                        root,
+                        max,
+                        nodes,
+                        stats,
+                        born,
+                    },
+                );
+            }
         }
         if !l.pages.is_empty() {
             return Err(CkptError::new(
@@ -2656,5 +2736,138 @@ mod tests {
             }
             _ => panic!("not a userfaultfd"),
         };
+    }
+
+    /// A binder call queued and not yet read is kept by a checkpoint: the restored machine
+    /// reads it as the original does, and saves the same bytes.
+    #[cfg(feature = "binder")]
+    #[test]
+    fn a_binder_call_in_flight_goes_on_after_a_restore() {
+        use crate::vfs::{Device, Node};
+        use wasmshim_linux_abi::structs::Timespec;
+        use wasmshim_linux_binder::uapi::{TransactionData, WriteRead, bc, br, ioctl};
+
+        const AREA: u64 = 0x20_0000;
+        const LEN: u64 = 64 << 10;
+        const SCRATCH: u64 = 0x10000;
+
+        fn put(k: &Kernel, pid: Pid, at: u64, data: &[u8]) {
+            k.procs[&pid].mm.borrow_mut().mem.write(at, data).unwrap();
+        }
+        fn get(k: &Kernel, pid: Pid, at: u64, len: u64) -> Vec<u8> {
+            let mut v = vec![0; len as usize];
+            k.procs[&pid].mm.borrow().mem.read(at, &mut v).unwrap();
+            v
+        }
+        /// `BINDER_WRITE_READ` by thread `pid` of process `pid`: what it read.
+        fn wr(k: &mut Kernel, pid: Pid, fd: i32, write: &[u8], read: u64) -> Vec<u8> {
+            let (wbuf, rbuf, bwr) = (SCRATCH + 0x100, SCRATCH + 0x800, SCRATCH);
+            put(k, pid, wbuf, write);
+            let b = WriteRead {
+                write_size: write.len() as u64,
+                write_buffer: wbuf,
+                read_size: read,
+                read_buffer: rbuf,
+                ..WriteRead::default()
+            };
+            put(k, pid, bwr, &b.bytes());
+            let file = k.procs[&pid].fds.borrow().get(fd).unwrap();
+            let FileKind::Binder { id, .. } = file.borrow().kind else {
+                panic!("not a binder device")
+            };
+            let req = u64::from(ioctl::BINDER_WRITE_READ);
+            assert_eq!(k.binder_ioctl(pid, &file, id, req, bwr), Ok(0));
+            let back = WriteRead::parse(get(k, pid, bwr, 48).as_slice().try_into().unwrap());
+            get(k, pid, rbuf, back.read_consumed)
+        }
+
+        let mut k = machine();
+        let (server, client): (Pid, Pid) = (1, 2);
+        // Two processes with tables of their own, each with memory to talk from.
+        k.procs.get_mut(&client).unwrap().fds = Rc::new(RefCell::new(FdTable::new()));
+        k.procs[&client]
+            .mm
+            .borrow_mut()
+            .map(0x10000, 0x14000, Perms::RW, VmaKind::Anon)
+            .unwrap();
+        let dir = k
+            .vfs
+            .mkdir(ROOT, b"binderfs", 0o755, Timespec::default())
+            .unwrap();
+        k.binderfs_fill(dir, 1 << 20, false, Timespec::default())
+            .unwrap();
+        let ino = k.vfs.resolve(ROOT, b"/binderfs/binder", true).unwrap();
+        let Node::Device(Device::Binder(minor)) = k.vfs.inode(ino).node else {
+            panic!("not a binder device");
+        };
+        for pid in [server, client] {
+            let kind = k.binder_open(pid, minor, ino).unwrap();
+            let FileKind::Binder { id, .. } = kind else {
+                unreachable!()
+            };
+            k.vfs.retain(ino);
+            let file = open_file(kind, 2, b"/binderfs/binder");
+            k.procs[&pid]
+                .fds
+                .borrow_mut()
+                .insert_at(20, file, true)
+                .unwrap();
+            let obj = k.new_mem_object(None, Some(LEN)).unwrap();
+            k.procs[&pid]
+                .mm
+                .borrow_mut()
+                .map_shared(
+                    AREA,
+                    AREA + LEN,
+                    Perms::R,
+                    &obj,
+                    0,
+                    b"/binderfs/binder".to_vec(),
+                    false,
+                )
+                .unwrap();
+            k.binder_mapped(id, AREA, LEN, obj);
+        }
+        // The server is the context manager, looping; the client calls it.
+        put(&k, server, SCRATCH + 0x400, &0i32.to_le_bytes());
+        let file = k.procs[&server].fds.borrow().get(20).unwrap();
+        let FileKind::Binder { id, .. } = file.borrow().kind else {
+            unreachable!()
+        };
+        let req = u64::from(ioctl::BINDER_SET_CONTEXT_MGR);
+        assert_eq!(
+            k.binder_ioctl(server, &file, id, req, SCRATCH + 0x400),
+            Ok(0)
+        );
+        wr(&mut k, server, 20, &bc::ENTER_LOOPER.to_le_bytes(), 0);
+        put(&k, client, SCRATCH + 0x1000, b"in flight");
+        let t = TransactionData {
+            code: 3,
+            data_size: 9,
+            buffer: SCRATCH + 0x1000,
+            offsets: SCRATCH + 0x1000,
+            ..TransactionData::default()
+        };
+        let mut call = bc::TRANSACTION.to_le_bytes().to_vec();
+        call.extend(t.bytes());
+        wr(&mut k, client, 20, &call, 0);
+
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let mut outcomes = Vec::new();
+        for m in [&mut k, &mut r] {
+            let got = wr(m, server, 20, &[], 256);
+            assert_eq!(&got[..4], br::NOOP.to_le_bytes());
+            assert_eq!(&got[4..8], br::TRANSACTION.to_le_bytes());
+            let t = TransactionData::parse(got[8..72].try_into().unwrap());
+            assert_eq!((t.code, t.sender_pid), (3, client as i32));
+            assert_eq!(get(m, server, t.buffer, t.data_size), b"in flight");
+            outcomes.push((got, saved(m)));
+        }
+        assert_eq!(
+            outcomes[0], outcomes[1],
+            "the same read and the same machine after"
+        );
     }
 }

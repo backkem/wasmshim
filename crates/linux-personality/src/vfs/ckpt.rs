@@ -37,6 +37,10 @@ impl Ckpt for Device {
             Self::Pts(n) => (7, *n),
             Self::HidRaw(n) => (8, *n),
             Self::Fb(n) => (9, *n),
+            #[cfg(feature = "binder")]
+            Self::Binder(n) => (10, *n),
+            #[cfg(feature = "binder")]
+            Self::BinderControl(n) => (11, *n),
         };
         tag.save(w);
         n.save(w);
@@ -55,6 +59,10 @@ impl Ckpt for Device {
             7 => Self::Pts(n),
             8 => Self::HidRaw(n),
             9 => Self::Fb(n),
+            #[cfg(feature = "binder")]
+            10 => Self::Binder(n),
+            #[cfg(feature = "binder")]
+            11 => Self::BinderControl(n),
             _ => return Err(CkptError::new("bad device")),
         })
     }

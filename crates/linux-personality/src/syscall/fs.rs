@@ -195,6 +195,8 @@ impl Kernel {
                 ..Stat::default()
             },
             FileKind::Stdio(s) => stdio_stat(s),
+            #[cfg(feature = "binder")]
+            FileKind::Binder { ino, .. } => self.vfs.stat(ino),
             FileKind::HidRaw(ref h) => self.vfs.stat(h.borrow().ino),
             FileKind::Tty { ino, ref tty, .. } => {
                 if self.vfs.exists(ino) {
@@ -277,6 +279,9 @@ impl Kernel {
                 drop(f);
                 self.userfaultfd_read(&u, buf, nonblock)
             }
+            // No `read` in its file operations.
+            #[cfg(feature = "binder")]
+            FileKind::Binder { .. } => Err(Errno::EINVAL),
             FileKind::PidFd { .. } => Err(Errno::EINVAL),
             FileKind::MQueue(q) => {
                 let data = q.borrow().status();
@@ -371,6 +376,10 @@ impl Kernel {
                 Device::Ptmx | Device::Pts(_) => return Err(Errno::EIO),
                 // Opened by an `O_PATH` description only (`read` is EBADF before this).
                 Device::HidRaw(_) | Device::Fb(_) => return Err(Errno::EBADF),
+                #[cfg(feature = "binder")]
+                Device::Binder(_) => return Err(Errno::EBADF),
+                #[cfg(feature = "binder")]
+                Device::BinderControl(_) => return Err(Errno::EINVAL),
             }),
             FileKind::Inode { ino, device: None } => {
                 if self.vfs.inode(ino).is_dir() {
@@ -419,6 +428,8 @@ impl Kernel {
             | FileKind::MQueue(_)
             | FileKind::Userfaultfd(_)
             | FileKind::PidFd { .. } => Err(Errno::EINVAL),
+            #[cfg(feature = "binder")]
+            FileKind::Binder { .. } => Err(Errno::EINVAL),
             FileKind::Unix(s) => {
                 if at_offset.is_some() {
                     return Err(Errno::ESPIPE);
@@ -742,6 +753,8 @@ impl Kernel {
             | FileKind::Inotify(_)
             | FileKind::HidRaw(_)
             | FileKind::Tty { .. } => return Err(Errno::ESPIPE),
+            #[cfg(feature = "binder")]
+            FileKind::Binder { .. } => return Err(Errno::ESPIPE),
             FileKind::Proc { ref data } => data.len() as u64,
             FileKind::ProcDir { .. } => 0,
             FileKind::Inode {
@@ -839,6 +852,8 @@ impl Kernel {
                         return Err(Errno::EEXIST);
                     }
                     let (parent, name) = self.vfs.creation_target(parent, name)?;
+                    #[cfg(feature = "binder")]
+                    self.binderfs_may_create(parent, &name, true)?;
                     let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
                     created = true;
                     self.vfs.create(parent, &name, perm, now)?
@@ -876,6 +891,12 @@ impl Kernel {
         let canonical = self.vfs.realpath(dir, &path).unwrap_or(path);
         let kind = match device {
             Some(Device::HidRaw(n)) if flags & open::O_PATH == 0 => Some(self.hidraw_open(n, ino)?),
+            #[cfg(feature = "binder")]
+            Some(Device::Binder(n)) if flags & open::O_PATH == 0 => {
+                Some(self.binder_open(tid, n, ino)?)
+            }
+            #[cfg(feature = "binder")]
+            Some(Device::BinderControl(_)) => None,
             Some(d) if flags & open::O_PATH == 0 => self.tty_open(tid, d, ino, flags, now)?,
             _ => None,
         }
@@ -1042,6 +1063,13 @@ impl Kernel {
             match kind {
                 FileKind::HidRaw(h) => return self.hidraw_ioctl(tid, &h, req, arg),
                 FileKind::Userfaultfd(u) => return self.userfaultfd_ioctl(tid, &u, req, arg),
+                #[cfg(feature = "binder")]
+                FileKind::Binder { id, .. } => return self.binder_ioctl(tid, &file, id, req, arg),
+                #[cfg(feature = "binder")]
+                FileKind::Inode {
+                    device: Some(Device::BinderControl(n)),
+                    ..
+                } => return self.binder_ctl_ioctl(tid, n, req, arg),
                 FileKind::Inode {
                     device: Some(Device::Fb(n)),
                     ..
@@ -1406,6 +1434,8 @@ impl Kernel {
             }
         }
         let (dir, name) = self.parent_at(tid, dirfd, path)?;
+        #[cfg(feature = "binder")]
+        self.binderfs_may_create(dir, &name, false)?;
         let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.mkdir(dir, &name, perm, now).map(|_| 0)
@@ -1428,6 +1458,8 @@ impl Kernel {
             _ => return Err(Errno::EINVAL),
         }
         let (dir, name) = self.parent_at(tid, dirfd, path)?;
+        #[cfg(feature = "binder")]
+        self.binderfs_may_create(dir, &name, false)?;
         let perm = (kind as u32) & !self.umask_of(tid) & 0o7777;
         let now = Timespec::from_nanos(host.realtime_ns());
         if ty == mode::S_IFIFO {
@@ -1449,6 +1481,8 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let (dir, name) = self.parent_at(tid, dirfd, path)?;
+        #[cfg(feature = "binder")]
+        self.binderfs_may_unlink(dir, &name, flags & at::AT_REMOVEDIR != 0)?;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs
             .remove(dir, &name, flags & at::AT_REMOVEDIR != 0, now)?;
@@ -1472,6 +1506,8 @@ impl Kernel {
         }
         let (odir, oname) = self.parent_at(tid, odirfd, opath)?;
         let (ndir, nname) = self.parent_at(tid, ndirfd, npath)?;
+        #[cfg(feature = "binder")]
+        self.binderfs_may_rename(odir, &oname, ndir, &nname)?;
         if flags & RENAME_NOREPLACE != 0 && self.vfs.lookup(ndir, &nname).is_ok() {
             return Err(Errno::EEXIST);
         }
@@ -1494,6 +1530,8 @@ impl Kernel {
             return Err(Errno::ENOENT);
         }
         let (dir, name) = self.parent_at(tid, dirfd, path)?;
+        #[cfg(feature = "binder")]
+        self.binderfs_may_create(dir, &name, false)?;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.symlink(dir, &name, &target, now).map(|_| 0)
     }
@@ -1518,6 +1556,8 @@ impl Kernel {
             .lookup_at(tid, odirfd, opath, follow | (flags & at::AT_EMPTY_PATH))?
             .ok_or(Errno::EPERM)?;
         let (dir, name) = self.parent_at(tid, ndirfd, npath)?;
+        #[cfg(feature = "binder")]
+        self.binderfs_may_link(ino, dir)?;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.link(ino, dir, &name, now).map(|_| 0)
     }
@@ -1908,6 +1948,8 @@ impl Kernel {
     /// Called whenever a descriptor reference to `file` is dropped. When it was the last
     /// reference (the description closes), inodes lose an open count and pipe ends close.
     pub(crate) fn release_file(&mut self, file: &FileRef) {
+        #[cfg(feature = "binder")]
+        self.binder_flush(file);
         if std::rc::Rc::strong_count(file) != 1 {
             return;
         }
@@ -1936,6 +1978,8 @@ impl Kernel {
             FileKind::Unix(s) => self.unix_closed(&s),
             FileKind::Inet(s) => self.inet_closed(&s),
             FileKind::Userfaultfd(u) => self.userfaultfd_closed(&u),
+            #[cfg(feature = "binder")]
+            FileKind::Binder { id, ino } => self.binder_release(id, ino),
             _ => {}
         }
     }
@@ -1964,6 +2008,17 @@ impl Kernel {
             ProcNode::Link(target) if flags & open::O_NOFOLLOW == 0 => {
                 if let Some(file) = self.proc_fd_description(&path) {
                     // `/proc/<pid>/fd/<n>` reopens that file.
+                    #[cfg(feature = "binder")]
+                    let kind = match file.borrow().kind {
+                        FileKind::Binder { ino, .. } => Some(ino),
+                        _ => None,
+                    };
+                    #[cfg(feature = "binder")]
+                    let kind = match kind {
+                        Some(ino) => self.binder_reopen(tid, ino)?,
+                        None => self.reopen_kind(&file.borrow().kind),
+                    };
+                    #[cfg(not(feature = "binder"))]
                     let kind = self.reopen_kind(&file.borrow().kind);
                     let p = file.borrow().path.clone();
                     let new = open_file(

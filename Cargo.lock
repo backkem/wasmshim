@@ -1570,6 +1570,7 @@ dependencies = [
  "wasmshim-debuginfo",
  "wasmshim-kernel",
  "wasmshim-linux-abi",
+ "wasmshim-linux-binder",
  "wasmshim-linux-elf",
  "wasmshim-snapshot",
 ]

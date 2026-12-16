@@ -15,6 +15,13 @@ wasmshim-debuginfo.workspace = true
 wasmshim-linux-abi.workspace = true
 wasmshim-linux-elf.workspace = true
 thiserror.workspace = true
+wasmshim-linux-binder = { workspace = true, optional = true }
+
+[features]
+# Linux's binder driver (drivers/android) and binderfs: `mount -t binder`, its devices and
+# their ioctls. Off by default; with it off its code is compiled out and the personality
+# behaves as before (panic locations and debug information carry moved line numbers).
+binder = ["dep:wasmshim-linux-binder"]
 
 [lints]
 workspace = true

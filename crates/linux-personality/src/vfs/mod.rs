@@ -82,6 +82,13 @@ pub enum Device {
     HidRaw(u32),
     /// `/dev/fb<n>`: a framebuffer the embedder attached.
     Fb(u32),
+    /// A binder device of a binderfs instance (`binder`, `hwbinder`, `BINDER_CTL_ADD`'s): its
+    /// minor number, which names its context in the driver.
+    #[cfg(feature = "binder")]
+    Binder(u32),
+    /// A binderfs instance's `binder-control`, by its minor number.
+    #[cfg(feature = "binder")]
+    BinderControl(u32),
 }
 
 impl Device {
@@ -98,6 +105,9 @@ impl Device {
             // hidraw's major is allocated at boot on Linux; this is a fixed stand-in.
             Self::HidRaw(n) => (241, n),
             Self::Fb(n) => (29, n),
+            // binderfs's major is allocated at boot on Linux; this is a fixed stand-in.
+            #[cfg(feature = "binder")]
+            Self::Binder(n) | Self::BinderControl(n) => (crate::binder::MAJOR, n),
         }
     }
 }
@@ -865,6 +875,36 @@ impl Vfs {
         );
         self.inode_mut(ino).rdev = d.rdev();
         self.link_into(dir, name, ino);
+    }
+
+    /// binderfs: a node the kernel makes in directory `dir` (a device, a directory or a file
+    /// with `data`), as a filesystem's own inodes appear when it is mounted.
+    #[cfg(feature = "binder")]
+    pub(crate) fn add_kernel_node(
+        &mut self,
+        dir: Ino,
+        name: &[u8],
+        mode: u32,
+        node: Node,
+        now: Timespec,
+    ) -> Result<Ino, Errno> {
+        self.dir_mut(dir)?;
+        if self.lookup(dir, name).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        let rdev = match &node {
+            Node::Device(d) => d.rdev(),
+            _ => (0, 0),
+        };
+        if let Node::File(FileData::Mem(v)) = &node {
+            self.written += v.len() as u64;
+        }
+        let ino = self.alloc(mode, dir, node, now);
+        self.inode_mut(ino).rdev = rdev;
+        self.link_into(dir, name, ino);
+        self.touch(dir, now);
+        self.note_child(dir, name, ino, fsmask::IN_CREATE, 0);
+        Ok(ino)
     }
 
     /// devpts: removes `/dev/pts/<n>` (the pty is gone; open slaves keep the inode).

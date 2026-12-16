@@ -19,6 +19,8 @@
 #![deny(unsafe_code)]
 
 mod arch;
+#[cfg(feature = "binder")]
+mod binder;
 mod checkpoint;
 pub mod debug;
 pub mod devices;

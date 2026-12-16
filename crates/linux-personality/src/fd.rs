@@ -58,6 +58,10 @@ pub enum FileKind {
     Inet(crate::net::NetRef),
     /// `/dev/hidraw<n>`: an open description with its own report queue.
     HidRaw(crate::devices::HidRef),
+    /// An open binder device: the driver's process `id` (also its wait key), opened through
+    /// inode `ino`.
+    #[cfg(feature = "binder")]
+    Binder { id: u64, ino: Ino },
     /// A terminal: the slave side (`/dev/pts/<n>`, `/dev/console`, `/dev/tty`) or a pty
     /// master (`/dev/ptmx`). `ino` is the inode it was opened through (`fstat`, `ttyname`).
     Tty {

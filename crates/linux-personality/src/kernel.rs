@@ -360,6 +360,9 @@ pub struct Kernel {
     pub(crate) observer: wasmshim_kernel::observe::Observer,
     /// Parsed symbols and line tables of mapped programs. Host-side only.
     pub(crate) programs: crate::symbols::Programs,
+    /// Linux's binder driver and the binderfs instances mounted.
+    #[cfg(feature = "binder")]
+    pub(crate) binder: crate::binder::Binders,
 }
 
 impl Kernel {
@@ -404,6 +407,8 @@ impl Kernel {
             sig_generation: 0,
             observer: wasmshim_kernel::observe::Observer::default(),
             programs: crate::symbols::Programs::default(),
+            #[cfg(feature = "binder")]
+            binder: crate::binder::Binders::default(),
         }
     }
 

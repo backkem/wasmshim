@@ -434,6 +434,18 @@ impl<F, A: Area> Binder<F, A> {
         Some(self.has_work(th, proc_work))
     }
 
+    /// Whether process `id` has work for a thread that polls (`binder_poll` asked for every
+    /// thread at once: a poll here names no thread). `None`: no such process.
+    pub fn readable(&self, id: u64) -> Option<bool> {
+        let p = self.procs.get(&id)?;
+        Some(
+            !p.todo.is_empty()
+                || p.threads
+                    .values()
+                    .any(|th| self.threads.get(th).is_some_and(|t| t.process_todo)),
+        )
+    }
+
     /// `binder_flush`: a descriptor of the device was closed. Every thread returns from its
     /// wait to user space.
     pub fn flush(&mut self, id: u64) {

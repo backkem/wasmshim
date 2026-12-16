@@ -96,6 +96,8 @@ impl Kernel {
             FileKind::Inet(s) => inet::events(&s.borrow()),
             FileKind::Netlink(n) => n.borrow().events(),
             FileKind::HidRaw(h) => h.borrow().events(),
+            #[cfg(feature = "binder")]
+            FileKind::Binder { id, .. } => self.binder_events(*id),
             FileKind::Tty { tty, master, .. } => Kernel::tty_events(&tty.borrow(), *master),
             FileKind::Epoll(e) => (
                 if depth > 0

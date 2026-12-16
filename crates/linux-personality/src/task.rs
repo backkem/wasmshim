@@ -71,7 +71,10 @@ impl Kernel {
             let mm = if vm {
                 parent.mm.clone()
             } else {
-                Rc::new(RefCell::new(parent.mm.borrow().duplicate(mm_id)))
+                let mm = Rc::new(RefCell::new(parent.mm.borrow().duplicate(mm_id)));
+                #[cfg(feature = "binder")]
+                self.binder_dontcopy(&mm);
+                mm
             };
             let fds = if flags & clone::CLONE_FILES != 0 {
                 parent.fds.clone()
@@ -166,6 +169,10 @@ impl Kernel {
             return;
         };
         self.core.retired_dead += t.own_retired();
+        #[cfg(feature = "binder")]
+        if let ThreadState::Blocked(Blocker::Restart { key, .. }) = t.state {
+            self.binder_wait_ended(key, tid);
+        }
         if let Some(p) = self.procs.get_mut(&t.pid) {
             p.threads.remove(&tid);
         }
