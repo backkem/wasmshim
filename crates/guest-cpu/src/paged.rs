@@ -1213,44 +1213,69 @@ impl GuestMemory for PagedMemory {
         &self,
         f: &mut dyn FnMut(u64, u64, Perms, PageView<'_>),
     ) -> Result<(), MapError> {
+        self.for_each_mapped_in(0, ADDRESS_LIMIT, f)
+    }
+
+    /// Walks only the page table's leaves that hold pages of the range.
+    fn for_each_mapped_in(
+        &self,
+        start: u64,
+        end: u64,
+        f: &mut dyn FnMut(u64, u64, Perms, PageView<'_>),
+    ) -> Result<(), MapError> {
+        let first = start >> PAGE_SHIFT;
+        let last = end.min(ADDRESS_LIMIT) >> PAGE_SHIFT;
         let mut out = ZeroRuns { f, run: None };
-        let mut lazy = self.lazy.iter().peekable();
-        for (a, mid) in self.root.iter().enumerate() {
-            let Some(mid) = mid else { continue };
-            for (b, leaf) in mid.iter().enumerate() {
-                let Some(leaf) = leaf else { continue };
-                for (c, slot) in leaf.iter().enumerate() {
-                    let Some(mut perms) = slot.perms else {
-                        continue;
-                    };
-                    let vpn =
-                        ((a as u64) << (2 * LEVEL_BITS)) | ((b as u64) << LEVEL_BITS) | c as u64;
-                    // A debugger's watch view lowers slot permissions: list the guest's.
-                    if let Some(&(_, saved)) = self.watch.iter().find(|(v, _)| *v == vpn) {
-                        perms = saved;
-                    }
-                    // Lazy ranges before this page (they never overlap pages with slots).
-                    while let Some((&s, r)) = lazy.next_if(|&(&s, _)| s < vpn) {
-                        out.page(s, r.end - s, r.of, PageView::Zero);
-                    }
-                    let view = match (slot.data.get(), slot.backing) {
-                        (_, Backing::Shared) => match self.shared_page(vpn) {
-                            Some((_, index)) => PageView::Shared(index),
-                            None => return Err(MapError::Unsupported),
-                        },
-                        (Some(page), _) => PageView::Data(page),
-                        (None, Backing::Anon) => PageView::Zero,
-                        (None, Backing::Source) => match range_at(&self.sources, vpn) {
-                            Some((source, index)) => PageView::Source(source, index),
-                            None => return Err(MapError::Unsupported),
-                        },
-                    };
-                    out.page(vpn, 1, perms, view);
+        // Lazy ranges in the range, cut to it.
+        let mut lazy = self
+            .lazy
+            .range(..last)
+            .filter(|(_, r)| r.end > first)
+            .map(|(&s, r)| (s.max(first), r.end.min(last), r.of))
+            .peekable();
+        let mut vpn = first;
+        while vpn < last {
+            let (a, b, _) = split(vpn);
+            let Some(mid) = &self.root[a] else {
+                vpn = ((vpn >> (2 * LEVEL_BITS)) + 1) << (2 * LEVEL_BITS);
+                continue;
+            };
+            let leaf_end = (((vpn >> LEVEL_BITS) + 1) << LEVEL_BITS).min(last);
+            let Some(leaf) = &mid[b] else {
+                vpn = leaf_end;
+                continue;
+            };
+            for vpn in vpn..leaf_end {
+                let slot = &leaf[(vpn & LEVEL_MASK) as usize];
+                let Some(mut perms) = slot.perms else {
+                    continue;
+                };
+                // A debugger's watch view lowers slot permissions: list the guest's.
+                if let Some(&(_, saved)) = self.watch.iter().find(|(v, _)| *v == vpn) {
+                    perms = saved;
                 }
+                // Lazy ranges before this page (they never overlap pages with slots).
+                while let Some((s, e, p)) = lazy.next_if(|&(s, _, _)| s < vpn) {
+                    out.page(s, e - s, p, PageView::Zero);
+                }
+                let view = match (slot.data.get(), slot.backing) {
+                    (_, Backing::Shared) => match self.shared_page(vpn) {
+                        Some((_, index)) => PageView::Shared(index),
+                        None => return Err(MapError::Unsupported),
+                    },
+                    (Some(page), _) => PageView::Data(page),
+                    (None, Backing::Anon) => PageView::Zero,
+                    (None, Backing::Source) => match range_at(&self.sources, vpn) {
+                        Some((source, index)) => PageView::Source(source, index),
+                        None => return Err(MapError::Unsupported),
+                    },
+                };
+                out.page(vpn, 1, perms, view);
             }
+            vpn = leaf_end;
         }
-        for (&s, r) in lazy {
-            out.page(s, r.end - s, r.of, PageView::Zero);
+        for (s, e, p) in lazy {
+            out.page(s, e - s, p, PageView::Zero);
         }
         out.flush();
         Ok(())
@@ -2044,5 +2069,44 @@ mod tests {
         assert!(m.set_watch(&[(BASE + PAGE_SIZE, Perms::W), (0x1000_0000, Perms::RW)]));
         assert_eq!(listing(&m), l);
         m.set_watch(&[]);
+    }
+
+    #[test]
+    fn a_range_lists_what_the_whole_listing_holds_there() {
+        let mut m = PagedMemory::new();
+        m.map(0x1000_0000, 256 * PAGE_SIZE, Perms::RW).unwrap();
+        m.map(BASE, 3 * PAGE_SIZE, Perms::RW).unwrap();
+        m.write_u8(BASE + PAGE_SIZE, 7).unwrap();
+        m.write_u8(0x1000_0000 + 100 * PAGE_SIZE, 9).unwrap();
+        // Leaves far apart: in two different top-level entries.
+        m.map(0x40_0000_0000, PAGE_SIZE, Perms::R).unwrap();
+        let mut all = Vec::new();
+        m.for_each_mapped(&mut |a, n, p, v| all.push((a, n, p, matches!(v, PageView::Zero))))
+            .unwrap();
+        let ranges = [
+            (0, ADDRESS_LIMIT),
+            (BASE, BASE + PAGE_SIZE),
+            (BASE + PAGE_SIZE, 0x1000_0000 + 101 * PAGE_SIZE),
+            (0x1000_0000 + 10 * PAGE_SIZE, 0x1000_0000 + 20 * PAGE_SIZE),
+            (0x1000_0000 + 200 * PAGE_SIZE, !(PAGE_SIZE - 1)),
+            (0x2000_0000, 0x40_0000_0000),
+        ];
+        for (s, e) in ranges {
+            // What the whole listing holds in [s, e), cut to it.
+            let mut want = Vec::new();
+            for &(a, n, p, zero) in &all {
+                let last = a + n * PAGE_SIZE;
+                if last > s && a < e {
+                    let (a2, l2) = (a.max(s), last.min(e));
+                    want.push((a2, (l2 - a2) / PAGE_SIZE, p, zero));
+                }
+            }
+            let mut got = Vec::new();
+            m.for_each_mapped_in(s, e, &mut |a, n, p, v| {
+                got.push((a, n, p, matches!(v, PageView::Zero)))
+            })
+            .unwrap();
+            assert_eq!(got, want, "{s:#x}..{e:#x}");
+        }
     }
 }

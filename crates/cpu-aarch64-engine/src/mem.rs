@@ -1318,6 +1318,15 @@ impl GuestMemory for EngineMem {
         self.mem.for_each_mapped(f)
     }
 
+    fn for_each_mapped_in(
+        &self,
+        start: u64,
+        end: u64,
+        f: &mut dyn FnMut(u64, u64, Perms, wasmshim_cpu::PageView<'_>),
+    ) -> Result<(), MapError> {
+        self.mem.for_each_mapped_in(start, end, f)
+    }
+
     // The typed accessors are the interpreter's hot path: keep PagedMemory's fast paths, and
     // fill the TLB while translated code's slow path runs.
     fn read_u8(&self, addr: u64) -> Result<u8, MemFault> {

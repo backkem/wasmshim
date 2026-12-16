@@ -421,6 +421,25 @@ pub trait GuestMemory {
         Err(MapError::Unsupported)
     }
 
+    /// [`GuestMemory::for_each_mapped`] for the pages of `[start, end)` only (a run of
+    /// [`PageView::Zero`] is cut to the range; both page-aligned). The default lists every page
+    /// and keeps those in the range; a memory that finds a range's pages directly overrides it.
+    fn for_each_mapped_in(
+        &self,
+        start: u64,
+        end: u64,
+        f: &mut dyn FnMut(u64, u64, Perms, PageView<'_>),
+    ) -> Result<(), MapError> {
+        self.for_each_mapped(&mut |addr, n, perms, view| {
+            let last = addr.saturating_add(n.saturating_mul(PAGE_SIZE));
+            if last <= start || addr >= end {
+                return;
+            }
+            let (s, e) = (addr.max(start), last.min(end));
+            f(s, (e - s) / PAGE_SIZE, perms, view);
+        })
+    }
+
     /// Reads a byte.
     fn read_u8(&self, addr: u64) -> Result<u8, MemFault> {
         let mut b = [0; 1];
