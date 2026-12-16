@@ -73,6 +73,33 @@ restart with `SA_RESTART`). Delivery happens before a thread runs guest code, on
 `SIGILL` or `SIGTRAP`. There is no job control: `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU`
 are ignored by default.
 
+## Tagged addresses
+
+As arm64 Linux has it (`Documentation/arch/arm64/tagged-address-abi.rst`), user code may put
+a tag in the top byte of a pointer and the CPU ignores it ([cpu.md](cpu.md#tagged-addresses)),
+while the kernel takes such a pointer only where the ABI says so:
+
+- Calls that manage the address space and access nothing (`munmap`, `mprotect`, `madvise`,
+  `msync`, `mremap`'s old address, `shmdt`) drop the tag always (`untagged_addr`, which leaves
+  an address with bit 55 set as it is). Calls that make a mapping never do: `mmap` with
+  `MAP_FIXED` at a tagged address is `ENOMEM` and a tagged hint is ignored, `brk` at a tagged
+  break leaves the break where it was, `mremap`'s tagged new address is `EINVAL`.
+- A pointer the kernel reads or writes (a buffer, a structure, a futex word) may carry a tag
+  only in a thread that turned the ABI on with `prctl(PR_SET_TAGGED_ADDR_CTRL,
+  PR_TAGGED_ADDR_ENABLE)`; elsewhere it lies outside the address space and the call fails with
+  `EFAULT`. The setting is per thread, kept by `clone` and `fork`, cleared by `execve`, and
+  saved by a checkpoint. While such a thread's call runs (and its signals are delivered, and
+  its exit clears its child tid), the address space ignores the top byte as the CPU does, so
+  every access on its behalf takes the tag the same way. A private futex is keyed by the
+  address as given, tag included, as Linux keys it.
+- A fault's `si_addr` loses its tag unless the handler was installed with `SA_EXPOSE_TAGBITS`
+  (a breakpoint's `SIGTRAP` keeps it); the frame's `fault_address` never has one. A signal
+  handler's address and a `sigreturn`'s PC may carry a tag; the thread runs at the address
+  without it, as the exception return does.
+
+There is no MTE: the control's other bits (the check-fault modes, the tag mask) are `EINVAL`,
+as on a kernel built without it, and `AT_HWCAP2` does not advertise it.
+
 ## Terminals
 
 [`objects/tty.rs`](../../crates/linux-personality/src/objects/tty.rs) implements the `n_tty` line

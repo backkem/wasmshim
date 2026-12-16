@@ -48,6 +48,11 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   directory at `/`, or `..` back up out of a directory reached through `/proc/self/fd/<n>/`) is
   `ENOENT`. A symlink in the VFS whose target is under `/proc` (`log -> /dev/stdout`,
   `d -> /proc/self/fd/3`) is followed by `open` only; `stat` and the other calls get `ENOENT`.
+- **A PC a debugger writes keeps its tag.** A register write through `Kernel::thread_cpu_mut`
+  that puts a tag in the PC leaves it there, and the next fetch faults at the tagged address,
+  where Linux's exception return drops it (bits 63:56 become copies of bit 55). A signal
+  handler's address and a `sigreturn`'s PC drop it here too
+  ([personality.md](design/personality.md#tagged-addresses)).
 - **The link of a directory removed while open** (`readlink /proc/self/fd/<n>`) reads `/`, where
   Linux gives its old path followed by ` (deleted)`. Paths through the link still reach the
   removed directory, as on Linux.

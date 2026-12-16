@@ -215,6 +215,10 @@ pub(crate) struct LinuxThread {
     /// The mask to restore after a signal handler interrupts `rt_sigsuspend`.
     pub saved_mask: Option<u64>,
     pub altstack: [u64; 3],
+    /// The tagged-address ABI is on (`PR_SET_TAGGED_ADDR_CTRL`, arm64's `TIF_TAGGED_ADDR`):
+    /// the kernel's own accesses of this thread's memory ignore the top byte of a user
+    /// pointer. Kept by `clone` and `fork`, cleared by `execve`.
+    pub tagged_addr: bool,
     /// The name this thread gave itself (`PR_SET_NAME`; diagnostics only, the process's
     /// `comm` keeps its current semantics).
     pub name: Vec<u8>,
@@ -231,6 +235,7 @@ impl LinuxThread {
             sigwait: None,
             saved_mask: None,
             altstack: [0, 0, 2],
+            tagged_addr: false,
             name: Vec::new(),
         }
     }
@@ -595,6 +600,41 @@ impl Kernel {
         self.core.requeue(from, to, limit)
     }
 
+    /// Runs `f`, the kernel acting for `tid`, with its accesses of the thread's memory as the
+    /// thread's tagged-address ABI has them: a user pointer's top byte ignored while it is on
+    /// (arm64's `access_ok` and `__uaccess_mask_ptr` under `TIF_TAGGED_ADDR`), part of the
+    /// address, out of range and so `EFAULT`, while it is off. The setting is the address
+    /// space's, so it is put back after (on the space the thread had, should `f` replace it).
+    pub(crate) fn as_thread<R>(&mut self, tid: Tid, f: impl FnOnce(&mut Self) -> R) -> R {
+        let mm = match self.core.tasks.get(&tid) {
+            Some(t) if t.tagged_addr => self.procs.get(&t.pid).map(|p| p.mm.clone()),
+            _ => None,
+        };
+        let Some(mm) = mm else {
+            return f(self);
+        };
+        let was = mm.borrow_mut().mem.set_top_byte_ignore(true);
+        let r = f(self);
+        if !was {
+            mm.borrow_mut().mem.set_top_byte_ignore(false);
+        }
+        r
+    }
+
+    /// Whether the kernel acting for `tid` may access `addr` at all (arm64's `access_ok`, which
+    /// sees the top byte unless the thread's tagged-address ABI is on), and the address it
+    /// reaches. Only for what checks a pointer without accessing it (a futex key); accesses
+    /// themselves follow [`Kernel::as_thread`].
+    pub(crate) fn user_addr(&self, tid: Tid, addr: u64) -> Option<u64> {
+        let tagged = self.core.tasks.get(&tid).is_some_and(|t| t.tagged_addr);
+        let at = if tagged {
+            crate::uaccess::untagged_addr(addr)
+        } else {
+            addr
+        };
+        (at < self.mm(tid).borrow().mem.address_limit()).then_some(at)
+    }
+
     /// Queues a diagnostic line for the host.
     pub(crate) fn diag(&mut self, line: String) {
         self.core.diag(line);
@@ -692,15 +732,15 @@ impl wasmshim_kernel::Personality for Machine<'_> {
     }
 
     fn syscall(&mut self, tid: Tid, frame: SyscallFrame, host: &mut dyn Host) -> Flow {
-        self.0.dispatch(tid, frame, host)
+        self.0.as_thread(tid, |k| k.dispatch(tid, frame, host))
     }
 
     fn fault(&mut self, tid: Tid, fault: Fault, host: &mut dyn Host) {
-        self.0.fault_signal(tid, fault, host);
+        self.0.as_thread(tid, |k| k.fault_signal(tid, fault, host));
     }
 
     fn exit_thread(&mut self, tid: Tid, code: i32) {
-        self.0.exit_thread(tid, code);
+        self.0.as_thread(tid, |k| k.exit_thread(tid, code));
     }
 
     fn exit_group(&mut self, tid: Tid, code: i32) {
@@ -733,7 +773,7 @@ impl wasmshim_kernel::Personality for Machine<'_> {
     }
 
     fn before_run(&mut self, tid: Tid, host: &mut dyn Host) -> bool {
-        self.0.deliver_signals(tid, host)
+        self.0.as_thread(tid, |k| k.deliver_signals(tid, host))
     }
 
     fn after_syscall(&mut self, host: &mut dyn Host) {

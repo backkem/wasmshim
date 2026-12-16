@@ -38,6 +38,7 @@ use crate::fd::{FdTable, FileRef};
 use crate::host::Host;
 use crate::kernel::{Kernel, Linux, Pid, Tid, WaitKey};
 use crate::mm::AddressSpace;
+use crate::uaccess::untagged_addr;
 
 /// What happens to the calling thread after a syscall: the substrate's flow (`Ret`, `Exec`
 /// after `execve`, `Block`, `ExitThread` for `exit`, `ExitGroup` for `exit_group`).
@@ -296,11 +297,16 @@ impl Kernel {
             // ---- memory ----
             Sysno::brk => self.sys_brk(tid, a[0]),
             Sysno::mmap => self.sys_mmap(tid, a[0], a[1], a[2], a[3], a[4], a[5], host),
-            Sysno::munmap => self.sys_munmap(tid, a[0], a[1], host),
-            Sysno::msync => self.sys_msync(tid, a[0], a[1], a[2], host),
-            Sysno::mprotect => self.sys_mprotect(tid, a[0], a[1], a[2]),
-            Sysno::mremap => self.sys_mremap(tid, a[0], a[1], a[2], a[3], a[4], host),
-            Sysno::madvise => self.sys_madvise(tid, a[0], a[1], a[2]),
+            // Address-space management takes a tagged pointer whatever the thread's ABI
+            // (`untagged_addr`), except where a mapping is made: `brk`, `mmap` and
+            // `mremap`'s new address (`tagged-address-abi.rst`).
+            Sysno::munmap => self.sys_munmap(tid, untagged_addr(a[0]), a[1], host),
+            Sysno::msync => self.sys_msync(tid, untagged_addr(a[0]), a[1], a[2], host),
+            Sysno::mprotect => self.sys_mprotect(tid, untagged_addr(a[0]), a[1], a[2]),
+            Sysno::mremap => {
+                self.sys_mremap(tid, untagged_addr(a[0]), a[1], a[2], a[3], a[4], host)
+            }
+            Sysno::madvise => self.sys_madvise(tid, untagged_addr(a[0]), a[1], a[2]),
             Sysno::mlock | Sysno::munlock | Sysno::mlockall | Sysno::munlockall | Sysno::mlock2 => {
                 Ok(0)
             }
@@ -308,7 +314,7 @@ impl Kernel {
             Sysno::memfd_create => self.sys_memfd_create(tid, a[0], a[1], host),
             Sysno::shmget => self.sys_shmget(tid, a[0], a[1], a[2], host),
             Sysno::shmat => self.sys_shmat(tid, a[0], a[1], a[2], host),
-            Sysno::shmdt => self.sys_shmdt(tid, a[0], host),
+            Sysno::shmdt => self.sys_shmdt(tid, untagged_addr(a[0]), host),
             Sysno::shmctl => self.sys_shmctl(tid, a[0], a[1], a[2], host),
             Sysno::semget => self.sys_semget(tid, a[0], a[1], a[2], host),
             Sysno::semop => self.sys_semtimedop(tid, a[0], a[1], a[2], 0, host),
@@ -352,7 +358,7 @@ impl Kernel {
             Sysno::setpgid => self.sys_setpgid(tid, a[0], a[1]),
             Sysno::getsid => Ok(u64::from(self.procs[&self.pid_of(tid)].sid)),
             Sysno::setsid => self.sys_setsid(tid),
-            Sysno::prctl => self.sys_prctl(tid, a[0], a[1]),
+            Sysno::prctl => self.sys_prctl(tid, a[0], [a[1], a[2], a[3], a[4]]),
             Sysno::prlimit64 => self.sys_prlimit64(tid, a[0], a[1], a[2], a[3]),
             Sysno::getrlimit => self.sys_prlimit64(tid, 0, a[0], 0, a[1]),
             Sysno::setrlimit => Ok(0),

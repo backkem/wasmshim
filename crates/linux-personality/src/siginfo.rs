@@ -82,6 +82,17 @@ impl SigInfo {
         }
     }
 
+    /// As a handler gets it (`hide_si_addr_tag_bits`): a fault's `si_addr` without its tag,
+    /// unless the handler asked for it (`expose`: `SA_EXPOSE_TAGBITS`) or the fault is a
+    /// breakpoint's (arm64 keeps every bit of those, for historical reasons).
+    pub fn hide_addr_tag(self, expose: bool) -> Self {
+        let addr = self.fault_addr();
+        if expose || addr == 0 || (self.signo() == sig::SIGTRAP && self.code() == sig::TRAP_BRKPT) {
+            return self;
+        }
+        self.put64(16, crate::uaccess::untagged_addr(addr))
+    }
+
     /// `si_code`.
     pub fn code(&self) -> i32 {
         self.get32(8) as i32

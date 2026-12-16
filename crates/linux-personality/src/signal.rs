@@ -310,10 +310,10 @@ impl Kernel {
         };
         let (s, code, addr, what) = match fault {
             Fault::Memory { fault, .. }
-                if self
-                    .procs
-                    .get(&pid)
-                    .is_some_and(|p| p.mm.borrow().beyond_object(fault.addr, fault.access)) =>
+                if self.procs.get(&pid).is_some_and(|p| {
+                    let at = crate::uaccess::untagged_addr(fault.addr);
+                    p.mm.borrow().beyond_object(at, fault.access)
+                }) =>
             {
                 (
                     sig::SIGBUS,
@@ -409,6 +409,7 @@ impl Kernel {
             ThreadState::Blocked(_) => t.sigmask,
         };
         let mut buf = vec![0u8; SIGFRAME_SIZE as usize];
+        let info = info.hide_addr_tag(a.flags & sig::SA_EXPOSE_TAGBITS != 0);
         buf[..SIGINFO_SIZE as usize].copy_from_slice(&info.raw);
         let uc = SIGINFO_SIZE as usize;
         let put = |b: &mut [u8], at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
@@ -420,7 +421,12 @@ impl Kernel {
         put(&mut buf, uc + 32, ss_size);
         put(&mut buf, uc + 40, saved_mask);
         let mc = uc + MCONTEXT as usize;
-        put(&mut buf, mc, info.fault_addr());
+        // `uc_mcontext.fault_address` never holds a tag (`set_thread_esr` takes it untagged).
+        put(
+            &mut buf,
+            mc,
+            crate::uaccess::untagged_addr(info.fault_addr()),
+        );
         for (i, x) in ctx.x.iter().enumerate() {
             put(&mut buf, mc + 8 + 8 * i, *x);
         }
@@ -454,7 +460,7 @@ impl Kernel {
             crate::mm::SIGTRAMP
         };
         ctx.sp = frame;
-        ctx.pc = a.handler;
+        ctx.pc = crate::uaccess::return_pc(a.handler);
         let t = self.core.tasks.get_mut(&tid).ok_or(Errno::ESRCH)?;
         t.cpu.set_context(&CpuContext::A64(ctx));
         t.saved_mask = None;
@@ -503,7 +509,7 @@ impl Kernel {
             ctx.x[i] = get(mc + 8 + 8 * i);
         }
         ctx.sp = get(mc + 256);
-        ctx.pc = get(mc + 264);
+        ctx.pc = crate::uaccess::return_pc(get(mc + 264));
         ctx.flags = get(mc + 272) & 0xf000_0000;
         let fp = mc + 288;
         if u32::from_le_bytes(buf[fp..fp + 4].try_into().unwrap_or_default()) == FPSIMD_MAGIC {

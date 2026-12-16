@@ -51,7 +51,7 @@ pub use wasmshim_snapshot::Snapshot;
 /// The snapshot container's kind for a Linux machine.
 pub const SNAPSHOT_KIND: &str = "linux";
 /// The body's version: bumped when what the body holds changes meaning.
-pub const SNAPSHOT_VERSION: u64 = 4;
+pub const SNAPSHOT_VERSION: u64 = 5;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
@@ -98,6 +98,7 @@ impl Ckpt for LinuxThread {
         self.sigwait.save(w);
         self.saved_mask.save(w);
         self.altstack.save(w);
+        self.tagged_addr.save(w);
         self.name.save(w);
     }
     fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
@@ -109,6 +110,7 @@ impl Ckpt for LinuxThread {
             sigwait: Ckpt::load(r)?,
             saved_mask: Ckpt::load(r)?,
             altstack: Ckpt::load(r)?,
+            tagged_addr: Ckpt::load(r)?,
             name: Ckpt::load(r)?,
         })
     }
@@ -2071,6 +2073,7 @@ mod tests {
         cpu.1 = 1000;
         let mut t = Thread::new(pid1, Box::new(cpu), 0, LinuxThread::new(pid1, 1 << 9));
         t.pending.push(SigInfo::new(12, 0));
+        t.tagged_addr = true;
         k.add_thread(t);
         let pid2 = k.alloc_pid();
         let p2 = process(&mut k, pid1, fds);
@@ -2107,6 +2110,10 @@ mod tests {
         let bytes = saved(&mut k);
         let mut d = restored(&bytes).unwrap();
         assert_eq!(saved(&mut d), bytes, "restore, then save: the same bytes");
+        assert!(
+            d.core.tasks[&1].tagged_addr && !d.core.tasks[&2].tagged_addr,
+            "each thread keeps its tagged-address ABI"
+        );
 
         {
             let (p1, p2) = (&d.procs[&1], &d.procs[&2]);

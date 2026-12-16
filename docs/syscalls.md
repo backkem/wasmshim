@@ -99,7 +99,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 |---|---|
 | `brk` | |
 | `mmap` | Deterministic top-down placement, no randomisation. `MAP_SHARED` mappings share pages with the file's `read`/`write`. |
-| `munmap`, `mprotect` | |
+| `munmap`, `mprotect` | A tagged address is taken without its tag, as `madvise`, `msync`, `mremap`'s old address and `shmdt` take one ([personality.md](design/personality.md#tagged-addresses)); `mmap` and `brk` never are. |
 | `mremap` | `MREMAP_FIXED` and `MREMAP_DONTUNMAP` are `EINVAL`. |
 | `madvise` | `MADV_DONTNEED` drops private pages: anonymous ones read back as zeros, those of a private file mapping (ELF segments included) as the file, found again by its path; `MADV_FREE` zeroes private pages; `MADV_REMOVE` punches shared mappings; other valid advice returns 0 without effect, unknown advice is `EINVAL`. |
 | `msync` | Checks its arguments; shared mappings are their objects, so there is nothing to write. |
@@ -125,7 +125,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `getgroups`, `setgroups` | |
 | `capget` | Root's capabilities: effective while the effective uid is 0, permitted while any of the real, effective or saved uids is 0. |
 | `capset` | Returns 0 without effect. |
-| `prctl` | `PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_DUMPABLE` (1); `PR_SET_PDEATHSIG` and `PR_SET_DUMPABLE` accepted without effect; anything else is `EINVAL`. |
+| `prctl` | `PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_DUMPABLE` (1); `PR_SET_TAGGED_ADDR_CTRL` and `PR_GET_TAGGED_ADDR_CTRL` with `PR_TAGGED_ADDR_ENABLE` alone (no MTE: its bits are `EINVAL`), per thread ([personality.md](design/personality.md#tagged-addresses)); `PR_SET_PDEATHSIG` and `PR_SET_DUMPABLE` accepted without effect; anything else is `EINVAL`. |
 | `prlimit64`, `getrlimit` | Fixed values (`RLIMIT_NOFILE` 1024, `RLIMIT_NPROC` 4096, `RLIMIT_STACK` 8 MiB, `RLIMIT_CORE` 0, others unlimited); a new limit is ignored. |
 | `setrlimit` | Returns 0 without effect. |
 | `getrusage` | Only `ru_utime`, of the calling thread, whatever `who` says. |
@@ -198,7 +198,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 
 | Call | Note |
 |---|---|
-| `futex` | `FUTEX_WAIT`, `FUTEX_WAKE`, their `_BITSET` forms, `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`; private and shared alike. Priority-inheritance operations and `FUTEX_WAKE_OP` are `ENOSYS`. |
+| `futex` | `FUTEX_WAIT`, `FUTEX_WAKE`, their `_BITSET` forms, `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`; private and shared alike. Priority-inheritance operations and `FUTEX_WAKE_OP` are `ENOSYS`. Every address is checked first (`EFAULT`, a tagged one too unless the thread enabled the tagged-address ABI); a private futex is keyed by the address as given. |
 | `shmget`, `shmat`, `shmdt`, `shmctl` | |
 | `semget`, `semop`, `semtimedop`, `semctl` | `SEM_UNDO` adjustments applied at exit. |
 | `msgget`, `msgsnd`, `msgrcv`, `msgctl` | |

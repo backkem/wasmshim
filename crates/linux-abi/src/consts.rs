@@ -317,6 +317,8 @@ pub mod signal {
     pub const SA_NOCLDSTOP: u64 = 0x1;
     pub const SA_NOCLDWAIT: u64 = 0x2;
     pub const SA_SIGINFO: u64 = 0x4;
+    /// A fault's `si_addr` keeps its tag (bits 63:56; `tagged-address-abi.rst`).
+    pub const SA_EXPOSE_TAGBITS: u64 = 0x800;
     pub const SA_RESTORER: u64 = 0x0400_0000;
     pub const SA_ONSTACK: u64 = 0x0800_0000;
     pub const SA_RESTART: u64 = 0x1000_0000;
@@ -606,6 +608,11 @@ pub mod prctl {
     pub const PR_SET_DUMPABLE: u64 = 4;
     pub const PR_SET_NAME: u64 = 15;
     pub const PR_GET_NAME: u64 = 16;
+    /// The tagged-address ABI (`Documentation/arch/arm64/tagged-address-abi.rst`).
+    pub const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
+    pub const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
+    /// The one control bit a kernel without MTE takes.
+    pub const PR_TAGGED_ADDR_ENABLE: u64 = 1;
 }
 
 /// `preadv2`/`pwritev2` flags.

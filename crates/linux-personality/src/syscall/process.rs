@@ -73,6 +73,8 @@ impl Kernel {
                 self.core.retired_dead += before;
                 thread.clear_child_tid = 0;
                 thread.altstack = [0, 0, 2];
+                // `flush_tagged_addr_state`: a new program starts with the ABI off.
+                thread.tagged_addr = false;
             }
         }
         match result {
@@ -130,9 +132,32 @@ impl Kernel {
         Ok(u64::from(pid))
     }
 
-    pub(super) fn sys_prctl(&mut self, tid: Tid, option: u64, arg: u64) -> SysResult {
+    pub(super) fn sys_prctl(&mut self, tid: Tid, option: u64, args: [u64; 4]) -> SysResult {
         let pid = self.pid_of(tid);
+        let arg = args[0];
         match option {
+            prctl::PR_SET_TAGGED_ADDR_CTRL => {
+                // kernel/sys.c, then arm64's `set_tagged_addr_ctrl`: without MTE the enable
+                // bit is the only one taken (the MTE bits are refused as a kernel without MTE
+                // refuses them).
+                if args[1..] != [0; 3] || arg & !prctl::PR_TAGGED_ADDR_ENABLE != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let t = self.core.tasks.get_mut(&tid).ok_or(Errno::ESRCH)?;
+                t.tagged_addr = arg & prctl::PR_TAGGED_ADDR_ENABLE != 0;
+                Ok(0)
+            }
+            prctl::PR_GET_TAGGED_ADDR_CTRL => {
+                if args != [0; 4] {
+                    return Err(Errno::EINVAL);
+                }
+                let t = self.core.tasks.get(&tid).ok_or(Errno::ESRCH)?;
+                Ok(if t.tagged_addr {
+                    prctl::PR_TAGGED_ADDR_ENABLE
+                } else {
+                    0
+                })
+            }
             prctl::PR_SET_NAME => {
                 let name = crate::uaccess::read_cstr_max(
                     self.mm(tid).borrow_mut().mem.as_mut(),

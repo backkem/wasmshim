@@ -51,6 +51,7 @@ impl Kernel {
         };
         let parent_pid = parent_thread.pid;
         let sigmask = parent_thread.sigmask;
+        let tagged_addr = parent_thread.tagged_addr;
         let mut cpu = parent_thread.cpu.duplicate();
         // The copy carries the parent's counter: this thread's own work starts from here.
         let retired_base = cpu.retired();
@@ -125,6 +126,8 @@ impl Kernel {
             let _ = write_u32(pmm.borrow_mut().mem.as_mut(), ptid, child);
         }
         let mut ext = LinuxThread::new(child_pid, sigmask);
+        // `copy_thread` keeps the thread flags, `TIF_TAGGED_ADDR` among them.
+        ext.tagged_addr = tagged_addr;
         if flags & clone::CLONE_CHILD_CLEARTID != 0 {
             ext.clear_child_tid = ctid;
         }

@@ -39,7 +39,8 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use wasmshim_cpu::{
-    A64Context, CpuContext, Event, GuestCpu, GuestMemory, PagedMemory, SyscallFrame,
+    A64Context, Access, CpuContext, Event, Fault, GuestCpu, GuestMemory, MemFault, MemFaultKind,
+    PagedMemory, SyscallFrame,
 };
 use wasmshim_linux::vfs::{Vfs, index};
 use wasmshim_linux::{
@@ -481,11 +482,21 @@ enum Request {
         thread: bool,
     },
     Panicked(Box<dyn Any + Send>),
+    /// A load (or store) of `addr` that faults: the program goes on after any handler.
+    Fault {
+        addr: u64,
+        write: bool,
+    },
 }
 
 /// What the CPU answers.
 enum Reply {
-    Ret { value: u64, signals: Vec<u32> },
+    Ret {
+        value: u64,
+        signals: Vec<u32>,
+        /// `si_addr` and `uc_mcontext.fault_address` of each `SIGSEGV` and `SIGBUS` handled.
+        faults: Vec<(u64, u64)>,
+    },
     Read(Option<Vec<u8>>),
     Wrote(bool),
 }
@@ -511,6 +522,7 @@ pub struct ScriptedCpu {
     exec_pending: bool,
     /// Signals whose handler ran since the program last heard from the CPU.
     signals: Vec<u32>,
+    faults: Vec<(u64, u64)>,
 }
 
 impl ScriptedCpu {
@@ -525,6 +537,7 @@ impl ScriptedCpu {
             child: RefCell::new(None),
             exec_pending: false,
             signals: Vec::new(),
+            faults: Vec::new(),
         }
     }
 
@@ -595,6 +608,26 @@ impl ScriptedCpu {
                 }
                 // The program failed an assertion: fail the test with its message.
                 Request::Panicked(payload) => panic::resume_unwind(payload),
+                Request::Fault { addr, write } => {
+                    // At SVC_PC, as a system call returning 0 once the handler returns.
+                    let pc = SVC_PC + 4;
+                    self.inflight = Some(SyscallFrame {
+                        number: u64::MAX,
+                        pc,
+                        args: [0; 6],
+                    });
+                    self.ctx.pc = pc;
+                    self.ctx.x[0] = 0;
+                    self.retired += 1;
+                    return Event::Fault(Fault::Memory {
+                        pc,
+                        fault: MemFault {
+                            addr,
+                            access: if write { Access::Write } else { Access::Read },
+                            kind: MemFaultKind::Unmapped,
+                        },
+                    });
+                }
             }
         }
     }
@@ -605,6 +638,12 @@ impl GuestCpu for ScriptedCpu {
         if self.ctx.pc == HANDLER {
             // A signal handler "runs": note the signal and return from it.
             self.signals.push(self.ctx.x[0] as u32);
+            // Its `siginfo_t` (x1) and `ucontext_t` (x2), as an `SA_SIGINFO` handler reads them.
+            if [11, 7].contains(&self.ctx.x[0]) {
+                let si_addr = mem.read_u64(self.ctx.x[1] + 16).unwrap_or(u64::MAX);
+                let fault_address = mem.read_u64(self.ctx.x[2] + 176).unwrap_or(u64::MAX);
+                self.faults.push((si_addr, fault_address));
+            }
             self.ctx.pc = HANDLER + 4;
             self.retired += 1;
             return Event::Syscall(SyscallFrame {
@@ -636,6 +675,7 @@ impl GuestCpu for ScriptedCpu {
                         let reply = Reply::Ret {
                             value: self.ctx.x[0],
                             signals: std::mem::take(&mut self.signals),
+                            faults: std::mem::take(&mut self.faults),
                         };
                         if tx.send(reply).is_err() {
                             panic!("the program's thread is gone");
@@ -698,6 +738,7 @@ impl GuestCpu for ScriptedCpu {
             child: RefCell::new(None),
             exec_pending: false,
             signals: Vec::new(),
+            faults: Vec::new(),
         })
     }
 }
@@ -715,6 +756,7 @@ fn program_thread(start: Start, tx: Sender<Request>, rx: Receiver<Reply>) {
         arena: arena.unwrap_or(Arena { next: 0, end: 0 }),
         thread,
         signals: Vec::new(),
+        faults: Vec::new(),
     };
     let ended = panic::catch_unwind(AssertUnwindSafe(|| {
         if arena.is_none() {
@@ -744,6 +786,7 @@ pub struct Guest {
     /// A thread of a process (it ends with `exit`) rather than a process.
     thread: bool,
     signals: Vec<u32>,
+    faults: Vec<(u64, u64)>,
 }
 
 /// The CPU is gone (the process was killed or ended): unwind this thread quietly.
@@ -777,7 +820,12 @@ impl Guest {
             child,
             exec,
         }) {
-            Reply::Ret { value, signals } => {
+            Reply::Ret {
+                value,
+                signals,
+                faults,
+            } => {
+                self.faults.extend(faults);
                 self.signals.extend(signals);
                 value as i64
             }
@@ -809,6 +857,29 @@ impl Guest {
     /// Signals whose handler ([`HANDLER`]) ran since the last call, in delivery order.
     pub fn signals(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.signals)
+    }
+
+    /// A load (`write`: a store) of `addr` that faults, as user code's would; returns once a
+    /// handler returned (a process with none is killed).
+    pub fn fault(&mut self, addr: u64, write: bool) -> i64 {
+        match self.ask(Request::Fault { addr, write }) {
+            Reply::Ret {
+                value,
+                signals,
+                faults,
+            } => {
+                self.signals.extend(signals);
+                self.faults.extend(faults);
+                value as i64
+            }
+            _ => unreachable!("a fault's reply is its handler's return"),
+        }
+    }
+
+    /// `si_addr` and `uc_mcontext.fault_address` of each `SIGSEGV` and `SIGBUS` handled (by
+    /// [`HANDLER`], with `SA_SIGINFO`) since the last call.
+    pub fn fault_addresses(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.faults)
     }
 
     // ---- memory ----

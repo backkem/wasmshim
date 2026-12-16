@@ -19,14 +19,18 @@ const SHARED_FUTEX: u64 = 1 << 63;
 
 impl Kernel {
     /// A futex word in a shared mapping is keyed by its memory object (so processes sharing it
-    /// wake each other); any other word by its address space.
-    fn futex_key(&self, tid: Tid, addr: u64) -> WaitKey {
+    /// wake each other); any other word by its address space and its address as given, tag
+    /// and all (`get_futex_key` keys a private futex by the pointer it was handed). `EFAULT`
+    /// where the kernel may not access the word at all (a tagged pointer without the
+    /// tagged-address ABI).
+    fn futex_key(&self, tid: Tid, addr: u64) -> Result<WaitKey, Errno> {
+        let at = self.user_addr(tid, addr).ok_or(Errno::EFAULT)?;
         let mm = self.mm(tid);
         let mm = mm.borrow();
-        match mm.shared_at(addr) {
+        Ok(match mm.shared_at(at) {
             Some((obj, off)) => WaitKey::Futex(SHARED_FUTEX | obj.id, off),
             None => WaitKey::Futex(mm.id, addr),
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -45,7 +49,21 @@ impl Kernel {
         if !uaddr.is_multiple_of(4) {
             return Flow::Ret(Errno::EINVAL.ret());
         }
-        let key = self.futex_key(tid, uaddr);
+        let known = [
+            futex::FUTEX_WAIT,
+            futex::FUTEX_WAIT_BITSET,
+            futex::FUTEX_WAKE,
+            futex::FUTEX_WAKE_BITSET,
+            futex::FUTEX_REQUEUE,
+            futex::FUTEX_CMP_REQUEUE,
+        ];
+        if !known.contains(&cmd) {
+            return Flow::Ret(Errno::ENOSYS.ret());
+        }
+        let key = match self.futex_key(tid, uaddr) {
+            Ok(k) => k,
+            Err(e) => return Flow::Ret(e.ret()),
+        };
         match cmd {
             futex::FUTEX_WAIT | futex::FUTEX_WAIT_BITSET => {
                 let bitset = if cmd == futex::FUTEX_WAIT {
@@ -106,6 +124,11 @@ impl Kernel {
                 Flow::Ret(n as u64)
             }
             futex::FUTEX_REQUEUE | futex::FUTEX_CMP_REQUEUE => {
+                // Both keys before anything (`futex_requeue`).
+                let key2 = match self.futex_key(tid, uaddr2) {
+                    Ok(k) => k,
+                    Err(e) => return Flow::Ret(e.ret()),
+                };
                 if cmd == futex::FUTEX_CMP_REQUEUE {
                     match self.mm(tid).borrow().mem.read_u32(uaddr) {
                         Ok(v) if v == val3 as u32 => {}
@@ -115,7 +138,6 @@ impl Kernel {
                 }
                 let woken = self.wake(key, (val as u32) as usize, u32::MAX);
                 // For the requeue ops, the timeout argument is the requeue limit (`val2`).
-                let key2 = self.futex_key(tid, uaddr2);
                 let moved = self.requeue(key, key2, (timeout as u32) as usize);
                 Flow::Ret(
                     (woken

@@ -86,3 +86,22 @@ pub fn read_str_array(mem: &mut dyn GuestMemory, addr: u64) -> Result<Vec<Vec<u8
     }
     Ok(out)
 }
+
+/// arm64's `untagged_addr`: a user pointer (bit 55 clear) without its tag (bits 63:56); any
+/// other value as it is. What the kernel takes of an address it manages and does not access
+/// (`munmap`, `mprotect`, ...; `Documentation/arch/arm64/tagged-address-abi.rst`), whatever
+/// the thread's tagged-address ABI.
+pub(crate) const fn untagged_addr(addr: u64) -> u64 {
+    if addr & (1 << 55) == 0 {
+        wasmshim_cpu::untagged(addr)
+    } else {
+        addr
+    }
+}
+
+/// The PC an exception return to user code gives for `pc` (the Arm ARM's `BranchAddr` with
+/// TBI0 set, as Linux runs user code): bits 63:56 copies of bit 55. A signal handler's address
+/// and a `sigreturn`'s PC may carry a tag; the thread runs at the address without it.
+pub(crate) const fn return_pc(pc: u64) -> u64 {
+    ((pc << 8) as i64 >> 8) as u64
+}
