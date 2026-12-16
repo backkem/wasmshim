@@ -1618,6 +1618,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmshim-linux-selinux"
+version = "0.0.0"
+dependencies = [
+ "wasmshim-linux-abi",
+]
+
+[[package]]
 name = "wasmshim-run"
 version = "0.0.0"
 dependencies = [

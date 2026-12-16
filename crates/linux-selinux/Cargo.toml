@@ -1,0 +1,14 @@
+[package]
+name = "wasmshim-linux-selinux"
+version = "0.0.0"
+description = "Linux's SELinux security server (security/selinux/ss) as a state machine a Linux personality embeds."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wasmshim-linux-abi.workspace = true
+
+[lints]
+workspace = true
