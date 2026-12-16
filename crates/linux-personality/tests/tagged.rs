@@ -155,8 +155,19 @@ fn address_space_management_ignores_the_tag_and_mappings_are_never_made_at_one()
         let brk = g.syscall(Sysno::brk, &[0]);
         assert_eq!(g.syscall(Sysno::brk, &[tag(2, brk as u64 + PAGE)]), brk);
         assert_eq!(g.syscall(Sysno::brk, &[0]), brk, "the break did not move");
-        // mremap's tagged new address (MREMAP_FIXED) is EINVAL on Linux; here MREMAP_FIXED is
-        // EINVAL whatever the address (syscalls.md), so it says nothing of tags.
+        // mremap's tagged new address (MREMAP_FIXED) is EINVAL, and nothing moves.
+        let b = anon(g, 1);
+        let to = anon(g, 1);
+        let fixed_move = 1 | 2; // MREMAP_MAYMOVE | MREMAP_FIXED
+        assert_eq!(
+            g.syscall(Sysno::mremap, &[b, PAGE, PAGE, fixed_move, tag(2, to)]),
+            -EINVAL
+        );
+        assert_eq!(
+            g.syscall(Sysno::mremap, &[b, PAGE, PAGE, fixed_move, to]),
+            to as i64,
+            "the same address untagged"
+        );
     });
 }
 

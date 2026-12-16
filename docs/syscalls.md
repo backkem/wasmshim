@@ -100,7 +100,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `brk` | |
 | `mmap` | Deterministic top-down placement, no randomisation. `MAP_SHARED` mappings share pages with the file's `read`/`write`. |
 | `munmap`, `mprotect` | A tagged address is taken without its tag, as `madvise`, `mincore`, `msync`, `mremap`'s old address and `shmdt` take one ([personality.md](design/personality.md#tagged-addresses)); `mmap` and `brk` never are. |
-| `mremap` | `MREMAP_FIXED` and `MREMAP_DONTUNMAP` are `EINVAL`. |
+| `mremap` | `MREMAP_FIXED` moves the pages to the new address, unmapping what was there first, as `mremap_to`; `MREMAP_DONTUNMAP` is `EINVAL`. |
 | `madvise` | `MADV_DONTNEED` drops private pages: anonymous ones read back as zeros, those of a private file mapping (ELF segments included) as the file, found again by its path; `MADV_FREE` zeroes private pages; `MADV_REMOVE` punches shared mappings; other valid advice returns 0 without effect, unknown advice is `EINVAL`. |
 | `mincore` | Every mapped page is resident (nothing is paged out): 1 for each, whatever the mapping; a hole is `ENOMEM` after the pages before it are answered. A tagged address is taken without its tag. |
 | `msync` | Checks its arguments; shared mappings are their objects, so there is nothing to write. |

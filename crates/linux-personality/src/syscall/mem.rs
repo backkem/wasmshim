@@ -369,16 +369,38 @@ impl Kernel {
         {
             return Err(Errno::EINVAL);
         }
-        if flags & mremap::MREMAP_FIXED != 0 {
-            // MREMAP_FIXED is not implemented.
+        // MREMAP_FIXED: the pages go to `new_addr`, whatever was there unmapped first
+        // (mm/mremap.c, `mremap_to`); it needs MREMAP_MAYMOVE.
+        let fixed = flags & mremap::MREMAP_FIXED != 0;
+        if fixed && flags & mremap::MREMAP_MAYMOVE == 0 {
             return Err(Errno::EINVAL);
         }
-        let _ = new_addr;
-        let old_len = page_up(old_len);
+        let mut old_len = page_up(old_len);
         let new_len = page_up(new_len);
         let mm = self.mm(tid);
         let mut mm = mm.borrow_mut();
+        if fixed {
+            // `mremap_to`'s order: the new range's checks, the two ranges apart, the new range
+            // unmapped, a shrink's tail unmapped; then the old mapping looked up.
+            let limit = mm.mem.address_limit();
+            if new_addr & PAGE_MASK != 0 || new_len > limit || new_addr > limit - new_len {
+                return Err(Errno::EINVAL);
+            }
+            if old.saturating_add(old_len) > new_addr && new_addr + new_len > old {
+                return Err(Errno::EINVAL);
+            }
+            mm.unmap(new_addr, new_addr + new_len)?;
+            if old_len > new_len {
+                let old_end = old.checked_add(old_len).ok_or(Errno::EFAULT)?;
+                mm.unmap(old + new_len, old_end)?;
+                old_len = new_len;
+            }
+        }
         let first = mm.vma_at(old).cloned().ok_or(Errno::EFAULT)?;
+        if fixed && new_addr < MMAP_MIN {
+            // As `mmap`'s MAP_FIXED below the lowest address a mapping may take.
+            return Err(Errno::EPERM);
+        }
         if old_len == 0 {
             // A second mapping of the same shared pages.
             let VmaKind::Shared {
@@ -393,7 +415,11 @@ impl Kernel {
             if flags & mremap::MREMAP_MAYMOVE == 0 {
                 return Err(Errno::EINVAL);
             }
-            let dst = mm.find_free(new_len).ok_or(Errno::ENOMEM)?;
+            let dst = if fixed {
+                new_addr
+            } else {
+                mm.find_free(new_len).ok_or(Errno::ENOMEM)?
+            };
             let at = offset + (old - first.start);
             mm.map_shared(
                 dst,
@@ -415,21 +441,27 @@ impl Kernel {
             // Linux moves one mapping at a time.
             return Err(Errno::EFAULT);
         }
-        if new_len <= old_len {
-            if new_len < old_len {
-                mm.unmap(old + new_len, old_end)?;
+        if !fixed {
+            if new_len <= old_len {
+                if new_len < old_len {
+                    mm.unmap(old + new_len, old_end)?;
+                }
+                return Ok(old);
             }
-            return Ok(old);
+            let grow_end = old.checked_add(new_len).ok_or(Errno::ENOMEM)?;
+            if grow_end <= mm.mem.address_limit() && mm.is_free(old_end, grow_end) {
+                Self::map_like(&mut mm, &first, old_end, grow_end, old_end - first.start)?;
+                return Ok(old);
+            }
+            if flags & mremap::MREMAP_MAYMOVE == 0 {
+                return Err(Errno::ENOMEM);
+            }
         }
-        let grow_end = old.checked_add(new_len).ok_or(Errno::ENOMEM)?;
-        if grow_end <= mm.mem.address_limit() && mm.is_free(old_end, grow_end) {
-            Self::map_like(&mut mm, &first, old_end, grow_end, old_end - first.start)?;
-            return Ok(old);
-        }
-        if flags & mremap::MREMAP_MAYMOVE == 0 {
-            return Err(Errno::ENOMEM);
-        }
-        let dst = mm.find_free(new_len).ok_or(Errno::ENOMEM)?;
+        let dst = if fixed {
+            new_addr
+        } else {
+            mm.find_free(new_len).ok_or(Errno::ENOMEM)?
+        };
         if shared {
             // The same pages at a new place.
             Self::map_like(&mut mm, &first, dst, dst + new_len, old - first.start)?;
