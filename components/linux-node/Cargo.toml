@@ -58,6 +58,10 @@ step-stats = ["wasmshim-aarch64-engine/step-stats"]
 # not: the host preopens where the file goes (`wasmshim-run --profile-out`). Built by
 # `cargo xtask build --profiler`.
 profile-out = ["dep:wasip2"]
+# Linux's binder driver and binderfs in the personality (`wasmshim-linux`'s `binder`): a node
+# whose programs `mount -t binder` and talk through `/dev/binderfs/binder`. `cargo xtask build
+# --binder`.
+binder = ["wasmshim-linux/binder"]
 
 [dependencies]
 wasmshim-cpu.workspace = true

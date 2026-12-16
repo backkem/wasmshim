@@ -11,6 +11,7 @@ right and the note is a bug.
 | [design/cpu.md](design/cpu.md) | Which A64 instructions decode and which are `Undefined`, the floating-point model, what the CPU reports. |
 | [design/personality.md](design/personality.md) | `wasmshim-linux`: the kernel object, VFS, processes, signals, terminals, sockets, `/proc`, and what is not modelled. |
 | [design/checkpoints.md](design/checkpoints.md) | The snapshot container, what a checkpoint saves, what blocks one, restoring, and the trust model. |
+| [design/binder.md](design/binder.md) | Linux's binder driver and binderfs behind the `binder` feature: turning it on, the driver as a state machine and the kernel around it, where it is not Linux's, checkpoints. |
 | [design/debug-hooks.md](design/debug-hooks.md) | Probes, stops and steps in the substrate, and the personality's typed debug API. |
 | [design/image-format.md](design/image-format.md) | The indexed tar image, recipes, the packer, and how a node reads its image. |
 | [design/node.md](design/node.md) | `components/linux-node`: imports, command line, features, the run loop, `NodeExt`, and `wasmshim-run`. |

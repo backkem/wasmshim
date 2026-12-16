@@ -33,7 +33,8 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 `io_uring_setup`, `ioprio_get`, `ioprio_set`, `kcmp`, `kexec_file_load`, `kexec_load`,
 `keyctl`, `landlock_add_rule`, `landlock_create_ruleset`, `landlock_restrict_self`,
 `listmount`, `lookup_dcookie`, `lsm_get_self_attr`, `lsm_list_modules`, `lsm_set_self_attr`,
-`map_shadow_stack`, `mbind`, `memfd_secret`, `migrate_pages`, `mount`,
+`map_shadow_stack`, `mbind`, `memfd_secret`, `migrate_pages`, `mount` (but binderfs with the
+`binder` feature: [design/binder.md](design/binder.md)),
 `mount_setattr`, `move_mount`, `move_pages`, `mseal`, `name_to_handle_at`, `nfsservctl`,
 `open_by_handle_at`, `open_tree`, `perf_event_open`, `personality`, `pivot_root`, `pkey_alloc`,
 `pkey_free`, `pkey_mprotect`, `process_madvise`, `process_mrelease`, `process_vm_readv`,
@@ -57,7 +58,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `lseek` | |
 | `dup`, `dup3` | |
 | `fcntl` | `F_DUPFD`(`_CLOEXEC`), `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL`, POSIX and OFD locks, `F_SETOWN`/`F_GETOWN` (recorded; `SIGIO` is never sent), `F_ADD_SEALS`/`F_GET_SEALS`, `F_GETPIPE_SZ` and `F_SETPIPE_SZ` (a pipe's capacity, 65536 until set: a power of two pages, one page at least, `EBUSY` below what it holds, `EINVAL` above 2 GiB, never `EPERM` since the guest has every capability; `EBADF` on anything but a pipe). Anything else (leases, `F_NOTIFY`) is `EINVAL`. |
-| `ioctl` | `FIOCLEX`, `FIONCLEX`, `FIOASYNC`, `FIONBIO`, `FIONREAD`; terminal requests on terminals (`TCSBRK`/`TCSBRKP`, `tcdrain`, wait for a bounded console's queued output, [personality.md](design/personality.md)); hidraw and framebuffer requests on those devices; on a socket of any family the interface requests `SIOCGIFCONF`, `SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFDSTADDR`, `SIOCGIFBRDADDR`, `SIOCGIFNETMASK`, `SIOCGIFMETRIC`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFTXQLEN`, `SIOCGIFMAP` (netdevice(7); the counters are not modelled), while every request that changes an interface or a route (`SIOCSIF*`, `SIOCADDRT`, `SIOCDELRT`) is `EPERM`: the interfaces are the provider's. Anything else is `ENOTTY`, as is every terminal request on host stdio. |
+| `ioctl` | `FIOCLEX`, `FIONCLEX`, `FIOASYNC`, `FIONBIO`, `FIONREAD`; terminal requests on terminals (`TCSBRK`/`TCSBRKP`, `tcdrain`, wait for a bounded console's queued output, [personality.md](design/personality.md)); hidraw and framebuffer requests on those devices; binder requests on binder devices and `BINDER_CTL_ADD` on `binder-control` (the `binder` feature, [design/binder.md](design/binder.md)); on a socket of any family the interface requests `SIOCGIFCONF`, `SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFDSTADDR`, `SIOCGIFBRDADDR`, `SIOCGIFNETMASK`, `SIOCGIFMETRIC`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFTXQLEN`, `SIOCGIFMAP` (netdevice(7); the counters are not modelled), while every request that changes an interface or a route (`SIOCSIF*`, `SIOCADDRT`, `SIOCDELRT`) is `EPERM`: the interfaces are the provider's. Anything else is `ENOTTY`, as is every terminal request on host stdio. |
 | `flock` | |
 | `pipe2` | A blocking write larger than `PIPE_BUF` (4096) returns a short count instead of blocking. |
 | `getdents64` | |

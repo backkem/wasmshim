@@ -22,7 +22,7 @@ snapshot::Snapshot            container: kind, version, meta, body, content-addr
 
 **The container** ([`wasmshim-snapshot`](../../crates/snapshot/src/lib.rs)) is one deterministic CBOR map
 ([`wasmshim-cbor`](../../crates/det-cbor/src/lib.rs)): `format`, `kind` (`"linux"`), `version` (the
-body's version, 7 for Linux), `meta` (text keys, scalar values: what the state is valid for),
+body's version, 8 for Linux, 9 with the `binder` feature), `meta` (text keys, scalar values: what the state is valid for),
 `body`, `pages` (`[key, digest]` pairs in increasing key order) and `chunks` (digest to bytes).
 A chunk is named by the SHA-256 of its bytes, so equal pages are stored once.
 `Snapshot::id` is the SHA-256 of the manifest (everything but the chunks): the same whether the
@@ -52,7 +52,10 @@ tagged-address ABI is on (`PR_SET_TAGGED_ADDR_CTRL`, version 5). An address spac
 names programs gave its anonymous mappings (`PR_SET_VMA_ANON_NAME`, version 6): a restored
 process reads the same `/proc/self/maps`. A pipe keeps the capacity `F_SETPIPE_SZ` gave it
 (version 7). A range registered with a userfaultfd keeps its registration and its missing
-pages, the pages that hold nothing, and the userfaultfd its features (version 8). Each address space and memory object gets its own key space
+pages, the pages that hold nothing, and the userfaultfd its features (version 8). With the
+`binder` feature the body ends with the binder driver's state, the descriptions it holds in
+flight, the processes' areas and the binderfs instances (version 9; [binder.md](binder.md)).
+Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 
 ## What is saved
@@ -61,7 +64,8 @@ Host stdio; VFS files and directories; pipes; `/proc` files (their generated con
 eventfds, timerfds, epoll sets, signalfds, pidfds, userfaultfds, inotify instances and watches; every
 address space; private file mappings (replayed from the restored filesystem); shared anonymous
 memory, files mapped shared and memfds (including ones unlinked while mapped); SysV shared
-memory; native AIO contexts; file locks; netlink sockets; HID devices and framebuffers with
+memory; native AIO contexts; file locks; netlink sockets; binder devices with everything the
+driver holds (with the `binder` feature); HID devices and framebuffers with
 their pending frames; local sockets (`AF_UNIX`, and loopback `AF_INET`/`AF_INET6`) unconnected,
 listening or connected, with queued bytes, datagrams and unaccepted connections; and provider
 sockets that are idle or listening with nothing queued, together with the provider's own

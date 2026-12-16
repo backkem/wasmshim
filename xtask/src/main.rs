@@ -208,7 +208,17 @@ fn build(args: &[String]) -> Result<()> {
             build_node(&root, None)?;
             println!("xtask build: {} (valid)", node.display());
         }
-        _ => bail!("usage: cargo xtask build [--profiler | --jit | --jit-model]"),
+        // The node with Linux's binder driver and binderfs (`binder`): a build of its own, so the
+        // plain node stays as it is.
+        [flag] if flag == "--binder" => {
+            let dir = root.join("target/binder");
+            std::fs::create_dir_all(&dir)?;
+            let node = dir.join("wasmshim_linux_node.wasm");
+            std::fs::copy(build_node_with(&root, None, &["binder"])?, &node)?;
+            build_node(&root, None)?;
+            println!("xtask build: {} (valid)", node.display());
+        }
+        _ => bail!("usage: cargo xtask build [--profiler | --jit | --jit-model | --binder]"),
     }
     Ok(())
 }
@@ -328,7 +338,8 @@ fn main() -> ExitCode {
         Some("check-deps") => check_deps(&args[1..]),
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
-            "usage: cargo xtask build [--profiler | --jit] | cargo xtask image <recipe> | \
+            "usage: cargo xtask build [--profiler | --jit | --jit-model | --binder] | \
+             cargo xtask image <recipe> | \
              cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] | \
              cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build] | \
              cargo xtask bench [--check] [--no-build] [--first N] [--later N] \
