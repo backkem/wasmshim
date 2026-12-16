@@ -33,7 +33,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 `io_uring_setup`, `ioprio_get`, `ioprio_set`, `kcmp`, `kexec_file_load`, `kexec_load`,
 `keyctl`, `landlock_add_rule`, `landlock_create_ruleset`, `landlock_restrict_self`,
 `listmount`, `lookup_dcookie`, `lsm_get_self_attr`, `lsm_list_modules`, `lsm_set_self_attr`,
-`map_shadow_stack`, `mbind`, `memfd_secret`, `migrate_pages`, `mincore`, `mount`,
+`map_shadow_stack`, `mbind`, `memfd_secret`, `migrate_pages`, `mount`,
 `mount_setattr`, `move_mount`, `move_pages`, `mseal`, `name_to_handle_at`, `nfsservctl`,
 `open_by_handle_at`, `open_tree`, `perf_event_open`, `personality`, `pivot_root`, `pkey_alloc`,
 `pkey_free`, `pkey_mprotect`, `process_madvise`, `process_mrelease`, `process_vm_readv`,
@@ -99,9 +99,10 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 |---|---|
 | `brk` | |
 | `mmap` | Deterministic top-down placement, no randomisation. `MAP_SHARED` mappings share pages with the file's `read`/`write`. |
-| `munmap`, `mprotect` | A tagged address is taken without its tag, as `madvise`, `msync`, `mremap`'s old address and `shmdt` take one ([personality.md](design/personality.md#tagged-addresses)); `mmap` and `brk` never are. |
+| `munmap`, `mprotect` | A tagged address is taken without its tag, as `madvise`, `mincore`, `msync`, `mremap`'s old address and `shmdt` take one ([personality.md](design/personality.md#tagged-addresses)); `mmap` and `brk` never are. |
 | `mremap` | `MREMAP_FIXED` and `MREMAP_DONTUNMAP` are `EINVAL`. |
 | `madvise` | `MADV_DONTNEED` drops private pages: anonymous ones read back as zeros, those of a private file mapping (ELF segments included) as the file, found again by its path; `MADV_FREE` zeroes private pages; `MADV_REMOVE` punches shared mappings; other valid advice returns 0 without effect, unknown advice is `EINVAL`. |
+| `mincore` | Every mapped page is resident (nothing is paged out): 1 for each, whatever the mapping; a hole is `ENOMEM` after the pages before it are answered. A tagged address is taken without its tag. |
 | `msync` | Checks its arguments; shared mappings are their objects, so there is nothing to write. |
 | `mlock`, `mlock2`, `munlock`, `mlockall`, `munlockall` | Return 0 without effect. |
 | `membarrier` | Returns 0 without effect (one CPU). |

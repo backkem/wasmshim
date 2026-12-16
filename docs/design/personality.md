@@ -80,8 +80,8 @@ a tag in the top byte of a pointer and the CPU ignores it ([cpu.md](cpu.md#tagge
 while the kernel takes such a pointer only where the ABI says so:
 
 - Calls that manage the address space and access nothing (`munmap`, `mprotect`, `madvise`,
-  `msync`, `mremap`'s old address, `shmdt`) drop the tag always (`untagged_addr`, which leaves
-  an address with bit 55 set as it is). Calls that make a mapping never do: `mmap` with
+  `mincore`'s address, `msync`, `mremap`'s old address, `shmdt`) drop the tag always
+  (`untagged_addr`, which leaves an address with bit 55 set as it is). Calls that make a mapping never do: `mmap` with
   `MAP_FIXED` at a tagged address is `ENOMEM` and a tagged hint is ignored, `brk` at a tagged
   break leaves the break where it was, `mremap`'s tagged new address is `EINVAL`.
 - A pointer the kernel reads or writes (a buffer, a structure, a futex word) may carry a tag

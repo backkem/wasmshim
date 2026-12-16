@@ -17,6 +17,7 @@ use crate::host::Host;
 use crate::kernel::{Kernel, Tid};
 use crate::mm::{AddressSpace, MMAP_MIN, Vma, VmaKind, page_up};
 use crate::shm::{MemObject, MemRef};
+use crate::uaccess::untagged_addr;
 use crate::vfs::{Device, Ino};
 
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
@@ -490,6 +491,57 @@ impl Kernel {
             ),
             kind => mm.map(start, end, like.perms, kind.clone()),
         }
+    }
+
+    /// `mincore(2)`. Nothing here is ever paged out (`mlock` and `mlockall` are accepted for
+    /// that reason), so every mapped page is resident: its byte is 1. Linux answers the same for
+    /// a file mapping the caller could not write (mm/mincore.c, `can_do_mincore`), and for any
+    /// mapping under `mlockall(MCL_CURRENT | MCL_FUTURE)`. A whole answer, not one that depends
+    /// on which pages happen to hold bytes, keeps runs the same whatever engine runs them.
+    ///
+    /// As mm/mincore.c: an unaligned `addr` is `EINVAL`; a range past the address space, or one
+    /// with a page that no mapping covers, is `ENOMEM`, after the bytes of the mapped pages before
+    /// the hole are written; a `vec` that cannot be written is `EFAULT`.
+    pub(super) fn sys_mincore(&mut self, tid: Tid, addr: u64, len: u64, vec: u64) -> SysResult {
+        if addr & PAGE_MASK != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let mm = self.mm(tid);
+        let mut mm = mm.borrow_mut();
+        let end = addr
+            .checked_add(len)
+            .filter(|&e| e <= mm.mem.address_limit())
+            .ok_or(Errno::ENOMEM)?;
+        let end = page_up(end);
+        // All of `vec` must be a user address before anything is written (`access_ok`).
+        vec.checked_add((end - addr) / PAGE_SIZE)
+            .filter(|&e| untagged_addr(e) <= mm.mem.address_limit())
+            .ok_or(Errno::EFAULT)?;
+        // The pages mapped from `addr` on, up to the first hole.
+        let mut mapped = addr;
+        for v in mm.vmas() {
+            if v.end <= mapped {
+                continue;
+            }
+            if v.start > mapped || mapped >= end {
+                break;
+            }
+            mapped = v.end.min(end);
+        }
+        let ones = [1u8; 4096];
+        let mut at = addr;
+        while at < mapped {
+            let n = ((mapped - at) / PAGE_SIZE).min(ones.len() as u64);
+            let to = vec + (at - addr) / PAGE_SIZE;
+            mm.mem
+                .write(to, &ones[..n as usize])
+                .map_err(|_| Errno::EFAULT)?;
+            at += n * PAGE_SIZE;
+        }
+        if mapped < end {
+            return Err(Errno::ENOMEM);
+        }
+        Ok(0)
     }
 
     pub(super) fn sys_madvise(&mut self, tid: Tid, addr: u64, len: u64, advice: u64) -> SysResult {

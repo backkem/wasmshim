@@ -308,6 +308,7 @@ impl Kernel {
                 self.sys_mremap(tid, untagged_addr(a[0]), a[1], a[2], a[3], a[4], host)
             }
             Sysno::madvise => self.sys_madvise(tid, untagged_addr(a[0]), a[1], a[2]),
+            Sysno::mincore => self.sys_mincore(tid, untagged_addr(a[0]), a[1], a[2]),
             Sysno::mlock | Sysno::munlock | Sysno::mlockall | Sysno::munlockall | Sysno::mlock2 => {
                 Ok(0)
             }
@@ -424,8 +425,8 @@ pub(crate) fn nargs(s: Sysno) -> usize {
         | gettimeofday | nanosleep | sigaltstack | kill | tkill | ftruncate | truncate | fchmod
         | set_robust_list | getrusage => 2,
         read | write | readv | writev | lseek | ioctl | fcntl | getdents64 | mprotect | madvise
-        | getrandom | dup3 | execve | mkdirat | unlinkat | symlinkat | tgkill | faccessat
-        | fchown | ppoll => 3,
+        | mincore | getrandom | dup3 | execve | mkdirat | unlinkat | symlinkat | tgkill
+        | faccessat | fchown | ppoll => 3,
         openat | newfstatat | readlinkat | rt_sigaction | rt_sigprocmask | prlimit64 | pread64
         | pwrite64 | renameat | fchmodat | fchmodat2 | utimensat | clock_nanosleep | sendfile => 4,
         statx | mremap | renameat2 | linkat | fchownat => 5,
