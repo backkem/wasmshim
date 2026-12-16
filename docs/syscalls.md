@@ -27,7 +27,7 @@ the label is `[pid:tid]`.
 
 These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`, `bpf`,
 `cachestat`, `clock_adjtime`, `clone3` (explicitly; C libraries fall back to `clone`),
-`delete_module`, `fanotify_init`, `fanotify_mark`, `fchmodat2`, `finit_module`, `fsconfig`,
+`delete_module`, `fanotify_init`, `fanotify_mark`, `finit_module`, `fsconfig`,
 `fsmount`, `fsopen`, `fspick`, `futex_requeue`, `futex_wait`, `futex_waitv`, `futex_wake`,
 `get_mempolicy`, `get_robust_list`, `init_module`, `io_uring_enter`, `io_uring_register`,
 `io_uring_setup`, `ioprio_get`, `ioprio_set`, `kcmp`, `kexec_file_load`, `kexec_load`,
@@ -56,7 +56,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `preadv2`, `pwritev2` | `RWF_HIPRI`, `RWF_DSYNC`, `RWF_SYNC` (and `RWF_APPEND`/`RWF_NOAPPEND` for writes) accepted; any other flag, including `RWF_NOWAIT`, is `EOPNOTSUPP`. |
 | `lseek` | |
 | `dup`, `dup3` | |
-| `fcntl` | `F_DUPFD`(`_CLOEXEC`), `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL`, POSIX and OFD locks, `F_SETOWN`/`F_GETOWN` (recorded; `SIGIO` is never sent), `F_ADD_SEALS`/`F_GET_SEALS`, `F_GETPIPE_SZ` (65536 on a pipe, `EBADF` otherwise). Anything else (`F_SETPIPE_SZ`, leases, `F_NOTIFY`) is `EINVAL`. |
+| `fcntl` | `F_DUPFD`(`_CLOEXEC`), `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL`, POSIX and OFD locks, `F_SETOWN`/`F_GETOWN` (recorded; `SIGIO` is never sent), `F_ADD_SEALS`/`F_GET_SEALS`, `F_GETPIPE_SZ` and `F_SETPIPE_SZ` (a pipe's capacity, 65536 until set: a power of two pages, one page at least, `EBUSY` below what it holds, `EINVAL` above 2 GiB, never `EPERM` since the guest has every capability; `EBADF` on anything but a pipe). Anything else (leases, `F_NOTIFY`) is `EINVAL`. |
 | `ioctl` | `FIOCLEX`, `FIONCLEX`, `FIOASYNC`, `FIONBIO`, `FIONREAD`; terminal requests on terminals (`TCSBRK`/`TCSBRKP`, `tcdrain`, wait for a bounded console's queued output, [personality.md](design/personality.md)); hidraw and framebuffer requests on those devices; on a socket of any family the interface requests `SIOCGIFCONF`, `SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFDSTADDR`, `SIOCGIFBRDADDR`, `SIOCGIFNETMASK`, `SIOCGIFMETRIC`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFTXQLEN`, `SIOCGIFMAP` (netdevice(7); the counters are not modelled), while every request that changes an interface or a route (`SIOCSIF*`, `SIOCADDRT`, `SIOCDELRT`) is `EPERM`: the interfaces are the provider's. Anything else is `ENOTTY`, as is every terminal request on host stdio. |
 | `flock` | |
 | `pipe2` | A blocking write larger than `PIPE_BUF` (4096) returns a short count instead of blocking. |
@@ -71,7 +71,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `renameat` | |
 | `renameat2` | `RENAME_NOREPLACE` only; `RENAME_EXCHANGE` and `RENAME_WHITEOUT` are `EINVAL`. |
 | `symlinkat`, `linkat` | |
-| `fchmod`, `fchmodat`, `fchown`, `fchownat` | Recorded and reported, never enforced. |
+| `fchmod`, `fchmodat`, `fchmodat2`, `fchown`, `fchownat` | Recorded and reported, never enforced. `fchmodat2` takes `AT_SYMLINK_NOFOLLOW` (`EOPNOTSUPP` on a link) and `AT_EMPTY_PATH`. |
 | `utimensat` | |
 | `truncate`, `ftruncate` | Files are at most 1 GiB and are allocated when grown. |
 | `fallocate` | Allocation (mode 0, `FALLOC_FL_KEEP_SIZE`) and hole punching; other modes are `EOPNOTSUPP`. |

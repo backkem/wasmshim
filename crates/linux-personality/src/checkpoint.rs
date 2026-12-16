@@ -51,7 +51,7 @@ pub use wasmshim_snapshot::Snapshot;
 /// The snapshot container's kind for a Linux machine.
 pub const SNAPSHOT_KIND: &str = "linux";
 /// The body's version: bumped when what the body holds changes meaning.
-pub const SNAPSHOT_VERSION: u64 = 6;
+pub const SNAPSHOT_VERSION: u64 = 7;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
@@ -589,6 +589,7 @@ impl Saver<'_> {
                     p.buf.save(w);
                     p.readers.save(w);
                     p.writers.save(w);
+                    (p.capacity as u64).save(w);
                     Ok(())
                 })?;
             }
@@ -993,6 +994,8 @@ impl Loader<'_> {
                         buf: Ckpt::load(r)?,
                         readers: Ckpt::load(r)?,
                         writers: Ckpt::load(r)?,
+                        capacity: usize::try_from(u64::load(r)?)
+                            .map_err(|_| CkptError::new("a pipe's capacity"))?,
                     })))
                 })?;
                 FileKind::Pipe { pipe, write }
@@ -1993,6 +1996,7 @@ mod tests {
             buf: VecDeque::from(b"queued".to_vec()),
             readers: 1,
             writers: 2,
+            capacity: 8192,
         }));
         let r = open_file(
             FileKind::Pipe {
@@ -2163,6 +2167,11 @@ mod tests {
             let (rp, wp) = (pipe_of(&r3), pipe_of(&w4));
             assert!(Rc::ptr_eq(&rp, &wp), "both ends name one pipe");
             assert_eq!(rp.borrow().buf, VecDeque::from(b"queued".to_vec()));
+            assert_eq!(
+                rp.borrow().capacity,
+                8192,
+                "a pipe keeps the size F_SETPIPE_SZ gave it"
+            );
             let watched = match &e6.borrow().kind {
                 FileKind::Epoll(ep) => ep.borrow().interests[&3].file.upgrade().unwrap(),
                 _ => panic!("fd 6 is the epoll set"),

@@ -22,7 +22,6 @@ use wasmshim_linux_abi::Errno;
 
 use crate::fd::{FileKind, FileRef};
 use crate::kernel::{Kernel, WaitKey};
-use crate::pipe::PIPE_CAPACITY;
 use crate::syscall::BLOCK;
 use wasmshim_kernel::ObjectDeadlines;
 
@@ -76,7 +75,7 @@ impl Kernel {
             FileKind::Pipe { pipe, write: true } => {
                 let p = pipe.borrow();
                 let mut ev = 0;
-                if p.buf.len() < PIPE_CAPACITY {
+                if p.buf.len() < p.capacity {
                     ev |= EPOLLOUT | EPOLLWRNORM;
                 }
                 if p.readers == 0 {

@@ -22,7 +22,7 @@ snapshot::Snapshot            container: kind, version, meta, body, content-addr
 
 **The container** ([`wasmshim-snapshot`](../../crates/snapshot/src/lib.rs)) is one deterministic CBOR map
 ([`wasmshim-cbor`](../../crates/det-cbor/src/lib.rs)): `format`, `kind` (`"linux"`), `version` (the
-body's version, 6 for Linux), `meta` (text keys, scalar values: what the state is valid for),
+body's version, 7 for Linux), `meta` (text keys, scalar values: what the state is valid for),
 `body`, `pages` (`[key, digest]` pairs in increasing key order) and `chunks` (digest to bytes).
 A chunk is named by the SHA-256 of its bytes, so equal pages are stored once.
 `Snapshot::id` is the SHA-256 of the manifest (everything but the chunks): the same whether the
@@ -50,8 +50,9 @@ inotify watches, file locks, HID devices and framebuffers, and the network provi
 Each thread's personality state includes its signal mask, alternate stack and whether its
 tagged-address ABI is on (`PR_SET_TAGGED_ADDR_CTRL`, version 5). An address space keeps the
 names programs gave its anonymous mappings (`PR_SET_VMA_ANON_NAME`, version 6): a restored
-process reads the same `/proc/self/maps`. Each address space and memory object gets its own
-key space (`space << 48 | address`) in `pages`.
+process reads the same `/proc/self/maps`. A pipe keeps the capacity `F_SETPIPE_SZ` gave it
+(version 7). Each address space and memory object gets its own key space
+(`space << 48 | address`) in `pages`.
 
 ## What is saved
 

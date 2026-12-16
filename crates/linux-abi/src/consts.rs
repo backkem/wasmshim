@@ -169,6 +169,7 @@ pub mod fcntl {
     pub const F_SETOWN: u64 = 8;
     pub const F_GETOWN: u64 = 9;
     pub const F_DUPFD_CLOEXEC: u64 = 1030;
+    pub const F_SETPIPE_SZ: u64 = 1031;
     pub const F_GETPIPE_SZ: u64 = 1032;
     pub const F_ADD_SEALS: u64 = 1033;
     pub const F_GET_SEALS: u64 = 1034;

@@ -1002,10 +1002,17 @@ impl Kernel {
             }
             fcntl::F_GETOWN => Ok(file.borrow().owner as i64 as u64),
             // fcntl(2): a pipe's capacity (either end); EBADF for anything else.
-            fcntl::F_GETPIPE_SZ => match file.borrow().kind {
-                FileKind::Pipe { .. } => Ok(crate::pipe::PIPE_CAPACITY as u64),
+            fcntl::F_GETPIPE_SZ => match &file.borrow().kind {
+                FileKind::Pipe { pipe, .. } => Ok(pipe.borrow().capacity as u64),
                 _ => Err(Errno::EBADF),
             },
+            fcntl::F_SETPIPE_SZ => {
+                let pipe = match &file.borrow().kind {
+                    FileKind::Pipe { pipe, .. } => pipe.clone(),
+                    _ => return Err(Errno::EBADF),
+                };
+                self.pipe_set_size(&pipe, arg)
+            }
             fcntl::F_ADD_SEALS => self.add_seals(&file, arg),
             fcntl::F_GET_SEALS => self.get_seals(&file),
             _ => Err(Errno::EINVAL),
@@ -1536,6 +1543,33 @@ impl Kernel {
         host: &mut dyn Host,
     ) -> SysResult {
         let ino = self.lookup_at(tid, dirfd, path, 0)?.ok_or(Errno::EBADF)?;
+        let now = Timespec::from_nanos(host.realtime_ns());
+        self.vfs.chmod(ino, perm as u32, now);
+        Ok(0)
+    }
+
+    /// `fchmodat2(dirfd, path, mode, flags)`: `fchmodat` with the flags it never had
+    /// (`AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`; anything else `EINVAL`). A link itself has no
+    /// mode to change: with `AT_SYMLINK_NOFOLLOW` on one, `EOPNOTSUPP`, as on Linux's file
+    /// systems.
+    pub(super) fn sys_fchmodat2(
+        &mut self,
+        tid: Tid,
+        dirfd: u64,
+        path: u64,
+        perm: u64,
+        flags: u64,
+        host: &mut dyn Host,
+    ) -> SysResult {
+        if flags & !(at::AT_SYMLINK_NOFOLLOW | at::AT_EMPTY_PATH) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        let ino = self
+            .lookup_at(tid, dirfd, path, flags)?
+            .ok_or(Errno::EBADF)?;
+        if self.vfs.stat(ino).mode & mode::S_IFMT == mode::S_IFLNK {
+            return Err(Errno::EOPNOTSUPP);
+        }
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.chmod(ino, perm as u32, now);
         Ok(0)

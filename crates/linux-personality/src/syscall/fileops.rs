@@ -14,7 +14,7 @@ use crate::exec::ExecStart;
 use crate::fd::{FileKind, FileRef};
 use crate::host::Host;
 use crate::kernel::{Kernel, Tid, WaitKey};
-use crate::pipe::{PIPE_CAPACITY, PipeRef};
+use crate::pipe::PipeRef;
 use crate::procfs::ProcPath;
 use crate::uaccess::{MAX_IO, read_bytes, read_cstr_max, write_bytes};
 use crate::vfs::{Ino, Node, Restrict, Walked};
@@ -393,16 +393,16 @@ impl Kernel {
     /// Free space in pipe `p` for a writer, or `EPIPE` (with `SIGPIPE`) without readers, or a
     /// wait when full.
     fn pipe_space(&mut self, tid: Tid, p: &PipeRef, nonblock: bool) -> Result<usize, Errno> {
-        let (len, readers) = {
+        let (len, readers, capacity) = {
             let b = p.borrow();
-            (b.buf.len(), b.readers)
+            (b.buf.len(), b.readers, b.capacity)
         };
         if readers == 0 {
             let _ = self.send_to_thread(tid, wasmshim_linux_abi::consts::signal::SIGPIPE);
             return Err(Errno::EPIPE);
         }
-        if len < PIPE_CAPACITY {
-            return Ok(PIPE_CAPACITY - len);
+        if len < capacity {
+            return Ok(capacity - len);
         }
         Err(self.pipe_wait(p, nonblock))
     }

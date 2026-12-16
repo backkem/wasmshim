@@ -248,6 +248,7 @@ impl Kernel {
             Sysno::linkat => self.sys_linkat(tid, a[0], a[1], a[2], a[3], a[4], host),
             Sysno::fchmod => self.sys_fchmod(tid, a[0], a[1], host),
             Sysno::fchmodat => self.sys_fchmodat(tid, a[0], a[1], a[2], host),
+            Sysno::fchmodat2 => self.sys_fchmodat2(tid, a[0], a[1], a[2], a[3], host),
             Sysno::fchown => self.sys_fchown(tid, a[0], a[1], a[2], host),
             Sysno::fchownat => self.sys_fchownat(tid, a[0], a[1], a[2], a[3], a[4], host),
             Sysno::utimensat => self.sys_utimensat(tid, a[0], a[1], a[2], a[3], host),
@@ -426,7 +427,7 @@ pub(crate) fn nargs(s: Sysno) -> usize {
         | getrandom | dup3 | execve | mkdirat | unlinkat | symlinkat | tgkill | faccessat
         | fchown | ppoll => 3,
         openat | newfstatat | readlinkat | rt_sigaction | rt_sigprocmask | prlimit64 | pread64
-        | pwrite64 | renameat | fchmodat | utimensat | clock_nanosleep | sendfile => 4,
+        | pwrite64 | renameat | fchmodat | fchmodat2 | utimensat | clock_nanosleep | sendfile => 4,
         statx | mremap | renameat2 | linkat | fchownat => 5,
         _ => 6,
     }

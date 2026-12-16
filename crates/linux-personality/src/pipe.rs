@@ -17,8 +17,10 @@ use crate::kernel::{Kernel, Tid, WaitKey};
 use crate::syscall::SysResult;
 use crate::uaccess::write_bytes;
 
-/// Pipe capacity (Linux default: 16 pages).
+/// A new pipe's capacity (Linux default: 16 pages).
 pub(crate) const PIPE_CAPACITY: usize = 65536;
+/// The page a capacity is counted in.
+const PAGE: usize = 4096;
 /// Writes up to this size are atomic.
 pub(crate) const PIPE_BUF: usize = 4096;
 
@@ -33,6 +35,8 @@ pub(crate) struct Pipe {
     pub readers: u32,
     /// Open write-end descriptions.
     pub writers: u32,
+    /// Bytes it holds at most: [`PIPE_CAPACITY`] until `F_SETPIPE_SZ`.
+    pub capacity: usize,
 }
 
 pub(crate) type PipeRef = Rc<RefCell<Pipe>>;
@@ -50,6 +54,7 @@ impl Kernel {
             buf: VecDeque::new(),
             readers: 1,
             writers: 1,
+            capacity: PIPE_CAPACITY,
         }));
         let nb = flags & open::O_NONBLOCK;
         let cloexec = flags & open::O_CLOEXEC != 0;
@@ -120,6 +125,30 @@ impl Kernel {
         Ok(n)
     }
 
+    /// `fcntl(fd, F_SETPIPE_SZ, size)` (fs/pipe.c, `pipe_set_size`): the size, an `unsigned int`,
+    /// rounded up to a power of two pages and to one page at least; `EINVAL` above 2 GiB, and
+    /// `EBUSY` when the pipe holds more pages than that. The guest has every capability, so the
+    /// bound `/proc/sys/fs/pipe-max-size` puts on others never applies. Returns the size.
+    pub(crate) fn pipe_set_size(&mut self, pipe: &PipeRef, size: u64) -> SysResult {
+        let size = size as u32 as usize;
+        if size > 1 << 31 {
+            return Err(Errno::EINVAL);
+        }
+        let size = size.max(PAGE).next_power_of_two();
+        let id = {
+            let mut p = pipe.borrow_mut();
+            if p.buf.len().div_ceil(PAGE) > size / PAGE {
+                return Err(Errno::EBUSY);
+            }
+            p.capacity = size;
+            p.generation += 1;
+            p.id
+        };
+        // Writers waiting for room try again (Linux wakes them on every resize).
+        self.wake(WaitKey::Object(id), usize::MAX, u32::MAX);
+        Ok(size as u64)
+    }
+
     /// Writes to a pipe's write end. A pipe without readers raises `SIGPIPE` and fails with
     /// `EPIPE`.
     pub(crate) fn pipe_write(
@@ -136,7 +165,7 @@ impl Kernel {
                 let _ = self.send_to_thread(tid, signal::SIGPIPE);
                 return Err(Errno::EPIPE);
             }
-            let space = PIPE_CAPACITY - p.buf.len();
+            let space = p.capacity.saturating_sub(p.buf.len());
             let fits = if data.len() <= PIPE_BUF {
                 space >= data.len()
             } else {
