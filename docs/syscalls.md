@@ -41,7 +41,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 `request_key`, `restart_syscall`, `rseq`, `sched_getattr`, `sched_rr_get_interval`,
 `sched_setattr`, `seccomp`, `set_mempolicy`, `set_mempolicy_home_node`, `setdomainname`,
 `sethostname`, `setns`, `statmount`, `swapoff`, `swapon`, `syslog`, `umount2`, `unshare`,
-`userfaultfd`, `vhangup`.
+`vhangup`.
 
 ## Files and directories
 
@@ -100,12 +100,13 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `brk` | |
 | `mmap` | Deterministic top-down placement, no randomisation. `MAP_SHARED` mappings share pages with the file's `read`/`write`. |
 | `munmap`, `mprotect` | A tagged address is taken without its tag, as `madvise`, `mincore`, `msync`, `mremap`'s old address and `shmdt` take one ([personality.md](design/personality.md#tagged-addresses)); `mmap` and `brk` never are. |
-| `mremap` | `MREMAP_FIXED` moves the pages to the new address, unmapping what was there first, as `mremap_to`; `MREMAP_DONTUNMAP` is `EINVAL`. |
-| `madvise` | `MADV_DONTNEED` drops private pages: anonymous ones read back as zeros, those of a private file mapping (ELF segments included) as the file, found again by its path; `MADV_FREE` zeroes private pages; `MADV_REMOVE` punches shared mappings; other valid advice returns 0 without effect, unknown advice is `EINVAL`. |
-| `mincore` | Every mapped page is resident (nothing is paged out): 1 for each, whatever the mapping; a hole is `ENOMEM` after the pages before it are answered. A tagged address is taken without its tag. |
+| `mremap` | `MREMAP_FIXED` moves the pages to the new address, unmapping what was there first, as `mremap_to`; `MREMAP_DONTUNMAP` moves the pages of a mapping (`MREMAP_MAYMOVE`, the same size) and leaves the old one in place, empty, as after `MADV_DONTNEED` (missing pages if it is registered with a userfaultfd); the new mapping is not registered. |
+| `madvise` | `MADV_DONTNEED` drops private pages: anonymous ones read back as zeros, those of a private file mapping (ELF segments included) as the file, found again by its path; `MADV_DONTNEED` and `MADV_FREE` make the pages of a userfaultfd range missing again; `MADV_FREE` zeroes private pages; `MADV_REMOVE` punches shared mappings; other valid advice returns 0 without effect, unknown advice is `EINVAL`. |
+| `mincore` | Every mapped page is resident (nothing is paged out): 1 for each, whatever the mapping; a missing page of a userfaultfd range is 0; a hole is `ENOMEM` after the pages before it are answered. A tagged address is taken without its tag. |
 | `msync` | Checks its arguments; shared mappings are their objects, so there is nothing to write. |
 | `mlock`, `mlock2`, `munlock`, `mlockall`, `munlockall` | Return 0 without effect. |
 | `membarrier` | Returns 0 without effect (one CPU). |
+| `userfaultfd` | Its `SIGBUS` mode (`UFFD_FEATURE_SIGBUS`, the one feature `UFFDIO_API` reports), on private anonymous memory in missing mode: `UFFDIO_API`, `UFFDIO_REGISTER`, `UFFDIO_UNREGISTER`, `UFFDIO_COPY`, `UFFDIO_ZEROPAGE`, `UFFDIO_WAKE`. A page of a registered range that holds nothing is missing: user code that touches it gets `SIGBUS` (`BUS_ADRERR`), the kernel's own access `EFAULT`. Registering pages that were never written makes them missing, also ones that were only read (Linux keeps those as its zero page). The registration ends by `UFFDIO_UNREGISTER`, the last close of the descriptor and, in the child, `fork`. Not here: faults that wait for a reader of the descriptor's events (registering without `UFFD_FEATURE_SIGBUS` is `EOPNOTSUPP`, and a `read` waits for ever), the events, write-protect and minor modes, `UFFDIO_MOVE`, `UFFDIO_CONTINUE`, `UFFDIO_POISON`, shared memory, `/dev/userfaultfd`; and it is `ENOSYS` on a CPU whose memory cannot list its pages (a remote one). Checkpoints keep a registered range with its missing pages. |
 | `memfd_create` | Seals supported. |
 
 ## Processes and identity

@@ -17,6 +17,7 @@ pub(crate) mod signalfd;
 pub(crate) mod timerfd;
 pub(crate) mod tty;
 pub(crate) mod unix;
+pub(crate) mod userfaultfd;
 
 use wasmshim_linux_abi::Errno;
 
@@ -88,6 +89,8 @@ impl Kernel {
             FileKind::TimerFd(t) => t.borrow().events(now),
             FileKind::SignalFd(s) => self.signalfd_events(&s.borrow()),
             FileKind::PidFd { pid } => self.pidfd_events(*pid),
+            // No event is ever queued.
+            FileKind::Userfaultfd(_) => (0, 0),
             FileKind::MQueue(q) => q.borrow().events(),
             FileKind::Unix(s) => s.borrow().events(),
             FileKind::Inet(s) => inet::events(&s.borrow()),

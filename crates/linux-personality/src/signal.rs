@@ -325,6 +325,25 @@ impl Kernel {
                     ),
                 )
             }
+            // A missing page of a range registered with a userfaultfd (UFFD_FEATURE_SIGBUS:
+            // `handle_userfault` answers VM_FAULT_SIGBUS, arm64's `do_page_fault` BUS_ADRERR).
+            Fault::Memory { fault, .. }
+                if fault.kind == MemFaultKind::Unmapped
+                    && self.procs.get(&pid).is_some_and(|p| {
+                        p.mm.borrow()
+                            .missing(crate::uaccess::untagged_addr(fault.addr))
+                    }) =>
+            {
+                (
+                    sig::SIGBUS,
+                    sig::BUS_ADRERR,
+                    fault.addr,
+                    format!(
+                        "{:?} of {:#x} (a missing page of a userfaultfd range)",
+                        fault.access, fault.addr
+                    ),
+                )
+            }
             Fault::Memory { fault, .. } => (
                 sig::SIGSEGV,
                 if fault.kind == MemFaultKind::Unmapped {

@@ -494,8 +494,9 @@ enum Reply {
     Ret {
         value: u64,
         signals: Vec<u32>,
-        /// `si_addr` and `uc_mcontext.fault_address` of each `SIGSEGV` and `SIGBUS` handled.
-        faults: Vec<(u64, u64)>,
+        /// `si_addr`, `uc_mcontext.fault_address` and `si_code` of each `SIGSEGV` and `SIGBUS`
+        /// handled.
+        faults: Vec<(u64, u64, i32)>,
     },
     Read(Option<Vec<u8>>),
     Wrote(bool),
@@ -522,7 +523,7 @@ pub struct ScriptedCpu {
     exec_pending: bool,
     /// Signals whose handler ran since the program last heard from the CPU.
     signals: Vec<u32>,
-    faults: Vec<(u64, u64)>,
+    faults: Vec<(u64, u64, i32)>,
 }
 
 impl ScriptedCpu {
@@ -642,7 +643,8 @@ impl GuestCpu for ScriptedCpu {
             if [11, 7].contains(&self.ctx.x[0]) {
                 let si_addr = mem.read_u64(self.ctx.x[1] + 16).unwrap_or(u64::MAX);
                 let fault_address = mem.read_u64(self.ctx.x[2] + 176).unwrap_or(u64::MAX);
-                self.faults.push((si_addr, fault_address));
+                let si_code = mem.read_u32(self.ctx.x[1] + 8).unwrap_or(u32::MAX) as i32;
+                self.faults.push((si_addr, fault_address, si_code));
             }
             self.ctx.pc = HANDLER + 4;
             self.retired += 1;
@@ -786,7 +788,7 @@ pub struct Guest {
     /// A thread of a process (it ends with `exit`) rather than a process.
     thread: bool,
     signals: Vec<u32>,
-    faults: Vec<(u64, u64)>,
+    faults: Vec<(u64, u64, i32)>,
 }
 
 /// The CPU is gone (the process was killed or ended): unwind this thread quietly.
@@ -880,6 +882,18 @@ impl Guest {
     /// [`HANDLER`], with `SA_SIGINFO`) since the last call.
     pub fn fault_addresses(&mut self) -> Vec<(u64, u64)> {
         std::mem::take(&mut self.faults)
+            .into_iter()
+            .map(|(a, f, _)| (a, f))
+            .collect()
+    }
+
+    /// `si_addr` and `si_code` of each `SIGSEGV` and `SIGBUS` handled (by [`HANDLER`], with
+    /// `SA_SIGINFO`) since the last call (this or [`Guest::fault_addresses`]).
+    pub fn fault_codes(&mut self) -> Vec<(u64, i32)> {
+        std::mem::take(&mut self.faults)
+            .into_iter()
+            .map(|(a, _, c)| (a, c))
+            .collect()
     }
 
     // ---- memory ----

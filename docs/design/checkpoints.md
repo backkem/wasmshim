@@ -51,13 +51,14 @@ Each thread's personality state includes its signal mask, alternate stack and wh
 tagged-address ABI is on (`PR_SET_TAGGED_ADDR_CTRL`, version 5). An address space keeps the
 names programs gave its anonymous mappings (`PR_SET_VMA_ANON_NAME`, version 6): a restored
 process reads the same `/proc/self/maps`. A pipe keeps the capacity `F_SETPIPE_SZ` gave it
-(version 7). Each address space and memory object gets its own key space
+(version 7). A range registered with a userfaultfd keeps its registration and its missing
+pages, the pages that hold nothing, and the userfaultfd its features (version 8). Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 
 ## What is saved
 
 Host stdio; VFS files and directories; pipes; `/proc` files (their generated contents);
-eventfds, timerfds, epoll sets, signalfds, pidfds, inotify instances and watches; every
+eventfds, timerfds, epoll sets, signalfds, pidfds, userfaultfds, inotify instances and watches; every
 address space; private file mappings (replayed from the restored filesystem); shared anonymous
 memory, files mapped shared and memfds (including ones unlinked while mapped); SysV shared
 memory; native AIO contexts; file locks; netlink sockets; HID devices and framebuffers with

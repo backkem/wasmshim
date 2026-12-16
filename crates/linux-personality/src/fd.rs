@@ -47,6 +47,8 @@ pub enum FileKind {
     MQueue(crate::objects::mqueue::MqRef),
     /// A pidfd: names process (or, with `PIDFD_THREAD`, thread) `pid`.
     PidFd { pid: crate::kernel::Pid },
+    /// A userfaultfd context.
+    Userfaultfd(Rc<RefCell<crate::objects::userfaultfd::Userfaultfd>>),
     /// A local socket: AF_UNIX, or AF_INET/AF_INET6 on the in-kernel loopback (a listener or
     /// UDP socket may also have a network half attached).
     Unix(crate::objects::unix::UnixRef),

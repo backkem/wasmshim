@@ -54,6 +54,10 @@ pub enum VmaKind {
     /// ASCII but for `[`, `]`, `\\`, `$` and `` ` ``, at most 79 bytes. Shown as `[anon:<name>]`;
     /// it merges only with mappings of the same name, as Linux's do.
     AnonNamed { name: Vec<u8> },
+    /// Anonymous memory registered with a `userfaultfd` (object id `ctx`), named or not, in
+    /// missing mode: its pages that hold nothing are left unmapped (holes), and user code that
+    /// touches one gets `SIGBUS` (`UFFD_FEATURE_SIGBUS`, see [`AddressSpace::missing`]).
+    UserFault { ctx: u64, name: Option<Vec<u8>> },
     /// The program break area.
     Heap,
     /// The main thread's stack.
@@ -121,6 +125,10 @@ impl wasmshim_kernel::space::MapKind for VmaKind {
                 .map(|size| start.saturating_add(page_up(size).saturating_sub(*offset))),
             _ => None,
         }
+    }
+
+    fn may_have_holes(&self) -> bool {
+        matches!(self, VmaKind::UserFault { .. })
     }
 }
 
@@ -194,12 +202,62 @@ impl AddressSpace {
         })
     }
 
-    /// A copy-on-write copy of this address space (for `fork`) with id `id`.
+    /// A copy-on-write copy of this address space (for `fork`) with id `id`. The copy's
+    /// mappings are not registered with any `userfaultfd` (Linux's `dup_userfaultfd` without
+    /// `UFFD_FEATURE_EVENT_FORK`): its pages that hold nothing read as zeros.
     pub fn duplicate(&self, id: u64) -> Self {
-        Self {
+        let mut copy = Self {
             space: self.space.duplicate(id),
             brk_start: self.brk_start,
             brk: self.brk,
+        };
+        copy.unregister(0, u64::MAX, None);
+        copy
+    }
+
+    /// `true` if `addr` is a page of a registered mapping that holds nothing: touching it is
+    /// `SIGBUS` (`BUS_ADRERR`).
+    pub fn missing(&self, addr: u64) -> bool {
+        self.vma_at(addr)
+            .is_some_and(|v| matches!(v.kind, VmaKind::UserFault { .. }))
+            && self.mem.perms(addr).is_none()
+    }
+
+    /// Ends the registration of the mappings in `[start, end)` registered with `ctx` (`None`:
+    /// with any): they are plain anonymous memory again, and their pages that held nothing
+    /// are zeros.
+    pub fn unregister(&mut self, start: u64, end: u64, ctx: Option<u64>) {
+        let pieces: Vec<(u64, u64, Perms, Option<Vec<u8>>)> = self
+            .vmas()
+            .filter(|v| v.end > start && v.start < end)
+            .filter_map(|v| match &v.kind {
+                VmaKind::UserFault { ctx: c, name } if ctx.is_none_or(|x| x == *c) => {
+                    Some((v.start.max(start), v.end.min(end), v.perms, name.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (s, e, perms, name) in pieces {
+            let mut at = s;
+            let mut holes = Vec::new();
+            for (ps, pe) in wasmshim_kernel::space::present_runs(&*self.mem, s, e) {
+                if ps > at {
+                    holes.push((at, ps));
+                }
+                at = pe;
+            }
+            if e > at {
+                holes.push((at, e));
+            }
+            for (hs, he) in holes {
+                // Pages of a mapping that is there: mapping fresh pages cannot fail.
+                let _ = self.mem.map(hs, he - hs, perms);
+            }
+            let kind = match name {
+                Some(name) => VmaKind::AnonNamed { name },
+                None => VmaKind::Anon,
+            };
+            self.space.record(s, e, perms, kind);
         }
     }
 
@@ -352,6 +410,10 @@ impl AddressSpace {
                     VmaKind::AnonNamed { name: n.to_vec() }
                 }
                 (VmaKind::Anon | VmaKind::AnonNamed { .. }, None) => VmaKind::Anon,
+                (VmaKind::UserFault { ctx, .. }, n) => VmaKind::UserFault {
+                    ctx,
+                    name: n.map(<[u8]>::to_vec),
+                },
                 (VmaKind::Heap | VmaKind::Stack | VmaKind::Vdso, _) => continue,
                 (VmaKind::File { .. } | VmaKind::Shared { .. }, _) => return Err(Errno::EBADF),
             };

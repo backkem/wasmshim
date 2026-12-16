@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use wasmshim_cpu::{PAGE_SIZE, PageSource, Perms};
+use wasmshim_cpu::{PAGE_SIZE, PageSource, PageView, Perms};
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::{madvise, map, mremap, msync, open, prot, seal};
 
@@ -32,31 +32,42 @@ fn perms(p: u64) -> Result<Perms, Errno> {
     Ok(Perms::new(p & prot::PROT_READ != 0 || w, w, x))
 }
 
-/// Copies `len` bytes of page contents from `src` to `dst` (both mapped), ignoring permissions.
+/// Copies the page contents of `[src, src + len)` (page-aligned) to `dst`, ignoring
+/// permissions. `dst` holds fresh zero pages, so only the source pages that hold bytes are
+/// copied: one that was never written costs nothing, and a missing page of a userfaultfd
+/// range arrives as zeros.
 fn copy_pages(mm: &mut AddressSpace, src: u64, dst: u64, len: u64) -> Result<(), Errno> {
+    let mut pages = Vec::new();
+    let listed = mm
+        .mem
+        .for_each_mapped_in(src, src + len, &mut |a, n, _, view| {
+            if !matches!(view, PageView::Zero) {
+                pages.extend((0..n).map(|i| a + i * PAGE_SIZE));
+            }
+        });
+    if listed.is_err() {
+        pages = (0..len / PAGE_SIZE)
+            .map(|i| src + i * PAGE_SIZE)
+            .filter(|&a| mm.mem.perms(a).is_some())
+            .collect();
+    }
     let mut buf = vec![0u8; PAGE_SIZE as usize];
-    let mut off = 0;
-    while off < len {
-        let n = (len - off).min(PAGE_SIZE) as usize;
-        let page_perms = mm.mem.perms(src + off).ok_or(Errno::EFAULT)?;
+    for page in pages {
+        let page_perms = mm.mem.perms(page).ok_or(Errno::EFAULT)?;
         if page_perms.read() {
-            mm.mem
-                .read(src + off, &mut buf[..n])
-                .map_err(|_| Errno::EFAULT)?;
+            mm.mem.read(page, &mut buf).map_err(|_| Errno::EFAULT)?;
         } else {
             // Unreadable source pages (PROT_NONE) are temporarily opened up to copy them.
-            let page = (src + off) & !PAGE_MASK;
             mm.mem
                 .protect(page, PAGE_SIZE, Perms::R)
                 .map_err(|_| Errno::EFAULT)?;
-            let r = mm.mem.read(src + off, &mut buf[..n]);
+            let r = mm.mem.read(page, &mut buf);
             let _ = mm.mem.protect(page, PAGE_SIZE, page_perms);
             r.map_err(|_| Errno::EFAULT)?;
         }
         mm.mem
-            .poke(dst + off, &buf[..n])
+            .poke(dst + (page - src), &buf)
             .map_err(|_| Errno::EFAULT)?;
-        off += n as u64;
     }
     Ok(())
 }
@@ -365,8 +376,15 @@ impl Kernel {
     ) -> SysResult {
         if old & PAGE_MASK != 0
             || new_len == 0
-            || flags & !(mremap::MREMAP_MAYMOVE | mremap::MREMAP_FIXED) != 0
+            || flags & !(mremap::MREMAP_MAYMOVE | mremap::MREMAP_FIXED | mremap::MREMAP_DONTUNMAP)
+                != 0
         {
+            return Err(Errno::EINVAL);
+        }
+        // MREMAP_DONTUNMAP: always a move, of the same size; the old mapping stays, its pages
+        // gone (mm/mremap.c: `do_mremap`, `move_vma`).
+        let dontunmap = flags & mremap::MREMAP_DONTUNMAP != 0;
+        if dontunmap && (flags & mremap::MREMAP_MAYMOVE == 0 || old_len != new_len) {
             return Err(Errno::EINVAL);
         }
         // MREMAP_FIXED: the pages go to `new_addr`, whatever was there unmapped first
@@ -441,7 +459,7 @@ impl Kernel {
             // Linux moves one mapping at a time.
             return Err(Errno::EFAULT);
         }
-        if !fixed {
+        if !fixed && !dontunmap {
             if new_len <= old_len {
                 if new_len < old_len {
                     mm.unmap(old + new_len, old_end)?;
@@ -465,10 +483,23 @@ impl Kernel {
         if shared {
             // The same pages at a new place.
             Self::map_like(&mut mm, &first, dst, dst + new_len, old - first.start)?;
-            mm.unmap(old, old_end)?;
+            // With MREMAP_DONTUNMAP the old mapping keeps showing the object's pages: a fault
+            // there maps them again.
+            if !dontunmap {
+                mm.unmap(old, old_end)?;
+            }
             return Ok(dst);
         }
-        mm.map(dst, dst + new_len, first.perms, first.kind.clone())?;
+        // The new mapping is not registered with a userfaultfd (`mremap_userfaultfd_prep`
+        // without UFFD_FEATURE_EVENT_REMAP).
+        let kind = match &first.kind {
+            VmaKind::UserFault {
+                name: Some(name), ..
+            } => VmaKind::AnonNamed { name: name.clone() },
+            VmaKind::UserFault { name: None, .. } => VmaKind::Anon,
+            kind => kind.clone(),
+        };
+        mm.map(dst, dst + new_len, first.perms, kind)?;
         copy_pages(&mut mm, old, dst, old_len)?;
         // Keep each copied page's own permissions.
         let pieces: Vec<_> = mm
@@ -483,8 +514,55 @@ impl Kernel {
                 mm.protect(dst + (s - old), dst + (e - old), v.perms)?;
             }
         }
-        mm.unmap(old, old_end)?;
+        if dontunmap {
+            // The old mapping stays, empty.
+            self.zap(&mut mm, old, old_end, true)?;
+        } else {
+            mm.unmap(old, old_end)?;
+        }
         Ok(dst)
+    }
+
+    /// Takes the pages of the private mappings in `[addr, end)` away, as Linux zaps a range
+    /// (mm/madvise.c, `madvise_dontneed_single_vma`; mm/mremap.c, `move_vma` with
+    /// MREMAP_DONTUNMAP) and the next fault maps them again. Anonymous memory reads back as
+    /// zeros; a private file mapping (an ELF segment, a private mmap of a file) as the file's
+    /// bytes (mm/memory.c, `do_read_fault`), the file found again by its path, unless `file`
+    /// is false (MADV_FREE: zeros); a userfaultfd range's pages are missing again. Shared memory
+    /// keeps its contents (they live in the object).
+    fn zap(&mut self, mm: &mut AddressSpace, addr: u64, end: u64, file: bool) -> Result<(), Errno> {
+        let pieces: Vec<_> = mm
+            .vmas()
+            .filter(|v| v.end > addr && v.start < end)
+            .cloned()
+            .collect();
+        for v in pieces {
+            let s = v.start.max(addr);
+            let e = v.end.min(end);
+            // The vDSO page faults back in from its special mapping, unchanged.
+            if matches!(v.kind, VmaKind::Shared { .. } | VmaKind::Vdso) {
+                continue;
+            }
+            if let VmaKind::UserFault { .. } = v.kind {
+                mm.mem.unmap(s, e - s).map_err(|_| Errno::EINVAL)?;
+                continue;
+            }
+            let source = match &v.kind {
+                VmaKind::File { path, offset } if file => self
+                    .vfs
+                    .resolve(crate::vfs::ROOT, path, true)
+                    .and_then(|ino| self.vfs.file_contents(ino))
+                    .ok()
+                    .map(|c| c.pages(offset + (s - v.start), c.len())),
+                _ => None,
+            };
+            match source {
+                Some(pages) => mm.mem.map_source(s, e - s, v.perms, pages, 0),
+                None => mm.mem.map(s, e - s, v.perms),
+            }
+            .map_err(|_| Errno::EINVAL)?;
+        }
+        Ok(())
     }
 
     /// Maps `[start, end)` like `like` continued: `skip` bytes past `like.start`'s offset for
@@ -521,6 +599,11 @@ impl Kernel {
                     offset: offset + skip,
                 },
             ),
+            // A registered mapping grows by missing pages.
+            kind @ VmaKind::UserFault { .. } => {
+                mm.map(start, end, like.perms, kind.clone())?;
+                mm.mem.unmap(start, end - start).map_err(|_| Errno::EINVAL)
+            }
             kind => mm.map(start, end, like.perms, kind.clone()),
         }
     }
@@ -529,7 +612,9 @@ impl Kernel {
     /// that reason), so every mapped page is resident: its byte is 1. Linux answers the same for
     /// a file mapping the caller could not write (mm/mincore.c, `can_do_mincore`), and for any
     /// mapping under `mlockall(MCL_CURRENT | MCL_FUTURE)`. A whole answer, not one that depends
-    /// on which pages happen to hold bytes, keeps runs the same whatever engine runs them.
+    /// on which pages happen to hold bytes, keeps runs the same whatever engine runs them. The
+    /// one exception is what a program decides itself: a missing page of a userfaultfd range
+    /// holds nothing, and its byte is 0.
     ///
     /// As mm/mincore.c: an unaligned `addr` is `EINVAL`; a range past the address space, or one
     /// with a page that no mapping covers, is `ENOMEM`, after the bytes of the mapped pages before
@@ -570,6 +655,28 @@ impl Kernel {
                 .map_err(|_| Errno::EFAULT)?;
             at += n * PAGE_SIZE;
         }
+        // A missing page of a userfaultfd range is not resident.
+        let registered: Vec<(u64, u64)> = mm
+            .vmas()
+            .filter(|v| v.end > addr && v.start < mapped)
+            .filter(|v| matches!(v.kind, VmaKind::UserFault { .. }))
+            .map(|v| (v.start.max(addr), v.end.min(mapped)))
+            .collect();
+        for (s, e) in registered {
+            let mut at = s;
+            let mut holes = Vec::new();
+            for (ps, pe) in wasmshim_kernel::space::present_runs(&*mm.mem, s, e) {
+                holes.push((at, ps));
+                at = pe;
+            }
+            holes.push((at, e));
+            for (hs, he) in holes.into_iter().filter(|(s, e)| s < e) {
+                let zeros = vec![0u8; ((he - hs) / PAGE_SIZE) as usize];
+                mm.mem
+                    .write(vec + (hs - addr) / PAGE_SIZE, &zeros)
+                    .map_err(|_| Errno::EFAULT)?;
+            }
+        }
         if mapped < end {
             return Err(Errno::ENOMEM);
         }
@@ -600,34 +707,7 @@ impl Kernel {
             .collect();
         match advice {
             madvise::MADV_DONTNEED | madvise::MADV_FREE => {
-                // Private memory loses what was written to it: Linux zaps the range
-                // (mm/madvise.c, `madvise_dontneed_single_vma`) and the next fault maps it again.
-                // Anonymous memory reads back as zeros; a private file mapping (an ELF segment,
-                // a private mmap of a file) as the file's bytes (mm/memory.c, `do_read_fault`),
-                // the file found again by its path. Shared memory keeps its contents (they live
-                // in the object).
-                for v in pieces {
-                    let s = v.start.max(addr);
-                    let e = v.end.min(end);
-                    // The vDSO page faults back in from its special mapping, unchanged.
-                    if matches!(v.kind, VmaKind::Shared { .. } | VmaKind::Vdso) {
-                        continue;
-                    }
-                    let file = match &v.kind {
-                        VmaKind::File { path, offset } if advice == madvise::MADV_DONTNEED => self
-                            .vfs
-                            .resolve(crate::vfs::ROOT, path, true)
-                            .and_then(|ino| self.vfs.file_contents(ino))
-                            .ok()
-                            .map(|c| c.pages(offset + (s - v.start), c.len())),
-                        _ => None,
-                    };
-                    match file {
-                        Some(pages) => mm.mem.map_source(s, e - s, v.perms, pages, 0),
-                        None => mm.mem.map(s, e - s, v.perms),
-                    }
-                    .map_err(|_| Errno::EINVAL)?;
-                }
+                self.zap(&mut mm, addr, end, advice == madvise::MADV_DONTNEED)?;
             }
             madvise::MADV_REMOVE => {
                 // Punches a hole in the objects of shared, writable mappings.

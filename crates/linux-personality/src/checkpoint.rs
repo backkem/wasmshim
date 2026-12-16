@@ -4,7 +4,8 @@
 //! [`SNAPSHOT_KIND`] whose body has version [`SNAPSHOT_VERSION`].
 //!
 //! **Saved:** host stdio; VFS files and directories (image files as references into the image);
-//! pipes; `/proc` files; eventfds, timerfds, epoll sets, signalfds and pidfds; inotify instances
+//! pipes; `/proc` files; eventfds, timerfds, epoll sets, signalfds, pidfds and userfaultfds
+//! (a range registered with one keeps its missing pages); inotify instances
 //! and their watches; netlink sockets; every address space (private file mappings are replayed
 //! from the restored filesystem; only pages that differ are stored); memory objects (shared
 //! anonymous memory, files mapped shared and memfds, also ones unlinked while mapped); SysV
@@ -51,7 +52,7 @@ pub use wasmshim_snapshot::Snapshot;
 /// The snapshot container's kind for a Linux machine.
 pub const SNAPSHOT_KIND: &str = "linux";
 /// The body's version: bumped when what the body holds changes meaning.
-pub const SNAPSHOT_VERSION: u64 = 7;
+pub const SNAPSHOT_VERSION: u64 = 8;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
@@ -212,6 +213,11 @@ impl Ckpt for VmaKind {
                 6u8.save(w);
                 name.save(w);
             }
+            Self::UserFault { ctx, name } => {
+                7u8.save(w);
+                ctx.save(w);
+                name.save(w);
+            }
             Self::Shared {
                 obj,
                 offset,
@@ -248,6 +254,10 @@ impl Ckpt for VmaKind {
                 }
             }
             6 => Self::AnonNamed {
+                name: Ckpt::load(r)?,
+            },
+            7 => Self::UserFault {
+                ctx: Ckpt::load(r)?,
                 name: Ckpt::load(r)?,
             },
             _ => return Err(CkptError::new("bad mapping kind")),
@@ -683,6 +693,14 @@ impl Saver<'_> {
                 self.net_socket(w, sock)?;
             }
             FileKind::Tty { .. } => return Err(unsupported("a terminal")),
+            FileKind::Userfaultfd(u) => {
+                15u8.save(w);
+                self.rc(w, u, |_, w| {
+                    let u = u.borrow();
+                    (u.id, u.mm, u.features).save(w);
+                    Ok(())
+                })?;
+            }
             FileKind::HidRaw(h) => {
                 14u8.save(w);
                 self.rc(w, h, |_, w| {
@@ -1092,6 +1110,12 @@ impl Loader<'_> {
                     queue: Ckpt::load(r)?,
                     overflowed: Ckpt::load(r)?,
                 })))
+            })?),
+            15 => FileKind::Userfaultfd(self.rc(r, |_, r| {
+                let (id, mm, features) = Ckpt::load(r)?;
+                Ok(Rc::new(RefCell::new(
+                    crate::objects::userfaultfd::Userfaultfd { id, mm, features },
+                )))
             })?),
             _ => return Err(CkptError::new("bad file kind")),
         })
@@ -2577,5 +2601,60 @@ mod tests {
             .read(0xa0000, &mut one)
             .unwrap();
         assert_eq!(&one, b"x");
+    }
+
+    #[test]
+    fn a_userfaultfd_range_keeps_its_missing_pages() {
+        let mut k = machine();
+        let id = k.new_object_id();
+        let u = Rc::new(RefCell::new(crate::objects::userfaultfd::Userfaultfd {
+            id,
+            mm: k.procs[&1].mm.borrow().id,
+            features: Some(wasmshim_linux_abi::consts::userfaultfd::UFFD_FEATURE_SIGBUS),
+        }));
+        let file = open_file(FileKind::Userfaultfd(u), 2, b"anon_inode:[userfaultfd]");
+        k.procs[&1]
+            .fds
+            .borrow_mut()
+            .insert_at(9, file, true)
+            .unwrap();
+        {
+            let mut mm = k.procs[&1].mm.borrow_mut();
+            mm.map(0x200000, 0x204000, Perms::RW, VmaKind::Anon)
+                .unwrap();
+            mm.mem.write(0x200000, b"there").unwrap();
+            let kind = VmaKind::UserFault {
+                ctx: id,
+                name: None,
+            };
+            mm.record(0x200000, 0x204000, Perms::RW, kind);
+            // Pages 1 and 2 missing; page 3 filled with zeros.
+            mm.mem.unmap(0x201000, 0x2000).unwrap();
+        }
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let mm = r.procs[&1].mm.borrow();
+        assert_eq!(
+            mm.vma_at(0x201000).map(|v| v.kind.clone()),
+            Some(VmaKind::UserFault {
+                ctx: id,
+                name: None
+            })
+        );
+        assert!(!mm.missing(0x200000) && !mm.missing(0x203000));
+        assert!(mm.missing(0x201000) && mm.missing(0x202fff));
+        let mut buf = [0u8; 5];
+        mm.mem.read(0x200000, &mut buf).unwrap();
+        assert_eq!(&buf, b"there");
+        let fds = r.procs[&1].fds.borrow();
+        let f = fds.get(9).unwrap();
+        match &f.borrow().kind {
+            FileKind::Userfaultfd(u) => {
+                let u = u.borrow();
+                assert_eq!((u.id, u.features), (id, Some(1 << 7)));
+            }
+            _ => panic!("not a userfaultfd"),
+        };
     }
 }

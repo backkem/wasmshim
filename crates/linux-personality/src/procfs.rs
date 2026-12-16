@@ -573,6 +573,8 @@ impl Kernel {
                         VmaKind::Stack => (0, "[stack]".to_owned()),
                         VmaKind::Anon => (0, String::new()),
                         VmaKind::AnonNamed { name } => (0, format!("[anon:{}]", String::from_utf8_lossy(name))),
+                        VmaKind::UserFault { name: None, .. } => (0, String::new()),
+                        VmaKind::UserFault { name: Some(name), .. } => (0, format!("[anon:{}]", String::from_utf8_lossy(name))),
                         VmaKind::Vdso => (0, "[vdso]".to_owned()),
                         VmaKind::Shared { offset, name, .. } => (*offset, String::from_utf8_lossy(name).into_owned()),
                     };

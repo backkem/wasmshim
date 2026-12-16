@@ -107,6 +107,61 @@ pub mod msync {
 pub mod mremap {
     pub const MREMAP_MAYMOVE: u64 = 1;
     pub const MREMAP_FIXED: u64 = 2;
+    pub const MREMAP_DONTUNMAP: u64 = 4;
+}
+
+/// `userfaultfd(2)` and its ioctls (include/uapi/linux/userfaultfd.h).
+pub mod userfaultfd {
+    /// The `userfaultfd` flag that limits the descriptor to faults of user code.
+    pub const UFFD_USER_MODE_ONLY: u64 = 1;
+    /// The one API version (`uffdio_api.api`).
+    pub const UFFD_API: u64 = 0xaa;
+
+    /// `_IOWR(0xaa, 0x3f, struct uffdio_api)`: 24 bytes.
+    pub const UFFDIO_API: u64 = 0xc018_aa3f;
+    /// `_IOWR(0xaa, 0x00, struct uffdio_register)`: 32 bytes.
+    pub const UFFDIO_REGISTER: u64 = 0xc020_aa00;
+    /// `_IOR(0xaa, 0x01, struct uffdio_range)`: 16 bytes.
+    pub const UFFDIO_UNREGISTER: u64 = 0x8010_aa01;
+    /// `_IOR(0xaa, 0x02, struct uffdio_range)`: 16 bytes.
+    pub const UFFDIO_WAKE: u64 = 0x8010_aa02;
+    /// `_IOWR(0xaa, 0x03, struct uffdio_copy)`: 40 bytes.
+    pub const UFFDIO_COPY: u64 = 0xc028_aa03;
+    /// `_IOWR(0xaa, 0x04, struct uffdio_zeropage)`: 32 bytes.
+    pub const UFFDIO_ZEROPAGE: u64 = 0xc020_aa04;
+
+    /// Bit numbers of the ioctls in `uffdio_api.ioctls` and `uffdio_register.ioctls`.
+    pub const _UFFDIO_REGISTER: u64 = 0x00;
+    pub const _UFFDIO_UNREGISTER: u64 = 0x01;
+    pub const _UFFDIO_WAKE: u64 = 0x02;
+    pub const _UFFDIO_COPY: u64 = 0x03;
+    pub const _UFFDIO_ZEROPAGE: u64 = 0x04;
+    pub const _UFFDIO_API: u64 = 0x3f;
+
+    /// `uffdio_api.features` bits.
+    pub const UFFD_FEATURE_PAGEFAULT_FLAG_WP: u64 = 1 << 0;
+    pub const UFFD_FEATURE_EVENT_FORK: u64 = 1 << 1;
+    pub const UFFD_FEATURE_EVENT_REMAP: u64 = 1 << 2;
+    pub const UFFD_FEATURE_EVENT_REMOVE: u64 = 1 << 3;
+    pub const UFFD_FEATURE_MISSING_HUGETLBFS: u64 = 1 << 4;
+    pub const UFFD_FEATURE_MISSING_SHMEM: u64 = 1 << 5;
+    pub const UFFD_FEATURE_EVENT_UNMAP: u64 = 1 << 6;
+    pub const UFFD_FEATURE_SIGBUS: u64 = 1 << 7;
+    pub const UFFD_FEATURE_THREAD_ID: u64 = 1 << 8;
+    pub const UFFD_FEATURE_MINOR_HUGETLBFS: u64 = 1 << 9;
+    pub const UFFD_FEATURE_MINOR_SHMEM: u64 = 1 << 10;
+    pub const UFFD_FEATURE_EXACT_ADDRESS: u64 = 1 << 11;
+    pub const UFFD_FEATURE_MOVE: u64 = 1 << 16;
+
+    /// `uffdio_register.mode` bits.
+    pub const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
+    pub const UFFDIO_REGISTER_MODE_WP: u64 = 2;
+    pub const UFFDIO_REGISTER_MODE_MINOR: u64 = 4;
+    /// `uffdio_copy.mode` bits.
+    pub const UFFDIO_COPY_MODE_DONTWAKE: u64 = 1;
+    pub const UFFDIO_COPY_MODE_WP: u64 = 2;
+    /// `uffdio_zeropage.mode` bits.
+    pub const UFFDIO_ZEROPAGE_MODE_DONTWAKE: u64 = 1;
 }
 
 /// `open` flags (AArch64 values: `O_DIRECTORY`/`O_NOFOLLOW`/`O_DIRECT` differ from x86).

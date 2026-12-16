@@ -81,6 +81,7 @@ pub enum DescriptorKind {
     SignalFd,
     MQueue,
     PidFd,
+    Userfaultfd,
     Netlink,
     /// A local socket (AF_UNIX, or AF_INET/AF_INET6 on the in-kernel loopback).
     Unix(UnixFacts),
@@ -293,6 +294,7 @@ impl Kernel {
             FileKind::SignalFd(_) => DescriptorKind::SignalFd,
             FileKind::MQueue(_) => DescriptorKind::MQueue,
             FileKind::PidFd { .. } => DescriptorKind::PidFd,
+            FileKind::Userfaultfd(_) => DescriptorKind::Userfaultfd,
             FileKind::Netlink(_) => DescriptorKind::Netlink,
             FileKind::Unix(u) => {
                 use crate::objects::unix::{SockName, UnixState};
@@ -367,7 +369,9 @@ impl Kernel {
                 end: v.end,
                 perms: v.perms,
                 kind: match &v.kind {
-                    VmaKind::Anon | VmaKind::AnonNamed { .. } => MappingKind::Anon,
+                    VmaKind::Anon | VmaKind::AnonNamed { .. } | VmaKind::UserFault { .. } => {
+                        MappingKind::Anon
+                    }
                     VmaKind::Heap => MappingKind::Heap,
                     VmaKind::Stack => MappingKind::Stack,
                     VmaKind::Vdso => MappingKind::Vdso,

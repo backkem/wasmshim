@@ -184,6 +184,7 @@ impl Kernel {
             | FileKind::Epoll(_)
             | FileKind::SignalFd(_)
             | FileKind::PidFd { .. }
+            | FileKind::Userfaultfd(_)
             | FileKind::MQueue(_)
             | FileKind::Inotify(_) => Stat {
                 dev: 0xe,
@@ -270,6 +271,11 @@ impl Kernel {
                 let nonblock = f.flags & open::O_NONBLOCK != 0;
                 drop(f);
                 self.signalfd_read(&s, buf, nonblock)
+            }
+            FileKind::Userfaultfd(u) => {
+                let nonblock = f.flags & open::O_NONBLOCK != 0;
+                drop(f);
+                self.userfaultfd_read(&u, buf, nonblock)
             }
             FileKind::PidFd { .. } => Err(Errno::EINVAL),
             FileKind::MQueue(q) => {
@@ -411,6 +417,7 @@ impl Kernel {
             | FileKind::Inotify(_)
             | FileKind::SignalFd(_)
             | FileKind::MQueue(_)
+            | FileKind::Userfaultfd(_)
             | FileKind::PidFd { .. } => Err(Errno::EINVAL),
             FileKind::Unix(s) => {
                 if at_offset.is_some() {
@@ -728,6 +735,7 @@ impl Kernel {
             | FileKind::EventFd(_)
             | FileKind::SignalFd(_)
             | FileKind::PidFd { .. }
+            | FileKind::Userfaultfd(_)
             | FileKind::MQueue(_)
             | FileKind::TimerFd(_)
             | FileKind::Epoll(_)
@@ -1033,6 +1041,7 @@ impl Kernel {
             let kind = file.borrow().kind.clone();
             match kind {
                 FileKind::HidRaw(h) => return self.hidraw_ioctl(tid, &h, req, arg),
+                FileKind::Userfaultfd(u) => return self.userfaultfd_ioctl(tid, &u, req, arg),
                 FileKind::Inode {
                     device: Some(Device::Fb(n)),
                     ..
@@ -1926,6 +1935,7 @@ impl Kernel {
             FileKind::Pipe { pipe, write } => self.pipe_end_closed(&pipe, write),
             FileKind::Unix(s) => self.unix_closed(&s),
             FileKind::Inet(s) => self.inet_closed(&s),
+            FileKind::Userfaultfd(u) => self.userfaultfd_closed(&u),
             _ => {}
         }
     }
