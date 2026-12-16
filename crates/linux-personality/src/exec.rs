@@ -272,6 +272,9 @@ impl Kernel {
             p.mm = Rc::new(RefCell::new(mm));
             let comm_src = path.rsplit(|&b| b == b'/').next().unwrap_or(&path);
             p.comm = comm_src[..comm_src.len().min(15)].to_vec();
+            if let Some(t) = caller.and_then(|t| self.core.tasks.get_mut(&t)) {
+                t.name.clone_from(&p.comm);
+            }
             p.exe = exe;
             p.cmdline = nul_join(&argv);
             p.environ = nul_join(&envp);

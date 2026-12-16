@@ -7,6 +7,7 @@ mod support;
 use support::*;
 use wasmshim_linux::ExitStatus;
 use wasmshim_linux_abi::consts::open::*;
+use wasmshim_linux_abi::consts::prctl::*;
 use wasmshim_linux_abi::consts::signal::*;
 
 const WNOHANG: u64 = 1;
@@ -257,5 +258,85 @@ fn a_handled_signal_cuts_a_sleep_short() {
         let left = g.u64_at(rem) * 1_000_000_000 + g.u64_at(rem + 8);
         assert_eq!(left, 8_000_000);
         g.wait4(child, 0);
+    });
+}
+
+/// The whole of the file at `path`, as text.
+fn text(g: &mut Guest, path: &str) -> String {
+    let fd = g.open(path, O_RDONLY);
+    assert!(fd >= 0, "open {path}: {fd}");
+    let mut all = Vec::new();
+    loop {
+        let part = g.read_vec(fd, 4096);
+        if part.is_empty() {
+            break;
+        }
+        all.extend(part);
+    }
+    g.close(fd);
+    String::from_utf8(all).unwrap()
+}
+
+#[test]
+fn a_thread_names_itself_and_not_the_process() {
+    fn name(g: &mut Guest) -> String {
+        let buf = g.alloc(16);
+        assert_eq!(g.syscall(Sysno::prctl, &[PR_GET_NAME, buf]), 0);
+        let b = g.bytes(buf, 16);
+        let len = b.iter().position(|&c| c == 0).unwrap();
+        String::from_utf8(b[..len].to_vec()).unwrap()
+    }
+    fn set_name(g: &mut Guest, name: &str) {
+        let s = g.cstr(name);
+        assert_eq!(g.syscall(Sysno::prctl, &[PR_SET_NAME, s]), 0);
+    }
+    run(|g| {
+        set_name(g, "first");
+        let (_, rd, wr) = g.pipe2(0);
+        let (_, go_rd, go_wr) = g.pipe2(0);
+        let tid = g.spawn_thread(move |t| {
+            assert_eq!(name(t), "first", "a thread starts with its creator's name");
+            set_name(t, "second");
+            assert_eq!(name(t), "second");
+            t.write_all(wr, b"x");
+            t.read_vec(go_rd, 1);
+        });
+        g.read_vec(rd, 1);
+        assert_eq!(name(g), "first");
+        assert_eq!(text(g, "/proc/self/comm"), "first\n");
+        assert_eq!(text(g, "/proc/self/task/1/comm"), "first\n");
+        let task = format!("/proc/self/task/{tid}");
+        assert_eq!(text(g, &format!("{task}/comm")), "second\n");
+        assert!(text(g, &format!("{task}/status")).starts_with("Name:\tsecond\n"));
+        assert!(text(g, &format!("{task}/stat")).starts_with(&format!("{tid} (second) ")));
+        g.write_all(go_wr, b"x");
+    });
+}
+
+#[test]
+fn startstack_lies_in_the_stack_mapping_after_its_guard_is_split_off() {
+    run(|g| {
+        let stack = |g: &mut Guest| {
+            let stat = text(g, "/proc/self/stat");
+            // Field 28 of proc(5); the name, field 2, may hold spaces.
+            let rest = stat.rsplit_once(") ").unwrap().1;
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            assert_eq!(fields.len(), 50, "fields 3 to 52");
+            let at: u64 = fields[25].parse().unwrap();
+            text(g, "/proc/self/maps")
+                .lines()
+                .find_map(|l| {
+                    let (lo, hi) = l.split_whitespace().next()?.split_once('-')?;
+                    let lo = u64::from_str_radix(lo, 16).ok()?;
+                    let hi = u64::from_str_radix(hi, 16).ok()?;
+                    (lo <= at && at < hi).then(|| (lo, hi, l.ends_with("[stack]")))
+                })
+                .expect("a mapping holds startstack")
+        };
+        let (lo, hi, named) = stack(g);
+        assert!(named);
+        // A runtime protects the lowest page: the mapping splits, the stack is the upper part.
+        assert_eq!(g.syscall(Sysno::mprotect, &[lo, 4096, 0]), 0);
+        assert_eq!(stack(g), (lo + 4096, hi, true));
     });
 }

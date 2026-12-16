@@ -536,7 +536,7 @@ impl Kernel {
             ["environ"] => Ok(ProcNode::File(p.environ.clone())),
             ["auxv"] => Ok(ProcNode::File(p.auxv.clone())),
             ["comm"] => {
-                let mut c = p.comm.clone();
+                let mut c = self.thread_name(tid.unwrap_or(pid));
                 c.push(b'\n');
                 Ok(ProcNode::File(c))
             }
@@ -601,7 +601,7 @@ impl Kernel {
                 file(format!("{pages} {pages} 0 0 0 {pages} 0\n"))
             }
             ["stat"] => {
-                let comm = String::from_utf8_lossy(&p.comm).into_owned();
+                let comm = String::from_utf8_lossy(&self.thread_name(tid.unwrap_or(pid))).into_owned();
                 let threads = p.threads.len();
                 let vsize: u64 = p.mm.borrow().vmas().map(|v| v.end - v.start).sum();
                 let id = tid.unwrap_or(pid);
@@ -615,8 +615,11 @@ impl Kernel {
                     None => (0, -1),
                 };
                 let mut s = format!("{id} ({comm}) R {} {} {} {tty_nr} {tpgid} 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 {start} {vsize} {} 18446744073709551615", p.ppid, p.pgid, p.sid, vsize / 4096);
-                for _ in 0..27 {
-                    s.push_str(" 0");
+                // Fields 26 to 52: 0, but for `startstack` (28), an address in the `[stack]`
+                // mapping. A C library finds its first thread's stack in `maps` by it.
+                for field in 26..=52 {
+                    let value = if field == 28 { crate::mm::STACK_TOP - 16 } else { 0 };
+                    let _ = write!(s, " {value}");
                 }
                 s.push('\n');
                 file(s)
@@ -639,7 +642,7 @@ impl Kernel {
                 let _ = write!(
                     s,
                     "Name:\t{}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{id}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\nVmPeak:\t{vsize} kB\nVmSize:\t{vsize} kB\nVmRSS:\t{vsize} kB\nThreads:\t{}\nSigQ:\t0/15000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{sigmask:016x}\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t{cap_prm}\nCapEff:\t{cap_eff}\nCapBnd:\t000001ffffffffff\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n",
-                    String::from_utf8_lossy(&p.comm),
+                    String::from_utf8_lossy(&self.thread_name(id)),
                     p.umask,
                     p.ppid,
                     c.ruid,

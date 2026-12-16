@@ -219,8 +219,8 @@ pub(crate) struct LinuxThread {
     /// the kernel's own accesses of this thread's memory ignore the top byte of a user
     /// pointer. Kept by `clone` and `fork`, cleared by `execve`.
     pub tagged_addr: bool,
-    /// The name this thread gave itself (`PR_SET_NAME`; diagnostics only, the process's
-    /// `comm` keeps its current semantics).
+    /// The thread's name (`PR_SET_NAME`), its creator's until it sets one. The first thread's
+    /// is the process's `comm`; [`Kernel::thread_name`] reads either.
     pub name: Vec<u8>,
 }
 

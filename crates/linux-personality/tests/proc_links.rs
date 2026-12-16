@@ -262,3 +262,28 @@ fn a_program_runs_from_behind_the_link() {
     });
     assert_eq!(out.status, ExitStatus::Code(7));
 }
+
+#[test]
+fn o_path_follows_the_link_unless_told_not_to() {
+    run(|g| {
+        // How a C library's `realpath` asks which file a path names.
+        let real = |g: &mut Guest, path: &str| {
+            let fd = g.open(path, O_PATH | O_CLOEXEC);
+            assert!(fd >= 0, "open {path}: {fd}");
+            let (ino, name) = (
+                g.fstat(fd).1.ino,
+                g.readlink(&format!("/proc/self/fd/{fd}")).1,
+            );
+            g.close(fd);
+            (ino, String::from_utf8(name).unwrap())
+        };
+        let exe = String::from_utf8(g.readlink("/proc/self/exe").1).unwrap();
+        let ino = g.stat(&exe).1.ino;
+        assert_eq!(real(g, "/proc/self/exe"), (ino, exe));
+        let d = pinned(g);
+        let ino = g.stat("/tmp/d").1.ino;
+        let through = real(g, &format!("/proc/self/fd/{d}"));
+        assert_eq!(through, (ino, "/tmp/d".to_owned()));
+        assert_eq!(g.open("/proc/self/exe", O_RDONLY | O_NOFOLLOW), -ELOOP);
+    });
+}

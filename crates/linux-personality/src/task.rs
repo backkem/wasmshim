@@ -46,6 +46,7 @@ impl Kernel {
         if self.core.tasks.len() as u64 >= self.cfg.limits.tasks {
             return Flow::Ret(Errno::EAGAIN.ret());
         }
+        let name = self.thread_name(tid);
         let Some(parent_thread) = self.core.tasks.get(&tid) else {
             return Flow::Ret(Errno::ESRCH.ret());
         };
@@ -97,7 +98,7 @@ impl Kernel {
                 umask: parent.umask,
                 sigactions,
                 exe: parent.exe.clone(),
-                comm: parent.comm.clone(),
+                comm: name.clone(),
                 cmdline: parent.cmdline.clone(),
                 environ: parent.environ.clone(),
                 auxv: parent.auxv.clone(),
@@ -128,6 +129,7 @@ impl Kernel {
         let mut ext = LinuxThread::new(child_pid, sigmask);
         // `copy_thread` keeps the thread flags, `TIF_TAGGED_ADDR` among them.
         ext.tagged_addr = tagged_addr;
+        ext.name = name;
         if flags & clone::CLONE_CHILD_CLEARTID != 0 {
             ext.clear_child_tid = ctid;
         }
@@ -136,6 +138,16 @@ impl Kernel {
             return Flow::Block(Blocker::Personal(Park::Vfork { child }));
         }
         Flow::Ret(u64::from(child))
+    }
+
+    /// The name of thread `tid` (Linux's per-task `comm`): the process's `comm` for its first
+    /// thread, its own for the others.
+    pub(crate) fn thread_name(&self, tid: Tid) -> Vec<u8> {
+        match (self.procs.get(&tid), self.core.tasks.get(&tid)) {
+            (Some(p), _) => p.comm.clone(),
+            (None, Some(t)) => t.name.clone(),
+            (None, None) => Vec::new(),
+        }
     }
 
     /// Releases a thread blocked in `vfork` with the child's pid.

@@ -53,6 +53,8 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   where Linux's exception return drops it (bits 63:56 become copies of bit 55). A signal
   handler's address and a `sigreturn`'s PC drop it here too
   ([personality.md](design/personality.md#tagged-addresses)).
+- **`O_PATH` through `/proc/self/fd/<n>` of a pipe** counts as an open end of the pipe, so a
+  reader sees no end of file while that descriptor stays open. On Linux it does not count.
 - **The link of a directory removed while open** (`readlink /proc/self/fd/<n>`) reads `/`, where
   Linux gives its old path followed by ` (deleted)`. Paths through the link still reach the
   removed directory, as on Linux.

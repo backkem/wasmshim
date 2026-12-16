@@ -1916,7 +1916,8 @@ impl Kernel {
         let node = self.proc_lookup(&path, host.monotonic_ns(), host.realtime_ns())?;
         let acc = flags & open::O_ACCMODE;
         let kind = match node {
-            ProcNode::Link(target) if flags & (open::O_NOFOLLOW | open::O_PATH) == 0 => {
+            // `O_PATH` follows a link as any open does; only `O_NOFOLLOW` stops at it.
+            ProcNode::Link(target) if flags & open::O_NOFOLLOW == 0 => {
                 if let Some(file) = self.proc_fd_description(&path) {
                     // `/proc/<pid>/fd/<n>` reopens that file.
                     let kind = self.reopen_kind(&file.borrow().kind);

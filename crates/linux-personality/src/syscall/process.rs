@@ -168,13 +168,16 @@ impl Kernel {
                 if let Some(t) = self.core.tasks.get_mut(&tid) {
                     t.name.clone_from(&name);
                 }
-                if let Some(p) = self.procs.get_mut(&pid) {
+                // The process goes by its first thread's name (`/proc/<pid>/comm`).
+                if tid == pid
+                    && let Some(p) = self.procs.get_mut(&pid)
+                {
                     p.comm = name;
                 }
                 Ok(0)
             }
             prctl::PR_GET_NAME => {
-                let mut name = self.procs[&pid].comm.clone();
+                let mut name = self.thread_name(tid);
                 name.resize(16, 0);
                 write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), arg, &name)?;
                 Ok(0)
