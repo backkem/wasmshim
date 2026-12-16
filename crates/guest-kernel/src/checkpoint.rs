@@ -774,6 +774,22 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
             v.save(w);
         }
         diff.perms.save(w);
+        // The pages of mappings that may have holes and hold nothing (not even zeros): a
+        // replay maps them, so the restore unmaps them again.
+        let mut holes: Vec<(u64, u64)> = Vec::new();
+        for v in vmas.iter().filter(|v| v.kind.may_have_holes()) {
+            let mut at = v.start;
+            for (s, e) in crate::space::present_runs(&*self.mem, v.start, v.end) {
+                if s > at {
+                    holes.push((at, (s - at) / PAGE_SIZE));
+                }
+                at = e;
+            }
+            if v.end > at {
+                holes.push((at, (v.end - at) / PAGE_SIZE));
+            }
+        }
+        holes.save(w);
         (diff.pages.len() as u64).save(w);
         for (addr, page) in &diff.pages {
             pages(*addr, &page[..]);
@@ -814,6 +830,28 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
                 .mem
                 .protect(addr, len, p)
                 .map_err(|_| CkptError::new("bad permission run"))?;
+        }
+        let holes: Vec<(u64, u64)> = Ckpt::load(r)?;
+        for (addr, n) in holes {
+            let len = n
+                .checked_mul(PAGE_SIZE)
+                .filter(|&l| l > 0)
+                .ok_or_else(|| CkptError::new("bad hole"))?;
+            let end = addr
+                .checked_add(len)
+                .ok_or_else(|| CkptError::new("bad hole"))?;
+            let inside = space
+                .vma_at(addr)
+                .is_some_and(|v| v.kind.may_have_holes() && end <= v.end);
+            if !inside || addr % PAGE_SIZE != 0 {
+                return Err(CkptError::new(
+                    "a hole outside the mappings that may have one",
+                ));
+            }
+            space
+                .mem
+                .unmap(addr, len)
+                .map_err(|_| CkptError::new("bad hole"))?;
         }
         if u64::load(r)? != pages.len() as u64 {
             return Err(CkptError::new(

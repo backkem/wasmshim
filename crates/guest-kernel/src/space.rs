@@ -36,6 +36,40 @@ pub trait MapKind: Clone + PartialEq {
     fn object_end(&self, _start: u64) -> Option<u64> {
         None
     }
+
+    /// Whether a mapping of this kind may have pages that hold nothing at all, not even zeros
+    /// (Linux: a range registered with `userfaultfd`, where touching such a page is a fault the
+    /// personality answers). The memory leaves them unmapped; `protect` passes over them and a
+    /// checkpoint keeps them.
+    fn may_have_holes(&self) -> bool {
+        false
+    }
+}
+
+/// The runs of mapped pages in `[start, end)` (page-aligned), in order: by listing them, or,
+/// where the memory cannot list its pages, page by page.
+pub fn present_runs(mem: &dyn GuestMemory, start: u64, end: u64) -> Vec<(u64, u64)> {
+    fn add(runs: &mut Vec<(u64, u64)>, s: u64, e: u64) {
+        match runs.last_mut() {
+            Some((_, last)) if *last == s => *last = e,
+            _ => runs.push((s, e)),
+        }
+    }
+    let mut runs = Vec::new();
+    let listed = mem.for_each_mapped_in(start, end, &mut |a, n, _, _| {
+        add(&mut runs, a, a + n * PAGE_SIZE);
+    });
+    if listed.is_err() {
+        runs.clear();
+        let mut at = start;
+        while at < end {
+            if mem.perms(at).is_some() {
+                add(&mut runs, at, at + PAGE_SIZE);
+            }
+            at += PAGE_SIZE;
+        }
+    }
+    runs
 }
 
 /// One mapping `[start, end)`.
@@ -154,12 +188,22 @@ impl<K: MapKind> AddressSpace<K> {
     }
 
     /// Changes permissions of `[start, end)`; fails with [`MapError::NotMapped`] if any page
-    /// is unmapped. Pages past a mapping's backing object stay inaccessible.
+    /// is unmapped (but for the holes of mappings that may have them). Pages past a mapping's
+    /// backing object stay inaccessible.
     pub fn protect(&mut self, start: u64, end: u64, perms: Perms) -> Result<(), MapError> {
         if !self.covered(start, end) {
             return Err(MapError::NotMapped);
         }
-        self.mem.protect(start, end - start, perms)?;
+        if self
+            .overlapping(start, end)
+            .any(|v| v.kind.may_have_holes())
+        {
+            for (s, e) in present_runs(&*self.mem, start, end) {
+                self.mem.protect(s, e - s, perms)?;
+            }
+        } else {
+            self.mem.protect(start, end - start, perms)?;
+        }
         let pieces: Vec<Vma<K>> = self.overlapping(start, end).cloned().collect();
         self.cut(start, end);
         for mut v in pieces {
