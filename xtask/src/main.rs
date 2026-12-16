@@ -1,24 +1,28 @@
 //! `cargo xtask` for this workspace (run from its root).
 //!
 //! ```text
-//! cargo xtask build [--profiler | --jit | --jit-model]
+//! cargo xtask build [--profiler | --jit | --jit-model | --binder | --profiler --binder]
 //!                              build the plain node (components/linux-node, wasm32-wasip2,
 //!                              release) and `wasm-tools validate` it; --profiler builds the
 //!                              profiling node (feature `profile-out`) into target/profiler/,
 //!                              --jit the node with the run-time tier (feature `jit`) into
 //!                              target/jit/ and prints what the tier adds, plain and gzipped,
 //!                              --jit-model the tier that counts its work and runs nothing it
-//!                              translates (feature `jit-model`) into target/jit-model/
+//!                              translates (feature `jit-model`) into target/jit-model/,
+//!                              --binder the node with Linux's binder driver (feature
+//!                              `binder`) into target/binder/, --profiler --binder the profiling
+//!                              node with it into target/profiler-binder/
 //! cargo xtask image <recipe>   fetch, verify and assemble images/<recipe>.tar from
 //!                              images/<recipe>.toml into target/images/ (downloads cached in
 //!                              .cache/artifacts)
-//! cargo xtask aot <recipe> [PATH...] [--out DIR]
-//! cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR]
+//! cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder]
+//! cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] [--binder]
 //!                              translate the code of the image's programs (all of them, or the
 //!                              files at PATH), or the hot code of profile files (the N hottest
 //!                              pages), ahead of time and build a node with the translations
 //!                              linked in: target/aot/<recipe>/ for the sweep,
-//!                              target/aot/<recipe>-profile/ for profiles, or DIR (see `aot.rs`)
+//!                              target/aot/<recipe>-profile/ for profiles, or DIR (see `aot.rs`);
+//!                              --binder: the node with Linux's binder driver
 //! cargo xtask census [--opts LIST] (--profile FILE... [--max-pages N] | --pages DIR)
 //!                              what the Wasm bytes of a translation are made of: bytes per guest
 //!                              instruction, function sizes, bytes by what they do, for profile
@@ -218,7 +222,21 @@ fn build(args: &[String]) -> Result<()> {
             build_node(&root, None)?;
             println!("xtask build: {} (valid)", node.display());
         }
-        _ => bail!("usage: cargo xtask build [--profiler | --jit | --jit-model | --binder]"),
+        // The profiling node with the binder driver: profiles of programs that use binder.
+        [a, b] if a == "--profiler" && b == "--binder" => {
+            let dir = root.join("target/profiler-binder");
+            std::fs::create_dir_all(&dir)?;
+            let node = dir.join("wasmshim_linux_node.wasm");
+            std::fs::copy(
+                build_node_with(&root, None, &["profile-out", "binder"])?,
+                &node,
+            )?;
+            build_node(&root, None)?;
+            println!("xtask build: {} (valid)", node.display());
+        }
+        _ => bail!(
+            "usage: cargo xtask build [--profiler | --jit | --jit-model | --binder | --profiler --binder]"
+        ),
     }
     Ok(())
 }
@@ -338,9 +356,9 @@ fn main() -> ExitCode {
         Some("check-deps") => check_deps(&args[1..]),
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
-            "usage: cargo xtask build [--profiler | --jit | --jit-model | --binder] | \
+            "usage: cargo xtask build [--profiler | --jit | --jit-model | --binder | --profiler --binder] | \
              cargo xtask image <recipe> | \
-             cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] | \
+             cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] [--binder] | \
              cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build] | \
              cargo xtask bench [--check] [--no-build] [--first N] [--later N] \
              [--node NAME=PATH]... [WORKLOAD...] | cargo xtask check-deps | \

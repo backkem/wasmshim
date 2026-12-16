@@ -16,7 +16,9 @@ moved.
   binderfs when it wants one.
 - **The node**: `wasmshim-linux-node`'s feature `binder` passes it on. `cargo xtask build
   --binder` builds it into `target/binder/wasmshim_linux_node.wasm` (and the plain node into
-  its usual place). The node's command line, imports and exports are the same.
+  its usual place). The node's command line, imports and exports are the same. `cargo xtask
+  build --profiler --binder` builds the profiling node with it (`target/profiler-binder/`), and
+  `cargo xtask aot <recipe> ... --binder` a node with translated code and the driver.
 - **A guest** mounts an instance, as Android's `init` does:
 
   ```sh

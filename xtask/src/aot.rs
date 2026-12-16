@@ -38,8 +38,8 @@ use wasmshim_linux_elf::{Elf, PT_LOAD};
 use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entries};
 
 /// The usage of `cargo xtask aot`.
-pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] | \
-     cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR]";
+pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] | \
+     cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] [--binder]";
 
 /// Where the pages to translate come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,7 +60,8 @@ pub struct Request {
     pub source: Source,
     /// `--out DIR`; otherwise [`Request::dir`]'s default.
     pub out: Option<PathBuf>,
-    /// Features of the node to build (`jit`: with the run-time tier).
+    /// Features of the node to build (`jit`: with the run-time tier; `binder`: with Linux's
+    /// binder driver).
     pub features: Vec<String>,
 }
 
@@ -72,11 +73,14 @@ impl Request {
             bail!(USAGE);
         };
         let (mut paths, mut files, mut max_pages, mut profiles) = (vec![], vec![], None, false);
+        let mut features = Vec::new();
         let mut out = None;
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--profile" => profiles = true,
+                // The node with Linux's binder driver (`cargo xtask build --binder`'s).
+                "--binder" => features.push("binder".to_owned()),
                 "--max-pages" => {
                     let n = it.next().context("--max-pages needs a number")?;
                     let n: usize = n.parse().with_context(|| format!("--max-pages {n}"))?;
@@ -102,7 +106,7 @@ impl Request {
             recipe: name.clone(),
             source,
             out,
-            features: Vec::new(),
+            features,
         })
     }
 
@@ -524,6 +528,20 @@ mod tests {
             Source::Profiles {
                 files: ["a", "b", "c"].map(PathBuf::from).into(),
                 max_pages: Some(8),
+            }
+        );
+        // `--binder`: the node with the binder driver, wherever the option stands.
+        let features = |v: &[&str]| Request::parse(&args(v)).unwrap().features;
+        assert_eq!(features(&["toybox"]), Vec::<String>::new());
+        assert_eq!(
+            features(&["toybox", "--profile", "p", "--binder"]),
+            ["binder"]
+        );
+        assert_eq!(
+            parse(&["toybox", "--binder", "--profile", "p"]).unwrap().1,
+            Source::Profiles {
+                files: vec![PathBuf::from("p")],
+                max_pages: None,
             }
         );
         for (bad, why) in [
