@@ -39,6 +39,13 @@ jobs:
         run: cargo xtask check-deps
       - name: Build and validate the node
         run: cargo xtask build
+      # Binder is off by default, so nothing above compiles or tests it.
+      - name: The personality and the node with binder
+        run: |
+          cargo clippy -p wasmshim-linux --features binder --all-targets -- -D warnings
+          cargo test -p wasmshim-linux --features binder
+          cargo xtask build --binder
+        shell: bash
       - name: Docs
         run: cargo doc --no-deps --workspace
         env:
