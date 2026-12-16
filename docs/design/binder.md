@@ -113,9 +113,10 @@ every process is gone, and the same seed giving the same state.
 
 ## Checkpoints
 
-With the feature the checkpoint body is version 9: version 8's, and after it the driver's state,
-the descriptions it holds in flight, the areas (by identity: the mappings of them name the same
-objects) and the instances. Everything the driver holds is kept, a call in the middle included:
-a restored machine reads it and goes on as the original does. A version 8 checkpoint does not
-load into a machine with the feature, nor a version 9 one into a machine without it, nor one
-whose instance root is not a directory.
+With the feature the checkpoint body (version 10, as without it) says after its header that it
+holds the driver, and holds, after the framebuffers, the driver's state, the descriptions it
+holds in flight, the areas (by identity: the mappings of them name the same objects) and the
+instances. Everything the driver holds is kept, a call in the middle included: a restored
+machine reads it and goes on as the original does. A build without the feature refuses a body
+that holds the driver, in words; a build with it loads a body without it, the driver empty and
+no instance mounted. A body whose instance root is not a directory is refused.

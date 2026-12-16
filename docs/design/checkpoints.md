@@ -22,7 +22,7 @@ snapshot::Snapshot            container: kind, version, meta, body, content-addr
 
 **The container** ([`wasmshim-snapshot`](../../crates/snapshot/src/lib.rs)) is one deterministic CBOR map
 ([`wasmshim-cbor`](../../crates/det-cbor/src/lib.rs)): `format`, `kind` (`"linux"`), `version` (the
-body's version, 8 for Linux, 9 with the `binder` feature), `meta` (text keys, scalar values: what the state is valid for),
+body's version, 10 for Linux, with or without a feature), `meta` (text keys, scalar values: what the state is valid for),
 `body`, `pages` (`[key, digest]` pairs in increasing key order) and `chunks` (digest to bytes).
 A chunk is named by the SHA-256 of its bytes, so equal pages are stored once.
 `Snapshot::id` is the SHA-256 of the manifest (everything but the chunks): the same whether the
@@ -52,9 +52,13 @@ tagged-address ABI is on (`PR_SET_TAGGED_ADDR_CTRL`, version 5). An address spac
 names programs gave its anonymous mappings (`PR_SET_VMA_ANON_NAME`, version 6): a restored
 process reads the same `/proc/self/maps`. A pipe keeps the capacity `F_SETPIPE_SZ` gave it
 (version 7). A range registered with a userfaultfd keeps its registration and its missing
-pages, the pages that hold nothing, and the userfaultfd its features (version 8). With the
-`binder` feature the body ends with the binder driver's state, the descriptions it holds in
-flight, the processes' areas and the binderfs instances (version 9; [binder.md](binder.md)).
+pages, the pages that hold nothing, and the userfaultfd its features (version 8). Version 10
+puts after the header a word saying which of the build's features the body holds (bit 0: the
+binder driver) and the boot's id (`/proc/sys/kernel/random/boot_id`, if it was read), and is
+the one version of every build: a build without a feature refuses a body that holds it, in
+words; a build with it loads a body without it, the feature's state empty. With the
+`binder` feature the body holds, after the framebuffers, the binder driver's state, the descriptions it holds in
+flight, the processes' areas and the binderfs instances ([binder.md](binder.md)).
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 

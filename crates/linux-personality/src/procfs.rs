@@ -15,6 +15,7 @@ use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::{dtype, mode};
 use wasmshim_linux_abi::structs::Stat;
 
+use crate::Host;
 use crate::fd::FileKind;
 use crate::kernel::{Kernel, Pid, ThreadState, Tid};
 use crate::mm::VmaKind;
@@ -104,6 +105,53 @@ fn fnv(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// A version 4 UUID of 16 random bytes, as Linux's `generate_random_uuid` makes one: the
+/// version in the top nibble of byte 6, the variant (`10`) in the top bits of byte 8.
+pub(crate) fn uuid_v4(mut b: [u8; 16]) -> [u8; 16] {
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    b
+}
+
+/// A UUID as `/proc/sys/kernel/random` shows it: `%pU`, lower case, and a newline.
+fn uuid_text(b: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(37);
+    for (i, byte) in b.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            s.push('-');
+        }
+        let _ = write!(s, "{byte:02x}");
+    }
+    s.push('\n');
+    s
+}
+
+impl Kernel {
+    /// At the open of `/proc/sys/kernel/random/boot_id` or `uuid`: the boot's id, drawn at its
+    /// first read and kept, or a new UUID for each open of `uuid`, as Linux's `proc_do_uuid`.
+    /// Other paths draw nothing.
+    pub(crate) fn proc_random(&mut self, path: &[u8], host: &mut dyn Host) -> Option<ProcNode> {
+        let text = std::str::from_utf8(path).ok()?;
+        let parts: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).skip(1).collect();
+        match parts.as_slice() {
+            ["sys", "kernel", "random", "boot_id"] => {
+                let id = *self.boot_id.get_or_insert_with(|| {
+                    let mut b = [0; 16];
+                    host.random(&mut b);
+                    uuid_v4(b)
+                });
+                Some(ProcNode::File(uuid_text(&id).into_bytes()))
+            }
+            ["sys", "kernel", "random", "uuid"] => {
+                let mut b = [0; 16];
+                host.random(&mut b);
+                Some(ProcNode::File(uuid_text(&uuid_v4(b)).into_bytes()))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn dir(names: &[&str]) -> ProcNode {
@@ -474,7 +522,18 @@ impl Kernel {
             ["loadavg"] => file(format!("0.00 0.00 0.00 1/{} {}\n", self.core.tasks.len(), self.procs.keys().max().copied().unwrap_or(1))),
             ["filesystems"] => file("nodev\tproc\nnodev\ttmpfs\n".to_owned()),
             ["sys"] => Ok(ProcNode::Dir(vec![(b"kernel".to_vec(), dtype::DT_DIR), (b"vm".to_vec(), dtype::DT_DIR)])),
-            ["sys", "kernel"] => Ok(dir(&["hostname", "osrelease", "ostype", "version", "pid_max", "ngroups_max", "cap_last_cap"])),
+            ["sys", "kernel"] => Ok(ProcNode::Dir(
+                ["hostname", "osrelease", "ostype", "version", "pid_max", "ngroups_max", "cap_last_cap"]
+                    .iter()
+                    .map(|n| (n.as_bytes().to_vec(), dtype::DT_REG))
+                    .chain([(b"random".to_vec(), dtype::DT_DIR)])
+                    .collect(),
+            )),
+            ["sys", "kernel", "random"] => Ok(dir(&["boot_id", "uuid"])),
+            // What a read shows is made at the open (`Kernel::proc_random`); a lookup that opens
+            // nothing (stat) draws no entropy.
+            ["sys", "kernel", "random", "boot_id"] => file(uuid_text(&self.boot_id.unwrap_or_default())),
+            ["sys", "kernel", "random", "uuid"] => file(uuid_text(&[0; 16])),
             ["sys", "kernel", "hostname"] => file(format!("{}\n", self.cfg.hostname)),
             ["sys", "kernel", "osrelease"] => file(format!("{}\n", self.cfg.kernel_release)),
             ["sys", "kernel", "ostype"] => file("Linux\n".to_owned()),

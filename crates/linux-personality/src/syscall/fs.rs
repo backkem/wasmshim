@@ -2001,7 +2001,10 @@ impl Kernel {
         if depth > 8 {
             return Err(Errno::ELOOP);
         }
-        let node = self.proc_lookup(&path, host.monotonic_ns(), host.realtime_ns())?;
+        let node = match self.proc_random(&path, host) {
+            Some(node) => node,
+            None => self.proc_lookup(&path, host.monotonic_ns(), host.realtime_ns())?,
+        };
         let acc = flags & open::O_ACCMODE;
         let kind = match node {
             // `O_PATH` follows a link as any open does; only `O_NOFOLLOW` stops at it.

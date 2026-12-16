@@ -51,12 +51,13 @@ pub use wasmshim_snapshot::Snapshot;
 
 /// The snapshot container's kind for a Linux machine.
 pub const SNAPSHOT_KIND: &str = "linux";
-/// The body's version: bumped when what the body holds changes meaning.
-#[cfg(not(feature = "binder"))]
-pub const SNAPSHOT_VERSION: u64 = 8;
-/// The body's version with the binder driver: version 8's, and the driver's state after it.
-#[cfg(feature = "binder")]
-pub const SNAPSHOT_VERSION: u64 = 9;
+/// The body's version: bumped when what the body holds changes meaning. Version 10: after the
+/// header, a word saying which of the build's features the body holds (bit 0: the binder
+/// driver), and the boot's id.
+pub const SNAPSHOT_VERSION: u64 = 10;
+
+/// The body holds the binder driver's section (a build with the feature `binder` writes it).
+const BODY_BINDER: u64 = 1;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
@@ -1347,6 +1348,18 @@ impl Kernel {
         self.refuse_unsupported()?;
         let mut w = Writer::new();
         write_header(&mut w);
+        // Which of the build's features the body holds, then the boot's id. The binder driver is
+        // held once binderfs was mounted: before, a body is the one a build without it writes.
+        #[cfg(feature = "binder")]
+        let held = if self.binder.instances.is_empty() {
+            0
+        } else {
+            BODY_BINDER
+        };
+        #[cfg(not(feature = "binder"))]
+        let held = 0u64;
+        held.save(&mut w);
+        self.boot_id.save(&mut w);
         // Page-cache objects (files mapped shared, memfds) ahead of the filesystem,
         // whose files and the shared mappings of them name them by id.
         let mut files = self.vfs.page_objects();
@@ -1504,11 +1517,11 @@ impl Kernel {
             (f.y, f.height).save(&mut w);
             w.bytes(&f.pixels);
         }
-        // The binder driver (version 9, with the feature): its state, the descriptions it holds
-        // in flight and the processes' areas (by identity: the mappings of them share them),
-        // then the binderfs instances.
+        // The binder driver (with the feature, as the word after the header says): its state,
+        // the descriptions it holds in flight and the processes' areas (by identity: the
+        // mappings of them share them), then the binderfs instances.
         #[cfg(feature = "binder")]
-        {
+        if held & BODY_BINDER != 0 {
             let b = &self.binder;
             let d = b
                 .driver
@@ -1685,6 +1698,19 @@ impl Kernel {
         let mut k = Kernel::new(cfg, arch, frontend, vfs);
         let r = &mut Reader::new(&snap.body);
         read_header(r)?;
+        let held = u64::load(r)?;
+        if held & !BODY_BINDER != 0 {
+            return Err(CkptError(format!(
+                "a checkpoint holding features this build does not know ({held:#x})"
+            )));
+        }
+        if held & BODY_BINDER != 0 && !cfg!(feature = "binder") {
+            return Err(CkptError::new(
+                "a checkpoint holding the binder driver, which this build does not have \
+                 (the feature `binder`)",
+            ));
+        }
+        k.boot_id = Ckpt::load(r)?;
         let mut files = BTreeMap::new();
         for _ in 0..u64::load(r)? {
             let (id, len, origin): (u64, u64, Option<(u64, u64)>) = Ckpt::load(r)?;
@@ -1703,7 +1729,7 @@ impl Kernel {
             );
         }
         crate::vfs::ckpt::RESTORED_PAGES.with(|m| *m.borrow_mut() = files);
-        let loaded = Self::restore_body(&mut k, r, pages);
+        let loaded = Self::restore_body(&mut k, r, pages, held);
         crate::vfs::ckpt::RESTORED_PAGES.with(|m| m.borrow_mut().clear());
         loaded?;
         Ok(k)
@@ -1714,6 +1740,7 @@ impl Kernel {
         k: &mut Kernel,
         r: &mut Reader<'_>,
         pages: BTreeMap<u64, Vec<(u64, &[u8])>>,
+        held: u64,
     ) -> Result<(), CkptError> {
         k.vfs.load_saved(r)?;
         let sched = k.core.cfg;
@@ -1923,8 +1950,11 @@ impl Kernel {
                 pixels: r.bytes()?.to_vec(),
             });
         }
+        // The binder driver, when the body holds it; a body without it leaves the driver empty.
+        #[cfg(not(feature = "binder"))]
+        let _ = held;
         #[cfg(feature = "binder")]
-        {
+        if held & BODY_BINDER != 0 {
             let bytes = r.bytes()?.to_vec();
             let mut files = Vec::new();
             for _ in 0..u64::load(r)? {
@@ -2220,6 +2250,52 @@ mod tests {
         )
     }
 
+    /// The word after the body's header and what follows it.
+    fn held_and_rest(body: &[u8]) -> (u64, Vec<u8>) {
+        let mut w = Writer::new();
+        write_header(&mut w);
+        0u64.save(&mut w);
+        let at = w.into_bytes().len();
+        let mut r = Reader::new(body);
+        read_header(&mut r).unwrap();
+        (u64::load(&mut r).unwrap(), body[at..].to_vec())
+    }
+
+    /// `bytes` with the word after the body's header set to `held`.
+    fn with_held(bytes: &[u8], held: u64) -> Vec<u8> {
+        let mut snap = Snapshot::decode(bytes).unwrap();
+        let (_, rest) = held_and_rest(&snap.body);
+        let mut w = Writer::new();
+        write_header(&mut w);
+        held.save(&mut w);
+        let mut body = w.into_bytes();
+        body.extend(rest);
+        snap.body = body;
+        snap.encode()
+    }
+
+    /// One version for every build; the body says what of the build's features it holds, and a
+    /// build refuses, in words, what it does not have. The boot's id is kept.
+    #[test]
+    fn the_body_says_which_features_it_holds() {
+        let mut k = machine();
+        let plain = saved(&mut k);
+        let snap = Snapshot::decode(&plain).unwrap();
+        assert_eq!(snap.version, SNAPSHOT_VERSION);
+        assert_eq!(held_and_rest(&snap.body).0, 0, "no binderfs mounted");
+        assert_eq!(restored(&plain).unwrap().boot_id, None);
+        k.boot_id = Some([7; 16]);
+        assert_eq!(restored(&saved(&mut k)).unwrap().boot_id, Some([7; 16]));
+        let e = restored(&with_held(&plain, 2)).err().unwrap();
+        assert!(
+            e.to_string().contains("features this build does not know"),
+            "{e}"
+        );
+        if !cfg!(feature = "binder") {
+            let e = restored(&with_held(&plain, BODY_BINDER)).err().unwrap();
+            assert!(e.to_string().contains("the binder driver"), "{e}");
+        }
+    }
     #[test]
     fn a_machine_round_trips_with_sharing_intact() {
         let mut k = machine();
@@ -2736,6 +2812,29 @@ mod tests {
             }
             _ => panic!("not a userfaultfd"),
         };
+    }
+
+    /// A body without the driver (a machine that never mounted binderfs, as a build without
+    /// the feature writes it) loads into a build with it, the driver empty; once an instance is
+    /// mounted the body holds the driver.
+    #[cfg(feature = "binder")]
+    #[test]
+    fn a_body_without_the_driver_loads_with_an_empty_one() {
+        use wasmshim_linux_abi::structs::Timespec;
+        let mut k = machine();
+        let plain = saved(&mut k);
+        let mut r = restored(&plain).unwrap();
+        assert!(r.binder.instances.is_empty());
+        assert!(r.binder.driver.is_some());
+        let dir = r
+            .vfs
+            .mkdir(ROOT, b"binderfs", 0o755, Timespec::default())
+            .unwrap();
+        r.binderfs_fill(dir, 4, false, Timespec::default()).unwrap();
+        let bytes = saved(&mut r);
+        let body = Snapshot::decode(&bytes).unwrap().body;
+        assert_eq!(held_and_rest(&body).0, BODY_BINDER);
+        assert_eq!(restored(&bytes).unwrap().binder.instances.len(), 1);
     }
 
     /// A binder call queued and not yet read is kept by a checkpoint: the restored machine

@@ -360,6 +360,9 @@ pub struct Kernel {
     pub(crate) observer: wasmshim_kernel::observe::Observer,
     /// Parsed symbols and line tables of mapped programs. Host-side only.
     pub(crate) programs: crate::symbols::Programs,
+    /// `/proc/sys/kernel/random/boot_id`: a version 4 UUID drawn from the host's entropy at
+    /// its first read, the same for the life of the machine (and kept by a checkpoint).
+    pub(crate) boot_id: Option<[u8; 16]>,
     /// Linux's binder driver and the binderfs instances mounted.
     #[cfg(feature = "binder")]
     pub(crate) binder: crate::binder::Binders,
@@ -407,6 +410,7 @@ impl Kernel {
             sig_generation: 0,
             observer: wasmshim_kernel::observe::Observer::default(),
             programs: crate::symbols::Programs::default(),
+            boot_id: None,
             #[cfg(feature = "binder")]
             binder: crate::binder::Binders::default(),
         }

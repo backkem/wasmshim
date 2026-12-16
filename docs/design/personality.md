@@ -155,6 +155,10 @@ they are opened: `cpuinfo`, `meminfo`, `stat`, `uptime`, `version`, `loadavg`, `
 `maps`, `mounts`, `stat`, `statm`, `status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`; and
 `net/dev`, `net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`;
 the counters are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`).
+`sys/kernel/random/boot_id` is a version 4 UUID made from the host's entropy at its first read
+and the same for the life of the machine (a checkpoint keeps it); `sys/kernel/random/uuid` is a
+new one at each open. A machine that opens neither draws no entropy for them, so its runs are
+those it had before they existed.
 [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA
 node, transparent huge page settings.
 
