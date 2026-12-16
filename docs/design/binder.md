@@ -113,7 +113,7 @@ every process is gone, and the same seed giving the same state.
 
 ## Checkpoints
 
-With the feature the checkpoint body (version 10, as without it) says after its header that it
+With the feature the checkpoint body (the same version as without it) says after its header that it
 holds the driver, and holds, after the framebuffers, the driver's state, the descriptions it
 holds in flight, the areas (by identity: the mappings of them name the same objects) and the
 instances. Everything the driver holds is kept, a call in the middle included: a restored

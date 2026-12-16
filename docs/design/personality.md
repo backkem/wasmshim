@@ -41,9 +41,17 @@ image is never modified. Everything the guest creates lives in memory and is gon
 instance. Files are at most 1 GiB each.
 
 The tree always has `/dev` (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`,
-`ptmx`, `pts/`, `shm/`, and `stdin`/`stdout`/`stderr`/`fd` links into `/proc/self`) and
+`ptmx`, `kmsg`, `pts/`, `shm/`, and `stdin`/`stdout`/`stderr`/`fd` links into `/proc/self`) and
 `/tmp`. `/dev/hidraw<n>` and `/dev/fb<n>` appear when the embedder attaches input devices or
 framebuffers ([`devices.rs`](../../crates/linux-personality/src/devices.rs)).
+
+`/dev/kmsg` is the kernel's log as Linux keeps it ([`kmsg.rs`](../../crates/linux-personality/src/kmsg.rs);
+Documentation/ABI/testing/dev-kmsg): a write is one record (its `<N>` prefix the level and
+facility, `LOG_USER` and `KERN_WARNING` without one; at most 1024 bytes); each open reads the
+records from the oldest, one a read, as `prio,seq,usec,-;text`, in a ring of 128 KiB of text
+(`CONFIG_LOG_BUF_SHIFT=17`) and 4096 records, with `EPIPE` once for a reader whose records were overwritten,
+`lseek` and `poll` as Linux has them. Writes are not rate limited (as with `printk.devkmsg=on`)
+and nothing is shown on a console; only programs write it. A checkpoint keeps it.
 
 The guest runs as root. Permission bits, owners and credentials are recorded and reported
 (`stat`, `getuid`, `/proc/<pid>/status`) but not enforced, except that `execve` needs an

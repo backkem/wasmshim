@@ -110,6 +110,18 @@ impl Kernel {
                 },
                 0,
             ),
+            FileKind::Inode {
+                device: Some(crate::vfs::Device::Kmsg),
+                ..
+            } => {
+                let (ready, lost) = self.kmsg.ready(f.offset);
+                let ev = match (ready, lost) {
+                    (true, true) => EPOLLIN | EPOLLRDNORM | EPOLLERR | EPOLLPRI,
+                    (true, false) => EPOLLIN | EPOLLRDNORM,
+                    _ => 0,
+                };
+                (ev, self.kmsg.next)
+            }
             // Regular files, devices, /proc and the host's streams never block.
             _ => (EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM, 0),
         }
@@ -170,4 +182,4 @@ impl ObjectWait {
 pub(crate) const ALWAYS: u32 = EPOLLERR | EPOLLHUP;
 
 #[allow(dead_code)]
-const _UNUSED: u32 = EPOLLPRI | EPOLLEXCLUSIVE | EPOLLWAKEUP;
+const _UNUSED: u32 = EPOLLEXCLUSIVE | EPOLLWAKEUP;

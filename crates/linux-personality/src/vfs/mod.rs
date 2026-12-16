@@ -67,6 +67,8 @@ pub enum Device {
     Zero,
     /// `/dev/random`, `/dev/urandom` (seeded by the host).
     Random,
+    /// `/dev/kmsg`: the kernel's log, one record a write and a read.
+    Kmsg,
     /// `/dev/full`
     Full,
     /// `/dev/tty`: the opener's controlling terminal.
@@ -98,6 +100,7 @@ impl Device {
             Self::Zero => (1, 5),
             Self::Full => (1, 7),
             Self::Random => (1, 9),
+            Self::Kmsg => (1, 11),
             Self::Tty => (5, 0),
             Self::Console => (5, 1),
             Self::Ptmx => (5, 2),
@@ -261,8 +264,13 @@ impl Vfs {
             (b"tty", Device::Tty),
             (b"console", Device::Console),
             (b"ptmx", Device::Ptmx),
+            (b"kmsg", Device::Kmsg),
         ] {
-            let perm = if d == Device::Console { 0o600 } else { 0o666 };
+            let perm = match d {
+                Device::Console => 0o600,
+                Device::Kmsg => 0o644,
+                _ => 0o666,
+            };
             let ino = vfs.alloc(mode::S_IFCHR | perm, dev, Node::Device(d), epoch);
             vfs.inode_mut(ino).rdev = d.rdev();
             vfs.link_into(dev, name, ino);

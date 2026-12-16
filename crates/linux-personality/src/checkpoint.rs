@@ -53,8 +53,9 @@ pub use wasmshim_snapshot::Snapshot;
 pub const SNAPSHOT_KIND: &str = "linux";
 /// The body's version: bumped when what the body holds changes meaning. Version 10: after the
 /// header, a word saying which of the build's features the body holds (bit 0: the binder
-/// driver), and the boot's id.
-pub const SNAPSHOT_VERSION: u64 = 10;
+/// driver), then the boot's id; 11: the kernel's log after the boot's id. One version for every
+/// build.
+pub const SNAPSHOT_VERSION: u64 = 11;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -1360,6 +1361,13 @@ impl Kernel {
         let held = 0u64;
         held.save(&mut w);
         self.boot_id.save(&mut w);
+        // The kernel's log.
+        (self.kmsg.id, self.kmsg.next).save(&mut w);
+        (self.kmsg.records.len() as u64).save(&mut w);
+        for r in &self.kmsg.records {
+            (r.seq, r.ts_ns, r.prio).save(&mut w);
+            w.bytes(&r.text);
+        }
         // Page-cache objects (files mapped shared, memfds) ahead of the filesystem,
         // whose files and the shared mappings of them name them by id.
         let mut files = self.vfs.page_objects();
@@ -1711,6 +1719,33 @@ impl Kernel {
             ));
         }
         k.boot_id = Ckpt::load(r)?;
+        let (id, next) = Ckpt::load(r)?;
+        k.kmsg.id = id;
+        k.kmsg.next = next;
+        for _ in 0..u64::load(r)? {
+            let (seq, ts_ns, prio) = Ckpt::load(r)?;
+            let text = r.bytes()?.to_vec();
+            let last = k
+                .kmsg
+                .records
+                .back()
+                .map_or(0, |l: &crate::kmsg::Record| l.seq + 1);
+            if seq >= next || (!k.kmsg.records.is_empty() && seq != last) {
+                return Err(CkptError::new("the kernel's log out of order"));
+            }
+            k.kmsg.bytes += text.len();
+            k.kmsg.records.push_back(crate::kmsg::Record {
+                seq,
+                ts_ns,
+                prio,
+                text,
+            });
+        }
+        if k.kmsg.bytes > crate::kmsg::LOG_BUF_LEN
+            || k.kmsg.records.len() > crate::kmsg::LOG_RECORDS
+        {
+            return Err(CkptError::new("a kernel log larger than its ring"));
+        }
         let mut files = BTreeMap::new();
         for _ in 0..u64::load(r)? {
             let (id, len, origin): (u64, u64, Option<(u64, u64)>) = Ckpt::load(r)?;
@@ -2295,6 +2330,20 @@ mod tests {
             let e = restored(&with_held(&plain, BODY_BINDER)).err().unwrap();
             assert!(e.to_string().contains("the binder driver"), "{e}");
         }
+    }
+
+    /// The kernel's log is kept: its records, where it numbers the next and its object.
+    #[test]
+    fn the_kernels_log_round_trips() {
+        let mut k = machine();
+        k.kmsg_write(b"<3>one\n", 5_000).unwrap();
+        k.kmsg_write(b"two", 9_000).unwrap();
+        let r = restored(&saved(&mut k)).unwrap();
+        assert_eq!(r.kmsg.records, k.kmsg.records);
+        assert_eq!(
+            (r.kmsg.next, r.kmsg.id, r.kmsg.bytes),
+            (k.kmsg.next, k.kmsg.id, k.kmsg.bytes)
+        );
     }
     #[test]
     fn a_machine_round_trips_with_sharing_intact() {

@@ -349,6 +349,17 @@ impl Kernel {
                 self.hidraw_read(&h, buf, nonblock)
             }
             FileKind::Inode {
+                device: Some(Device::Kmsg),
+                ..
+            } => {
+                let nonblock = f.flags & open::O_NONBLOCK != 0;
+                let (got, seq) = self.kmsg_read(f.offset, buf.len(), nonblock);
+                f.offset = seq;
+                let bytes = got?;
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            FileKind::Inode {
                 device: Some(Device::Fb(n)),
                 ..
             } => {
@@ -375,7 +386,7 @@ impl Kernel {
                 Device::Tty | Device::Console => host.stdin(buf),
                 Device::Ptmx | Device::Pts(_) => return Err(Errno::EIO),
                 // Opened by an `O_PATH` description only (`read` is EBADF before this).
-                Device::HidRaw(_) | Device::Fb(_) => return Err(Errno::EBADF),
+                Device::HidRaw(_) | Device::Fb(_) | Device::Kmsg => return Err(Errno::EBADF),
                 #[cfg(feature = "binder")]
                 Device::Binder(_) => return Err(Errno::EBADF),
                 #[cfg(feature = "binder")]
@@ -490,6 +501,13 @@ impl Kernel {
             FileKind::Pipe { write: false, .. } => Err(Errno::EBADF),
             // Output reports (keyboard LEDs) have nowhere to go: accepted and dropped.
             FileKind::HidRaw(_) => Ok(data.len()),
+            FileKind::Inode {
+                device: Some(Device::Kmsg),
+                ..
+            } => {
+                drop(f);
+                self.kmsg_write(data, host.monotonic_ns())
+            }
             FileKind::Inode {
                 device: Some(Device::Fb(n)),
                 ..
@@ -762,6 +780,13 @@ impl Kernel {
                 ..
             } => self.fb_size(n),
             FileKind::Inode {
+                device: Some(Device::Kmsg),
+                ..
+            } => {
+                f.offset = self.kmsg_seek(offset, whence)?;
+                return Ok(0);
+            }
+            FileKind::Inode {
                 device: Some(_), ..
             } => return Ok(0),
             FileKind::Inode { ino, .. } => self.vfs.size(ino),
@@ -906,6 +931,10 @@ impl Kernel {
             flags & !(open::O_CREAT | open::O_EXCL | open::O_TRUNC | open::O_CLOEXEC),
             &canonical,
         );
+        // `/dev/kmsg`: each open reads from the oldest record.
+        if device == Some(Device::Kmsg) {
+            file.borrow_mut().offset = self.kmsg.first();
+        }
         self.vfs.retain(ino);
         let fd =
             match self

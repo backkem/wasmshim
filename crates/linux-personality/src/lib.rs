@@ -29,6 +29,7 @@ mod fd;
 mod host;
 mod ipc;
 mod kernel;
+mod kmsg;
 mod locks;
 mod mm;
 pub mod net;

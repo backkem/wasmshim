@@ -37,6 +37,7 @@ impl Ckpt for Device {
             Self::Pts(n) => (7, *n),
             Self::HidRaw(n) => (8, *n),
             Self::Fb(n) => (9, *n),
+            Self::Kmsg => (12, 0),
             #[cfg(feature = "binder")]
             Self::Binder(n) => (10, *n),
             #[cfg(feature = "binder")]
@@ -59,6 +60,7 @@ impl Ckpt for Device {
             7 => Self::Pts(n),
             8 => Self::HidRaw(n),
             9 => Self::Fb(n),
+            12 => Self::Kmsg,
             #[cfg(feature = "binder")]
             10 => Self::Binder(n),
             #[cfg(feature = "binder")]

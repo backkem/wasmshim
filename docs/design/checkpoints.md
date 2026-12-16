@@ -22,7 +22,7 @@ snapshot::Snapshot            container: kind, version, meta, body, content-addr
 
 **The container** ([`wasmshim-snapshot`](../../crates/snapshot/src/lib.rs)) is one deterministic CBOR map
 ([`wasmshim-cbor`](../../crates/det-cbor/src/lib.rs)): `format`, `kind` (`"linux"`), `version` (the
-body's version, 10 for Linux, with or without a feature), `meta` (text keys, scalar values: what the state is valid for),
+body's version, 11 for Linux, with or without a feature), `meta` (text keys, scalar values: what the state is valid for),
 `body`, `pages` (`[key, digest]` pairs in increasing key order) and `chunks` (digest to bytes).
 A chunk is named by the SHA-256 of its bytes, so equal pages are stored once.
 `Snapshot::id` is the SHA-256 of the manifest (everything but the chunks): the same whether the
@@ -56,7 +56,8 @@ pages, the pages that hold nothing, and the userfaultfd its features (version 8)
 puts after the header a word saying which of the build's features the body holds (bit 0: the
 binder driver) and the boot's id (`/proc/sys/kernel/random/boot_id`, if it was read), and is
 the one version of every build: a build without a feature refuses a body that holds it, in
-words; a build with it loads a body without it, the feature's state empty. With the
+words; a build with it loads a body without it, the feature's state empty. Version 11 keeps
+the kernel's log (`/dev/kmsg`'s records) after the boot's id. With the
 `binder` feature the body holds, after the framebuffers, the binder driver's state, the descriptions it holds in
 flight, the processes' areas and the binderfs instances ([binder.md](binder.md)).
 Each address space and memory object gets its own key space

@@ -363,6 +363,8 @@ pub struct Kernel {
     /// `/proc/sys/kernel/random/boot_id`: a version 4 UUID drawn from the host's entropy at
     /// its first read, the same for the life of the machine (and kept by a checkpoint).
     pub(crate) boot_id: Option<[u8; 16]>,
+    /// The kernel's log, which `/dev/kmsg` reads and writes.
+    pub(crate) kmsg: crate::kmsg::Kmsg,
     /// Linux's binder driver and the binderfs instances mounted.
     #[cfg(feature = "binder")]
     pub(crate) binder: crate::binder::Binders,
@@ -411,6 +413,7 @@ impl Kernel {
             observer: wasmshim_kernel::observe::Observer::default(),
             programs: crate::symbols::Programs::default(),
             boot_id: None,
+            kmsg: crate::kmsg::Kmsg::default(),
             #[cfg(feature = "binder")]
             binder: crate::binder::Binders::default(),
         }
