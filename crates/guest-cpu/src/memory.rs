@@ -11,6 +11,15 @@ use alloc::vec::Vec;
 /// The guest page size. All mapping operations work in whole pages.
 pub const PAGE_SIZE: u64 = 4096;
 
+/// Bits 63:56 of an address, its *tag*: what an address space ignores while its top-byte ignore
+/// is on ([`GuestMemory::set_top_byte_ignore`]).
+pub const TAG_MASK: u64 = 0xff00_0000_0000_0000;
+
+/// `addr` without its tag: the address a data access reaches while the top byte is ignored.
+pub const fn untagged(addr: u64) -> u64 {
+    addr & !TAG_MASK
+}
+
 /// Page permissions (a set of read, write and execute).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Perms(u8);
@@ -343,6 +352,23 @@ pub trait GuestMemory {
     /// watch view (the default).
     fn set_watch(&mut self, pages: &[(u64, Perms)]) -> bool {
         let _ = pages;
+        false
+    }
+
+    /// Top-byte ignore, as AArch64's TBI for user addresses. While it is on, data accesses
+    /// (`read`, `write`, `check`, the typed accessors and what is built on them) ignore bits
+    /// 63:56 of their address ([`TAG_MASK`]) and reach [`untagged`]`(addr)`, as an MMU that
+    /// ignores the top byte does. A [`MemFault`] still names the address as given, tag
+    /// included, as a CPU's fault address register does. Mapping operations, `fetch`, `poke`,
+    /// `perms` and `code_version` never ignore it.
+    ///
+    /// It says who is accessing, not what is mapped: a new address space and a
+    /// [`GuestMemory::duplicate`] start with it off. A CPU whose ISA ignores the top byte turns
+    /// it on for each of its runs and back after; a personality turns it on for its own
+    /// accesses where its ABI takes tagged pointers. Returns the previous setting. The default
+    /// cannot ignore the top byte: it stays off and returns `false`.
+    fn set_top_byte_ignore(&mut self, on: bool) -> bool {
+        let _ = on;
         false
     }
 

@@ -25,6 +25,10 @@ retired count. Which tier ran changes only wall-clock time.
 - `GuestMemory` is an address space with per-page R/W/X permissions; violations are
   `MemFault`s, never panics. `code_epoch` moves whenever code may have changed and
   `code_version(addr)` per page, so code caches revalidate one page instead of all.
+  `set_top_byte_ignore(on)` makes data accesses ignore bits 63:56 (a fault still names the
+  address as given); a CPU turns it on for the length of a run and back off, so the
+  personality's own accesses on a thread's behalf see the top byte unless it asks otherwise.
+  Mapping, fetching, poking and permission changes never ignore it.
   [`PagedMemory`](../../crates/guest-cpu/src/paged.rs) is the sparse implementation: 4 KiB
   pages, 48-bit addresses, pages allocated on first write, copy-on-write `duplicate`, lazy
   file-backed ranges (`map_source`) and shared ranges (`map_shared` over `SharedPages`).

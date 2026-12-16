@@ -23,7 +23,7 @@ mod shared;
 
 pub use memory::{
     Access, GuestMemory, MapError, MemFault, MemFaultKind, PAGE_SIZE, PageRef, PageSource,
-    PageSourceError, PageView, Perms, SharedMemory,
+    PageSourceError, PageView, Perms, SharedMemory, TAG_MASK, untagged,
 };
 pub use paged::PagedMemory;
 pub use shared::SharedPages;

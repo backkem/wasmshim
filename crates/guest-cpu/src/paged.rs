@@ -174,6 +174,9 @@ pub struct PagedMemory {
     /// The debugger's watch view: pages whose slot permissions are lowered while it
     /// is set, with the guest's own permissions to put back.
     watch: Vec<(u64, Perms)>,
+    /// What data accesses keep of an address: all of it, or all but the tag while the top
+    /// byte is ignored ([`GuestMemory::set_top_byte_ignore`]).
+    va_mask: u64,
 }
 
 /// Backs [`PagedMemory::page_bytes`] reads of pages that were never written.
@@ -201,6 +204,7 @@ impl Clone for PagedMemory {
             code_log: Some(Vec::new()),
             resident: Cell::new(self.resident.get()),
             watch: Vec::new(),
+            va_mask: u64::MAX,
         };
         // The copy has the guest's permissions, never the debugger's view.
         for &(vpn, saved) in &self.watch {
@@ -291,6 +295,7 @@ impl PagedMemory {
             code_log: Some(Vec::new()),
             resident: Cell::new(0),
             watch: Vec::new(),
+            va_mask: u64::MAX,
         }
     }
 
@@ -514,15 +519,17 @@ impl PagedMemory {
         }
     }
 
-    /// Walks `[addr, addr+len)` page by page. `f(page, page_offset, chunk_start, chunk_len)`
-    /// runs for each page after `check` accepted its permissions, with a lazy page already
-    /// read from its source and a shared page allocated in its object.
+    /// Walks `[addr, addr+len)` page by page, keeping `mask` of each address (a fault names it
+    /// whole). `f(page, page_offset, chunk_start, chunk_len)` runs for each page after `check`
+    /// accepted its permissions, with a lazy page already read from its source and a shared
+    /// page allocated in its object.
     fn walk(
         &mut self,
         addr: u64,
         len: usize,
         access: Access,
         ignore_perms: bool,
+        mask: u64,
         mut f: impl FnMut(Target<'_>, usize, usize, usize),
     ) -> Result<(), MemFault> {
         let mut done = 0usize;
@@ -531,13 +538,14 @@ impl PagedMemory {
             if done >= len {
                 break Ok(());
             }
-            let at = addr.wrapping_add(done as u64);
+            let given = addr.wrapping_add(done as u64);
             let fault = |kind| MemFault {
-                addr: at,
+                addr: given,
                 access,
                 kind,
             };
-            if at >= ADDRESS_LIMIT || at < addr {
+            let at = given & mask;
+            if at >= ADDRESS_LIMIT || given < addr {
                 break Err(fault(MemFaultKind::Unmapped));
             }
             let vpn = at >> PAGE_SHIFT;
@@ -575,13 +583,21 @@ impl PagedMemory {
         result
     }
 
-    fn store(&mut self, addr: u64, data: &[u8], ignore_perms: bool) -> Result<(), MemFault> {
+    /// Stores `data` at `addr`, keeping `mask` of it (as [`Self::walk`]).
+    fn store(
+        &mut self,
+        addr: u64,
+        data: &[u8],
+        ignore_perms: bool,
+        mask: u64,
+    ) -> Result<(), MemFault> {
         let mut touched_code = false;
         let result = self.walk(
             addr,
             data.len(),
             Access::Write,
             ignore_perms,
+            mask,
             |target, offset, start, chunk| {
                 let bytes = &data[start..start + chunk];
                 match target {
@@ -609,6 +625,7 @@ impl PagedMemory {
         );
         if touched_code {
             self.epoch += 1;
+            let addr = addr & mask;
             let last = addr.saturating_add(data.len().max(1) as u64 - 1);
             self.log_code(addr >> PAGE_SHIFT..(last >> PAGE_SHIFT) + 1);
         }
@@ -766,7 +783,7 @@ impl PagedMemory {
     #[inline]
     fn load<const N: usize>(&self, addr: u64) -> Result<[u8; N], MemFault> {
         let mut out = [0; N];
-        match self.in_page::<N>(addr, Access::Read) {
+        match self.in_page::<N>(addr & self.va_mask, Access::Read) {
             Some(Some(bytes)) => out.copy_from_slice(bytes),
             Some(None) => {}
             None => self.read(addr, &mut out)?,
@@ -878,13 +895,14 @@ impl GuestMemory for PagedMemory {
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
         let mut done = 0usize;
         while done < buf.len() {
-            let at = addr.wrapping_add(done as u64);
+            let given = addr.wrapping_add(done as u64);
             let fault = |kind| MemFault {
-                addr: at,
+                addr: given,
                 access: Access::Read,
                 kind,
             };
-            if at >= ADDRESS_LIMIT || at < addr {
+            let at = given & self.va_mask;
+            if at >= ADDRESS_LIMIT || given < addr {
                 return Err(fault(MemFaultKind::Unmapped));
             }
             let vpn = at >> PAGE_SHIFT;
@@ -920,10 +938,10 @@ impl GuestMemory for PagedMemory {
     }
 
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
-        if self.store_fast(addr, data) {
+        if self.store_fast(addr & self.va_mask, data) {
             return Ok(());
         }
-        self.store(addr, data, false)
+        self.store(addr, data, false, self.va_mask)
     }
 
     fn fetch(&mut self, addr: u64) -> Result<u32, MemFault> {
@@ -935,30 +953,40 @@ impl GuestMemory for PagedMemory {
                 // A misaligned fetch that straddles two pages, a lazy page not read yet, or a
                 // shared page.
                 let mut b = [0; 4];
-                self.walk(addr, 4, Access::Execute, false, |target, off, start, n| {
-                    let out = &mut b[start..start + n];
-                    match target {
-                        Target::Own { slot, .. } => {
-                            if let Some(p) = slot.data.get() {
-                                out.copy_from_slice(&p[off..off + n]);
+                self.walk(
+                    addr,
+                    4,
+                    Access::Execute,
+                    false,
+                    u64::MAX,
+                    |target, off, start, n| {
+                        let out = &mut b[start..start + n];
+                        match target {
+                            Target::Own { slot, .. } => {
+                                if let Some(p) = slot.data.get() {
+                                    out.copy_from_slice(&p[off..off + n]);
+                                }
+                            }
+                            Target::Shared { obj, index, .. } => {
+                                let _ =
+                                    obj.with_page(index, |p| out.copy_from_slice(&p[off..off + n]));
                             }
                         }
-                        Target::Shared { obj, index, .. } => {
-                            let _ = obj.with_page(index, |p| out.copy_from_slice(&p[off..off + n]));
-                        }
-                    }
-                })?;
+                    },
+                )?;
                 Ok(u32::from_le_bytes(b))
             }
         }
     }
 
     fn check(&self, addr: u64, len: u64, access: Access) -> Result<(), MemFault> {
-        let mut at = addr;
-        let end = addr.saturating_add(len);
+        // The tag a fault names again (none while the top byte counts).
+        let tag = addr & !self.va_mask;
+        let mut at = addr & self.va_mask;
+        let end = at.saturating_add(len);
         while at < end {
             let fault = |kind| MemFault {
-                addr: at,
+                addr: at | tag,
                 access,
                 kind,
             };
@@ -979,7 +1007,7 @@ impl GuestMemory for PagedMemory {
     }
 
     fn poke(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
-        self.store(addr, data, true)
+        self.store(addr, data, true, u64::MAX)
     }
 
     fn map(&mut self, addr: u64, len: u64, perms: Perms) -> Result<(), MapError> {
@@ -1143,6 +1171,12 @@ impl GuestMemory for PagedMemory {
         true
     }
 
+    fn set_top_byte_ignore(&mut self, on: bool) -> bool {
+        let was = self.va_mask != u64::MAX;
+        self.va_mask = if on { !crate::TAG_MASK } else { u64::MAX };
+        was
+    }
+
     fn address_limit(&self) -> u64 {
         ADDRESS_LIMIT
     }
@@ -1240,28 +1274,28 @@ impl GuestMemory for PagedMemory {
     }
     #[inline]
     fn write_u8(&mut self, addr: u64, v: u8) -> Result<(), MemFault> {
-        if self.store_fast(addr, &[v]) {
+        if self.store_fast(addr & self.va_mask, &[v]) {
             return Ok(());
         }
         self.write(addr, &[v])
     }
     #[inline]
     fn write_u16(&mut self, addr: u64, v: u16) -> Result<(), MemFault> {
-        if self.store_fast(addr, &v.to_le_bytes()) {
+        if self.store_fast(addr & self.va_mask, &v.to_le_bytes()) {
             return Ok(());
         }
         self.write(addr, &v.to_le_bytes())
     }
     #[inline]
     fn write_u32(&mut self, addr: u64, v: u32) -> Result<(), MemFault> {
-        if self.store_fast(addr, &v.to_le_bytes()) {
+        if self.store_fast(addr & self.va_mask, &v.to_le_bytes()) {
             return Ok(());
         }
         self.write(addr, &v.to_le_bytes())
     }
     #[inline]
     fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), MemFault> {
-        if self.store_fast(addr, &v.to_le_bytes()) {
+        if self.store_fast(addr & self.va_mask, &v.to_le_bytes()) {
             return Ok(());
         }
         self.write(addr, &v.to_le_bytes())
@@ -1271,6 +1305,7 @@ impl GuestMemory for PagedMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::untagged;
 
     const BASE: u64 = 0x40_0000;
 
@@ -1284,6 +1319,69 @@ mod tests {
         assert_eq!(m.read_u64(BASE + 8).unwrap(), 0x1122_3344_5566_7788);
         assert_eq!(m.read_u8(BASE + 8).unwrap(), 0x88);
         assert_eq!(m.resident_pages(), 1);
+    }
+
+    /// Top-byte ignore: data accesses through any tag reach the untagged page and their faults
+    /// name the address as given; everything else, and the setting's absence, keeps the tag.
+    #[test]
+    fn tagged_addresses_reach_the_untagged_page_while_the_top_byte_is_ignored() {
+        let tagged = |tag: u64, addr: u64| tag << 56 | addr;
+        let mut m = PagedMemory::new();
+        m.map(BASE, 2 * PAGE_SIZE, Perms::RW).unwrap();
+        m.map(BASE + 2 * PAGE_SIZE, PAGE_SIZE, Perms::RX).unwrap();
+        // Off: a tag is part of the address, which is out of range.
+        let off = m.write_u64(tagged(2, BASE), 1).unwrap_err();
+        assert_eq!(
+            (off.addr, off.kind),
+            (tagged(2, BASE), MemFaultKind::Unmapped)
+        );
+        assert!(!m.set_top_byte_ignore(true));
+        for tag in [1, 2, 0x80, 0xff] {
+            m.write_u64(tagged(tag, BASE + 8), tag).unwrap();
+            assert_eq!(m.read_u64(BASE + 8).unwrap(), tag);
+            assert_eq!(m.read_u64(tagged(tag ^ 1, BASE + 8)).unwrap(), tag);
+            // Across a page boundary, in pieces and whole.
+            let at = tagged(tag, BASE + PAGE_SIZE - 3);
+            m.write(at, &[tag as u8; 8]).unwrap();
+            let mut buf = [0; 8];
+            m.read(untagged(at), &mut buf).unwrap();
+            assert_eq!(buf, [tag as u8; 8]);
+            m.check(at, 8, Access::Write).unwrap();
+            assert_eq!(m.read_cstr(at, 4).unwrap(), None, "no NUL in four bytes");
+            // Faults name the first bad byte, tag included.
+            let end = tagged(tag, BASE + 2 * PAGE_SIZE);
+            let f = m.write_u64(end - 4, 0).unwrap_err();
+            assert_eq!((f.addr, f.kind), (end, MemFaultKind::Protection));
+            let f = m.read(end + PAGE_SIZE - 2, &mut buf).unwrap_err();
+            assert_eq!((f.addr, f.kind), (end + PAGE_SIZE, MemFaultKind::Unmapped));
+            let f = m.check(end - 8, 16, Access::Write).unwrap_err();
+            assert_eq!((f.addr, f.kind), (end, MemFaultKind::Protection));
+        }
+        // Bits 55:48 still count: no address of the space has them.
+        assert_eq!(
+            m.read_u8(1 << 55 | BASE).unwrap_err().kind,
+            MemFaultKind::Unmapped
+        );
+        // Fetches, pokes and mappings never ignore the tag.
+        assert!(m.fetch(tagged(2, BASE + 2 * PAGE_SIZE)).is_err());
+        assert!(m.poke(tagged(2, BASE), &[1]).is_err());
+        assert!(m.map(tagged(2, BASE), PAGE_SIZE, Perms::RW).is_err());
+        assert_eq!(m.perms(tagged(2, BASE)), None);
+        // A store into code through a tag moves the untagged page's code version.
+        m.protect(BASE + 2 * PAGE_SIZE, PAGE_SIZE, Perms::RWX)
+            .unwrap();
+        let _ = m.take_code_changes();
+        let v = m.code_version(BASE + 2 * PAGE_SIZE);
+        m.write_u32(tagged(9, BASE + 2 * PAGE_SIZE), 0).unwrap();
+        assert_ne!(m.code_version(BASE + 2 * PAGE_SIZE), v);
+        assert_eq!(
+            m.take_code_changes(),
+            Some(alloc::vec![(BASE + 2 * PAGE_SIZE) >> PAGE_SHIFT])
+        );
+        // A copy starts with the setting off; turning it off gives the old setting back.
+        assert!(m.duplicate().read_u8(tagged(2, BASE)).is_err());
+        assert!(m.set_top_byte_ignore(false));
+        assert!(m.read_u8(tagged(2, BASE)).is_err());
     }
 
     #[test]
