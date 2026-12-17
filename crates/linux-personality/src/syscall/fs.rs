@@ -1561,10 +1561,10 @@ impl Kernel {
             atime: st.atime,
             ctime: st.ctime,
             mtime: st.mtime,
-            rdev_major: (st.rdev >> 8) as u32,
-            rdev_minor: (st.rdev & 0xff) as u32,
-            dev_major: (st.dev >> 8) as u32,
-            dev_minor: (st.dev & 0xff) as u32,
+            rdev_major: crate::vfs::decode_dev(st.rdev as u32).0,
+            rdev_minor: crate::vfs::decode_dev(st.rdev as u32).1,
+            dev_major: crate::vfs::decode_dev(st.dev as u32).0,
+            dev_minor: crate::vfs::decode_dev(st.dev as u32).1,
             ..Statx::default()
         };
         write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &x.to_bytes())?;

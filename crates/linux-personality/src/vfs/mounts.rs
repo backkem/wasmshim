@@ -144,6 +144,16 @@ impl FsKind {
     }
 }
 
+/// The minor number of `dev` if it is an anonymous device (major 0, not 0:0), as
+/// [`Mounts::new_dev`] gives them.
+fn anon_minor(dev: u64) -> Option<u32> {
+    let d = u32::try_from(dev).ok()?;
+    match super::decode_dev(d) {
+        (0, minor) if minor > 0 => Some(minor),
+        _ => None,
+    }
+}
+
 /// Ids handed out lowest free first, in logarithmic time: the ids below `next` that are free.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Ids {
@@ -370,14 +380,11 @@ impl Mounts {
 
     /// A table with its indexes built from its superblocks and mounts.
     fn indexed(sbs: BTreeMap<SbId, Superblock>, mounts: BTreeMap<MntId, Mount>) -> Self {
-        let devs: BTreeSet<u32> = sbs
-            .values()
-            .filter_map(|sb| u32::try_from(sb.dev).ok())
-            .collect();
+        let devs: BTreeSet<u32> = sbs.values().filter_map(|sb| anon_minor(sb.dev)).collect();
         let mut t = Self {
             sb_ids: Ids::of(&sbs),
             mnt_ids: Ids::of(&mounts),
-            devs: Ids::of_keys(devs.into_iter().filter(|&d| d > 0)),
+            devs: Ids::of_keys(devs.into_iter()),
             sbs,
             mounts,
             over: BTreeMap::new(),
@@ -555,9 +562,7 @@ impl Mounts {
 
     /// Adds a superblock; its id is the lowest free one.
     pub(crate) fn add_superblock(&mut self, sb: Superblock) -> SbId {
-        if let Ok(d) = u32::try_from(sb.dev)
-            && d > 0
-        {
+        if let Some(d) = anon_minor(sb.dev) {
             self.devs.mark(d);
         }
         *self.dev_users.entry(sb.dev).or_default() += 1;
@@ -566,9 +571,10 @@ impl Mounts {
         id
     }
 
-    /// A device number for a new superblock: an anonymous one (major 0), the lowest free.
+    /// A device number for a new superblock: an anonymous one (major 0), the lowest free minor
+    /// number.
     pub(crate) fn new_dev(&mut self) -> u64 {
-        u64::from(self.devs.take())
+        super::encode_dev((0, self.devs.take()))
     }
 
     /// Drops superblock `sb`, which no mount shows any more.
@@ -585,8 +591,7 @@ impl Mounts {
                 true
             }
         };
-        if let Ok(d) = u32::try_from(s.dev)
-            && d > 0
+        if let Some(d) = anon_minor(s.dev)
             && last
         {
             self.devs.give_back(d);
@@ -1210,10 +1215,7 @@ impl super::Vfs {
             };
             if info {
                 let parent = if id == ROOT_MNT { id } else { m.parent };
-                let (major, minor) = (
-                    ((sb.dev >> 8) & 0xfff) | ((sb.dev >> 32) & !0xfff),
-                    (sb.dev & 0xff) | ((sb.dev >> 12) & !0xff),
-                );
+                let (major, minor) = super::decode_dev(sb.dev as u32);
                 out.extend_from_slice(format!("{id} {parent} {major}:{minor} / ").as_bytes());
                 escaped(&mut out, &point);
                 out.push(b' ');

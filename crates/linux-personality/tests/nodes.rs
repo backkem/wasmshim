@@ -204,3 +204,77 @@ fn a_signal_ends_a_waiting_open() {
         g.exit(0);
     });
 }
+
+/// `statx`'s numbers, split, are `stat`'s: (major, minor) of a node 250:300 and of the file
+/// system it is on.
+fn statx_numbers(g: &mut Guest, path: &str) -> ((u32, u32), (u32, u32)) {
+    let p = g.cstr(path);
+    let buf = g.alloc(256);
+    assert_eq!(
+        g.syscall(Sysno::statx, &[-100i64 as u64, p, 0, 0x7ff, buf]),
+        0
+    );
+    let b = g.bytes(buf, 256);
+    let u = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    ((u(128), u(132)), (u(136), u(140)))
+}
+
+/// Linux's 32-bit `dev_t` split.
+fn split(dev: u64) -> (u32, u32) {
+    let d = dev as u32;
+    ((d >> 8) & 0xfff, (d & 0xff) | ((d >> 12) & 0xf_ff00))
+}
+
+#[test]
+fn stat_and_statx_agree_on_large_numbers() {
+    run(|g| {
+        assert_eq!(mknod(g, "/data/n", S_IFCHR | 0o600, 250, 300), 0);
+        let st = g.stat("/data/n").1;
+        assert_eq!(split(st.rdev), (250, 300));
+        let (rdev, dev) = statx_numbers(g, "/data/n");
+        assert_eq!(rdev, (250, 300));
+        assert_eq!(dev, split(st.dev));
+        g.exit(0);
+    });
+}
+
+/// Anonymous devices count their minor numbers past 255 (Linux's `get_anon_bdev`): the
+/// 300th tmpfs is 0:n in `stat`, `statx` and `mountinfo` alike, and a minor number comes back
+/// when its file system goes.
+#[test]
+fn anonymous_devices_go_past_minor_255() {
+    run(|g| {
+        let mut last = (0, 0);
+        for k in 0..300 {
+            let at = format!("/data/m{k}");
+            assert_eq!(g.mkdir(&at, 0o755), 0);
+            assert_eq!(mount(g, &at, 0), 0);
+            last = split(g.stat(&at).1.dev);
+        }
+        let (major, minor) = last;
+        assert_eq!(major, 0);
+        assert!(minor > 255, "{minor}");
+        assert_eq!(statx_numbers(g, "/data/m299").1, last);
+        let fd = g.open("/proc/self/mountinfo", O_RDONLY);
+        let mut info = Vec::new();
+        loop {
+            let part = g.read_vec(fd, 4096);
+            if part.is_empty() {
+                break;
+            }
+            info.extend(part);
+        }
+        let info = String::from_utf8(info).unwrap();
+        let line = info
+            .lines()
+            .find(|l| l.split(' ').nth(4) == Some("/data/m299"))
+            .unwrap();
+        assert_eq!(line.split(' ').nth(2), Some(format!("0:{minor}").as_str()));
+        // Its number is free again once the file system goes, and taken by the next.
+        let t = g.cstr("/data/m299");
+        assert_eq!(g.syscall(Sysno::umount2, &[t, 0]), 0);
+        assert_eq!(mount(g, "/data/m299", 0), 0);
+        assert_eq!(split(g.stat("/data/m299").1.dev), last);
+        g.exit(0);
+    });
+}
