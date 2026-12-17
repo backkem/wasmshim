@@ -121,8 +121,9 @@ impl Kernel {
     /// `unshare(2)`. Of the namespaces only the mount namespace is made (`EINVAL` for the
     /// others). `CLONE_THREAD`, `CLONE_SIGHAND`, `CLONE_VM` and `CLONE_FS` of a process with one
     /// thread change nothing, and of one with more are `EINVAL` (Linux gives a thread its own
-    /// root and working directory for `CLONE_FS`; here they are the process's), as is
-    /// `CLONE_NEWNS`, which implies `CLONE_FS`. `CLONE_FILES` gives the process a descriptor
+    /// root and working directory for `CLONE_FS`; here they are the process's). `CLONE_NEWNS`
+    /// is taken with threads, as on Linux, but moves the whole process, its other threads with
+    /// it: a thread has no namespace of its own here. `CLONE_FILES` gives the process a descriptor
     /// table of its own if it shares one; `CLONE_SYSVSEM` changes nothing (no process shares
     /// its semaphore adjustments here).
     pub(crate) fn sys_unshare(&mut self, tid: Tid, flags: u64) -> SysResult {
@@ -139,11 +140,7 @@ impl Kernel {
         }
         let pid = self.pid_of(tid);
         let threads = self.procs.get(&pid).map_or(0, |p| p.threads.len());
-        let single = clone::CLONE_THREAD
-            | clone::CLONE_SIGHAND
-            | clone::CLONE_VM
-            | clone::CLONE_FS
-            | clone::CLONE_NEWNS;
+        let single = clone::CLONE_THREAD | clone::CLONE_SIGHAND | clone::CLONE_VM | clone::CLONE_FS;
         if flags & single != 0 && threads > 1 {
             return Err(Errno::EINVAL);
         }

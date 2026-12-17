@@ -11,6 +11,7 @@ use wasmshim_linux_abi::Sysno;
 use wasmshim_linux_abi::consts::open::{O_CREAT, O_RDONLY, O_WRONLY};
 
 const CLONE_NEWNS: u64 = 0x0002_0000;
+const CLONE_FS: u64 = 0x200;
 
 fn mount(g: &mut Guest, source: &str, target: &str, ty: &str, flags: u64) -> i64 {
     let (s, t) = (g.cstr(source), g.cstr(target));
@@ -412,6 +413,34 @@ fn a_mount_moves() {
         assert_eq!(g.mkdir("/data/m/z", 0o755), 0);
         assert_eq!(mount(g, "/data/p/d", "/data/m/z", "", MS_MOVE), -EINVAL);
         assert_eq!(umount(g, "/data/q/d", MNT_DETACH), 0);
+        g.exit(0);
+    });
+}
+
+/// A process with threads may take a namespace of its own (Linux implies `CLONE_FS`, which
+/// only `CLONE_THREAD`, `CLONE_SIGHAND` and `CLONE_VM` ask to be alone for). Here the whole
+/// process moves to the copy, its other threads with it; on Linux only the caller does.
+/// Unsharing `CLONE_FS` itself with threads is refused (`EINVAL`).
+#[test]
+fn a_process_with_threads_takes_a_namespace() {
+    run(|g| {
+        let (_, r, w) = g.pipe2(0);
+        let (_, back_r, back_w) = g.pipe2(0);
+        g.spawn_thread(move |g| {
+            assert_eq!(g.read_vec(r, 1), b"x");
+            assert!(
+                points(g).contains(&"/data/t".to_owned()),
+                "moved with the process"
+            );
+            g.write_all(back_w, b"y");
+            g.exit(0);
+        });
+        assert_eq!(unshare(g, CLONE_FS), -EINVAL);
+        assert_eq!(unshare(g, CLONE_NEWNS), 0);
+        assert_eq!(g.mkdir("/data/t", 0o755), 0);
+        assert_eq!(mount(g, "none", "/data/t", "tmpfs", 0), 0);
+        g.write_all(w, b"x");
+        assert_eq!(g.read_vec(back_r, 1), b"y");
         g.exit(0);
     });
 }
