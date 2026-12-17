@@ -218,6 +218,9 @@ pub(crate) enum Park {
     Vfork { child: Pid },
     /// `rt_sigsuspend`: ends (with `EINTR`) only when a handled signal arrives.
     SigSuspend,
+    /// A thread of a frozen cgroup (`cgroup.freeze`), stopped before it ran on: runs again when
+    /// its group thaws or its process leaves the group.
+    Frozen,
 }
 
 /// An object threads can wait on.
@@ -901,6 +904,9 @@ impl wasmshim_kernel::Personality for Machine<'_> {
     }
 
     fn before_run(&mut self, tid: Tid, host: &mut dyn Host) -> bool {
+        if self.0.cgroup_park(tid) {
+            return false;
+        }
         self.0.as_thread(tid, |k| k.deliver_signals(tid, host))
     }
 

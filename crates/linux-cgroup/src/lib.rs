@@ -28,7 +28,11 @@
 //! * Bytes for a checkpoint ([`Hierarchy::encode`]), read back as untrusted
 //!   ([`Hierarchy::decode`]).
 //!
-//! Not here: freezing (`cgroup.freeze`), `cgroup.max.depth`, `cgroup.max.descendants`,
+//! * Freezing: `cgroup.freeze` freezes a group and every group below it; `cgroup.events`
+//!   says `frozen` ([`Hierarchy::frozen`], [`Hierarchy::task_frozen`]). Stopping the frozen
+//!   threads is the personality's.
+//!
+//! Not here: `cgroup.max.depth`, `cgroup.max.descendants`,
 //! renaming a group, threaded groups, every other controller and its files.
 //!
 //! Nothing here panics, and nothing grows without bound: groups, names, labels and writes each
@@ -100,6 +104,8 @@ pub enum File {
     SubtreeControl,
     /// `cgroup.events`: `populated` and `frozen` (not the root's).
     Events,
+    /// `cgroup.freeze`: `1` freezes the group and every group below it (not the root's).
+    Freeze,
     /// `cgroup.type`: `domain` (not the root's).
     Type,
     /// `cgroup.kill`: `1` kills every process of the subtree (not the root's).
@@ -119,9 +125,10 @@ pub enum File {
 }
 
 /// Every file, in the order [`Hierarchy::entries`] gives them: by name.
-const FILES: [File; 13] = [
+const FILES: [File; 14] = [
     File::Controllers,
     File::Events,
+    File::Freeze,
     File::Kill,
     File::Procs,
     File::Stat,
@@ -144,6 +151,7 @@ impl File {
             Self::Controllers => "cgroup.controllers",
             Self::SubtreeControl => "cgroup.subtree_control",
             Self::Events => "cgroup.events",
+            Self::Freeze => "cgroup.freeze",
             Self::Type => "cgroup.type",
             Self::Kill => "cgroup.kill",
             Self::Stat => "cgroup.stat",
@@ -169,6 +177,7 @@ impl File {
                 | Self::SubtreeControl
                 | Self::Type
                 | Self::Kill
+                | Self::Freeze
                 | Self::PidsMax
         )
     }
@@ -194,6 +203,7 @@ impl File {
             Self::PidsEvents => 11,
             Self::PidsPeak => 12,
             Self::PidsEventsLocal => 13,
+            Self::Freeze => 14,
         }
     }
 
@@ -278,6 +288,8 @@ struct Group {
     pids_events_max: u64,
     /// `pids.events.local`'s `max`: refusals by this group's own limit.
     pids_events_local_max: u64,
+    /// `cgroup.freeze`: the group asks to be frozen.
+    freeze: bool,
     /// The group's processes.
     procs: BTreeSet<u32>,
     /// The number of threads in the group.
@@ -299,6 +311,7 @@ impl Group {
             pids_peak: 0,
             pids_events_max: 0,
             pids_events_local_max: 0,
+            freeze: false,
             procs: BTreeSet::new(),
             threads: 0,
             subtree_tasks: 0,
@@ -334,6 +347,8 @@ pub struct Hierarchy {
     procs: BTreeMap<u32, Proc>,
     /// Files changed in a way Linux announces, since the last [`Hierarchy::take_changes`].
     changes: BTreeSet<(GroupId, File)>,
+    /// The groups whose `cgroup.freeze` is 1.
+    freezing: u32,
 }
 
 impl Default for Hierarchy {
@@ -353,6 +368,7 @@ impl Hierarchy {
             tasks: BTreeMap::new(),
             procs: BTreeMap::new(),
             changes: BTreeSet::new(),
+            freezing: 0,
         }
     }
 
@@ -419,7 +435,7 @@ impl Hierarchy {
             File::Procs | File::Threads | File::Controllers | File::SubtreeControl | File::Stat => {
                 true
             }
-            File::Events | File::Type | File::Kill => g != GroupId::ROOT,
+            File::Events | File::Freeze | File::Type | File::Kill => g != GroupId::ROOT,
             _ => file.is_pids() && self.has_pids(g),
         }
     }
@@ -465,6 +481,59 @@ impl Hierarchy {
         }
         out.sort_unstable();
         out
+    }
+
+    /// Whether `g` is frozen: by its own `cgroup.freeze` or an ancestor's.
+    pub fn frozen(&self, g: GroupId) -> bool {
+        let mut at = Some(g);
+        while let Some(h) = at {
+            let Some(group) = self.groups.get(&h) else {
+                return false;
+            };
+            if group.freeze {
+                return true;
+            }
+            at = group.parent;
+        }
+        false
+    }
+
+    /// Whether any group is frozen: a test of one number, for a caller that asks often.
+    pub fn any_frozen(&self) -> bool {
+        self.freezing != 0
+    }
+
+    /// Whether thread `tid` is frozen: its group is.
+    pub fn task_frozen(&self, tid: u32) -> bool {
+        self.process_of(tid)
+            .and_then(|pid| self.group_of(pid))
+            .is_some_and(|g| self.frozen(g))
+    }
+
+    /// `cgroup.freeze` of `g` set to `freeze`, noting each group of the subtree whose
+    /// `frozen` changes.
+    fn set_freeze(&mut self, g: GroupId, freeze: bool) {
+        let mut subtree = Vec::new();
+        let mut stack = Vec::from([g]);
+        while let Some(at) = stack.pop() {
+            if let Some(group) = self.groups.get(&at) {
+                subtree.push((at, self.frozen(at)));
+                stack.extend(group.children.values().copied());
+            }
+        }
+        if let Some(group) = self.groups.get_mut(&g) {
+            match (group.freeze, freeze) {
+                (false, true) => self.freezing += 1,
+                (true, false) => self.freezing -= 1,
+                _ => {}
+            }
+            group.freeze = freeze;
+        }
+        for (at, before) in subtree {
+            if self.frozen(at) != before {
+                self.changes.insert((at, File::Events));
+            }
+        }
     }
 
     /// The files changed in a way Linux announces since the last call: whose `poll` waiters
@@ -515,6 +584,9 @@ impl Hierarchy {
             return Err(Errno::EBUSY);
         }
         let name = group.name.clone();
+        if group.freeze {
+            self.freezing -= 1;
+        }
         self.groups.remove(&g);
         if let Some(p) = self.groups.get_mut(&parent) {
             p.children.remove(&name);
@@ -778,7 +850,11 @@ impl Hierarchy {
             File::SubtreeControl => controllers(&mut s, group.subtree_control),
             File::Events => {
                 let populated = u8::from(group.subtree_tasks != 0);
-                let _ = write!(s, "populated {populated}\nfrozen 0\n");
+                let frozen = u8::from(self.frozen(g));
+                let _ = write!(s, "populated {populated}\nfrozen {frozen}\n");
+            }
+            File::Freeze => {
+                let _ = writeln!(s, "{}", u8::from(group.freeze));
             }
             File::Type => s.push_str("domain\n"),
             File::Kill => return Err(Errno::EINVAL),
@@ -861,6 +937,16 @@ impl Hierarchy {
             // Threaded groups are not modelled; Linux takes `threaded` alone.
             File::Type if text == b"threaded" => Err(Errno::EOPNOTSUPP),
             File::Type => Err(Errno::EINVAL),
+            File::Freeze => {
+                // An `int`, 0 or 1: another number is out of range.
+                let freeze = match kstrtoint(text)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Errno::ERANGE),
+                };
+                self.set_freeze(g, freeze);
+                Ok(Command::Done)
+            }
             File::Kill => {
                 // An `int`, and 1 alone: another number is out of range.
                 if kstrtoint(text)? != 1 {
@@ -980,6 +1066,7 @@ impl Hierarchy {
             put64(&mut w, g.pids_peak);
             put64(&mut w, g.pids_events_max);
             put64(&mut w, g.pids_events_local_max);
+            w.push(u8::from(g.freeze));
             put_len(&mut w, g.meta.len());
             for (file, m) in &g.meta {
                 w.push(file.map_or(0, File::code));
@@ -1033,6 +1120,7 @@ impl Hierarchy {
             tasks: BTreeMap::new(),
             procs: BTreeMap::new(),
             changes: BTreeSet::new(),
+            freezing: 0,
         };
         for _ in 0..count {
             let id = r.u32()?;
@@ -1080,6 +1168,11 @@ impl Hierarchy {
             if g.pids_events_local_max > g.pids_events_max {
                 return Err(bad("pids.events below pids.events.local"));
             }
+            g.freeze = match r.u8()? {
+                0 => false,
+                1 if parent.is_some() => true,
+                _ => return Err(bad("cgroup.freeze")),
+            };
             for _ in 0..r.u32()? {
                 let file = match r.u8()? {
                     0 => None,
@@ -1119,6 +1212,7 @@ impl Hierarchy {
                     return Err(bad("two children of one name"));
                 }
             }
+            h.freezing += u32::from(g.freeze);
             h.groups.insert(GroupId(id), g);
         }
         if !h.groups.contains_key(&GroupId::ROOT) {

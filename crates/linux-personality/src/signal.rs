@@ -251,7 +251,9 @@ impl Kernel {
             Blocker::Futex { .. } | Blocker::Personal(Park::SigSuspend) => {
                 t.cpu.set_syscall_result(Errno::EINTR.ret());
             }
-            Blocker::Personal(Park::Vfork { .. }) => return,
+            // A frozen thread takes its signal when it runs again (a fatal one ended its process
+            // when it was sent).
+            Blocker::Personal(Park::Vfork { .. } | Park::Frozen) => return,
         }
         if let Blocker::Restart { key, .. } = b {
             #[cfg(feature = "binder")]

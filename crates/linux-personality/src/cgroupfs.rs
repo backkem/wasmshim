@@ -17,7 +17,7 @@ use wasmshim_linux_abi::structs::Stat;
 use wasmshim_linux_cgroup::{Command, File, GroupId, Hierarchy, Meta};
 
 use crate::fd::FileKind;
-use crate::kernel::{Kernel, Pid, Tid, WaitKey};
+use crate::kernel::{Blocker, Kernel, Park, Pid, ThreadState, Tid, WaitKey};
 use crate::objects::{EPOLLERR, EPOLLIN, EPOLLOUT, EPOLLPRI, EPOLLRDNORM, EPOLLWRNORM};
 use crate::procfs::{Ctl, ProcNode};
 use crate::walk::{Found, GenLoc, Place, child_key};
@@ -234,6 +234,9 @@ impl Kernel {
         if !self.cgroups.h.has_file(group, file) {
             return Err(Errno::ENODEV);
         }
+        // A process whose threads may have thawed: one moved, or every one below a group whose
+        // `cgroup.freeze` was written.
+        let mut moved = None;
         let done = match self.cgroups.h.write(group, file, data) {
             Ok(Command::Attach(id)) => {
                 // A thread's id names its process; 0 is the writer's.
@@ -242,10 +245,12 @@ impl Kernel {
                 } else {
                     self.cgroups.h.process_of(id).ok_or(Errno::ESRCH)?
                 };
+                moved = Some(pid);
                 self.cgroups.h.attach(pid, group)
             }
             Ok(Command::AttachThread(id)) => {
                 let t = if id == 0 { tid } else { id };
+                moved = self.cgroups.h.process_of(t);
                 self.cgroups.h.attach_thread(t, group)
             }
             Ok(Command::Kill) => {
@@ -262,8 +267,43 @@ impl Kernel {
             let h = &self.cgroups.h;
             self.cgroups.events.retain(|&(g, f), _| h.has_file(g, f));
         }
+        let thaw = match file {
+            File::Freeze => self.cgroups.h.subtree_procs(group),
+            _ => moved.into_iter().collect(),
+        };
+        self.cgroup_thaw(&thaw);
         self.cgroup_sync();
         done
+    }
+
+    /// Stops thread `tid` before it runs if its group is frozen (`cgroup.freeze`): parks it
+    /// and answers `true`. While no group is frozen this is the test of one number.
+    pub(crate) fn cgroup_park(&mut self, tid: Tid) -> bool {
+        if !self.cgroups.h.any_frozen() || !self.cgroups.h.task_frozen(tid) {
+            return false;
+        }
+        if let Some(t) = self.core.tasks.get_mut(&tid) {
+            t.state = ThreadState::Blocked(Blocker::Personal(Park::Frozen));
+        }
+        true
+    }
+
+    /// Runs again the parked threads of processes `pids` whose group is no longer frozen. A
+    /// thread frozen while it waited in a call is still waiting there and is left to it.
+    fn cgroup_thaw(&mut self, pids: &[Pid]) {
+        const PARKED: ThreadState = ThreadState::Blocked(Blocker::Personal(Park::Frozen));
+        for &pid in pids {
+            let Some(p) = self.procs.get(&pid) else {
+                continue;
+            };
+            let threads: Vec<Tid> = p.threads.iter().copied().collect();
+            for tid in threads {
+                let parked = self.core.tasks.get(&tid).is_some_and(|t| t.state == PARKED);
+                if parked && !self.cgroups.h.task_frozen(tid) {
+                    self.make_runnable(tid);
+                }
+            }
+        }
     }
 
     /// Counts the events the hierarchy collected and wakes every poller if there was one.
@@ -459,6 +499,12 @@ impl Kernel {
             if h.group_of(t.pid).is_some() && h.process_of(tid) != Some(t.pid) {
                 return Err(bad("a thread of a process it holds that it does not hold"));
             }
+            // A thread stopped by a freeze is in a frozen group, or it would never run again.
+            if t.state == ThreadState::Blocked(Blocker::Personal(Park::Frozen))
+                && !h.task_frozen(tid)
+            {
+                return Err(bad("a thread stopped by a freeze its group does not have"));
+            }
         }
         let n = u64::load(r)?;
         let mut events = BTreeMap::new();
@@ -588,5 +634,46 @@ mod tests {
         (7u32, 200u8, 3u64).save(&mut w);
         assert!(Ctl::load(&mut Reader::new(&w.into_bytes())).is_err());
         assert!(Ctl::load(&mut Reader::new(&[9])).is_err());
+    }
+
+    /// A thread stopped by a freeze is stopped after a checkpoint and runs at the thaw; a
+    /// checkpoint with a stopped thread whose group is not frozen is refused.
+    #[test]
+    fn a_checkpoint_taken_while_frozen_keeps_the_thread_stopped() {
+        use crate::kernel::{Blocker, Park, ThreadState};
+        const PARKED: ThreadState = ThreadState::Blocked(Blocker::Personal(Park::Frozen));
+        let mut k = machine();
+        let pids: Vec<u32> = k.procs.keys().copied().collect();
+        let (p1, p2) = (pids[0], pids[1]);
+        k.cgroup_first(p1);
+        k.cgroup_fork(p2, p1).unwrap();
+        let a = k.cgroups.h.mkdir(GroupId::ROOT, b"a").unwrap();
+        k.cgroup_write(p1, a, File::Procs, p2.to_string().as_bytes())
+            .unwrap();
+        assert!(!k.cgroup_park(p2), "nothing is frozen");
+        k.cgroup_write(p1, a, File::Freeze, b"1").unwrap();
+        assert!(k.cgroup_park(p2));
+        assert!(!k.cgroup_park(p1), "another group's thread runs");
+        assert_eq!(k.core.tasks[&p2].state, PARKED);
+        // A handled signal leaves it stopped, its registers as they were: it is taken at the thaw.
+        k.procs[&p2].sigactions.borrow_mut()[9].handler = 0x1000;
+        let regs = k.core.tasks[&p2].cpu.context();
+        k.send_to_thread(p2, 10).unwrap();
+        assert_eq!(k.core.tasks[&p2].state, PARKED);
+        assert!(
+            k.core.tasks[&p2].cpu.context() == regs,
+            "its registers changed"
+        );
+
+        let mut r = restored(&saved(&mut k)).unwrap();
+        assert_eq!(r.core.tasks[&p2].state, PARKED);
+        assert!(r.cgroups.h.task_frozen(p2));
+        r.cgroup_write(p1, a, File::Freeze, b"0").unwrap();
+        assert_eq!(r.core.tasks[&p2].state, ThreadState::Runnable);
+
+        // The group thawed behind the thread's back: it would never run again.
+        k.cgroups.h.write(a, File::Freeze, b"0").unwrap();
+        let e = restored(&saved(&mut k)).err().unwrap();
+        assert!(e.0.contains("a freeze its group does not have"), "{}", e.0);
     }
 }

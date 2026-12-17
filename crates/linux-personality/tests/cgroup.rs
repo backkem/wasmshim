@@ -173,6 +173,7 @@ fn groups_are_made_and_removed() {
             [
                 "cgroup.controllers",
                 "cgroup.events",
+                "cgroup.freeze",
                 "cgroup.kill",
                 "cgroup.procs",
                 "cgroup.stat",
@@ -441,6 +442,188 @@ fn owners_and_modes_are_kept() {
         assert_eq!(g.wait4(kid, 0), (kid, 0));
         assert_eq!(g.stat(&format!("{a}/u")).1.uid, 1000);
         assert_eq!(g.stat(&format!("{a}/u/cgroup.procs")).1.uid, 1000);
+        g.exit(0);
+    });
+}
+
+const FUTEX_WAIT_PRIVATE: u64 = 128;
+const ETIMEDOUT: i64 = -(Errno::ETIMEDOUT.0 as i64);
+const SIGKILL: u64 = 9;
+const SIGUSR1: u32 = 10;
+const EPOLLIN: u32 = 0x1;
+const O_NONBLOCK: u64 = 0o4000;
+
+/// What is in the pipe `rd` (opened `O_NONBLOCK`) now, as text.
+fn drain(g: &mut Guest, rd: i64) -> String {
+    let buf = g.alloc(4096);
+    let n = g.read(rd, buf, 4096);
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf8(g.bytes(buf, n as usize)).unwrap()
+}
+
+/// One letter written to the pipe `wr`.
+fn say(g: &mut Guest, wr: i64, what: &str) {
+    let p = g.put(what.as_bytes());
+    assert_eq!(g.write(wr, p, 1), 1);
+}
+
+#[test]
+fn a_frozen_group_stops_and_goes_on() {
+    run(|g| {
+        assert_eq!(mount_cgroup2(g, CG), 0);
+        let a = format!("{CG}/a");
+        assert_eq!(g.mkdir(&a, 0o755), 0);
+        assert_eq!(read(g, &format!("{a}/cgroup.freeze")).unwrap(), "0\n");
+        // Pipes: `data` and `ready` wake two of the child's threads, `seen` tells the parent
+        // what ran.
+        let (_, data_rd, data_wr) = g.pipe2(0);
+        let (_, ready_rd, ready_wr) = g.pipe2(0);
+        let (_, seen_rd, seen_wr) = g.pipe2(O_NONBLOCK);
+        let child = g.fork(move |c| {
+            assert_eq!(write(c, &format!("{CG}/a/cgroup.procs"), "0"), 1);
+            // A futex waiter whose timeout (at 200 ms) passes while it is frozen (from 100 ms to
+            // 400 ms): it says so after.
+            c.spawn_thread(move |t| {
+                let word = t.put(&0u32.to_le_bytes());
+                let tmo = t.put(&timespec(200_000_000));
+                let r = t.syscall(Sysno::futex, &[word, FUTEX_WAIT_PRIVATE, 0, tmo]);
+                assert_eq!(r, ETIMEDOUT);
+                say(t, seen_wr, "f");
+                sleep_forever(t);
+            });
+            // A reader of a pipe written while it is frozen.
+            c.spawn_thread(move |t| {
+                let buf = t.alloc(8);
+                assert_eq!(t.read(data_rd, buf, 8), 1);
+                say(t, seen_wr, "r");
+                sleep_forever(t);
+            });
+            // A thread that runs all along.
+            c.spawn_thread(move |t| {
+                loop {
+                    say(t, seen_wr, "t");
+                    t.nanosleep(10_000_000);
+                }
+            });
+            // The first thread waits in epoll_wait for a pipe written while it is frozen.
+            let ep = c.syscall(Sysno::epoll_create1, &[0]);
+            let mut e = [0u8; 16];
+            e[..4].copy_from_slice(&EPOLLIN.to_le_bytes());
+            let p = c.put(&e);
+            let ctl = &[ep as u64, EPOLL_CTL_ADD, ready_rd as u64, p];
+            assert_eq!(c.syscall(Sysno::epoll_ctl, ctl), 0);
+            let out = c.alloc(16);
+            let n = c.syscall(Sysno::epoll_pwait, &[ep as u64, out, 1, u64::MAX, 0, 8]);
+            assert_eq!(n, 1);
+            say(c, seen_wr, "e");
+            sleep_forever(c);
+        });
+        assert!(child > 0);
+        assert_eq!(g.nanosleep(100_000_000), 0);
+        assert!(drain(g, seen_rd).starts_with('t'), "the child runs");
+        assert_eq!(write(g, &format!("{a}/cgroup.freeze"), "1"), 1);
+        assert_eq!(read(g, &format!("{a}/cgroup.freeze")).unwrap(), "1\n");
+        assert_eq!(
+            read(g, &format!("{a}/cgroup.events")).unwrap(),
+            "populated 1\nfrozen 1\n"
+        );
+        drain(g, seen_rd);
+        // While frozen: the pipes written, the futex's timeout passing, nothing runs.
+        say(g, data_wr, "d");
+        say(g, ready_wr, "d");
+        assert_eq!(g.nanosleep(300_000_000), 0);
+        assert_eq!(drain(g, seen_rd), "", "a frozen thread ran");
+        // Thawed: each goes on from where it stopped.
+        assert_eq!(write(g, &format!("{a}/cgroup.freeze"), "0"), 1);
+        assert_eq!(
+            read(g, &format!("{a}/cgroup.events")).unwrap(),
+            "populated 1\nfrozen 0\n"
+        );
+        assert_eq!(g.nanosleep(100_000_000), 0);
+        let seen = drain(g, seen_rd);
+        for what in ['f', 'r', 'e', 't'] {
+            assert!(seen.contains(what), "{what} in {seen:?}");
+        }
+        assert_eq!(write(g, &format!("{a}/cgroup.kill"), "1"), 1);
+        assert_eq!(g.wait4(child, 0), (child, SIGKILL as u32));
+        g.exit(0);
+    });
+}
+
+#[test]
+fn a_frozen_process_is_killed_and_its_signals_wait() {
+    run(|g| {
+        assert_eq!(mount_cgroup2(g, CG), 0);
+        let a = format!("{CG}/a");
+        let b = format!("{a}/b");
+        assert_eq!(g.mkdir(&a, 0o755), 0);
+        assert_eq!(g.mkdir(&b, 0o755), 0);
+        let (_, seen_rd, seen_wr) = g.pipe2(O_NONBLOCK);
+        let spawn = |g: &mut Guest, into: String| {
+            g.fork(move |c| {
+                assert_eq!(c.handle(SIGUSR1, 0), 0);
+                assert_eq!(write(c, &format!("{into}/cgroup.procs"), "0"), 1);
+                loop {
+                    c.nanosleep(5_000_000);
+                    for s in c.signals() {
+                        assert_eq!(s, SIGUSR1);
+                        say(c, seen_wr, "u");
+                    }
+                }
+            })
+        };
+        let one = spawn(g, b.clone());
+        let two = spawn(g, b.clone());
+        assert_eq!(g.nanosleep(50_000_000), 0);
+        // Frozen by a parent's setting: a group below is frozen too, its own setting 0.
+        assert_eq!(write(g, &format!("{a}/cgroup.freeze"), "1"), 1);
+        assert_eq!(read(g, &format!("{b}/cgroup.freeze")).unwrap(), "0\n");
+        assert!(
+            read(g, &format!("{b}/cgroup.events"))
+                .unwrap()
+                .ends_with("frozen 1\n")
+        );
+        // A signal it handles waits for the thaw; SIGKILL does not.
+        assert_eq!(g.syscall(Sysno::kill, &[one as u64, u64::from(SIGUSR1)]), 0);
+        assert_eq!(g.syscall(Sysno::kill, &[two as u64, SIGKILL]), 0);
+        assert_eq!(g.wait4(two, 0), (two, SIGKILL as u32));
+        assert_eq!(g.nanosleep(50_000_000), 0);
+        assert_eq!(drain(g, seen_rd), "");
+        // Moved out of the frozen group, it runs, and takes its signal.
+        assert_eq!(
+            write(g, &format!("{CG}/cgroup.procs"), &one.to_string()),
+            one.to_string().len() as i64
+        );
+        assert_eq!(g.nanosleep(50_000_000), 0);
+        assert_eq!(drain(g, seen_rd), "u");
+        assert_eq!(g.syscall(Sysno::kill, &[one as u64, SIGKILL]), 0);
+        assert_eq!(g.wait4(one, 0), (one, SIGKILL as u32));
+        assert_eq!(write(g, &format!("{a}/cgroup.freeze"), "2"), ERANGE);
+        assert_eq!(write(g, &format!("{CG}/cgroup.freeze"), "1"), ENOENT);
+        g.exit(0);
+    });
+}
+
+#[test]
+fn a_thread_that_freezes_its_own_group_stops_at_once() {
+    run(|g| {
+        assert_eq!(mount_cgroup2(g, CG), 0);
+        let a = format!("{CG}/a");
+        assert_eq!(g.mkdir(&a, 0o755), 0);
+        let (_, seen_rd, seen_wr) = g.pipe2(O_NONBLOCK);
+        let child = g.fork(move |c| {
+            assert_eq!(write(c, &format!("{CG}/a/cgroup.procs"), "0"), 1);
+            assert_eq!(write(c, &format!("{CG}/a/cgroup.freeze"), "1"), 1);
+            say(c, seen_wr, "x");
+            c.exit(0);
+        });
+        assert_eq!(g.nanosleep(50_000_000), 0);
+        assert_eq!(drain(g, seen_rd), "", "the writer ran on");
+        assert_eq!(write(g, &format!("{a}/cgroup.freeze"), "0"), 1);
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        assert_eq!(drain(g, seen_rd), "x");
         g.exit(0);
     });
 }

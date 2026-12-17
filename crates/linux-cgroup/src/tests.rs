@@ -34,10 +34,20 @@ fn text(h: &Hierarchy, g: GroupId, f: File) -> String {
     String::from_utf8(h.read(g, f).unwrap()).unwrap()
 }
 
-fn populated(h: &Hierarchy) -> BTreeMap<GroupId, bool> {
+/// Each group's `cgroup.events`: populated, and frozen by its own `cgroup.freeze` or an
+/// ancestor's (found from the parts).
+fn populated(h: &Hierarchy) -> BTreeMap<GroupId, (bool, bool)> {
     h.groups
         .iter()
-        .map(|(&g, group)| (g, group.subtree_tasks != 0))
+        .map(|(&g, group)| {
+            let mut frozen = false;
+            let mut at = Some(g);
+            while let Some(a) = at {
+                frozen |= h.groups[&a].freeze;
+                at = h.groups[&a].parent;
+            }
+            (g, (group.subtree_tasks != 0, frozen))
+        })
         .collect()
 }
 
@@ -45,6 +55,9 @@ fn populated(h: &Hierarchy) -> BTreeMap<GroupId, bool> {
 fn check(h: &Hierarchy) {
     assert!(h.groups.len() <= MAX_GROUPS);
     assert!(h.groups.contains_key(&GroupId::ROOT));
+    let freezing = h.groups.values().filter(|g| g.freeze).count();
+    assert_eq!(h.freezing as usize, freezing, "the count of frozen groups");
+    assert_eq!(h.any_frozen(), freezing != 0);
     for (&id, g) in &h.groups {
         assert!(id.0 < h.next);
         // The tree: a parent below the child's id, listing the child under its name.
@@ -137,7 +150,7 @@ fn step(h: &mut Hierarchy, r: &mut Rng, next_id: &mut u32) {
     let tids: Vec<u32> = h.tasks.keys().copied().collect();
     let before = populated(h);
     h.take_changes();
-    match r.below(12) {
+    match r.below(13) {
         0 | 1 => {
             let names: [&[u8]; 8] = [
                 b"a",
@@ -194,6 +207,10 @@ fn step(h: &mut Hierarchy, r: &mut Rng, next_id: &mut u32) {
             let word: &[u8] = if r.below(2) == 0 { b"+pids" } else { b"-pids" };
             let _ = h.write(g, File::SubtreeControl, word);
         }
+        11 => {
+            let value: &[u8] = if r.below(2) == 0 { b"1" } else { b"0" };
+            let _ = h.write(g, File::Freeze, value);
+        }
         10 => {
             let value = match r.below(4) {
                 0 => b"max".to_vec(),
@@ -213,7 +230,8 @@ fn step(h: &mut Hierarchy, r: &mut Rng, next_id: &mut u32) {
         }
     }
     check(h);
-    // Exactly the groups whose `populated` flipped (the root has no cgroup.events) are told.
+    // Exactly the groups whose `populated` or `frozen` flipped (the root has no cgroup.events)
+    // are told.
     let after = populated(h);
     let flipped: BTreeSet<GroupId> = after
         .iter()
@@ -373,12 +391,12 @@ fn a_directory_lists_its_files_and_children() {
             "a"
         ]
     );
-    assert_eq!(names(&h, a).len(), 8);
+    assert_eq!(names(&h, a).len(), 9);
     assert!(!h.has_file(a, File::PidsMax));
     h.write(GroupId::ROOT, File::SubtreeControl, b"+pids")
         .unwrap();
     assert!(h.has_file(a, File::PidsMax));
-    assert_eq!(names(&h, a).len(), 13);
+    assert_eq!(names(&h, a).len(), 14);
     assert!(
         h.entries(GroupId::ROOT)
             .iter()
@@ -905,6 +923,71 @@ fn a_write_of_no_bytes_changes_nothing() {
     }
     assert_eq!(h.encode(), before);
     assert_eq!(h.write(GroupId::ROOT, File::Kill, b""), Err(Errno::ENOENT));
+}
+
+#[test]
+fn freezing_reaches_every_group_below() {
+    let mut h = Hierarchy::new();
+    let a = h.mkdir(GroupId::ROOT, b"a").unwrap();
+    let b = h.mkdir(a, b"b").unwrap();
+    let c = h.mkdir(GroupId::ROOT, b"c").unwrap();
+    h.new_process(1, b).unwrap();
+    h.take_changes();
+    assert!(
+        !h.has_file(GroupId::ROOT, File::Freeze),
+        "the root is never frozen"
+    );
+    assert_eq!(text(&h, a, File::Freeze), "0\n");
+    assert_eq!(h.write(a, File::Freeze, b"1\n"), Ok(Command::Done));
+    assert_eq!(text(&h, a, File::Freeze), "1\n");
+    assert_eq!(
+        text(&h, b, File::Freeze),
+        "0\n",
+        "a child's own setting is its own"
+    );
+    assert_eq!(text(&h, b, File::Events), "populated 1\nfrozen 1\n");
+    assert_eq!(text(&h, c, File::Events), "populated 0\nfrozen 0\n");
+    assert!(h.frozen(b) && h.task_frozen(1) && !h.frozen(c));
+    assert_eq!(
+        h.take_changes(),
+        BTreeSet::from([(a, File::Events), (b, File::Events)])
+    );
+    // b frozen on its own as well: nothing it reports changes.
+    h.write(b, File::Freeze, b"1").unwrap();
+    assert!(h.take_changes().is_empty());
+    // A group made below a frozen one is frozen from the start.
+    let d = h.mkdir(b, b"d").unwrap();
+    assert!(h.frozen(d));
+    // a thawed: b stays frozen by its own setting, d with it.
+    h.write(a, File::Freeze, b"0").unwrap();
+    assert_eq!(h.take_changes(), BTreeSet::from([(a, File::Events)]));
+    assert!(h.frozen(b) && h.frozen(d) && !h.frozen(a));
+    // A process moved out is no longer frozen, one moved in is.
+    h.attach(1, c).unwrap();
+    assert!(!h.task_frozen(1));
+    h.new_process(2, d).unwrap();
+    assert!(h.task_frozen(2));
+    h.write(b, File::Freeze, b"0").unwrap();
+    assert!(!h.task_frozen(2) && !h.frozen(d));
+    // An `int`, 0 or 1.
+    for (w, e) in [
+        (&b"2"[..], Errno::ERANGE),
+        (b"-1", Errno::ERANGE),
+        (b"x", Errno::EINVAL),
+        (b"\n", Errno::EINVAL),
+        (b"2147483648", Errno::ERANGE),
+    ] {
+        assert_eq!(h.write(a, File::Freeze, w), Err(e), "{w:?}");
+    }
+    assert_eq!(
+        h.write(GroupId::ROOT, File::Freeze, b"1"),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(h.meta(a, Some(File::Freeze)).mode, 0o644);
+    // Kept in the bytes; a frozen root is refused.
+    h.write(a, File::Freeze, b"1").unwrap();
+    let back = Hierarchy::decode(&h.encode()).unwrap();
+    assert!(back.frozen(b) && back.task_frozen(2));
 }
 
 #[test]

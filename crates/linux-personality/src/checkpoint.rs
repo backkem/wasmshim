@@ -94,12 +94,14 @@ impl Ckpt for Park {
         match self {
             Self::Vfork { child } => (0u8, *child).save(w),
             Self::SigSuspend => (1u8, 0u32).save(w),
+            Self::Frozen => (2u8, 0u32).save(w),
         }
     }
     fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
         match <(u8, Pid)>::load(r)? {
             (0, child) => Ok(Self::Vfork { child }),
             (1, _) => Ok(Self::SigSuspend),
+            (2, 0) => Ok(Self::Frozen),
             _ => Err(CkptError::new("bad parking")),
         }
     }
