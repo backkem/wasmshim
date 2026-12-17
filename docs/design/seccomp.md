@@ -58,9 +58,10 @@ A program is 1 to 4096 instructions (`BPF_MAXINSNS`). Each is one of
 - `JMP|JA` and `JEQ`, `JGT`, `JGE`, `JSET` of `K` or `X`, every target within the program;
 - `RET|K`, `RET|A`, `MISC|TAX`, `MISC|TXA`;
 
-and the last is a return. Anything else is `EINVAL`. The filters of a thread, each counted with 4
-more instructions, total at most 32768 (`MAX_INSNS_PER_PATH`): past it, `ENOMEM`. That bounds
-the memory and the time one thread's filters take.
+and the last is a return. Anything else is `EINVAL`. A new filter's length and the lengths of the
+filters it goes on top of, each of those with 4 more, total at most 32768 (`MAX_INSNS_PER_PATH`):
+past it, `ENOMEM` (so at most 6554 filters of one instruction). That bounds the memory and the time
+one thread's filters take; a chain is dropped in a loop, never by a recursion as deep as it is.
 
 At run time a division by an `X` of 0 returns 0 (`SECCOMP_RET_KILL_THREAD`), and a shift by `X`
 shifts by its low five bits.

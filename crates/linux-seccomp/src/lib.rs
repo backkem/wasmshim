@@ -383,6 +383,20 @@ struct Node {
 #[derive(Clone, Default)]
 pub struct Chain(Option<Rc<Node>>);
 
+/// Dropping a chain drops each filter it holds the last reference to in a loop, not by a
+/// recursion as deep as the chain (up to 6554 filters of one instruction).
+impl Drop for Chain {
+    fn drop(&mut self) {
+        let mut next = self.0.take();
+        while let Some(node) = next {
+            next = match Rc::try_unwrap(node) {
+                Ok(mut node) => node.prev.0.take(),
+                Err(_) => None,
+            };
+        }
+    }
+}
+
 impl core::fmt::Debug for Chain {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Chain")

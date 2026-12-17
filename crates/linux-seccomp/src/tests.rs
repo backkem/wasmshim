@@ -421,3 +421,32 @@ fn numbers_always_allowed_are_remembered() {
     d.arch = 0x4000_003e;
     assert_eq!(chain.run(&d), SECCOMP_RET_KILL_PROCESS);
 }
+
+/// A full chain of one-instruction filters (6554: each but the newest counts 4 more) is dropped
+/// without recursing
+/// once per filter: on a 64 KiB stack natively, on the default stack under wasm.
+#[test]
+fn a_full_chain_drops_in_constant_stack() {
+    fn full() -> Chain {
+        let mut c = Chain::EMPTY;
+        while let Ok(next) = c.push(Filter::new(&[ALLOW]).unwrap()) {
+            c = next;
+        }
+        assert_eq!(c.len(), 6554);
+        c
+    }
+    #[cfg(not(target_family = "wasm"))]
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| drop(full()))
+        .unwrap()
+        .join()
+        .unwrap();
+    #[cfg(target_family = "wasm")]
+    drop(full());
+    // A shared tail outlives the chain dropped above it.
+    let tail = full();
+    let longer = tail.prev();
+    drop(tail);
+    assert_eq!(longer.len(), 6553);
+}
