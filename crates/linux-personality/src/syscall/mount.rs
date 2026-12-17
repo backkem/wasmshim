@@ -240,7 +240,16 @@ impl Kernel {
     /// other mount shows that.
     fn mount_busy(&self, mnt: MntId, cwds: &BTreeSet<MntId>) -> bool {
         let m = &self.vfs.mounts;
-        if m.children(mnt).next().is_some() || m.uses(mnt) > 0 || cwds.contains(&mnt) {
+        if m.children(mnt).next().is_some() {
+            return true;
+        }
+        self.mount_held(mnt, cwds)
+    }
+
+    /// [`Kernel::mount_busy`] but for the mounts under it.
+    fn mount_held(&self, mnt: MntId, cwds: &BTreeSet<MntId>) -> bool {
+        let m = &self.vfs.mounts;
+        if m.uses(mnt) > 0 || cwds.contains(&mnt) {
             return true;
         }
         let Some(sb) = m.get(mnt).map(|m| m.sb) else {
@@ -482,13 +491,25 @@ impl Kernel {
     /// `MS_BIND`: the directory `source` names, mounted again at `target` with its mount's
     /// flags and source (the call's other flags are a remount's to change), and with
     /// `MS_REC` the mounts under it too. A source in a generated file system (`/proc`,
-    /// `/sys`), out of the tree, or no directory is `EINVAL` here.
+    /// `/sys`), out of the tree, or no directory is `EINVAL` here (Linux binds files).
     fn bind_mount(&mut self, tid: Tid, source: &[u8], target: u64, rec: bool) -> SysResult {
-        let at = self.mount_target(tid, target)?;
+        let at = self.mount_target(tid, target);
         if source.is_empty() {
             return Err(Errno::ENOENT);
         }
         let place = self.find_at(tid, at::AT_FDCWD as u64, source, true)?;
+        // A file onto a file is a bind of a file, which is not made (`EINVAL`, docs); a directory
+        // onto one is Linux's `ENOTDIR`.
+        let at = match at {
+            Err(Errno::ENOTDIR)
+                if !self
+                    .loc_of(&place)
+                    .is_some_and(|l| self.vfs.inode(l.ino).is_dir()) =>
+            {
+                return Err(Errno::EINVAL);
+            }
+            at => at?,
+        };
         let from = self.loc_of(&place).ok_or(Errno::EINVAL)?;
         let m = &self.vfs.mounts;
         if !m.attached(from.mnt)
@@ -722,13 +743,14 @@ impl Kernel {
         } else {
             BTreeSet::from([at.mnt])
         };
-        let taken = self.umount_propagated(&set);
-        if flags & MNT_DETACH == 0
-            && taken
-                .iter()
-                .any(|&c| self.vfs.mounts.children(c).next().is_none() && self.mount_busy(c, &cwds))
-        {
+        let (taken, toppers) = self.umount_propagated(&set);
+        // A taken mount is busy as any is, its mounts under it apart (a mount on its root goes
+        // back to its place; any other was taken too).
+        if flags & MNT_DETACH == 0 && taken.iter().any(|&c| self.mount_held(c, &cwds)) {
             return Err(Errno::EBUSY);
+        }
+        for (c, k) in toppers {
+            self.vfs.mounts.lift_topper(c, k);
         }
         self.vfs.mounts.detach(at.mnt);
         for c in taken {

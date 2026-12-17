@@ -230,14 +230,7 @@ impl Kernel {
     fn file_stat(&self, file: &FileRef) -> Stat {
         match file.borrow().kind {
             // nsfs: a read-only regular file whose inode number is the namespace's.
-            FileKind::MntNs { ns } => Stat {
-                dev: crate::mntns::NSFS_DEV,
-                ino: u64::from(crate::vfs::mounts::Mounts::ns_inum(ns)),
-                mode: mode::S_IFREG | 0o444,
-                nlink: 1,
-                blksize: 4096,
-                ..Stat::default()
-            },
+            FileKind::MntNs { ns } => ns_stat(ns),
             FileKind::Unix(_) | FileKind::Inet(_) | FileKind::Netlink(_) => Stat {
                 dev: 0x8,
                 ino: 1,
@@ -2890,6 +2883,9 @@ impl Kernel {
             if let Some(file) = self.proc_fd_description(&g.key) {
                 return Ok(self.file_stat(&file));
             }
+            if let Some(Ok(crate::walk::MagicLink::Ns(ns))) = self.magic_link(&g.key) {
+                return Ok(ns_stat(ns));
+            }
             if target.starts_with(b"/") {
                 match self.find_at(tid, at::AT_FDCWD as u64, target, true)? {
                     Place::Gen(next) => g = next,
@@ -2903,5 +2899,18 @@ impl Kernel {
             }
         }
         Err(Errno::ELOOP)
+    }
+}
+
+/// The `struct stat` of a mount namespace's file (nsfs), by a descriptor or through
+/// `/proc/<pid>/ns/mnt`.
+fn ns_stat(ns: crate::vfs::mounts::NsId) -> Stat {
+    Stat {
+        dev: crate::mntns::NSFS_DEV,
+        ino: u64::from(crate::vfs::mounts::Mounts::ns_inum(ns)),
+        mode: mode::S_IFREG | 0o444,
+        nlink: 1,
+        blksize: 4096,
+        ..Stat::default()
     }
 }

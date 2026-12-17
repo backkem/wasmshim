@@ -479,4 +479,14 @@ impl Mounts {
         self.reindex(id, parent, point);
         self.event = self.event.wrapping_add(1);
     }
+
+    /// Detaches mount `c` and puts mount `k`, attached on its root, in its place.
+    pub(crate) fn lift_topper(&mut self, c: MntId, k: MntId) {
+        let Some((parent, point)) = self.mounts.get(&c).map(|m| (m.parent, m.point.clone())) else {
+            return;
+        };
+        self.unindex(k);
+        self.detach(c);
+        self.reindex(k, parent, point);
+    }
 }

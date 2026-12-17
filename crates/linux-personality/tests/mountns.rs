@@ -266,8 +266,9 @@ fn the_four_propagation_types() {
         assert_eq!(optional(g, "/data/a"), ["unbindable"]);
         assert_eq!(mount(g, "", "/data/a", "", MS_SHARED), 0);
         assert_eq!(optional(g, "/data/a"), ["shared:4"], "the lowest free id");
-        assert_eq!(mount(g, "", "/data/a", "", MS_PRIVATE | MS_NOSUID), 0);
-        assert!(optional(g, "/data/a").is_empty());
+        // No other flag with a type (Linux 6.12 measured).
+        assert_eq!(mount(g, "", "/data/a", "", MS_PRIVATE | MS_NOSUID), -EINVAL);
+        assert_eq!(optional(g, "/data/a"), ["shared:4"]);
         // Not a mount's root; two types; a type with MS_RDONLY.
         assert_eq!(mount(g, "", "/data", "", MS_SHARED), -EINVAL);
         assert_eq!(mount(g, "", "/data/a", "", MS_SHARED | MS_SLAVE), -EINVAL);
@@ -401,7 +402,11 @@ fn a_mount_moves() {
             -EINVAL,
             "not a mount's root"
         );
-        assert_eq!(mount(g, "/", "/data/p", "", MS_MOVE), -EINVAL, "the root");
+        assert_eq!(
+            mount(g, "/", "/data/p", "", MS_MOVE),
+            -ELOOP,
+            "the root, onto itself"
+        );
         // Onto a shared mount: propagated to its peer.
         assert_eq!(mount(g, "none", "/data/p", "tmpfs", 0), 0);
         assert_eq!(g.mkdir("/data/p/d", 0o755), 0);
@@ -575,6 +580,26 @@ fn setns_joins_a_namespace() {
         assert!(first >= 0);
         let (_, st) = g.fstat(first);
         assert_eq!(st.ino, 4026531841);
+        // stat through the link is the namespace's file, as fstat of it is.
+        let (r, by_path) = g.stat("/proc/self/ns/mnt");
+        assert_eq!(
+            (r, by_path.ino, by_path.dev, by_path.mode),
+            (0, st.ino, st.dev, st.mode)
+        );
+        // No bind of a file, a namespace's among them (docs).
+        assert_eq!(write_file(g, "/data/nsfile", ""), 0);
+        assert_eq!(
+            mount(g, "/proc/self/ns/mnt", "/data/nsfile", "", MS_BIND),
+            -EINVAL
+        );
+        assert_eq!(
+            mount(g, "/data/nsfile", "/data/nsfile", "", MS_BIND),
+            -EINVAL
+        );
+        assert!(
+            read(g, "/proc/sys/user/max_mnt_namespaces")
+                .is_ok_and(|v| v.trim().parse::<u32>().is_ok())
+        );
         let (_, r, w) = g.pipe2(0);
         let (_, back_r, back_w) = g.pipe2(0);
         let child = g.fork(move |g| {
@@ -723,6 +748,44 @@ fn unmounting_ones_root() {
         // The superblock is shared: read-only here too, and still mounted here.
         assert!(points(g).contains(&"/data/r".to_owned()));
         assert_eq!(write_file(g, "/data/r/h", "h"), -EROFS);
+        g.exit(0);
+    });
+}
+
+/// A propagated mount that went beneath a receiver's own is unmounted with its original, and
+/// the receiver's own mount goes back to where it was (Linux 6.12 measured).
+#[test]
+fn a_tucked_mount_comes_back_up() {
+    run(|g| {
+        for d in ["/data/a", "/data/b"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "a", "/data/a", "tmpfs", 0), 0);
+        assert_eq!(g.mkdir("/data/a/x", 0o755), 0);
+        assert_eq!(mount(g, "", "/data/a", "", MS_SHARED), 0);
+        assert_eq!(mount(g, "/data/a", "/data/b", "", MS_BIND), 0);
+        assert_eq!(mount(g, "", "/data/b", "", MS_SLAVE), 0);
+        assert_eq!(mount(g, "own", "/data/b/x", "tmpfs", 0), 0);
+        assert_eq!(write_file(g, "/data/b/x/f", "own"), 0);
+        assert_eq!(mount(g, "prop", "/data/a/x", "tmpfs", 0), 0);
+        assert_eq!(read(g, "/data/b/x/f").as_deref(), Ok("own"));
+        let x = |g: &mut Guest| {
+            mountinfo(g)
+                .into_iter()
+                .filter(|r| r[4] == "/data/b/x")
+                .count()
+        };
+        assert_eq!(x(g), 2, "the copy beneath, the own on top");
+        // The own mount in use does not keep the copy.
+        let busy = g.open("/data/b/x", O_RDONLY);
+        assert!(busy >= 0);
+        assert_eq!(umount(g, "/data/a/x", 0), 0);
+        assert_eq!(x(g), 1, "the copy went with its original");
+        assert_eq!(read(g, "/data/b/x/f").as_deref(), Ok("own"));
+        g.close(busy);
+        assert_eq!(umount(g, "/data/b/x", 0), 0);
+        assert_eq!(read(g, "/data/b/x/f"), Err(-ENOENT));
+        assert_eq!(x(g), 0);
         g.exit(0);
     });
 }

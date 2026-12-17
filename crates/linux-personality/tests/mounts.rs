@@ -160,10 +160,11 @@ fn mount_and_umount_refuse() {
         assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, "huge=always"), -22);
         assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, "size=12q"), -22);
         assert_eq!(mount(g, "x", "/data/m", "proc", 0, "hidepid=3"), -22);
-        // A move (`MS_MOVE`) is not made here.
+        // A move of what is no mount's root.
         assert_eq!(mount(g, "/data/m", "/data/m", "", 8192, ""), -22);
         assert_eq!(umount(g, "/data/m", 0), -22);
-        assert_eq!(umount(g, "/", 0), -16);
+        // The namespace's root stays (umount without MNT_DETACH would make it read-only).
+        assert_eq!(umount(g, "/", 2), -16);
         assert_eq!(umount(g, "/data/m", 16), -22);
         assert_eq!(umount(g, "/data/m", MNT_EXPIRE | MNT_DETACH), -22);
         assert_eq!(umount(g, "/data/m", MNT_EXPIRE | MNT_FORCE), -22);

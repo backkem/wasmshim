@@ -546,9 +546,12 @@ impl Kernel {
                 }
                 file(s)
             }
-            ["sys"] => Ok(ProcNode::Dir(vec![(b"fs".to_vec(), dtype::DT_DIR), (b"kernel".to_vec(), dtype::DT_DIR), (b"vm".to_vec(), dtype::DT_DIR)])),
+            ["sys"] => Ok(ProcNode::Dir(vec![(b"fs".to_vec(), dtype::DT_DIR), (b"kernel".to_vec(), dtype::DT_DIR), (b"user".to_vec(), dtype::DT_DIR), (b"vm".to_vec(), dtype::DT_DIR)])),
             ["sys", "fs"] => Ok(dir(&["mount-max"])),
             ["sys", "fs", "mount-max"] => file(format!("{}\n", self.vfs.mount_max)),
+            // Read-only here: the bound is fixed at boot.
+            ["sys", "user"] => Ok(dir(&["max_mnt_namespaces"])),
+            ["sys", "user", "max_mnt_namespaces"] => file(format!("{}\n", self.mnt_ns_max)),
             ["sys", "kernel"] => Ok(ProcNode::Dir(
                 ["hostname", "osrelease", "ostype", "version", "pid_max", "ngroups_max", "cap_last_cap"]
                     .iter()

@@ -24,10 +24,6 @@ const MS_UNBINDABLE: u64 = 1 << 17;
 const MS_PRIVATE: u64 = 1 << 18;
 const MS_SLAVE: u64 = 1 << 19;
 const MS_SHARED: u64 = 1 << 20;
-/// What `mount(2)` takes out of `flags` into the mount's own flags before it looks at the
-/// propagation types (they may come with one; `MS_RDONLY` may not).
-const MS_MNT_FLAGS: u64 = 2 | 4 | 8 | 256 | 1024 | 2048 | (1 << 21) | (1 << 24);
-
 /// Where a tree is attached: the mount it is attached under, and where.
 pub(super) struct Dest {
     pub parent: MntId,
@@ -206,13 +202,30 @@ impl Kernel {
 
     /// The mounts an unmount of `set` takes with it through propagation: at each receiver of
     /// a mount's parent, the mount attached at the same point, unless it has a mount under it
-    /// that is not taken too.
-    pub(super) fn umount_propagated(&self, set: &BTreeSet<MntId>) -> BTreeSet<MntId> {
+    /// that is not taken too, but for one on its root (a mount the copy went beneath, which
+    /// goes back to the copy's place: the second list, with the copy it tops).
+    pub(super) fn umount_propagated(
+        &self,
+        set: &BTreeSet<MntId>,
+    ) -> (BTreeSet<MntId>, Vec<(MntId, MntId)>) {
         let m = &self.vfs.mounts;
         let mut taken = BTreeSet::new();
         if m.prop.is_empty() {
-            return taken;
+            return (taken, Vec::new());
         }
+        // What stays above `c`: its children neither in `set` nor taken.
+        let above = |c: MntId, taken: &BTreeSet<MntId>| -> Vec<MntId> {
+            m.children(c)
+                .filter(|k| !set.contains(k) && !taken.contains(k))
+                .collect()
+        };
+        let topper = |c: MntId, above: &[MntId]| -> Option<MntId> {
+            let root = m.get(c)?.root;
+            match above {
+                [k] if m.get(*k).is_some_and(|km| km.point == Point::Ino(root)) => Some(*k),
+                _ => None,
+            }
+        };
         for &x in set {
             let Some(xm) = m.get(x) else { continue };
             if m.prop.state(xm.parent).group.is_none() {
@@ -232,8 +245,8 @@ impl Kernel {
                 .iter()
                 .copied()
                 .filter(|&c| {
-                    m.children(c)
-                        .any(|k| !set.contains(&k) && !taken.contains(&k))
+                    let a = above(c, &taken);
+                    !a.is_empty() && topper(c, &a).is_none()
                 })
                 .collect();
             if stay.is_empty() {
@@ -243,14 +256,18 @@ impl Kernel {
                 taken.remove(&c);
             }
         }
-        taken
+        let toppers = taken
+            .iter()
+            .filter_map(|&c| topper(c, &above(c, &taken)).map(|k| (c, k)))
+            .collect();
+        (taken, toppers)
     }
 
     /// `MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE` or `MS_UNBINDABLE` (one of them, with `MS_REC`
     /// every mount under the target as well) on the mount whose root `target` names, in the
     /// caller's namespace; groups for `MS_SHARED` numbered in the order of the tree.
     pub(super) fn change_type(&mut self, tid: Tid, target: u64, flags: u64) -> SysResult {
-        let ty = flags & !(MS_REC | MS_SILENT | MS_MNT_FLAGS);
+        let ty = flags & !(MS_REC | MS_SILENT);
         if ty & !MS_PROPAGATION != 0 || !ty.is_power_of_two() {
             return Err(Errno::EINVAL);
         }
@@ -280,9 +297,9 @@ impl Kernel {
     }
 
     /// `MS_MOVE`: the mount whose root `source` names, and every mount under it, to `target`:
-    /// both in the caller's namespace (`EINVAL`), the source a mount's root and not the
-    /// namespace's (`EINVAL`), not under a shared mount (`EINVAL`), the target not under it
-    /// (`ELOOP`); onto a shared mount it is propagated as a bind is, and an unbindable mount
+    /// both in the caller's namespace and the source a mount's root (`EINVAL`), the target not
+    /// under it (`ELOOP`, the namespace's root so), the source not under a shared mount
+    /// (`EINVAL`); onto a shared mount it is propagated as a bind is, and an unbindable mount
     /// is not moved there (`EINVAL`).
     pub(super) fn move_mount(&mut self, tid: Tid, source: &[u8], target: u64) -> SysResult {
         let at = self.mount_target(tid, target)?;
@@ -303,10 +320,8 @@ impl Kernel {
         };
         if !m.is_mount_root(from)
             || !m.attached(from.mnt)
-            || fm.parent == from.mnt
             || !self.in_my_ns(tid, from.mnt)
             || !self.in_my_ns(tid, dest.parent)
-            || m.prop.state(fm.parent).group.is_some()
         {
             return Err(Errno::EINVAL);
         }
@@ -320,6 +335,11 @@ impl Kernel {
                 Some(pm) if pm.parent != p => p = pm.parent,
                 _ => break,
             }
+        }
+        // Not the namespace's root (which every target is under: `ELOOP` above), nor from
+        // under a shared mount.
+        if fm.parent == from.mnt || m.prop.state(fm.parent).group.is_some() {
+            return Err(Errno::EINVAL);
         }
         let tree = m.tree_order(from.mnt);
         let shared = m.prop.state(dest.parent).group.is_some();
