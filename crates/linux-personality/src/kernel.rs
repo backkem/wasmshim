@@ -265,7 +265,7 @@ pub(crate) struct LinuxThread {
     /// `PR_SET_NO_NEW_PRIVS`: set once, kept by `clone`, `fork` and `execve`.
     pub no_new_privs: bool,
     /// Its root and working directory are its own, not shared with another thread (Linux's
-    /// `fs_struct` with one user): set by a `clone` without `CLONE_FS` and by `unshare` of
+    /// `fs_struct` with one user): set by a `clone` of a thread without `CLONE_FS` and by `unshare` of
     /// `CLONE_FS` or `CLONE_NEWNS`. They are still its process's here; only `setns` asks.
     pub own_fs: bool,
     /// The thread's seccomp mode and filters: its creator's, kept by `execve`.

@@ -165,8 +165,11 @@ On load, everything is checked as untrusted bytes:
 
 - A thread has no namespace, root or working directory of its own: they are its process's.
   Each thread keeps one mark only, that Linux would have given it a root and working
-  directory of its own (Linux's `fs_struct` with one user): set by a `clone` without
-  `CLONE_FS` and by `unshare` of `CLONE_FS` or `CLONE_NEWNS`, kept by a checkpoint.
+  directory of its own (Linux's `fs_struct` with one user): set by a `clone` of a thread
+  without `CLONE_FS` and by `unshare` of `CLONE_FS` or `CLONE_NEWNS`, kept by a checkpoint. A
+  process's first thread has none: its later threads share with it. A thread made with
+  `CLONE_FS` by one with the mark is counted as sharing with the threads without one, where
+  Linux has it share with its maker.
   - `unshare(CLONE_NEWNS)` in a process with threads moves the whole process to the copy, its
     other threads with it, and writes a line in the kernel's log (level 4) naming the process
     and how many threads moved. On Linux only the caller moves: it is given its own root and

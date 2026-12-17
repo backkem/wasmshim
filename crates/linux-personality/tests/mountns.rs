@@ -831,3 +831,24 @@ fn a_tucked_mount_comes_back_up() {
         g.exit(0);
     });
 }
+
+/// A forked process's first thread shares its root and working directory with the threads it
+/// makes with `CLONE_FS`: no `setns` while one is there.
+#[test]
+fn a_forked_process_shares_with_its_threads() {
+    run(|g| {
+        let child = g.fork(|g| {
+            let first = g.open("/proc/self/ns/mnt", O_RDONLY);
+            let (_, r, w) = g.pipe2(0);
+            g.spawn_thread(move |g| {
+                assert_eq!(g.read_vec(r, 1), b"x");
+                g.exit(0);
+            });
+            assert_eq!(setns(g, first, CLONE_NEWNS), -EINVAL);
+            g.write_all(w, b"x");
+            g.exit(0);
+        });
+        assert_eq!(reap(g, child), 0);
+        g.exit(0);
+    });
+}
