@@ -422,6 +422,8 @@ impl Mounts {
         nss: BTreeMap<NsId, Ns>,
     ) -> Self {
         let roots: BTreeSet<MntId> = nss.values().map(|n| n.root).collect();
+        // An anonymous minor is at most 20 bits ([`super::decode_dev`]), so its free numbers are
+        // bounded as a mount's are.
         let devs: BTreeSet<u32> = sbs.values().filter_map(|sb| anon_minor(sb.dev)).collect();
         let mut t = Self {
             sb_ids: Ids::of(&sbs),
@@ -1032,6 +1034,11 @@ impl Mounts {
         let mut sbs = BTreeMap::new();
         for _ in 0..n {
             let id = SbId::load(r)?;
+            // Numbers are the lowest free, so none is past the most there can have been at once;
+            // the free ones below the highest are rebuilt ([`Ids::of`]).
+            if u64::from(id) > max {
+                return bad("a superblock numbered past the bound");
+            }
             let Some(kind) = FsKind::from_code(u8::load(r)?) else {
                 return bad("bad file system type");
             };
@@ -1053,6 +1060,9 @@ impl Mounts {
         let mut mounts = BTreeMap::new();
         for _ in 0..n {
             let id = MntId::load(r)?;
+            if u64::from(id) > max {
+                return bad("a mount numbered past the bound");
+            }
             let parent = Ckpt::load(r)?;
             let point = match u8::load(r)? {
                 0 => Point::Ino(Ckpt::load(r)?),
@@ -1398,6 +1408,23 @@ mod tests {
         assert!(load(&saved(&fine()), &known).is_ok());
         // An inode the filesystem does not hold.
         assert!(load(&saved(&fine()), &[ROOT, 100]).is_err());
+        // A superblock or a mount numbered past the bound (numbers are the lowest free, so no
+        // table has one; the free numbers below are rebuilt on load).
+        let mut m = fine();
+        let sb = m.sbs.remove(&2).unwrap();
+        m.sbs.insert(u32::MAX, sb);
+        m.mounts.get_mut(&2).unwrap().sb = u32::MAX;
+        assert_eq!(
+            load(&saved(&m), &known),
+            Err(CkptError::new("a superblock numbered past the bound"))
+        );
+        let mut m = fine();
+        let mnt = m.mounts.remove(&2).unwrap();
+        m.mounts.insert(u32::MAX, mnt);
+        assert_eq!(
+            load(&saved(&m), &known),
+            Err(CkptError::new("a mount numbered past the bound"))
+        );
         // A superblock that is not there.
         let mut m = fine();
         m.mounts.get_mut(&2).unwrap().sb = 7;
