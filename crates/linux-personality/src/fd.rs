@@ -62,6 +62,9 @@ pub enum FileKind {
     /// inode `ino`.
     #[cfg(feature = "binder")]
     Binder { id: u64, ino: Ino },
+    /// A file of selinuxfs, or a process's attribute, that takes writes or is mapped.
+    #[cfg(feature = "selinux")]
+    Selinux(crate::selinux::SelFile),
     /// A terminal: the slave side (`/dev/pts/<n>`, `/dev/console`, `/dev/tty`) or a pty
     /// master (`/dev/ptmx`). `ino` is the inode it was opened through (`fstat`, `ttyname`).
     Tty {

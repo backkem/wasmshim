@@ -36,6 +36,8 @@ pub mod net;
 mod objects;
 mod pipe;
 mod procfs;
+#[cfg(feature = "selinux")]
+mod selinux;
 mod shm;
 mod siginfo;
 mod signal;

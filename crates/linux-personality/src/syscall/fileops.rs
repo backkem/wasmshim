@@ -153,6 +153,12 @@ impl Kernel {
             XattrTarget::None => return Err(Errno::EOPNOTSUPP),
         };
         self.xattr_check(tid, ino, &name, true)?;
+        #[cfg(feature = "selinux")]
+        let data = if name == crate::selinux::XATTR_NAME {
+            self.sel_setxattr(tid, ino, &data, host)?.unwrap_or(data)
+        } else {
+            data
+        };
         let exists = self.vfs.get_xattr(ino, &name).is_some();
         if flags & XATTR_CREATE != 0 && exists {
             return Err(Errno::EEXIST);
@@ -181,11 +187,22 @@ impl Kernel {
             XattrTarget::None => return Err(Errno::EOPNOTSUPP),
         };
         self.xattr_check(tid, ino, &name, false)?;
-        let data = self
-            .vfs
-            .get_xattr(ino, &name)
-            .ok_or(Errno::ENODATA)?
-            .to_vec();
+        #[cfg(feature = "selinux")]
+        let label = if name == crate::selinux::XATTR_NAME {
+            self.sel_getxattr(ino)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "selinux"))]
+        let label = None;
+        let data = match label {
+            Some(l) => l,
+            None => self
+                .vfs
+                .get_xattr(ino, &name)
+                .ok_or(Errno::ENODATA)?
+                .to_vec(),
+        };
         if size == 0 {
             return Ok(data.len() as u64);
         }

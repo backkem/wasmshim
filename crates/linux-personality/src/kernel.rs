@@ -368,6 +368,9 @@ pub struct Kernel {
     /// Linux's binder driver and the binderfs instances mounted.
     #[cfg(feature = "binder")]
     pub(crate) binder: crate::binder::Binders,
+    /// SELinux: the security server, selinuxfs and the processes' contexts.
+    #[cfg(feature = "selinux")]
+    pub(crate) selinux: crate::selinux::Selinux,
 }
 
 impl Kernel {
@@ -416,6 +419,8 @@ impl Kernel {
             kmsg: crate::kmsg::Kmsg::default(),
             #[cfg(feature = "binder")]
             binder: crate::binder::Binders::default(),
+            #[cfg(feature = "selinux")]
+            selinux: crate::selinux::Selinux::default(),
         }
     }
 

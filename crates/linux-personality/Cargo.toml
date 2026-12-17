@@ -16,12 +16,20 @@ wasmshim-linux-abi.workspace = true
 wasmshim-linux-elf.workspace = true
 thiserror.workspace = true
 wasmshim-linux-binder = { workspace = true, optional = true }
+wasmshim-linux-selinux = { workspace = true, optional = true }
 
 [features]
 # Linux's binder driver (drivers/android) and binderfs: `mount -t binder`, its devices and
 # their ioctls. Off by default; with it off its code is compiled out and the personality
 # behaves as before (panic locations and debug information carry moved line numbers).
 binder = ["dep:wasmshim-linux-binder"]
+# SELinux (security/selinux): selinuxfs, the policy it loads, the contexts of processes and
+# files, and the checks of exec, of selinuxfs itself and (with `binder`) of binder. Off by
+# default and independent of `binder`; with it off its code is compiled out.
+selinux = ["dep:wasmshim-linux-selinux"]
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+wasmshim-linux-selinux = { workspace = true, features = ["testing"] }

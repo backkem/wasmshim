@@ -59,6 +59,8 @@ pub const SNAPSHOT_VERSION: u64 = 11;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
+/// The body holds SELinux's section (a build with the feature `selinux` writes it).
+const BODY_SELINUX: u64 = 2;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
@@ -712,6 +714,13 @@ impl Saver<'_> {
                 16u8.save(w);
                 (*id, *ino).save(w);
             }
+            #[cfg(feature = "selinux")]
+            FileKind::Selinux(s) => {
+                17u8.save(w);
+                let (tag, pid, attr) = crate::selinux::node_code(&s.node);
+                (tag, pid, attr).save(w);
+                w.bytes(&s.data);
+            }
             FileKind::HidRaw(h) => {
                 14u8.save(w);
                 self.rc(w, h, |_, w| {
@@ -1127,6 +1136,16 @@ impl Loader<'_> {
                 let (id, ino) = Ckpt::load(r)?;
                 FileKind::Binder { id, ino }
             }
+            #[cfg(feature = "selinux")]
+            17 => {
+                let (tag, pid, attr): (u8, u32, u8) = Ckpt::load(r)?;
+                let node = crate::selinux::node_of(tag, pid, attr)
+                    .ok_or_else(|| CkptError::new("a selinuxfs file"))?;
+                FileKind::Selinux(crate::selinux::SelFile {
+                    node,
+                    data: r.bytes()?.to_vec(),
+                })
+            }
             15 => FileKind::Userfaultfd(self.rc(r, |_, r| {
                 let (id, mm, features) = Ckpt::load(r)?;
                 Ok(Rc::new(RefCell::new(
@@ -1359,6 +1378,17 @@ impl Kernel {
         };
         #[cfg(not(feature = "binder"))]
         let held = 0u64;
+        // SELinux is held once selinuxfs was mounted or a process changed its context.
+        #[cfg(feature = "selinux")]
+        let held = held
+            | if self.selinux.mounted
+                || !self.selinux.tasks.is_empty()
+                || self.selinux.server.initialized()
+            {
+                BODY_SELINUX
+            } else {
+                0
+            };
         held.save(&mut w);
         self.boot_id.save(&mut w);
         // The kernel's log.
@@ -1554,6 +1584,23 @@ impl Kernel {
                 crate::vfs::ckpt::save_time(&i.born, &mut w);
             }
         }
+        // SELinux (with the feature, as the word says): the security server, selinuxfs's mount,
+        // the audit serial, each process's SIDs, and the status page if it was made.
+        #[cfg(feature = "selinux")]
+        if held & BODY_SELINUX != 0 {
+            let sel = &self.selinux;
+            w.bytes(&sel.server.save());
+            (sel.mounted, sel.serial).save(&mut w);
+            (sel.tasks.len() as u64).save(&mut w);
+            for (pid, t) in &sel.tasks {
+                (*pid, t.sid, t.osid).save(&mut w);
+                ((t.exec, t.create), (t.sockcreate, t.keycreate)).save(&mut w);
+            }
+            sel.status.is_some().save(&mut w);
+            if let Some(m) = &sel.status {
+                s.mem_object(&mut w, m)?;
+            }
+        }
         // The provider's own record, required once a provider socket was saved.
         let provider = match s.net.map(|n| n.checkpoint_provider()) {
             Some(Ok(b)) => Some(b),
@@ -1707,7 +1754,7 @@ impl Kernel {
         let r = &mut Reader::new(&snap.body);
         read_header(r)?;
         let held = u64::load(r)?;
-        if held & !BODY_BINDER != 0 {
+        if held & !(BODY_BINDER | BODY_SELINUX) != 0 {
             return Err(CkptError(format!(
                 "a checkpoint holding features this build does not know ({held:#x})"
             )));
@@ -1716,6 +1763,12 @@ impl Kernel {
             return Err(CkptError::new(
                 "a checkpoint holding the binder driver, which this build does not have \
                  (the feature `binder`)",
+            ));
+        }
+        if held & BODY_SELINUX != 0 && !cfg!(feature = "selinux") {
+            return Err(CkptError::new(
+                "a checkpoint holding SELinux, which this build does not have (the feature \
+                 `selinux`)",
             ));
         }
         k.boot_id = Ckpt::load(r)?;
@@ -2025,6 +2078,38 @@ impl Kernel {
                 );
             }
         }
+        #[cfg(feature = "selinux")]
+        if held & BODY_SELINUX != 0 {
+            let server = wasmshim_linux_selinux::Security::load(r.bytes()?)
+                .map_err(|e| CkptError(e.to_string()))?;
+            let (mounted, serial) = Ckpt::load(r)?;
+            let mut tasks = BTreeMap::new();
+            for _ in 0..u64::load(r)? {
+                let (pid, sid, osid): (u32, u32, u32) = Ckpt::load(r)?;
+                let ((exec, create), (sockcreate, keycreate)) = Ckpt::load(r)?;
+                let t = crate::selinux::TaskSids {
+                    sid,
+                    osid,
+                    exec,
+                    create,
+                    sockcreate,
+                    keycreate,
+                };
+                tasks.insert(pid, t);
+            }
+            let status = if bool::load(r)? {
+                Some(l.mem_object(r)?)
+            } else {
+                None
+            };
+            k.selinux = crate::selinux::Selinux {
+                server,
+                mounted,
+                tasks,
+                serial,
+                status,
+            };
+        }
         if !l.pages.is_empty() {
             return Err(CkptError::new(
                 "pages of an address space or object the snapshot does not have",
@@ -2317,11 +2402,15 @@ mod tests {
         let plain = saved(&mut k);
         let snap = Snapshot::decode(&plain).unwrap();
         assert_eq!(snap.version, SNAPSHOT_VERSION);
-        assert_eq!(held_and_rest(&snap.body).0, 0, "no binderfs mounted");
+        assert_eq!(
+            held_and_rest(&snap.body).0,
+            0,
+            "no binderfs or selinuxfs mounted"
+        );
         assert_eq!(restored(&plain).unwrap().boot_id, None);
         k.boot_id = Some([7; 16]);
         assert_eq!(restored(&saved(&mut k)).unwrap().boot_id, Some([7; 16]));
-        let e = restored(&with_held(&plain, 2)).err().unwrap();
+        let e = restored(&with_held(&plain, 4)).err().unwrap();
         assert!(
             e.to_string().contains("features this build does not know"),
             "{e}"
@@ -2329,6 +2418,10 @@ mod tests {
         if !cfg!(feature = "binder") {
             let e = restored(&with_held(&plain, BODY_BINDER)).err().unwrap();
             assert!(e.to_string().contains("the binder driver"), "{e}");
+        }
+        if !cfg!(feature = "selinux") {
+            let e = restored(&with_held(&plain, BODY_SELINUX)).err().unwrap();
+            assert!(e.to_string().contains("holding SELinux"), "{e}");
         }
     }
 
@@ -2884,6 +2977,48 @@ mod tests {
         let body = Snapshot::decode(&bytes).unwrap().body;
         assert_eq!(held_and_rest(&body).0, BODY_BINDER);
         assert_eq!(restored(&bytes).unwrap().binder.instances.len(), 1);
+    }
+
+    /// A body holds SELinux once it is used (selinuxfs mounted, a policy loaded, a context
+    /// given), and a restore has the same policy, `enforce`, contexts and status page.
+    #[cfg(feature = "selinux")]
+    #[test]
+    fn a_body_holds_selinux_once_it_is_used() {
+        use wasmshim_linux_selinux::testing::{base, write};
+        let mut k = machine();
+        let plain = saved(&mut k);
+        let body = Snapshot::decode(&plain).unwrap().body;
+        assert_eq!(held_and_rest(&body).0 & BODY_SELINUX, 0);
+        let mut r = restored(&plain).unwrap();
+        assert!(!r.selinux.mounted);
+        r.selinux.mounted = true;
+        r.selinux.server.load_policy(&write(&base())).unwrap();
+        r.selinux.server.set_enforcing(true);
+        let sid = r.selinux.server.context_to_sid(b"u:r:init:s0").unwrap();
+        let pid = *r.procs.keys().next().unwrap();
+        let t = crate::selinux::TaskSids {
+            sid,
+            ..Default::default()
+        };
+        r.selinux.tasks.insert(pid, t);
+        r.sel_status_object().unwrap();
+        let bytes = saved(&mut r);
+        let body = Snapshot::decode(&bytes).unwrap().body;
+        assert_eq!(held_and_rest(&body).0 & BODY_SELINUX, BODY_SELINUX);
+        let mut back = restored(&bytes).unwrap();
+        assert!(back.selinux.mounted && back.selinux.server.enforcing());
+        assert_eq!(back.sel_task(pid), t);
+        assert_eq!(back.selinux.server.sid_to_context(sid), b"u:r:init:s0");
+        let mut page = [0u8; 20];
+        back.selinux
+            .status
+            .as_ref()
+            .unwrap()
+            .pages
+            .read(0, &mut page)
+            .unwrap();
+        assert_eq!(&page[4..12], &[4, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(saved(&mut back), bytes);
     }
 
     /// A binder call queued and not yet read is kept by a checkpoint: the restored machine

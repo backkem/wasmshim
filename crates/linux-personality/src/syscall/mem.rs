@@ -82,6 +82,9 @@ enum Backing {
     /// A binder device's buffer area (driver process `id`): read-only, its own object.
     #[cfg(feature = "binder")]
     Binder { id: u64, path: Vec<u8> },
+    /// selinuxfs's `status`: its one page, read-only.
+    #[cfg(feature = "selinux")]
+    SelinuxStatus { path: Vec<u8> },
     /// A regular file: its inode, the path `/proc/<pid>/maps` shows, and whether a shared
     /// mapping of it may ever be writable (`VM_MAYWRITE`).
     File {
@@ -163,6 +166,16 @@ impl Kernel {
                     path: f.path.clone(),
                 });
             }
+            // `sel_mmap_handle_status`: one page from the start, never writable.
+            #[cfg(feature = "selinux")]
+            FileKind::Selinux(ref s) if s.node == crate::selinux::SelNode::Status => {
+                if prot_ & prot::PROT_WRITE != 0 {
+                    return Err(Errno::EPERM);
+                }
+                return Ok(Backing::SelinuxStatus {
+                    path: f.path.clone(),
+                });
+            }
             #[cfg(feature = "binder")]
             FileKind::Binder { id, .. } => {
                 self.binder_mmap_check(tid, &file, id, prot_)?;
@@ -240,6 +253,13 @@ impl Kernel {
             Backing::File { ino, .. } if shared => Some(self.file_object(*ino)?),
             #[cfg(feature = "binder")]
             Backing::Binder { .. } => Some(self.new_mem_object(None, Some(len))?),
+            #[cfg(feature = "selinux")]
+            Backing::SelinuxStatus { .. } => {
+                if off != 0 || len != PAGE_SIZE {
+                    return Err(Errno::EIO);
+                }
+                Some(self.sel_status_object()?)
+            }
             Backing::Fb { n, .. } => {
                 let (obj, size) = self.fb_object(*n)?;
                 if off.checked_add(len).is_none_or(|end| end > size) {
@@ -312,6 +332,12 @@ impl Kernel {
             }
             #[cfg(feature = "binder")]
             (Backing::Binder { .. }, None) => return Err(Errno::ENODEV),
+            #[cfg(feature = "selinux")]
+            (Backing::SelinuxStatus { path }, Some(obj)) => {
+                mm.map_shared(start, end, perms, &obj, 0, path, false)?
+            }
+            #[cfg(feature = "selinux")]
+            (Backing::SelinuxStatus { .. }, None) => return Err(Errno::ENODEV),
             (
                 Backing::File {
                     path, may_write, ..

@@ -83,6 +83,9 @@ impl Kernel {
         // the VFS, so the link is followed here (Chromium starts its helpers this way).
         let mut alias = self.proc_exe_alias(pid, &path);
         // The path the program was found by (its /proc/<pid>/exe).
+        // The file `exec` was asked for (a script, not its interpreter), whose label decides.
+        #[cfg(feature = "selinux")]
+        let mut first_ino = None;
         let mut looked_up;
         loop {
             let lookup = alias.take().unwrap_or_else(|| path.clone());
@@ -109,6 +112,8 @@ impl Kernel {
                     self.vfs.resolve(start_dir, &looked_up, true)?
                 }
             };
+            #[cfg(feature = "selinux")]
+            first_ino.get_or_insert(ino);
             let inode = self.vfs.inode(ino);
             // execve(2): EACCES "The file or a script interpreter is not a regular file"
             // (a directory too: may_open refuses to execute one).
@@ -141,6 +146,17 @@ impl Kernel {
             path = interp;
         }
 
+        // SELinux decides the new context, and whether it may be entered so, before anything
+        // of the process changes.
+        #[cfg(feature = "selinux")]
+        let sel = match first_ino {
+            Some(ino) => self.sel_exec_check(caller, pid, ino, host)?,
+            None => return Err(Errno::ENOENT),
+        };
+        #[cfg(feature = "selinux")]
+        let secure = u64::from(sel.secure);
+        #[cfg(not(feature = "selinux"))]
+        let secure = 0;
         let elf = wasmshim_linux_elf::Elf::parse_prefix(&bytes, file.len())
             .map_err(|_| Errno::ENOEXEC)?;
         if elf.machine != self.arch.elf_machine() {
@@ -235,7 +251,7 @@ impl Kernel {
             (auxv::AT_EUID, 0),
             (auxv::AT_GID, 0),
             (auxv::AT_EGID, 0),
-            (auxv::AT_SECURE, 0),
+            (auxv::AT_SECURE, secure),
             (auxv::AT_HWCAP2, 0),
             (auxv::AT_MINSIGSTKSZ, crate::signal::SIGFRAME_SIZE),
         ];
@@ -295,6 +311,8 @@ impl Kernel {
             vfork_parent = p.vfork_parent.take();
             others = p.threads.iter().copied().collect();
         }
+        #[cfg(feature = "selinux")]
+        self.sel_exec_commit(pid, &sel);
         for fd in closed {
             self.locks_fd_closed(pid, &fd.file);
             self.release_file(&fd.file);

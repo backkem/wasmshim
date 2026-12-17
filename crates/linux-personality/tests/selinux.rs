@@ -1,0 +1,484 @@
+//! SELinux (`security/selinux/`), with the `selinux` feature, as Linux's selinuxfs, the
+//! `/proc/<pid>/attr` files and `exec` have it (Documentation/admin-guide/LSM/SELinux.rst,
+//! `selinux_status_open(3)`, The SELinux Notebook's "SELinux Filesystem" and "Computing
+//! Security Contexts"):
+//!
+//! * `/sys/fs/selinux` exists; `mount -t selinuxfs` fills it, and `statfs` there answers
+//!   `SELINUX_MAGIC` (how libselinux finds it);
+//! * a policy written to `load` is loaded, `enforce` turns enforcing on, and the status page,
+//!   mapped read-only, follows both;
+//! * `context`, `access` and `create` answer as the policy says, through a write and a read of
+//!   one description;
+//! * a process reads its contexts in `/proc/self/attr/` and writes its own;
+//! * `exec` moves a process by the policy's transition, sets `AT_SECURE` when `noatsecure`
+//!   is not allowed, and is refused when the program may not be run in the same domain, with
+//!   the audit line in the kernel's log.
+//!
+//! The policy's own decisions, one by one and as laws, are the tests of
+//! `wasmshim-linux-selinux`; these check the kernel around it.
+
+#![cfg(feature = "selinux")]
+
+mod support;
+
+use support::*;
+use wasmshim_linux_abi::consts::map::MAP_SHARED;
+use wasmshim_linux_abi::consts::open::{O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY};
+use wasmshim_linux_abi::consts::prot::{PROT_READ, PROT_WRITE};
+use wasmshim_linux_selinux::testing::{base, write};
+
+const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+const EACCES: i64 = -13;
+const EBUSY: i64 = -16;
+const EINVAL: i64 = -22;
+const EPERM: i64 = -1;
+const EFBIG: i64 = -27;
+const EAGAIN: i64 = -11;
+const ENODATA: i64 = -61;
+
+/// The process permissions in Linux's order (the image's policy has them so).
+const PROCESS: [&str; 31] = [
+    "fork",
+    "transition",
+    "sigchld",
+    "sigkill",
+    "sigstop",
+    "signull",
+    "signal",
+    "ptrace",
+    "getsched",
+    "setsched",
+    "getsession",
+    "getpgid",
+    "setpgid",
+    "getcap",
+    "setcap",
+    "share",
+    "getattr",
+    "setexec",
+    "setfscreate",
+    "noatsecure",
+    "siginh",
+    "setrlimit",
+    "rlimitinh",
+    "dyntransition",
+    "setcurrent",
+    "execmem",
+    "execstack",
+    "execheap",
+    "setkeycreate",
+    "setsockcreate",
+    "getrlimit",
+];
+
+/// The test policy (`wasmshim_linux_selinux::testing::base`, its types `kernel` 1, `init` 2,
+/// `init_exec` 3, `sm` 4, `sm_exec` 5, `file_t` 6), with the whole `security` and `process`
+/// classes, and the kernel's domain allowed what the tests do as it: everything of the
+/// security server, `setexec` and `dyntransition` to `sm`, and the relabelling of a file
+/// of `file_t` (the `file` initial SID) to `init_exec`.
+fn policy() -> Vec<u8> {
+    let mut s = base();
+    s.classes[0].2 = vec![
+        "compute_av",
+        "compute_create",
+        "compute_member",
+        "check_context",
+        "load_policy",
+        "compute_relabel",
+        "compute_user",
+        "setenforce",
+        "setbool",
+        "setsecparam",
+        "setcheckreqprot",
+        "read_policy",
+        "validate_trans",
+    ];
+    s.classes[1].2 = PROCESS.to_vec();
+    // file: the common six, `execute_no_trans` 6, `entrypoint` 7, `relabelfrom` 8, `relabelto` 9.
+    s.classes[2].2 = vec!["execute_no_trans", "entrypoint", "relabelfrom", "relabelto"];
+    for r in &mut s.rules {
+        if (r.0, r.1, r.2, r.3) == (1, 3, 3, 1) {
+            r.4 |= 0b11 << 8;
+        }
+    }
+    s.rules.push((1, 6, 3, 1, 1 << 8));
+    let bit = |n: &str| 1u32 << PROCESS.iter().position(|p| *p == n).unwrap();
+    s.rules.push((1, 1, 1, 1, (1 << 13) - 1));
+    s.rules.push((
+        1,
+        1,
+        2,
+        1,
+        bit("setexec") | bit("setcurrent") | bit("setfscreate"),
+    ));
+    s.rules.push((1, 4, 2, 1, bit("dyntransition")));
+    write(&s)
+}
+
+fn mount_selinuxfs(g: &mut Guest, target: &str) -> i64 {
+    let src = g.cstr("selinuxfs");
+    let target = g.cstr(target);
+    let fstype = g.cstr("selinuxfs");
+    g.syscall(Sysno::mount, &[src, target, fstype, 0, 0])
+}
+
+fn magic(g: &mut Guest, path: &str) -> u64 {
+    let p = g.cstr(path);
+    let buf = g.alloc(120);
+    assert_eq!(g.syscall(Sysno::statfs, &[p, buf]), 0, "{path}");
+    g.u64_at(buf)
+}
+
+fn read_all(g: &mut Guest, path: &str) -> Vec<u8> {
+    let fd = g.open(path, O_RDONLY);
+    assert!(fd >= 0, "{path}: {fd}");
+    let data = g.read_vec(fd, 1 << 20);
+    g.close(fd);
+    data
+}
+
+/// A write of `data` to `path` on a description opened `O_RDWR`, then a read of the answer.
+fn transaction(g: &mut Guest, path: &str, data: &[u8]) -> Result<Vec<u8>, i64> {
+    let fd = g.open(path, O_RDWR);
+    assert!(fd >= 0, "{path}: {fd}");
+    let at = g.put(data);
+    let n = g.write(fd, at, data.len() as u64);
+    let r = if n < 0 {
+        Err(n)
+    } else {
+        assert_eq!(n, data.len() as i64);
+        Ok(g.read_vec(fd, 4096))
+    };
+    g.close(fd);
+    r
+}
+
+/// A write of `data` to `path` alone.
+fn put(g: &mut Guest, path: &str, data: &[u8]) -> i64 {
+    let fd = g.open(path, O_WRONLY);
+    if fd < 0 {
+        return fd;
+    }
+    let n = g.write_all(fd, data);
+    g.close(fd);
+    n
+}
+
+/// selinuxfs mounted and the test policy loaded, `enforce` on.
+fn loaded(g: &mut Guest) {
+    assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), 0);
+    load(g);
+}
+
+/// The test policy loaded into a mounted selinuxfs, `enforce` on.
+fn load(g: &mut Guest) {
+    let policy = policy();
+    assert_eq!(
+        transaction(g, "/sys/fs/selinux/load", &policy),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        transaction(g, "/sys/fs/selinux/enforce", b"1"),
+        Ok(b"1".to_vec())
+    );
+}
+
+/// The kernel's log, every record from the start.
+fn kernel_log(g: &mut Guest) -> Vec<String> {
+    let fd = g.open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+    let mut out = Vec::new();
+    loop {
+        let buf = g.alloc(2048);
+        let n = g.read(fd, buf, 2048);
+        if n == EAGAIN {
+            break;
+        }
+        assert!(n > 0, "{n}");
+        out.push(String::from_utf8_lossy(&g.bytes(buf, n as usize)).into_owned());
+    }
+    g.close(fd);
+    out
+}
+
+fn label(g: &mut Guest, path: &str, context: &str) {
+    let p = g.cstr(path);
+    let name = g.cstr("security.selinux");
+    let value = g.put(context.as_bytes());
+    let len = context.len() as u64;
+    assert_eq!(g.syscall(Sysno::setxattr, &[p, name, value, len, 0]), 0);
+}
+
+#[test]
+fn selinuxfs_is_found_by_its_magic_once_mounted() {
+    run(|g| {
+        let (r, st) = g.stat("/sys/fs/selinux");
+        assert_eq!((r, st.mode & 0o170_000), (0, 0o040_000));
+        assert_eq!(magic(g, "/sys/fs/selinux"), TMPFS_MAGIC);
+        assert!(g.open("/sys/fs/selinux/enforce", O_RDONLY) < 0);
+        assert_eq!(mount_selinuxfs(g, "/proc"), EINVAL);
+        assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), 0);
+        assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), EBUSY);
+        assert_eq!(magic(g, "/sys/fs/selinux"), SELINUX_MAGIC);
+        assert_eq!(magic(g, "/sys/fs/selinux/enforce"), SELINUX_MAGIC);
+        assert_eq!(magic(g, "/sys"), TMPFS_MAGIC);
+        // Before a policy: `enforce` 0, the version this kernel reads, MLS, no classes.
+        assert_eq!(read_all(g, "/sys/fs/selinux/enforce"), b"0");
+        assert_eq!(read_all(g, "/sys/fs/selinux/policyvers"), b"33");
+        assert_eq!(read_all(g, "/sys/fs/selinux/mls"), b"1");
+        // Before a policy the kernel's own context is named as the initial SID.
+        assert_eq!(read_all(g, "/proc/self/attr/current"), b"kernel\0");
+        g.exit(0);
+    });
+}
+
+#[test]
+fn a_policy_loads_and_the_status_page_follows() {
+    run(|g| {
+        assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), 0);
+        let status = g.open("/sys/fs/selinux/status", O_RDONLY);
+        assert_eq!(
+            g.mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, status, 0),
+            EPERM
+        );
+        let page = g.mmap(0, 4096, PROT_READ, MAP_SHARED, status, 0) as u64;
+        // version 1, sequence 0, not enforcing, no policy loaded, deny_unknown 0.
+        assert_eq!(
+            g.bytes(page, 20),
+            [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            transaction(g, "/sys/fs/selinux/load", b"not a policy"),
+            Err(EINVAL)
+        );
+        load(g);
+        // sequence 4 (a load, then enforce), enforcing, one policy loaded, deny_unknown.
+        assert_eq!(
+            g.bytes(page, 20),
+            [1, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+        );
+        assert_eq!(read_all(g, "/sys/fs/selinux/enforce"), b"1");
+        assert_eq!(read_all(g, "/sys/fs/selinux/deny_unknown"), b"1");
+        assert_eq!(read_all(g, "/sys/fs/selinux/class/binder/index"), b"4");
+        assert_eq!(read_all(g, "/sys/fs/selinux/class/binder/perms/call"), b"2");
+        assert_eq!(read_all(g, "/sys/fs/selinux/class/file/perms/read"), b"2");
+        assert_eq!(
+            read_all(g, "/sys/fs/selinux/initial_contexts/kernel"),
+            b"u:r:kernel:s0\0"
+        );
+        assert_eq!(read_all(g, "/sys/fs/selinux/policy"), policy());
+        assert_eq!(read_all(g, "/proc/self/attr/current"), b"u:r:kernel:s0\0");
+        g.exit(0);
+    });
+}
+
+#[test]
+fn transactions_answer_as_the_policy_says() {
+    run(|g| {
+        loaded(g);
+        let s = "/sys/fs/selinux";
+        assert_eq!(
+            transaction(g, &format!("{s}/context"), b"u:r:init:s0-s0\0"),
+            Ok(b"u:r:init:s0\0".to_vec())
+        );
+        assert_eq!(
+            transaction(g, &format!("{s}/context"), b"u:r:nobody:s0"),
+            Err(EINVAL)
+        );
+        // init may call sm (audited when granted); the sequence is the policy's first.
+        assert_eq!(
+            transaction(g, &format!("{s}/access"), b"u:r:init:s0 u:r:sm:s0 4"),
+            Ok(b"2 ffffffff 2 ffffffff 1 0".to_vec())
+        );
+        assert_eq!(
+            transaction(
+                g,
+                &format!("{s}/create"),
+                b"u:r:init:s0 u:object_r:file_t:s0 3"
+            ),
+            Ok(b"u:object_r:init_exec:s0\0".to_vec())
+        );
+        assert_eq!(
+            transaction(
+                g,
+                &format!("{s}/create"),
+                b"u:r:init:s0 u:object_r:file_t:s0 3 special"
+            ),
+            Ok(b"u:object_r:sm_exec:s0\0".to_vec())
+        );
+        assert_eq!(
+            transaction(g, &format!("{s}/access"), &[b'x'; 5000]),
+            Err(EFBIG)
+        );
+        // `null` takes what is written (as secilc's file contexts) and keeps nothing.
+        let fd = g.open(&format!("{s}/null"), O_WRONLY);
+        assert_eq!(g.write_all(fd, b"discarded"), 9);
+        g.close(fd);
+        g.exit(0);
+    });
+}
+
+#[test]
+fn a_process_writes_its_own_attributes() {
+    run(|g| {
+        loaded(g);
+        assert_eq!(read_all(g, "/proc/self/attr/exec"), b"");
+        assert_eq!(
+            put(g, "/proc/self/attr/exec", b"u:r:sm:s0\n"),
+            b"u:r:sm:s0\n".len() as i64
+        );
+        assert_eq!(read_all(g, "/proc/self/attr/exec"), b"u:r:sm:s0\0");
+        assert_eq!(put(g, "/proc/self/attr/exec", b"u:r:nobody:s0"), EINVAL);
+        assert_eq!(put(g, "/proc/self/attr/exec", b"\n"), b"\n".len() as i64);
+        assert_eq!(read_all(g, "/proc/self/attr/exec"), b"");
+        // `setcurrent` with `dyntransition`: to sm, allowed; from there `setcurrent` is not.
+        assert_eq!(
+            put(g, "/proc/self/attr/current", b"u:r:sm:s0"),
+            b"u:r:sm:s0".len() as i64
+        );
+        assert_eq!(read_all(g, "/proc/self/attr/current"), b"u:r:sm:s0\0");
+        assert_eq!(read_all(g, "/proc/self/attr/prev"), b"u:r:kernel:s0\0");
+        assert_eq!(put(g, "/proc/self/attr/current", b"u:r:init:s0"), EACCES);
+        let log = kernel_log(g);
+        assert!(
+            log.iter().any(|l| l.contains(
+                "avc:  denied  { setcurrent } for  pid=1 comm=\"prog\" scontext=u:r:sm:s0 \
+                 tcontext=u:r:sm:s0 tclass=process permissive=0"
+            )),
+            "{log:?}"
+        );
+        // Another process's attributes are not written.
+        let (_, r, w) = g.pipe2(0);
+        let child = g.fork(move |g| {
+            g.read_vec(r, 1);
+            g.exit(0);
+        });
+        let fd = g.open(&format!("/proc/{child}/attr/exec"), O_RDWR);
+        assert_eq!(fd, EACCES);
+        assert_eq!(g.write_all(w, b"x"), 1);
+        g.wait4(child, 0);
+        g.exit(0);
+    });
+}
+
+#[test]
+fn exec_moves_by_the_policys_transition() {
+    run(|g| {
+        loaded(g);
+        label(g, "/bin/prog", "u:object_r:init_exec:s0");
+        g.execve("/bin/prog", &["prog"], |g| {
+            assert_eq!(read_all(g, "/proc/self/attr/current"), b"u:r:init:s0\0");
+            assert_eq!(read_all(g, "/proc/self/attr/prev"), b"u:r:kernel:s0\0");
+            // `noatsecure` is not allowed from kernel to init: `AT_SECURE` is 1.
+            let auxv = read_all(g, "/proc/self/auxv");
+            let secure = auxv
+                .chunks(16)
+                .map(|p| {
+                    (
+                        u64::from_le_bytes(p[..8].try_into().unwrap()),
+                        u64::from_le_bytes(p[8..].try_into().unwrap()),
+                    )
+                })
+                .find(|(k, _)| *k == 23)
+                .map(|(_, v)| v);
+            assert_eq!(secure, Some(1));
+            // In init, the same program has no transition and may not be run without one.
+            assert_eq!(g.execve("/bin/prog", &["prog"], |g| g.exit(9)), EACCES);
+            let log = kernel_log(g);
+            assert!(
+                log.iter().any(|l| l.contains("audit: type=1400 audit(")
+                    && l.contains(
+                        "avc:  denied  { execute_no_trans } for  pid=1 comm=\"prog\" \
+                         path=\"/bin/prog\""
+                    )
+                    && l.ends_with(
+                        "scontext=u:r:init:s0 tcontext=u:object_r:init_exec:s0 tclass=file \
+                         permissive=0\n"
+                    )),
+                "{log:?}"
+            );
+            g.exit(0);
+        });
+        unreachable!();
+    });
+}
+
+#[test]
+fn without_enforce_a_refusal_is_logged_and_let_through_once() {
+    run(|g| {
+        loaded(g);
+        assert_eq!(
+            transaction(g, "/sys/fs/selinux/enforce", b"0"),
+            Ok(b"0".to_vec())
+        );
+        label(g, "/bin/prog", "u:object_r:init_exec:s0");
+        g.execve("/bin/prog", &["prog"], |g| {
+            g.execve("/bin/prog", &["prog"], |g| {
+                g.execve("/bin/prog", &["prog"], |g| {
+                    let log = kernel_log(g);
+                    let lines: Vec<_> = log
+                        .iter()
+                        .filter(|l| l.contains("{ execute_no_trans }"))
+                        .collect();
+                    assert_eq!(lines.len(), 1, "{log:?}");
+                    assert!(lines[0].ends_with("permissive=1\n"));
+                    g.exit(0);
+                });
+                unreachable!();
+            });
+            unreachable!();
+        });
+        unreachable!();
+    });
+}
+
+#[test]
+fn a_files_label_is_its_sids_context_once_a_policy_is_loaded() {
+    run(|g| {
+        let get = |g: &mut Guest, path: &str| {
+            let p = g.cstr(path);
+            let name = g.cstr("security.selinux");
+            let buf = g.alloc(256);
+            let n = g.syscall(Sysno::getxattr, &[p, name, buf, 256]);
+            if n < 0 {
+                Err(n)
+            } else {
+                Ok(g.bytes(buf, n as usize))
+            }
+        };
+        let set = |g: &mut Guest, path: &str, value: &str| {
+            let p = g.cstr(path);
+            let name = g.cstr("security.selinux");
+            let v = g.put(value.as_bytes());
+            g.syscall(Sysno::setxattr, &[p, name, v, value.len() as u64, 0])
+        };
+        // Before a policy: what is stored, as stored; nothing is checked.
+        assert_eq!(get(g, "/bin/prog"), Err(ENODATA));
+        assert_eq!(set(g, "/etc/hostname", "anything at all"), 0);
+        assert_eq!(get(g, "/etc/hostname"), Ok(b"anything at all".to_vec()));
+        loaded(g);
+        // After: the SID's context, the `file` initial SID's for an unlabelled file and the
+        // `unlabeled` one's for a label the policy does not know.
+        assert_eq!(get(g, "/bin/prog"), Ok(b"u:object_r:file_t:s0\0".to_vec()));
+        assert_eq!(
+            get(g, "/etc/hostname"),
+            Ok(b"u:object_r:unlabeled:s0\0".to_vec())
+        );
+        assert_eq!(set(g, "/bin/prog", "u:object_r:nothing:s0"), EINVAL);
+        assert_eq!(set(g, "/bin/prog", "u:object_r:init_exec:s0-s0"), 0);
+        assert_eq!(
+            get(g, "/bin/prog"),
+            Ok(b"u:object_r:init_exec:s0\0".to_vec())
+        );
+        // From init_exec the kernel may not relabel to sm_exec.
+        assert_eq!(set(g, "/bin/prog", "u:object_r:sm_exec:s0"), EACCES);
+        let log = kernel_log(g);
+        assert!(
+            log.iter().any(|l| l.contains(
+                "avc:  denied  { relabelto } for  pid=1 comm=\"prog\" path=\"/bin/prog\""
+            )),
+            "{log:?}"
+        );
+        g.exit(0);
+    });
+}

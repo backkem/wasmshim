@@ -116,6 +116,8 @@ impl Kernel {
                 semundo: Default::default(),
             };
             self.procs.insert(child, proc_);
+            #[cfg(feature = "selinux")]
+            self.sel_fork(parent_pid, child);
             if let Some(p) = self.procs.get_mut(&ppid) {
                 p.children.insert(child);
             }
@@ -213,6 +215,8 @@ impl Kernel {
         let Some(p) = self.procs.remove(&pid) else {
             return;
         };
+        #[cfg(feature = "selinux")]
+        self.sel_exit(pid);
         let fds: Vec<_> = p.fds.borrow().iter().map(|(_, f)| f.file.clone()).collect();
         let semundo = p.semundo.clone();
         let uid = p.creds.ruid;

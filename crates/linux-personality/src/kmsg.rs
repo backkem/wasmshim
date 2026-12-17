@@ -25,7 +25,7 @@ pub(crate) const LOG_BUF_LEN: usize = 1 << 17;
 /// the buffer, `PRB_AVGBITS`).
 pub(crate) const LOG_RECORDS: usize = LOG_BUF_LEN >> 5;
 /// The most a write may carry (`PRINTKRB_RECORD_MAX`).
-const RECORD_MAX: usize = 1024;
+pub(crate) const RECORD_MAX: usize = 1024;
 /// `default_message_loglevel`: the level of a write without a prefix (`KERN_WARNING`).
 const DEFAULT_LEVEL: u32 = 4;
 /// `LOG_USER`: the facility of a write without one.

@@ -481,6 +481,20 @@ impl Kernel {
         let text = std::str::from_utf8(path).map_err(|_| Errno::ENOENT)?;
         if text.split('/').find(|c| !c.is_empty()) == Some("sys") {
             let parts: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).skip(1).collect();
+            // `/sys/fs/selinux`, made when SELinux is on; selinuxfs fills it once mounted.
+            #[cfg(feature = "selinux")]
+            match parts.as_slice() {
+                [] => {
+                    let mut node = crate::sysfs::lookup(&parts)?;
+                    if let ProcNode::Dir(e) = &mut node {
+                        e.push((b"fs".to_vec(), dtype::DT_DIR));
+                    }
+                    return Ok(node);
+                }
+                ["fs"] => return Ok(ProcNode::Dir(vec![(b"selinux".to_vec(), dtype::DT_DIR)])),
+                ["fs", "selinux", rest @ ..] => return self.sel_lookup(rest),
+                _ => {}
+            }
             return crate::sysfs::lookup(&parts);
         }
         let parts: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).skip(1).collect();
@@ -586,8 +600,12 @@ impl Kernel {
                 for n in ["fd", "task"] {
                     e.push((n.as_bytes().to_vec(), dtype::DT_DIR));
                 }
+                #[cfg(feature = "selinux")]
+                e.push((b"attr".to_vec(), dtype::DT_DIR));
                 Ok(ProcNode::Dir(e))
             }
+            #[cfg(feature = "selinux")]
+            ["attr", more @ ..] => self.sel_attr_lookup(pid, more),
             ["exe"] => Ok(ProcNode::Link(p.exe.clone())),
             ["cwd"] => Ok(ProcNode::Link(self.vfs.path_of(p.cwd))),
             ["root"] => Ok(ProcNode::Link(b"/".to_vec())),

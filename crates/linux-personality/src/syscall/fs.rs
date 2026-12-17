@@ -216,6 +216,10 @@ impl Kernel {
             FileKind::Proc { ref data } => {
                 crate::procfs::ProcNode::File(data.to_vec()).stat(&file.borrow().path)
             }
+            #[cfg(feature = "selinux")]
+            FileKind::Selinux(ref s) => {
+                crate::procfs::ProcNode::File(s.data.clone()).stat(&file.borrow().path)
+            }
             FileKind::ProcDir { ref path } => crate::procfs::ProcNode::Dir(Vec::new()).stat(path),
             FileKind::Inode { ino, .. } => self.vfs.stat(ino),
             FileKind::Pipe { ref pipe, .. } => Stat {
@@ -244,6 +248,17 @@ impl Kernel {
         }
         match f.kind.clone() {
             FileKind::Proc { data } => {
+                let pos = at_offset.unwrap_or(f.offset).min(data.len() as u64) as usize;
+                let n = buf.len().min(data.len() - pos);
+                buf[..n].copy_from_slice(&data[pos..pos + n]);
+                if at_offset.is_none() {
+                    f.offset += n as u64;
+                }
+                Ok(n)
+            }
+            #[cfg(feature = "selinux")]
+            FileKind::Selinux(s) => {
+                let data = &s.data;
                 let pos = at_offset.unwrap_or(f.offset).min(data.len() as u64) as usize;
                 let n = buf.len().min(data.len() - pos);
                 buf[..n].copy_from_slice(&data[pos..pos + n]);
@@ -427,6 +442,18 @@ impl Kernel {
         }
         match f.kind.clone() {
             FileKind::Proc { .. } | FileKind::ProcDir { .. } => Err(Errno::EACCES),
+            // Linux's selinuxfs and attribute writes leave the offset where it was: a
+            // transaction's answer is read from its start.
+            #[cfg(feature = "selinux")]
+            FileKind::Selinux(mut s) => {
+                let pos = at_offset.unwrap_or(f.offset);
+                drop(f);
+                let r = self.sel_write(tid, &mut s, pos, data, host);
+                if let FileKind::Selinux(slot) = &mut file.borrow_mut().kind {
+                    slot.data = s.data;
+                }
+                r
+            }
             FileKind::EventFd(e) => {
                 let nonblock = f.flags & open::O_NONBLOCK != 0;
                 drop(f);
@@ -774,6 +801,8 @@ impl Kernel {
             #[cfg(feature = "binder")]
             FileKind::Binder { .. } => return Err(Errno::ESPIPE),
             FileKind::Proc { ref data } => data.len() as u64,
+            #[cfg(feature = "selinux")]
+            FileKind::Selinux(ref s) => s.data.len() as u64,
             FileKind::ProcDir { .. } => 0,
             FileKind::Inode {
                 device: Some(Device::Fb(n)),
@@ -1350,17 +1379,9 @@ impl Kernel {
         Ok(0)
     }
 
-    fn put_statfs(&self, tid: Tid, buf: u64) -> SysResult {
+    fn put_statfs(&self, tid: Tid, buf: u64, magic: u64) -> SysResult {
         let mut b = [0u8; 120];
-        let fields: [u64; 7] = [
-            TMPFS_MAGIC,
-            4096,
-            1 << 20,
-            1 << 19,
-            1 << 19,
-            1 << 16,
-            1 << 15,
-        ];
+        let fields: [u64; 7] = [magic, 4096, 1 << 20, 1 << 19, 1 << 19, 1 << 16, 1 << 15];
         for (i, v) in fields.iter().enumerate() {
             b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
         }
@@ -1374,18 +1395,38 @@ impl Kernel {
     /// (statfs(2): ENOENT, ENOTDIR, ELOOP, EFAULT...). `/proc` and `/sys` paths are generated
     /// outside the VFS and taken as they are.
     pub(super) fn sys_statfs(&mut self, tid: Tid, path: u64, buf: u64) -> SysResult {
-        if self
-            .proc_path_follow(tid, at::AT_FDCWD as u64, path, true)?
-            .is_none()
-        {
-            self.lookup_at(tid, at::AT_FDCWD as u64, path, 0)?;
-        }
-        self.put_statfs(tid, buf)
+        let magic = match self.proc_path_follow(tid, at::AT_FDCWD as u64, path, true)? {
+            Some(p) => self.statfs_magic_of(&p),
+            None => {
+                self.lookup_at(tid, at::AT_FDCWD as u64, path, 0)?;
+                TMPFS_MAGIC
+            }
+        };
+        self.put_statfs(tid, buf, magic)
     }
 
     pub(super) fn sys_fstatfs(&mut self, tid: Tid, fd: u64, buf: u64) -> SysResult {
-        self.file(tid, fd)?;
-        self.put_statfs(tid, buf)
+        let file = self.file(tid, fd)?;
+        let magic = match &file.borrow().kind {
+            FileKind::ProcDir { path } => self.statfs_magic_of(path),
+            #[cfg(feature = "selinux")]
+            FileKind::Selinux(s) if !matches!(s.node, crate::selinux::SelNode::Attr { .. }) => {
+                crate::selinux::SELINUX_MAGIC
+            }
+            _ => TMPFS_MAGIC,
+        };
+        self.put_statfs(tid, buf, magic)
+    }
+
+    /// What `statfs` says of a generated path: selinuxfs's magic under it (libselinux finds
+    /// selinuxfs so), otherwise the one file system's.
+    fn statfs_magic_of(&self, path: &[u8]) -> u64 {
+        #[cfg(feature = "selinux")]
+        if self.sel_is_fs(path) {
+            return crate::selinux::SELINUX_MAGIC;
+        }
+        let _ = path;
+        TMPFS_MAGIC
     }
 
     pub(super) fn sys_readlinkat(
@@ -2030,6 +2071,21 @@ impl Kernel {
         if depth > 8 {
             return Err(Errno::ELOOP);
         }
+        // selinuxfs's files that take writes or are mapped, and the attributes of a process.
+        #[cfg(feature = "selinux")]
+        if let Some(node) = self.sel_special(tid, &path) {
+            let write = flags & open::O_ACCMODE != open::O_RDONLY;
+            let f = self.sel_open(tid, node, write, host)?;
+            let file = open_file(
+                FileKind::Selinux(f),
+                flags & !(open::O_CREAT | open::O_EXCL | open::O_TRUNC | open::O_CLOEXEC),
+                &path,
+            );
+            return Ok(self
+                .fds(tid)
+                .borrow_mut()
+                .insert(file, flags & open::O_CLOEXEC != 0, 0)? as u64);
+        }
         let node = match self.proc_random(&path, host) {
             Some(node) => node,
             None => self.proc_lookup(&path, host.monotonic_ns(), host.realtime_ns())?,
@@ -2186,5 +2242,44 @@ impl Kernel {
             }
         }
         Err(Errno::ELOOP)
+    }
+}
+
+// ---- mount ----
+
+impl Kernel {
+    /// `mount(2)`: the file system types a feature brings (binderfs, selinuxfs); any other is
+    /// `ENOSYS`, as `mount` is without them.
+    #[cfg(any(feature = "binder", feature = "selinux"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sys_mount_any(
+        &mut self,
+        tid: Tid,
+        source: u64,
+        target: u64,
+        fstype: u64,
+        flags: u64,
+        data: u64,
+        now: Timespec,
+    ) -> SysResult {
+        #[cfg(feature = "selinux")]
+        {
+            let ty = {
+                let mm = self.mm(tid);
+                let mm = mm.borrow();
+                crate::uaccess::read_cstr_max(mm.mem.as_ref(), fstype, 4096)?
+            };
+            if ty == b"selinuxfs" {
+                let path = self.read_path_arg(tid, target)?;
+                return self.sel_mount(tid, &path);
+            }
+        }
+        #[cfg(feature = "binder")]
+        return self.sys_mount(tid, source, target, fstype, flags, data, now);
+        #[cfg(not(feature = "binder"))]
+        {
+            let _ = (source, target, fstype, flags, data, now);
+            Err(Errno::ENOSYS)
+        }
     }
 }

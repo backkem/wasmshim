@@ -241,10 +241,10 @@ impl Kernel {
             Sysno::faccessat => self.sys_faccessat(tid, a[0], a[1], a[2], 0),
             Sysno::faccessat2 => self.sys_faccessat(tid, a[0], a[1], a[2], a[3]),
             Sysno::mkdirat => self.sys_mkdirat(tid, a[0], a[1], a[2], host),
-            #[cfg(feature = "binder")]
+            #[cfg(any(feature = "binder", feature = "selinux"))]
             Sysno::mount => {
                 let now = wasmshim_linux_abi::structs::Timespec::from_nanos(host.realtime_ns());
-                self.sys_mount(tid, a[0], a[1], a[2], a[3], a[4], now)
+                self.sys_mount_any(tid, a[0], a[1], a[2], a[3], a[4], now)
             }
             Sysno::mknodat => self.sys_mknodat(tid, a[0], a[1], a[2], host),
             Sysno::unlinkat => self.sys_unlinkat(tid, a[0], a[1], a[2], host),
