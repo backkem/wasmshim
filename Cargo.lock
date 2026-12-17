@@ -1594,6 +1594,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmshim-linux-bpf"
+version = "0.0.0"
+dependencies = [
+ "wasmshim-linux-abi",
+]
+
+[[package]]
 name = "wasmshim-linux-capability"
 version = "0.0.0"
 dependencies = [
