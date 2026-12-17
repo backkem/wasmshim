@@ -40,7 +40,7 @@ with the `bpf` feature, [design/bpf.md](design/bpf.md)), `cachestat`, `clock_adj
 `process_vm_writev`, `ptrace`, `quotactl`, `quotactl_fd`, `remap_file_pages`,
 `request_key`, `restart_syscall`, `rseq`, `sched_getattr`, `sched_rr_get_interval`,
 `sched_setattr`, `set_mempolicy`, `set_mempolicy_home_node`, `setdomainname`,
-`sethostname`, `statmount`, `swapoff`, `swapon`, `syslog`, `vhangup`.
+`sethostname`, `statmount`, `swapoff`, `swapon`, `vhangup`.
 
 ## Files and directories
 
@@ -217,4 +217,5 @@ with the `bpf` feature, [design/bpf.md](design/bpf.md)), `cachestat`, `clock_adj
 | `getrandom` | From the host's (seeded) entropy; never blocks; at most 16 MiB per call. |
 | `uname` | `sysname` `Linux`; node name, release and version from the configuration; machine `aarch64`. |
 | `sysinfo` | Uptime from the monotonic clock; fixed 4 GiB total and 3 GiB free memory. |
+| `syslog` | The kernel's log ([design/personality.md](design/personality.md)): a read takes from the position `/proc/kmsg` shares, waiting while nothing is unread; a whole-log read (`READ_ALL`, `READ_CLEAR`) the newest records that fit, taking nothing, from the last `CLEAR` on; `SIZE_UNREAD` in bytes, `SIZE_BUFFER` 131072; the three console actions change the console's level. Every action needs `CAP_SYSLOG` (`EPERM`) but `READ_ALL` and `SIZE_BUFFER`, and those too while `kernel.dmesg_restrict` is 1; with `selinux`, `system:syslog_read`, `syslog_console` or `syslog_mod` of the kernel. An unknown action, a read into no buffer and a level outside 1 to 8 are `EINVAL`. |
 | `bpf` | With the `bpf` feature: maps, BTF and programs made, loaded, pinned in a mount of `bpf` and got again; every attach refused, and no program runs ([design/bpf.md](design/bpf.md)). Without it `ENOSYS`. |

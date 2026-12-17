@@ -1417,6 +1417,36 @@ impl Kernel {
     }
 }
 
+/// The kernel log's check (class `system`, of the caller against the kernel): reading the whole
+/// log or its size is `syslog_read`, the console's three actions `syslog_console`, every other
+/// action (`/proc/kmsg`'s open and reads among them) `syslog_mod` (gk: the hook `syslog`).
+impl Kernel {
+    pub(crate) fn sel_syslog(
+        &mut self,
+        tid: Tid,
+        act: u64,
+        host: &mut dyn Host,
+    ) -> Result<(), Errno> {
+        use crate::kmsg::action;
+        let perms = match act {
+            action::READ_ALL | action::SIZE_BUFFER => bit(Class::System, "syslog_read"),
+            action::CONSOLE_OFF | action::CONSOLE_ON | action::CONSOLE_LEVEL => {
+                bit(Class::System, "syslog_console")
+            }
+            _ => bit(Class::System, "syslog_mod"),
+        };
+        let sid = self.sel_task(self.pid_of(tid)).sid;
+        self.sel_check(
+            Some(tid),
+            (sid, isid::KERNEL),
+            Class::System,
+            perms,
+            "",
+            host,
+        )
+    }
+}
+
 /// bpf(2)'s checks (class `bpf`): a map made and a program loaded, each checked of the caller
 /// against itself; a descriptor of an object made or received, checked of its holder against
 /// the object's label, which is its maker's (gk: the hooks `bpf`, `bpf_map`, `bpf_prog` and

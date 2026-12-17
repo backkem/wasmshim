@@ -88,11 +88,14 @@ impl Kernel {
         ) || matches!(
             file.borrow().kind,
             FileKind::Proc { watch: None, ctl, .. }
-                if !matches!(ctl, Some(crate::procfs::Ctl::Cgroup { .. }))
+                if !matches!(
+                    ctl,
+                    Some(crate::procfs::Ctl::Cgroup { .. } | crate::procfs::Ctl::Kmsg)
+                )
         ) {
             // Regular files and directories cannot be polled by epoll; of /proc's files, a
             // process's mounts and mountinfo can, and so can a cgroup interface file (kernfs
-            // has a `poll`).
+            // has a `poll`) and `/proc/kmsg`.
             return Err(Errno::EPERM);
         }
         // epoll_ctl(2), ELOOP: adding an epoll instance must not close a loop of instances

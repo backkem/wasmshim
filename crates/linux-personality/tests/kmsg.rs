@@ -178,3 +178,269 @@ fn the_console_shows_the_levels_below_its_own() {
         ]
     );
 }
+
+const EIO: i64 = 5;
+const CAP_SYSLOG: u32 = 34;
+const CAP_SYS_ADMIN: u32 = 21;
+
+/// `syslog(2)`'s actions.
+const READ: u64 = 2;
+const READ_ALL: u64 = 3;
+const READ_CLEAR: u64 = 4;
+const CLEAR: u64 = 5;
+const CONSOLE_OFF: u64 = 6;
+const CONSOLE_ON: u64 = 7;
+const CONSOLE_LEVEL: u64 = 8;
+const SIZE_UNREAD: u64 = 9;
+const SIZE_BUFFER: u64 = 10;
+
+/// Text as `/proc/kmsg` and `syslog(2)` give it, each time stamp `[T]`: they depend on the clock.
+fn untimed(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut rest = std::str::from_utf8(bytes).unwrap();
+    while let Some(i) = rest.find('[') {
+        let j = rest[i..].find("] ").map_or(rest.len(), |j| i + j);
+        let stamp = &rest[i + 1..j];
+        let (secs, micros) = stamp.trim_start().split_once('.').unwrap();
+        assert!(
+            secs.parse::<u64>().is_ok() && micros.len() == 6,
+            "{stamp:?}"
+        );
+        out.push_str(&rest[..i]);
+        out.push_str("[T");
+        rest = &rest[j..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One read of at most `len` bytes: the text, untimed, or the error.
+fn read_text(g: &mut Guest, fd: i64, len: u64) -> Result<String, i64> {
+    let buf = g.alloc(len.max(1) as usize);
+    let n = g.read(fd, buf, len);
+    if n < 0 {
+        return Err(n);
+    }
+    Ok(untimed(&g.bytes(buf, n as usize)))
+}
+
+fn devkmsg(g: &mut Guest, text: &[u8]) {
+    let w = g.open("/dev/kmsg", O_WRONLY);
+    assert_eq!(g.write_all(w, text), text.len() as i64);
+    g.close(w);
+}
+
+/// `syslog(action, buf, len)` with a buffer of `len` bytes: the result and the text, untimed.
+fn syslog(g: &mut Guest, action: u64, len: u64) -> (i64, String) {
+    let buf = g.alloc(len.max(1) as usize);
+    let r = g.syscall(Sysno::syslog, &[action, buf, len]);
+    let text = if r > 0 {
+        untimed(&g.bytes(buf, r as usize))
+    } else {
+        String::new()
+    };
+    (r, text)
+}
+
+fn polled(g: &mut Guest, fd: i64) -> i64 {
+    let pfd = g.alloc(8);
+    g.write_mem(pfd, &(fd as i32).to_le_bytes());
+    g.write_mem(pfd + 4, &1u16.to_le_bytes());
+    let zero = g.put(&timespec(0));
+    g.syscall(Sysno::ppoll, &[pfd, 1, zero, 0, 8])
+}
+
+/// Takes `cap` out of the caller's effective set.
+fn lower(g: &mut Guest, caps: &[u32]) {
+    let hdr = g.put(&[0x22, 0x05, 0x08, 0x20, 0, 0, 0, 0]);
+    let data = g.alloc(24);
+    assert_eq!(g.syscall(Sysno::capget, &[hdr, data]), 0);
+    let mut words: Vec<u32> = (0..6).map(|i| g.u32_at(data + 4 * i)).collect();
+    for &c in caps {
+        words[if c < 32 { 0 } else { 3 }] &= !(1 << (c % 32));
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    g.write_mem(data, &bytes);
+    assert_eq!(g.syscall(Sysno::capset, &[hdr, data]), 0);
+}
+
+/// `/proc/kmsg` (proc(5), syslog(2)): one reading position that every reader shares, each
+/// record a line `<prio>[seconds.micros] text` (each of its lines, for a record of several),
+/// whole records while they fit and a part of the first when not even it fits, the rest left for
+/// the next read; `EAGAIN` with nothing unread, readable to `poll` while something is; a write
+/// `EIO`. Each as Linux 6.18 was seen to.
+#[test]
+fn proc_kmsg_is_one_position_its_readers_share() {
+    run(|g| {
+        let (r, st) = g.stat("/proc/kmsg");
+        assert_eq!((r, st.mode, st.size), (0, 0o100400, 0));
+        let a = g.open("/proc/kmsg", O_RDONLY | O_NONBLOCK);
+        let b = g.open("/proc/kmsg", O_RDONLY | O_NONBLOCK);
+        assert!(a >= 0 && b >= 0, "{a} {b}");
+        assert_eq!(read_text(g, a, 4096), Err(-EAGAIN));
+        assert_eq!((polled(g, a), polled(g, b)), (0, 0));
+        devkmsg(g, b"<6>probe one\n");
+        assert_eq!((polled(g, a), polled(g, b)), (1, 1));
+        // What one reader read, the other does not.
+        assert_eq!(read_text(g, b, 4096), Ok("<14>[T] probe one\n".into()));
+        assert_eq!(read_text(g, a, 4096), Err(-EAGAIN));
+        devkmsg(g, b"<3>second\n");
+        devkmsg(g, b"<12>third\n");
+        assert_eq!(
+            read_text(g, a, 4096),
+            Ok("<11>[T] second\n<12>[T] third\n".into())
+        );
+        // A record larger than the buffer: a part, and the rest by the next read, whoever reads.
+        devkmsg(g, b"<6>a longer record of fifty bytes or so, to split\n");
+        let first = g.alloc(10);
+        assert_eq!(g.read(a, first, 10), 10);
+        assert_eq!(g.bytes(first, 4), b"<14>");
+        // 66 bytes: the prefix, a time stamp of 15, the 46 of text and the newline.
+        assert_eq!(syslog(g, SIZE_UNREAD, 0).0, 56);
+        let rest = g.alloc(4096);
+        assert_eq!(g.read(b, rest, 4096), 56);
+        assert!(
+            g.bytes(rest, 56)
+                .ends_with(b"] a longer record of fifty bytes or so, to split\n")
+        );
+        // Room for one record and part of the next: the one only.
+        devkmsg(g, b"<6>p\n");
+        devkmsg(g, b"<6>a second record longer than the room left\n");
+        assert_eq!(read_text(g, a, 30), Ok("<14>[T] p\n".into()));
+        assert_eq!(
+            read_text(g, a, 4096),
+            Ok("<14>[T] a second record longer than the room left\n".into())
+        );
+        devkmsg(g, b"<6>line one\nline two\n");
+        assert_eq!(
+            read_text(g, a, 4096),
+            Ok("<14>[T] line one\n<14>[T] line two\n".into())
+        );
+        devkmsg(g, b"<6>zero\n");
+        assert_eq!(read_text(g, a, 0), Ok(String::new()));
+        assert_eq!(read_text(g, a, 4096), Ok("<14>[T] zero\n".into()));
+        // A new open goes on from the shared position.
+        devkmsg(g, b"after");
+        let c = g.open("/proc/kmsg", O_RDONLY | O_NONBLOCK);
+        assert_eq!(read_text(g, c, 4096), Ok("<12>[T] after\n".into()));
+        // No writes, though root may open it to write.
+        let w = g.open("/proc/kmsg", O_WRONLY);
+        assert!(w >= 0, "{w}");
+        assert_eq!(g.write_all(w, b"<6>x\n"), -EIO);
+        assert_eq!(g.write_all(a, b"x"), -EBADF);
+        assert_eq!(g.lseek(a, 0, SEEK_SET), 0);
+    });
+}
+
+#[test]
+fn a_blocking_read_of_proc_kmsg_waits_for_a_record() {
+    run(|g| {
+        let r = g.open("/proc/kmsg", O_RDONLY);
+        let child = g.fork(|g| {
+            g.nanosleep(5_000_000);
+            devkmsg(g, b"<6>wake\n");
+            g.exit(0);
+        });
+        assert_eq!(read_text(g, r, 4096), Ok("<14>[T] wake\n".into()));
+        assert_eq!(g.wait4(child, 0), (child, 0));
+    });
+}
+
+/// Who may read the log (syslog(2), Linux 6.18 seen): `/proc/kmsg` is root's (mode 0400,
+/// `EACCES` for others) and needs `CAP_SYSLOG` (`EPERM` without, `CAP_SYS_ADMIN` or not), as
+/// does every action of `syslog(2)` but reading the whole log and its size, which anyone may
+/// unless `kernel.dmesg_restrict` is 1; that setting is written with `CAP_SYS_ADMIN` only.
+#[test]
+fn reading_the_log_needs_cap_syslog() {
+    run(|g| {
+        let child = g.fork(|g| {
+            lower(g, &[CAP_SYSLOG]);
+            assert_eq!(g.open("/proc/kmsg", O_RDONLY), -EPERM);
+            assert_eq!(syslog(g, SIZE_UNREAD, 0).0, -EPERM);
+            assert_eq!(syslog(g, READ, 64).0, -EPERM);
+            assert_eq!(syslog(g, CLEAR, 0).0, -EPERM);
+            assert_eq!(syslog(g, SIZE_BUFFER, 0).0, 131_072);
+            assert_eq!(syslog(g, READ_ALL, 64).0, 0);
+            g.exit(0);
+        });
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        let child = g.fork(|g| {
+            lower(g, &[CAP_SYS_ADMIN]);
+            let w = g.open("/proc/sys/kernel/dmesg_restrict", O_WRONLY);
+            assert_eq!(g.write_all(w, b"1\n"), -EPERM);
+            g.exit(0);
+        });
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        let w = g.open("/proc/sys/kernel/dmesg_restrict", O_WRONLY);
+        assert_eq!(g.write_all(w, b"2\n"), -EINVAL);
+        assert_eq!(g.write_all(w, b"1\n"), 2);
+        let child = g.fork(|g| {
+            lower(g, &[CAP_SYSLOG]);
+            assert_eq!(syslog(g, SIZE_BUFFER, 0).0, -EPERM);
+            assert_eq!(syslog(g, READ_ALL, 64).0, -EPERM);
+            g.exit(0);
+        });
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        assert_eq!(syslog(g, SIZE_BUFFER, 0).0, 131_072);
+        let child = g.fork(|g| {
+            assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+            assert_eq!(g.open("/proc/kmsg", O_RDONLY), -EACCES);
+            g.exit(0);
+        });
+        assert_eq!(g.wait4(child, 0), (child, 0));
+    });
+}
+
+/// syslog(2)'s actions: a read takes from the position `/proc/kmsg` shares; a whole-log read
+/// gives the newest records that fit and takes nothing, and after a clear only what came since;
+/// the unread size in bytes; unknown actions, a read into no buffer and a console level outside 1
+/// to 8 `EINVAL`.
+#[test]
+fn syslog_reads_as_proc_kmsg_does_and_the_whole_log_too() {
+    run(|g| {
+        let k = g.open("/proc/kmsg", O_RDONLY | O_NONBLOCK);
+        devkmsg(g, b"<6>by syscall\n");
+        assert_eq!(syslog(g, SIZE_UNREAD, 0).0, 30);
+        assert_eq!(syslog(g, READ, 4096), (30, "<14>[T] by syscall\n".into()));
+        assert_eq!(read_text(g, k, 4096), Err(-EAGAIN));
+        devkmsg(g, b"<6>zero\n");
+        // The newest that fit in 40 bytes: the last record only; nothing is taken.
+        assert_eq!(syslog(g, READ_ALL, 40), (24, "<14>[T] zero\n".into()));
+        assert_eq!(
+            syslog(g, READ_ALL, 4096),
+            (54, "<14>[T] by syscall\n<14>[T] zero\n".into())
+        );
+        assert_eq!(read_text(g, k, 4096), Ok("<14>[T] zero\n".into()));
+        assert_eq!(syslog(g, READ_CLEAR, 4096).0, 54);
+        assert_eq!(syslog(g, READ_ALL, 4096).0, 0);
+        devkmsg(g, b"<6>new");
+        assert_eq!(syslog(g, READ_ALL, 4096), (23, "<14>[T] new\n".into()));
+        assert_eq!(syslog(g, CLEAR, 0).0, 0);
+        assert_eq!(syslog(g, READ_ALL, 4096).0, 0);
+        assert_eq!(g.syscall(Sysno::syslog, &[READ, 0, 64]), -EINVAL);
+        assert_eq!(syslog(g, READ, 0).0, 0);
+        assert_eq!(syslog(g, 11, 0).0, -EINVAL);
+        assert_eq!(syslog(g, CONSOLE_LEVEL, 0).0, -EINVAL);
+        assert_eq!(syslog(g, CONSOLE_LEVEL, 9).0, -EINVAL);
+    });
+}
+
+/// The console's level from inside: `CONSOLE_LEVEL` sets it, `CONSOLE_OFF` lowers it to 1 (only
+/// level 0 shown) until `CONSOLE_ON` gives it back.
+#[test]
+fn syslog_sets_the_consoles_level() {
+    let out = Machine::default().run(|g| {
+        devkmsg(g, b"<3>not shown");
+        assert_eq!(g.syscall(Sysno::syslog, &[CONSOLE_LEVEL, 0, 4]), 0);
+        devkmsg(g, b"<3>an error");
+        assert_eq!(g.syscall(Sysno::syslog, &[CONSOLE_OFF, 0, 0]), 0);
+        devkmsg(g, b"<3>off");
+        devkmsg(g, b"<0>emergency");
+        assert_eq!(g.syscall(Sysno::syslog, &[CONSOLE_ON, 0, 0]), 0);
+        devkmsg(g, b"<3>on again");
+        devkmsg(g, b"<4>a warning");
+        g.exit(0);
+    });
+    let lines = console_lines(&out.stderr);
+    assert_eq!(&lines[..3], ["an error", "emergency", "on again"]);
+}

@@ -1,5 +1,5 @@
-//! The kernel's log and `/dev/kmsg` (kernel/printk/printk.c, Linux 6.6;
-//! Documentation/ABI/testing/dev-kmsg).
+//! The kernel's log, `/dev/kmsg`, `/proc/kmsg` and `syslog(2)` (kernel/printk/printk.c, Linux 6.6;
+//! Documentation/ABI/testing/dev-kmsg; proc(5), syslog(2)).
 //!
 //! A write is one record: an optional `<N>` prefix (the low three bits the level, the rest the
 //! facility, `LOG_USER` if none), then the text up to the first NUL, without one trailing
@@ -15,8 +15,20 @@
 //! The console shows a record whose level is below the console log level (`console_loglevel`,
 //! Linux's `loglevel=`), as `[seconds.micros] text` and a newline (`printk.time=1`), on the
 //! node's standard error. The level is 0 unless the embedder sets one
-//! ([`Kernel::set_console_loglevel`]), so by default the console shows nothing. `syslog(2)`
-//! and `/proc/sys/kernel/printk`, which change the level from inside, are not offered.
+//! ([`Kernel::set_console_loglevel`]), so by default the console shows nothing. `syslog(2)`'s
+//! console actions change it from inside, as on Linux; `/proc/sys/kernel/printk` is not offered.
+//!
+//! `/proc/kmsg` and `syslog(2)`'s reads share one reading position, the kernel's: what one
+//! reader is given, no other reader is, and a new open goes on from there. A read gives whole
+//! records while they fit, each line of a record as `<prio>[seconds.micros] line\n`; when not even
+//! the first fits, as much of it as does, and the next read, whoever makes it, the rest. Records
+//! overwritten before they were read are skipped without a word (from knowledge). `/proc/kmsg` waits, or says
+//! `EAGAIN`, while nothing is unread, is readable to `poll` while something is, and takes no
+//! writes (`EIO`); it is root's (mode 0400) and its open needs `CAP_SYSLOG`, as does every action
+//! of `syslog(2)` but reading the whole log (the newest records that fit, taking nothing) and its
+//! size, unless `kernel.dmesg_restrict` is 1. The console level `syslog(2)` sets, like the
+//! embedder's, is not kept by a checkpoint; the reading position is. Each was seen on Linux 6.18
+//! but the SELinux check (`system:syslog_*`, from knowledge), which `poll` does not ask here.
 //!
 //! Programs write the log; the kernel itself writes in it with the feature `selinux`, whose
 //! denials it records there as Linux's `avc` lines, and when process 1 ends (Linux's panic
@@ -26,7 +38,7 @@ use std::collections::VecDeque;
 
 use wasmshim_linux_abi::Errno;
 
-use crate::kernel::{Kernel, WaitKey};
+use crate::kernel::{Kernel, Tid, WaitKey};
 
 /// Bytes of text the log holds (`CONFIG_LOG_BUF_SHIFT=17`).
 pub(crate) const LOG_BUF_LEN: usize = 1 << 17;
@@ -66,6 +78,13 @@ pub(crate) struct Kmsg {
     pub(crate) console_level: u32,
     /// Console lines not yet handed to the host.
     pub(crate) console: Vec<u8>,
+    /// The reading position of `/proc/kmsg` and `syslog(2)`'s reads, which every reader
+    /// shares: the next record and how many bytes of its text were already given.
+    pub(crate) syslog: (u64, u64),
+    /// The oldest record `syslog(2)`'s whole-log reads give (`SYSLOG_ACTION_CLEAR` moves it).
+    pub(crate) clear: u64,
+    /// The console level `SYSLOG_ACTION_CONSOLE_OFF` put aside, until `CONSOLE_ON`.
+    pub(crate) console_saved: Option<u32>,
 }
 
 impl Kmsg {
@@ -144,6 +163,104 @@ impl Kmsg {
     pub(crate) fn ready(&self, seq: u64) -> (bool, bool) {
         (seq < self.next, seq < self.first())
     }
+
+    /// The shared reading position, moved past records that were overwritten: to the oldest
+    /// there is, from its start (Linux skips them without a word).
+    fn syslog_at(&mut self) -> (u64, u64) {
+        let first = self.first();
+        if self.syslog.0 < first {
+            self.syslog = (first, 0);
+        }
+        self.syslog
+    }
+
+    /// Records the shared position has not passed (`SYSLOG_ACTION_SIZE_UNREAD` from
+    /// `/proc/kmsg`).
+    pub(crate) fn unread(&self) -> u64 {
+        self.next - self.syslog.0.max(self.first())
+    }
+
+    /// The bytes a read would give of them all (`SYSLOG_ACTION_SIZE_UNREAD` from `syslog(2)`).
+    fn unread_bytes(&mut self) -> u64 {
+        let (seq, given) = self.syslog_at();
+        let all: u64 = self
+            .records
+            .iter()
+            .filter(|r| r.seq >= seq)
+            .map(|r| syslog_form(r).len() as u64)
+            .sum();
+        all.saturating_sub(given)
+    }
+
+    /// One read of at most `size` bytes at the shared position, as Linux's `syslog_print`
+    /// reads: whole records while they fit; when not even the first fits, as much of it as
+    /// does, its rest left for the next read. Moves the position past what it gave.
+    fn take(&mut self, size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while out.len() < size {
+            let (seq, given) = self.syslog_at();
+            let Some(text) = self.at(seq).map(syslog_form) else {
+                break;
+            };
+            let rest = text
+                .get(usize::try_from(given).unwrap_or(usize::MAX)..)
+                .unwrap_or_default();
+            let room = size - out.len();
+            if rest.len() <= room {
+                out.extend_from_slice(rest);
+                self.syslog = (seq + 1, 0);
+            } else {
+                if out.is_empty() {
+                    out.extend_from_slice(&rest[..room]);
+                    self.syslog.1 += room as u64;
+                }
+                break;
+            }
+        }
+        out
+    }
+
+    /// The newest records whose text fits in `size` bytes, from the oldest that whole-log reads
+    /// give, as Linux's `syslog_print_all` gives them; with `clear`, whole-log reads give
+    /// nothing older from then on.
+    fn read_all(&mut self, size: usize, clear: bool) -> Vec<u8> {
+        let from = self.clear.max(self.first());
+        let texts: Vec<Vec<u8>> = self
+            .records
+            .iter()
+            .filter(|r| r.seq >= from)
+            .map(syslog_form)
+            .collect();
+        let mut total: usize = texts.iter().map(Vec::len).sum();
+        let mut skip = 0;
+        while total > size && skip < texts.len() {
+            total -= texts[skip].len();
+            skip += 1;
+        }
+        if clear {
+            self.clear = self.next;
+        }
+        texts[skip..].concat()
+    }
+}
+
+/// A record as `/proc/kmsg` and `syslog(2)` show it: each of its lines as
+/// `<prio>[seconds.micros] line` and a newline (Linux's `record_print_text` for syslog, with
+/// `printk.time=1`).
+fn syslog_form(r: &Record) -> Vec<u8> {
+    let head = format!(
+        "<{}>[{:5}.{:06}] ",
+        r.prio,
+        r.ts_ns / 1_000_000_000,
+        (r.ts_ns / 1000) % 1_000_000
+    );
+    let mut out = Vec::new();
+    for line in r.text.split(|&b| b == b'\n') {
+        out.extend_from_slice(head.as_bytes());
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
 }
 
 /// A record as a read of `/dev/kmsg` shows it.
@@ -243,6 +360,163 @@ impl Kernel {
             seek::SEEK_END => Ok(self.kmsg.next),
             _ => Err(Errno::EINVAL),
         }
+    }
+}
+
+/// `syslog(2)`'s actions (`SYSLOG_ACTION_*`).
+pub(crate) mod action {
+    pub const CLOSE: u64 = 0;
+    pub const OPEN: u64 = 1;
+    pub const READ: u64 = 2;
+    pub const READ_ALL: u64 = 3;
+    pub const READ_CLEAR: u64 = 4;
+    pub const CLEAR: u64 = 5;
+    pub const CONSOLE_OFF: u64 = 6;
+    pub const CONSOLE_ON: u64 = 7;
+    pub const CONSOLE_LEVEL: u64 = 8;
+    pub const SIZE_UNREAD: u64 = 9;
+    pub const SIZE_BUFFER: u64 = 10;
+}
+
+/// The least console level `CONSOLE_OFF` and `CONSOLE_LEVEL` leave (`CONSOLE_LOGLEVEL_MIN`).
+const CONSOLE_MIN: u32 = 1;
+
+impl Kernel {
+    /// Whether `tid` may take `act` of the log, as Linux's `check_syslog_permissions` and the
+    /// SELinux hook decide: an action that needs `CAP_SYSLOG` without it is `EPERM`. Every action
+    /// needs it but reading the whole log and its size, and those too while
+    /// `kernel.dmesg_restrict` is 1 (Linux 6.18 was seen to: root without `CAP_SYSLOG`, with
+    /// `CAP_SYS_ADMIN` or not, refused `/proc/kmsg` and the unread size; anyone given the whole
+    /// log and its size). `opened`: a read of `/proc/kmsg`, whose open was checked; only the
+    /// SELinux hook is asked again.
+    pub(crate) fn syslog_check(
+        &mut self,
+        tid: Tid,
+        act: u64,
+        opened: bool,
+        host: &mut dyn crate::Host,
+    ) -> Result<(), Errno> {
+        let restricted = self.sysctl.dmesg_restrict != 0
+            || !matches!(act, action::READ_ALL | action::SIZE_BUFFER);
+        if !opened
+            && restricted
+            && !self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_SYSLOG)
+        {
+            return Err(Errno::EPERM);
+        }
+        #[cfg(feature = "selinux")]
+        self.sel_syslog(tid, act, host)?;
+        #[cfg(not(feature = "selinux"))]
+        let _ = host;
+        Ok(())
+    }
+
+    /// A read of `/proc/kmsg` by `tid` into a buffer of `len` bytes: what the shared position
+    /// gives (and moves past), `EAGAIN` with `nonblock` when nothing is unread, a wait without.
+    pub(crate) fn proc_kmsg_read(
+        &mut self,
+        tid: Tid,
+        len: usize,
+        nonblock: bool,
+        host: &mut dyn crate::Host,
+    ) -> Result<Vec<u8>, Errno> {
+        if nonblock {
+            self.syslog_check(tid, action::SIZE_UNREAD, true, host)?;
+            if self.kmsg.unread() == 0 {
+                return Err(Errno::EAGAIN);
+            }
+        }
+        self.syslog_check(tid, action::READ, true, host)?;
+        self.syslog_take(len)
+    }
+
+    /// `SYSLOG_ACTION_READ`: nothing for an empty buffer, else a wait until a record is unread,
+    /// then what the shared position gives.
+    fn syslog_take(&mut self, len: usize) -> Result<Vec<u8>, Errno> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if self.kmsg.unread() == 0 {
+            let id = self.kmsg_id();
+            return Err(self.wait_for(WaitKey::Object(id), None, None));
+        }
+        Ok(self.kmsg.take(len))
+    }
+
+    /// `/proc/kmsg`'s readiness for `poll`: readable while a record is unread.
+    pub(crate) fn proc_kmsg_events(&self) -> u32 {
+        use crate::objects::{EPOLLIN, EPOLLRDNORM};
+        if self.kmsg.unread() > 0 {
+            EPOLLIN | EPOLLRDNORM
+        } else {
+            0
+        }
+    }
+
+    /// `syslog(2)`: action `act` of the log by `tid`, with the buffer at `buf` of `len` bytes for
+    /// the reads and the level in `len` for `CONSOLE_LEVEL`. `EINVAL` for an unknown action, a
+    /// read into no buffer or of a negative size, a level outside 1 to 8.
+    pub(crate) fn sys_syslog(
+        &mut self,
+        tid: Tid,
+        act: u64,
+        buf: u64,
+        len: u64,
+        host: &mut dyn crate::Host,
+    ) -> Result<u64, Errno> {
+        // The type and the length are C `int`s.
+        let (act, len) = (u64::from(act as u32), i64::from(len as u32 as i32));
+        if act > action::SIZE_BUFFER {
+            return Err(Errno::EINVAL);
+        }
+        self.syslog_check(tid, act, false, host)?;
+        let reading = matches!(act, action::READ | action::READ_ALL | action::READ_CLEAR);
+        if reading {
+            if buf == 0 || len < 0 {
+                return Err(Errno::EINVAL);
+            }
+            if len == 0 {
+                return Ok(0);
+            }
+        }
+        let len_usize = usize::try_from(len).unwrap_or(0);
+        let text = match act {
+            action::READ => self.syslog_take(len_usize)?,
+            action::READ_ALL | action::READ_CLEAR => {
+                self.kmsg.read_all(len_usize, act == action::READ_CLEAR)
+            }
+            action::CLEAR => {
+                self.kmsg.clear = self.kmsg.next;
+                return Ok(0);
+            }
+            action::CONSOLE_OFF => {
+                let k = &mut self.kmsg;
+                k.console_saved.get_or_insert(k.console_level);
+                k.console_level = CONSOLE_MIN;
+                return Ok(0);
+            }
+            action::CONSOLE_ON => {
+                if let Some(level) = self.kmsg.console_saved.take() {
+                    self.kmsg.console_level = level;
+                }
+                return Ok(0);
+            }
+            action::CONSOLE_LEVEL => {
+                if !(1..=8).contains(&len) {
+                    return Err(Errno::EINVAL);
+                }
+                self.kmsg.console_level = (len as u32).max(CONSOLE_MIN);
+                self.kmsg.console_saved = None;
+                return Ok(0);
+            }
+            action::SIZE_UNREAD => return Ok(self.kmsg.unread_bytes()),
+            action::SIZE_BUFFER => return Ok(LOG_BUF_LEN as u64),
+            // OPEN and CLOSE do nothing; no other action is left.
+            action::OPEN | action::CLOSE => return Ok(0),
+            _ => return Err(Errno::EINVAL),
+        };
+        crate::uaccess::write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &text)?;
+        Ok(text.len() as u64)
     }
 }
 

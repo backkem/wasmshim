@@ -44,11 +44,13 @@ pub enum Class {
     Binder,
     /// A bpf(2) map or program (`bpf`).
     Bpf,
+    /// The kernel as a whole (`system`): its log, among others.
+    System,
 }
 
 /// Every class, in this order; a class's index is its place here. New classes go at the end: a saved
 /// cache of decisions names classes by index.
-pub const CLASSES: [Class; 16] = [
+pub const CLASSES: [Class; 17] = [
     Class::Security,
     Class::Process,
     Class::Process2,
@@ -65,6 +67,7 @@ pub const CLASSES: [Class; 16] = [
     Class::MemfdFile,
     Class::Binder,
     Class::Bpf,
+    Class::System,
 ];
 
 /// The permissions every file-like class shares (the policy's `common file`), bit `i` the
@@ -117,6 +120,7 @@ impl Class {
             Self::MemfdFile => "memfd_file",
             Self::Binder => "binder",
             Self::Bpf => "bpf",
+            Self::System => "system",
         }
     }
 
@@ -214,6 +218,14 @@ impl Class {
                 "map_write",
                 "prog_load",
                 "prog_run",
+            ],
+            Self::System => &[
+                "ipc_info",
+                "syslog_read",
+                "syslog_mod",
+                "syslog_console",
+                "module_request",
+                "module_load",
             ],
             Self::File | Self::ChrFile | Self::MemfdFile => &["execute_no_trans", "entrypoint"],
             Self::Dir => &["add_name", "remove_name", "reparent", "search", "rmdir"],

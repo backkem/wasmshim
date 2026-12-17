@@ -261,6 +261,19 @@ The console shows the records below its log level on the node's standard error a
 (`Kernel::set_console_loglevel`, Linux's `loglevel=`). Programs write it; the kernel does only with the `selinux`
 feature, whose denials it records there ([selinux.md](selinux.md#the-log)). A checkpoint keeps it.
 
+`/proc/kmsg` and `syslog(2)` read the same log from one position the kernel keeps, shared by
+every reader (proc(5), syslog(2); each seen on Linux 6.18): what one reader is given no other is,
+and a new open goes on from there. A read gives whole records while they fit, each line of a
+record as `<prio>[seconds.micros] line`; when not even the first fits, as much of it as does,
+the next read the rest. `/proc/kmsg` waits or says `EAGAIN` while nothing is unread, is readable
+to `poll` (and `epoll`) while something is, and takes no writes (`EIO`). It is root's (mode 0400,
+`EACCES` for others) and its open needs `CAP_SYSLOG` (`EPERM`, with `CAP_SYS_ADMIN` or not), as
+does every action of `syslog(2)` but reading the whole log and its size, unless
+`kernel.dmesg_restrict` is 1. With the `selinux` feature its open and reads are checked as
+`system:syslog_mod` of the kernel ([selinux.md](selinux.md#the-kernels-log)). A checkpoint keeps
+the position; the console's level, which `syslog(2)` can change, is the embedder's and is not
+kept.
+
 The guest's first process runs as root with every capability. Calls that need a privilege ask for a
 capability as Linux does ([capabilities.md](capabilities.md)), and set-user-ID programs and file
 capabilities change ids and capabilities at `execve`. Permission bits and owners are recorded and
@@ -446,15 +459,17 @@ is from general knowledge, not checked. `sys/kernel/random/boot_id` is a version
 the host's entropy at its first read and the same for the life of the machine (a checkpoint keeps
 it); `sys/kernel/random/uuid` is a new one at each read, wherever it starts (as Linux 6.12 was seen
 to). A machine that opens neither draws no
-entropy for them, so its runs are those it had before they existed. Three settings are kept as
+entropy for them, so its runs are those it had before they existed. Four settings are kept as
 written and read back, each refused (`EINVAL`) outside its bounds, and a checkpoint keeps them: a
 process's `oom_score_adj` (proc(5): -1000 to 1000; below the last value a writer holding
 `CAP_SYS_RESOURCE` set only with it, `EACCES`; `fork` keeps both; writable by root and the process's
 owner), `sys/vm/mmap_rnd_bits` (arm64's bounds with 4 KiB pages and 48-bit addresses, 18 to 33, the
-least at boot; root's only) and `sys/kernel/kptr_restrict` (0 to 2, a writer without `CAP_SYS_ADMIN`
-`EPERM`). None changes what the machine does: no process is chosen when memory runs out, mappings
-take no random offset and no kernel address is shown. The bounds of `mmap_rnd_bits`, the floor's
-start and `kptr_restrict`'s `EPERM` are from general knowledge, not checked.
+least at boot; root's only), `sys/kernel/kptr_restrict` (0 to 2, a writer without `CAP_SYS_ADMIN`
+`EPERM`) and `sys/kernel/dmesg_restrict` (0 or 1, 0 at boot, the same `EPERM`, seen on Linux 6.18).
+The first three change nothing the machine does: no process is chosen when memory runs out,
+mappings take no random offset and no kernel address is shown; `dmesg_restrict` decides who reads
+the log (above). The bounds of `mmap_rnd_bits`, the floor's start and `kptr_restrict`'s `EPERM` are
+from general knowledge, not checked.
 [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA
 node, transparent huge page settings; the devices are added to it from their table (below). With
 the `selinux` feature, selinuxfs (a generated type of its own, mounted at `/sys/fs/selinux`) and

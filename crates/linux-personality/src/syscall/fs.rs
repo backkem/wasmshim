@@ -353,6 +353,18 @@ impl Kernel {
             return Err(Errno::EBADF);
         }
         match f.kind.clone() {
+            // `/proc/kmsg`: what the readers' shared position gives, wherever the description is.
+            FileKind::Proc {
+                ctl: Some(crate::procfs::Ctl::Kmsg),
+                ..
+            } => {
+                let nonblock = f.flags & open::O_NONBLOCK != 0;
+                drop(f);
+                let tid = self.core.current;
+                let text = self.proc_kmsg_read(tid, buf.len(), nonblock, host)?;
+                buf[..text.len()].copy_from_slice(&text);
+                Ok(text.len())
+            }
             FileKind::Proc {
                 mnt,
                 key,
@@ -2800,6 +2812,9 @@ impl Kernel {
                 }
                 let ctl = self.ctl_of(&g.key);
                 self.ctl_may_open(tid, ctl, acc)?;
+                if ctl == Some(crate::procfs::Ctl::Kmsg) {
+                    self.syslog_check(tid, crate::kmsg::action::OPEN, false, host)?;
+                }
                 if flags & open::O_DIRECTORY != 0 {
                     return Err(Errno::ENOTDIR);
                 }

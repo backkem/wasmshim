@@ -70,8 +70,11 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// socket's queue its `SO_PASSCRED`, receive buffer and unreported drop. 19: the feature bit 3
 /// (bpf(2)) and its section after the DRM display's, a description of a bpf(2) object, a pin in
 /// a bpf file system, a bpf file system's mount option `mode`, and bpf(2)'s settings under
-/// `/proc/sys` as an open file's. One version for every build.
-pub const SNAPSHOT_VERSION: u64 = 19;
+/// `/proc/sys` as an open file's. 20: `kernel.dmesg_restrict` after the other two settings, after
+/// the kernel's log the position its readers by `/proc/kmsg` and `syslog(2)` share and the oldest
+/// record whole-log reads give, and `dmesg_restrict` and `/proc/kmsg` as an open file's. One
+/// version for every build.
+pub const SNAPSHOT_VERSION: u64 = 20;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -1719,6 +1722,8 @@ impl Kernel {
             (r.seq, r.ts_ns, r.prio).save(&mut w);
             w.bytes(&r.text);
         }
+        // Where its readers by `/proc/kmsg` and `syslog(2)` are, and where whole-log reads start.
+        (self.kmsg.syslog, self.kmsg.clear).save(&mut w);
         // Page-cache objects (files mapped shared, memfds) ahead of the filesystem,
         // whose files and the shared mappings of them name them by id.
         let mut files = self.vfs.page_objects();
@@ -2200,6 +2205,12 @@ impl Kernel {
         {
             return Err(CkptError::new("a kernel log larger than its ring"));
         }
+        let (syslog, clear): ((u64, u64), u64) = Ckpt::load(r)?;
+        if syslog.0 > k.kmsg.next || clear > k.kmsg.next {
+            return Err(CkptError::new("a reading position past the kernel's log"));
+        }
+        k.kmsg.syslog = syslog;
+        k.kmsg.clear = clear;
         let mut files = BTreeMap::new();
         for _ in 0..u64::load(r)? {
             let (id, len, origin): (u64, u64, Option<(u64, u64)>) = Ckpt::load(r)?;
@@ -2988,7 +2999,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The two settings and each process's `oom_score_adj` and its floor are kept; values out
+    /// The three settings and each process's `oom_score_adj` and its floor are kept; values out
     /// of their bounds are refused.
     #[test]
     fn settings_round_trip() {
@@ -2996,6 +3007,7 @@ pub(crate) mod tests {
         k.sysctl = crate::procfs::Sysctl {
             mmap_rnd_bits: 30,
             kptr_restrict: 2,
+            dmesg_restrict: 1,
         };
         k.procs.get_mut(&1).unwrap().oom_score_adj = -900;
         k.procs.get_mut(&1).unwrap().oom_score_adj_min = -950;
@@ -3012,9 +3024,14 @@ pub(crate) mod tests {
         k.sysctl.kptr_restrict = 3;
         let e = restored(&saved(&mut k)).err().unwrap();
         assert!(e.to_string().contains("bounds"), "{e}");
+        k.sysctl.kptr_restrict = 0;
+        k.sysctl.dmesg_restrict = 2;
+        let e = restored(&saved(&mut k)).err().unwrap();
+        assert!(e.to_string().contains("bounds"), "{e}");
     }
 
-    /// The kernel's log is kept: its records, where it numbers the next and its object.
+    /// The kernel's log is kept: its records, where it numbers the next and its object, the
+    /// position its readers share and where whole-log reads start; a position past it is refused.
     #[test]
     fn the_kernels_log_round_trips() {
         let mut k = machine();
@@ -3026,7 +3043,15 @@ pub(crate) mod tests {
             (r.kmsg.next, r.kmsg.id, r.kmsg.bytes),
             (k.kmsg.next, k.kmsg.id, k.kmsg.bytes)
         );
+        k.kmsg.syslog = (1, 3);
+        k.kmsg.clear = 2;
+        let r = restored(&saved(&mut k)).unwrap();
+        assert_eq!((r.kmsg.syslog, r.kmsg.clear), ((1, 3), 2));
+        k.kmsg.syslog = (3, 0);
+        let e = restored(&saved(&mut k)).err().unwrap();
+        assert!(e.to_string().contains("past"), "{e}");
     }
+
     #[test]
     fn a_machine_round_trips_with_sharing_intact() {
         let mut k = machine();

@@ -421,6 +421,7 @@ impl Kernel {
             Sysno::getrandom => self.sys_getrandom(tid, a[0], a[1], a[2], host),
             Sysno::uname => self.sys_uname(tid, a[0]),
             Sysno::reboot => self.sys_reboot(tid, a[0], a[1], a[2], a[3], host),
+            Sysno::syslog => self.sys_syslog(tid, a[0], a[1], a[2], host),
             Sysno::sysinfo => self.sys_sysinfo(tid, a[0], host),
             Sysno::getpriority => Ok(20),
             Sysno::setpriority => Ok(0),

@@ -89,6 +89,10 @@ once its objects or settings are not a fresh machine's: the objects as `wasmshim
 encodes them, read back as untrusted and every program checked and translated again; a
 description of an object is a descriptor kind of its own and a pin a node of the file system, and
 each holds its object once on restore ([bpf.md](bpf.md#checkpoints)).
+Version 20 keeps `kernel.dmesg_restrict` after the other settings and, after the kernel's log,
+the reading position `/proc/kmsg` and `syslog(2)` share (refused past the log's end) and the
+oldest record whole-log reads give; `dmesg_restrict` and `/proc/kmsg` are settings an open file
+may name. The console's level is the embedder's and is not kept.
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 

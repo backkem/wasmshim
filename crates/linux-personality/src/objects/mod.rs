@@ -144,6 +144,11 @@ impl Kernel {
                 }
                 (ev, event)
             }
+            // `/proc/kmsg`: readable while a record is unread.
+            FileKind::Proc {
+                ctl: Some(crate::procfs::Ctl::Kmsg),
+                ..
+            } => (self.proc_kmsg_events(), self.kmsg.next),
             // A cgroup interface file: kernfs's mask, and `POLLPRI` for an event not read past.
             FileKind::Proc {
                 ctl: Some(c @ crate::procfs::Ctl::Cgroup { .. }),

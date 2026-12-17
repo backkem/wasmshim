@@ -182,6 +182,15 @@ With `bpf` as well, the class `bpf` ([bpf.md](bpf.md#who-may)):
 
 A refusal is `EACCES`. A policy without the class decides as its `handle_unknown` says.
 
+### The kernel's log
+
+The class `system`, of the caller against the kernel's SID, for the log's readers
+([personality.md](personality.md)): `syslog_read` to read the whole log or its size by
+`syslog(2)`, `syslog_console` for its three console actions, `syslog_mod` for every other action,
+`/proc/kmsg`'s open and each of its reads among them (`poll` is not checked here). The check
+follows the capability's; a refusal is `EACCES`. The permissions are Linux's hook as known, not
+seen on a machine with SELinux.
+
 ### The log
 
 A decision the policy audits is written to the kernel's log (`/dev/kmsg`, `dmesg`) as Linux's

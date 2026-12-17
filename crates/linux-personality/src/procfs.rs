@@ -50,6 +50,11 @@ pub(crate) enum Ctl {
     MmapRndBits,
     /// `/proc/sys/kernel/kptr_restrict`.
     KptrRestrict,
+    /// `/proc/sys/kernel/dmesg_restrict`.
+    DmesgRestrict,
+    /// `/proc/kmsg`: the kernel's log, read from the position its readers share
+    /// ([`crate::kmsg`]); it takes no writes (`EIO`).
+    Kmsg,
     /// A setting of bpf(2) (`kernel.unprivileged_bpf_disabled`, `net.core.bpf_jit_*`).
     #[cfg(feature = "bpf")]
     Bpf(crate::bpf::BpfCtl),
@@ -87,6 +92,8 @@ impl Ctl {
             b"/proc/sys/fs/mount-max" => Some(Self::MountMax),
             b"/proc/sys/vm/mmap_rnd_bits" => Some(Self::MmapRndBits),
             b"/proc/sys/kernel/kptr_restrict" => Some(Self::KptrRestrict),
+            b"/proc/sys/kernel/dmesg_restrict" => Some(Self::DmesgRestrict),
+            b"/proc/kmsg" => Some(Self::Kmsg),
             #[cfg(feature = "bpf")]
             k if crate::bpf::BpfCtl::of(k).is_some() => crate::bpf::BpfCtl::of(k).map(Self::Bpf),
             _ => {
@@ -132,6 +139,8 @@ impl Ctl {
                 8u8.save(w);
                 c.code().save(w);
             }
+            Self::DmesgRestrict => 9u8.save(w),
+            Self::Kmsg => 10u8.save(w),
         }
     }
 
@@ -165,6 +174,8 @@ impl Ctl {
             8 => crate::bpf::BpfCtl::from_code(u8::load(r)?)
                 .map(Self::Bpf)
                 .ok_or_else(|| CkptError::new("a bad setting of bpf")),
+            9 => Ok(Self::DmesgRestrict),
+            10 => Ok(Self::Kmsg),
             _ => Err(CkptError::new("a bad setting")),
         }
     }
@@ -188,9 +199,13 @@ const MMAP_RND_BITS: std::ops::RangeInclusive<u32> = 18..=33;
 /// `kernel.kptr_restrict`'s values: 0, 1 or 2 (Documentation/admin-guide/sysctl/kernel.rst).
 const KPTR_RESTRICT: std::ops::RangeInclusive<u32> = 0..=2;
 
-/// Two settings of `/proc/sys` that are kept as written and read back, each within its bounds.
-/// Neither changes what the machine does: it places mappings without a random offset and shows
-/// no kernel addresses whatever they say.
+/// `kernel.dmesg_restrict`'s values: 0 or 1 (the same document).
+const DMESG_RESTRICT: std::ops::RangeInclusive<u32> = 0..=1;
+
+/// Settings of `/proc/sys` that are kept as written and read back, each within its bounds. The
+/// first two change nothing the machine does: it places mappings without a random offset and
+/// shows no kernel addresses whatever they say. `dmesg_restrict` decides who reads the log by
+/// `syslog(2)` ([`crate::kmsg`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sysctl {
     /// `vm.mmap_rnd_bits`: its least value at boot (Linux's default, `ARCH_MMAP_RND_BITS`,
@@ -198,6 +213,9 @@ pub(crate) struct Sysctl {
     pub mmap_rnd_bits: u32,
     /// `kernel.kptr_restrict`: 0 at boot.
     pub kptr_restrict: u32,
+    /// `kernel.dmesg_restrict`: 0 at boot (a kernel built without
+    /// `CONFIG_SECURITY_DMESG_RESTRICT`).
+    pub dmesg_restrict: u32,
 }
 
 impl Default for Sysctl {
@@ -205,6 +223,7 @@ impl Default for Sysctl {
         Self {
             mmap_rnd_bits: *MMAP_RND_BITS.start(),
             kptr_restrict: 0,
+            dmesg_restrict: 0,
         }
     }
 }
@@ -212,18 +231,22 @@ impl Default for Sysctl {
 impl Sysctl {
     /// Writes them for a checkpoint.
     pub(crate) fn save(&self, w: &mut Writer) {
-        (self.mmap_rnd_bits, self.kptr_restrict).save(w);
+        (self.mmap_rnd_bits, self.kptr_restrict, self.dmesg_restrict).save(w);
     }
 
     /// Reads what [`Sysctl::save`] wrote: values out of their bounds are refused.
     pub(crate) fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
-        let (mmap_rnd_bits, kptr_restrict) = Ckpt::load(r)?;
-        if !MMAP_RND_BITS.contains(&mmap_rnd_bits) || !KPTR_RESTRICT.contains(&kptr_restrict) {
+        let (mmap_rnd_bits, kptr_restrict, dmesg_restrict) = Ckpt::load(r)?;
+        if !MMAP_RND_BITS.contains(&mmap_rnd_bits)
+            || !KPTR_RESTRICT.contains(&kptr_restrict)
+            || !DMESG_RESTRICT.contains(&dmesg_restrict)
+        {
             return Err(CkptError::new("a setting out of its bounds"));
         }
         Ok(Self {
             mmap_rnd_bits,
             kptr_restrict,
+            dmesg_restrict,
         })
     }
 }
@@ -257,6 +280,15 @@ impl Kernel {
                 }
                 self.sysctl.kptr_restrict = written_in(data, KPTR_RESTRICT)?;
             }
+            // The same (Linux 6.18 was seen to refuse a writer without it, `EPERM`).
+            Ctl::DmesgRestrict => {
+                if !self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_SYS_ADMIN) {
+                    return Err(Errno::EPERM);
+                }
+                self.sysctl.dmesg_restrict = written_in(data, DMESG_RESTRICT)?;
+            }
+            // proc has no write for it (Linux 6.18: `EIO`).
+            Ctl::Kmsg => return Err(Errno::EIO),
             Ctl::OomScoreAdj { pid } => self.oom_score_adj_write(tid, pid, data)?,
             Ctl::Uevent { block, rdev } => self.uevent_write(block, rdev, data)?,
             Ctl::Scheduler { n } => self.scheduler_write(n, data)?,
@@ -339,12 +371,14 @@ impl Kernel {
             // file without that use (Linux 6.12: cgroup.kill opened to read, cgroup.events to
             // write). Modes are not enforced here, as for every file.
             Some(Ctl::Cgroup { .. }) => Ok(()),
-            Some(Ctl::MmapRndBits) if euid != 0 => Err(Errno::EACCES),
+            Some(Ctl::MmapRndBits | Ctl::Kmsg) if euid != 0 => Err(Errno::EACCES),
             _ if acc == O_RDONLY => Ok(()),
             Some(
                 Ctl::MountMax
                 | Ctl::MmapRndBits
                 | Ctl::KptrRestrict
+                | Ctl::DmesgRestrict
+                | Ctl::Kmsg
                 | Ctl::Uevent { .. }
                 | Ctl::Scheduler { .. }
                 | Ctl::NrRequests { .. },
@@ -366,6 +400,7 @@ impl Kernel {
             Some(
                 Ctl::MountMax
                 | Ctl::KptrRestrict
+                | Ctl::DmesgRestrict
                 | Ctl::OomScoreAdj { .. }
                 | Ctl::Uevent { .. }
                 | Ctl::Scheduler { .. }
@@ -376,6 +411,10 @@ impl Kernel {
             },
             Some(Ctl::MmapRndBits) => Stat {
                 mode: mode::S_IFREG | 0o600,
+                ..st
+            },
+            Some(Ctl::Kmsg) => Stat {
+                mode: mode::S_IFREG | 0o400,
                 ..st
             },
             #[cfg(feature = "bpf")]
@@ -771,7 +810,7 @@ impl Kernel {
                 let mut entries: Vec<(Vec<u8>, u8)> = ["self", "thread-self", "mounts"].iter().map(|n| (n.as_bytes().to_vec(), dtype::DT_LNK)).collect();
                 for n in [
                     "cpuinfo", "meminfo", "stat", "uptime", "version", "loadavg", "filesystems", "cmdline",
-                    "bootconfig",
+                    "bootconfig", "kmsg",
                 ] {
                     entries.push((n.as_bytes().to_vec(), dtype::DT_REG));
                 }
@@ -840,7 +879,7 @@ impl Kernel {
             ["sys", "user"] => Ok(dir(&["max_mnt_namespaces"])),
             ["sys", "user", "max_mnt_namespaces"] => file(format!("{}\n", self.mnt_ns_max)),
             ["sys", "kernel"] => Ok(ProcNode::Dir(
-                ["hostname", "osrelease", "ostype", "version", "pid_max", "ngroups_max", "cap_last_cap", "kptr_restrict"]
+                ["hostname", "osrelease", "ostype", "version", "pid_max", "ngroups_max", "cap_last_cap", "kptr_restrict", "dmesg_restrict"]
                     .iter()
                     .chain(if cfg!(feature = "bpf") { &["unprivileged_bpf_disabled"][..] } else { &[] })
                     .map(|n| (n.as_bytes().to_vec(), dtype::DT_REG))
@@ -860,6 +899,9 @@ impl Kernel {
             ["sys", "kernel", "ngroups_max"] => file("65536\n".to_owned()),
             ["sys", "kernel", "cap_last_cap"] => file("40\n".to_owned()),
             ["sys", "kernel", "kptr_restrict"] => file(format!("{}\n", self.sysctl.kptr_restrict)),
+            ["sys", "kernel", "dmesg_restrict"] => file(format!("{}\n", self.sysctl.dmesg_restrict)),
+            // What it gives is read through the description (`Kernel::proc_kmsg_read`).
+            ["kmsg"] => file(String::new()),
             ["sys", "vm"] => Ok(dir(&["overcommit_memory", "max_map_count", "mmap_rnd_bits"])),
             ["sys", "vm", "overcommit_memory"] => file("0\n".to_owned()),
             ["sys", "vm", "max_map_count"] => file("65530\n".to_owned()),
