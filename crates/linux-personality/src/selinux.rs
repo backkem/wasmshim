@@ -276,15 +276,30 @@ impl Kernel {
         extra: &str,
         host: &mut dyn Host,
     ) -> Result<(), Errno> {
-        let d = self.selinux.server.has_perm(source, target, class, perms);
-        if let Some(a) = &d.audit {
-            self.sel_log(tid, a, extra, host);
-        }
-        if d.allowed {
+        if self.sel_ask(tid, (source, target), class, perms, extra, host) {
             Ok(())
         } else {
             Err(Errno::EACCES)
         }
+    }
+
+    /// A check whose refusal changes what the kernel does rather than failing the call: its
+    /// line logged when the policy audits it, and whether it was allowed. A check of no
+    /// permission (a name the kernel's class lacks) is refused.
+    fn sel_ask(
+        &mut self,
+        tid: Option<Tid>,
+        (source, target): (Sid, Sid),
+        class: Class,
+        perms: u32,
+        extra: &str,
+        host: &mut dyn Host,
+    ) -> bool {
+        let d = self.selinux.server.has_perm(source, target, class, perms);
+        if let Some(a) = &d.audit {
+            self.sel_log(tid, a, extra, host);
+        }
+        d.allowed
     }
 
     /// A check of the caller against the security server (class `security`).
@@ -309,14 +324,74 @@ impl Kernel {
     /// The SID of an inode's label: its `security.selinux` attribute, else the `file` initial
     /// SID (Linux's default for a file system that keeps labels in attributes).
     pub(crate) fn sel_inode_sid(&mut self, ino: Ino) -> Sid {
-        match self
-            .vfs
-            .get_xattr(ino, b"security.selinux")
-            .map(<[u8]>::to_vec)
-        {
-            Some(label) => self.selinux.server.label_to_sid(&label, isid::FILE),
-            None => isid::FILE,
+        if let Some(label) = self.vfs.get_xattr(ino, XATTR_NAME).map(<[u8]>::to_vec) {
+            return self.selinux.server.label_to_sid(&label, isid::FILE);
         }
+        // binderfs is a file system of its own on Linux, labelled by the policy's `genfscon`.
+        #[cfg(feature = "binder")]
+        if let Some(path) = self.binderfs_path(ino) {
+            let class = self.sel_inode_class(ino);
+            return self.sel_genfs(b"binder", &path, class);
+        }
+        isid::FILE
+    }
+
+    /// The SID `genfscon` gives `path` of file system `fstype`: `unlabeled` when no line of
+    /// the policy's covers it, as Linux's `security_genfs_sid` says.
+    fn sel_genfs(&mut self, fstype: &[u8], path: &[u8], class: Class) -> Sid {
+        let path = if path.is_empty() {
+            b"/".as_slice()
+        } else {
+            path
+        };
+        (self.selinux.server.genfs_sid(fstype, path, class)).unwrap_or(isid::UNLABELED)
+    }
+
+    /// The class of an inode by its type (`inode_mode_to_security_class`).
+    pub(crate) fn sel_inode_class(&self, ino: Ino) -> Class {
+        match self.vfs.inode(ino).mode & 0o170_000 {
+            0o040_000 => Class::Dir,
+            0o120_000 => Class::LnkFile,
+            0o020_000 => Class::ChrFile,
+            0o060_000 => Class::BlkFile,
+            0o010_000 => Class::FifoFile,
+            0o140_000 => Class::SockFile,
+            _ => Class::File,
+        }
+    }
+
+    /// The SID of a node of the generated tree at `path` (normalised): selinuxfs's, `/sys`'s
+    /// and `/proc`'s by `genfscon`, a process's own `/proc/<pid>` by its context
+    /// (`selinux_task_to_inode`).
+    pub(crate) fn sel_generated_sid(&mut self, tid: Option<Tid>, path: &[u8], class: Class) -> Sid {
+        if let Some(rest) = path.strip_prefix(b"/sys/fs/selinux".as_slice())
+            && (rest.is_empty() || rest[0] == b'/')
+            && self.selinux.mounted
+        {
+            return self.sel_genfs(b"selinuxfs", rest, class);
+        }
+        if let Some(rest) = path.strip_prefix(b"/sys".as_slice())
+            && (rest.is_empty() || rest[0] == b'/')
+        {
+            return self.sel_genfs(b"sysfs", rest, class);
+        }
+        if let Some(rest) = path.strip_prefix(b"/proc".as_slice())
+            && (rest.is_empty() || rest[0] == b'/')
+        {
+            let first = rest.split(|&b| b == b'/').find(|c| !c.is_empty());
+            let pid = match first {
+                Some(b"self" | b"thread-self") => tid.map(|t| self.pid_of(t)),
+                Some(c) => std::str::from_utf8(c)
+                    .ok()
+                    .and_then(|s| s.parse::<Pid>().ok()),
+                None => None,
+            };
+            if let Some(pid) = pid.filter(|p| self.procs.contains_key(p)) {
+                return self.sel_task(pid).sid;
+            }
+            return self.sel_genfs(b"proc", rest, class);
+        }
+        isid::FILE
     }
 
     /// The fields an audit line gives a file: its path and inode.
@@ -364,15 +439,34 @@ impl Kernel {
         self.sel_check(tid, (old, new), Class::Process, transition, "", host)?;
         let entrypoint = bit(Class::File, "entrypoint");
         self.sel_check(tid, (new, file), Class::File, entrypoint, &fields, host)?;
-        // Not audited: `avc_has_perm_noaudit`, as Linux asks these.
-        let mut quiet = |perm: &str| {
-            self.selinux
-                .server
-                .has_perm(old, new, Class::Process, bit(Class::Process, perm))
-                .allowed
-        };
-        let secure = !quiet("noatsecure");
-        let siginh = quiet("siginh");
+        // What passes from the old domain to the new: each asked and logged as any check is (a
+        // policy's `dontaudit` for `noatsecure` is how it quiets that one), its refusal changing
+        // what passes rather than refusing the `exec`. `rlimitinh` has nothing to lower here.
+        let pair = (old, new);
+        let secure = !self.sel_ask(
+            tid,
+            pair,
+            Class::Process,
+            bit(Class::Process, "noatsecure"),
+            "",
+            host,
+        );
+        let siginh = self.sel_ask(
+            tid,
+            pair,
+            Class::Process,
+            bit(Class::Process, "siginh"),
+            "",
+            host,
+        );
+        self.sel_ask(
+            tid,
+            pair,
+            Class::Process,
+            bit(Class::Process, "rlimitinh"),
+            "",
+            host,
+        );
         Ok(ExecSel {
             old,
             new,
@@ -940,11 +1034,12 @@ impl Kernel {
         let me = self.sel_task(self.pid_of(tid)).sid;
         let old = self.sel_inode_sid(ino);
         let fields = self.sel_file_fields(ino);
-        let from = bit(Class::File, "relabelfrom");
-        self.sel_check(Some(tid), (me, old), Class::File, from, &fields, host)?;
+        let class = self.sel_inode_class(ino);
+        let from = bit(class, "relabelfrom");
+        self.sel_check(Some(tid), (me, old), class, from, &fields, host)?;
         let new = self.selinux.server.context_to_sid(value)?;
-        let to = bit(Class::File, "relabelto");
-        self.sel_check(Some(tid), (me, new), Class::File, to, &fields, host)?;
+        let to = bit(class, "relabelto");
+        self.sel_check(Some(tid), (me, new), class, to, &fields, host)?;
         let mut c = self.selinux.server.sid_to_context(new);
         c.push(0);
         Ok(Some(c))
@@ -1068,20 +1163,26 @@ impl Kernel {
             let f = file.borrow();
             (f.kind.clone(), f.flags)
         };
+        use crate::fd::FileKind;
+        let path = file.borrow().path.clone();
         let (target, class, extra) = match kind {
-            crate::fd::FileKind::Inode { ino, .. } => {
-                let class = match self.vfs.inode(ino).mode & 0o170_000 {
-                    0o040_000 => Class::Dir,
-                    0o120_000 => Class::LnkFile,
-                    0o020_000 => Class::ChrFile,
-                    0o060_000 => Class::BlkFile,
-                    0o010_000 => Class::FifoFile,
-                    0o140_000 => Class::SockFile,
-                    _ => Class::File,
-                };
+            FileKind::Inode { ino, .. } => {
+                let class = self.sel_inode_class(ino);
                 (self.sel_inode_sid(ino), class, self.sel_file_fields(ino))
             }
-            crate::fd::FileKind::Pipe { .. } => (fsid, Class::FifoFile, String::new()),
+            // pipefs labels a pipe with its maker's context (`fs_use_task`): its sender's here.
+            FileKind::Pipe { .. } => (fsid, Class::FifoFile, String::new()),
+            // `/proc`, `/sys` and selinuxfs: `genfscon`, or the process a `/proc/<pid>` is.
+            FileKind::Proc { .. } | FileKind::Selinux(_) => (
+                self.sel_generated_sid(tid, &path, Class::File),
+                Class::File,
+                String::new(),
+            ),
+            FileKind::ProcDir { .. } => (
+                self.sel_generated_sid(tid, &path, Class::Dir),
+                Class::Dir,
+                String::new(),
+            ),
             // Descriptions of other kinds: their inodes' labels are not modelled.
             _ => (fsid, Class::File, String::new()),
         };
@@ -1121,5 +1222,171 @@ impl Kernel {
             .sid_to_context(self.sel_binder_sid(from));
         c.push(0);
         c
+    }
+}
+
+// ---- labels of new files ----
+
+impl Kernel {
+    /// The label a new object of `class` named `name` in directory `dir` gets
+    /// (`selinux_inode_init_security`): the maker's `fscreate`, or the policy's transition from
+    /// the maker's context and the directory's label with the name. `None` before a policy:
+    /// Linux labels nothing then. An error refuses the creation.
+    pub(crate) fn sel_new_label(
+        &mut self,
+        tid: Tid,
+        dir: Ino,
+        name: &[u8],
+        class: Class,
+    ) -> Result<Option<Vec<u8>>, Errno> {
+        let dir_sid = self.sel_inode_sid(dir);
+        self.sel_new_label_in(tid, dir_sid, name, class)
+    }
+
+    /// As [`Kernel::sel_new_label`], with the directory's SID given.
+    pub(crate) fn sel_new_label_in(
+        &mut self,
+        tid: Tid,
+        dir_sid: Sid,
+        name: &[u8],
+        class: Class,
+    ) -> Result<Option<Vec<u8>>, Errno> {
+        if !self.selinux.server.initialized() {
+            return Ok(None);
+        }
+        let t = self.sel_task(self.pid_of(tid));
+        let sid = if t.create != 0 {
+            t.create
+        } else {
+            self.selinux
+                .server
+                .compute_sid(t.sid, dir_sid, class, Kind::Transition, Some(name))?
+        };
+        Ok(Some(with_nul(self.selinux.server.sid_to_context(sid))))
+    }
+
+    /// Writes the label [`Kernel::sel_new_label`] gave to the new inode.
+    pub(crate) fn sel_set_label(
+        &mut self,
+        ino: Ino,
+        label: Option<Vec<u8>>,
+        now: wasmshim_linux_abi::structs::Timespec,
+    ) {
+        if let Some(l) = label {
+            self.vfs.set_xattr(ino, XATTR_NAME, Some(l), now);
+        }
+    }
+
+    /// The label of a new pseudo-terminal: devpts is `fs_use_trans` in Linux's policies, so
+    /// the transition is from the file system's context.
+    pub(crate) fn sel_pts_label(
+        &mut self,
+        tid: Tid,
+        dir: Ino,
+        name: &[u8],
+    ) -> Result<Option<Vec<u8>>, Errno> {
+        let dir_sid = match self.selinux.server.fs_use(b"devpts") {
+            Some(wasmshim_linux_selinux::FsUse::Trans(s)) => s,
+            _ => self.sel_inode_sid(dir),
+        };
+        self.sel_new_label_in(tid, dir_sid, name, Class::ChrFile)
+    }
+
+    /// `removexattr(security.selinux)`: no one may remove a label once a policy is loaded.
+    pub(crate) fn sel_removexattr(&self) -> Result<(), Errno> {
+        if self.selinux.server.initialized() {
+            Err(Errno::EACCES)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Kernel {
+    /// `getxattr(security.selinux)` of a node of the generated tree once a policy is loaded:
+    /// its context, with its NUL.
+    pub(crate) fn sel_generated_label(
+        &mut self,
+        tid: Tid,
+        path: &[u8],
+        dir: bool,
+    ) -> Option<Vec<u8>> {
+        if !self.selinux.server.initialized() {
+            return None;
+        }
+        let class = if dir { Class::Dir } else { Class::File };
+        let sid = self.sel_generated_sid(Some(tid), path, class);
+        Some(with_nul(self.selinux.server.sid_to_context(sid)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wasmshim_linux_selinux::Class;
+    use wasmshim_linux_selinux::classes::CLASSES;
+
+    /// Every permission this module asks is one its class has: a name the class lacks would be
+    /// a check of nothing (refused by the server, but a mistake all the same). The names are
+    /// read from this file's own source; those passed through a variable are listed.
+    #[test]
+    fn every_permission_asked_is_its_classs() {
+        let src: String = include_str!("selinux.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let class_of = |n: &str| CLASSES.iter().copied().find(|c| format!("{c:?}") == n);
+        let mut asked: Vec<(Class, String)> = Vec::new();
+        let files = [
+            Class::File,
+            Class::Dir,
+            Class::LnkFile,
+            Class::ChrFile,
+            Class::BlkFile,
+            Class::SockFile,
+            Class::FifoFile,
+        ];
+        let mut rest = src.as_str();
+        while let Some(i) = rest.find("bit(") {
+            rest = &rest[i + 4..];
+            // The call alone, up to its `)`: a name in a variable is not a literal of it.
+            let call = rest.split(')').next().unwrap_or("");
+            let Some((arg, after)) = call.split_once(",\"") else {
+                continue;
+            };
+            let Some((name, _)) = after.split_once('"') else {
+                continue;
+            };
+            if let Some(c) = arg.strip_prefix("Class::") {
+                asked.push((
+                    class_of(c).unwrap_or_else(|| panic!("{c}")),
+                    name.to_owned(),
+                ));
+            } else if arg == "class" {
+                asked.extend(files.iter().map(|&c| (c, name.to_owned())));
+            }
+        }
+        let mut rest = src.as_str();
+        while let Some(i) = rest.find("sel_check_security(tid,\"") {
+            rest = &rest[i + 24..];
+            let name = rest.split('"').next().unwrap();
+            asked.push((Class::Security, name.to_owned()));
+        }
+        // Passed through a variable.
+        for n in ["compute_create", "compute_member", "compute_relabel"] {
+            asked.push((Class::Security, n.to_owned()));
+        }
+        for n in [
+            "setcurrent",
+            "setexec",
+            "setfscreate",
+            "setkeycreate",
+            "setsockcreate",
+        ] {
+            asked.push((Class::Process, n.to_owned()));
+        }
+        assert!(asked.len() > 25, "{asked:?}");
+        for (c, n) in &asked {
+            assert!(c.bit(n).is_some_and(|b| b != 0), "{c:?} has no {n}");
+        }
     }
 }

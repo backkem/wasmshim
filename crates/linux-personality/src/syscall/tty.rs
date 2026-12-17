@@ -320,7 +320,14 @@ impl Kernel {
                 let n = (0u32..)
                     .find(|n| !self.ptys.contains_key(n))
                     .ok_or(Errno::ENOSPC)?;
+                #[cfg(feature = "selinux")]
+                let label = match self.vfs.resolve(crate::vfs::ROOT, b"/dev/pts", true) {
+                    Ok(dir) => self.sel_pts_label(tid, dir, n.to_string().as_bytes())?,
+                    Err(_) => None,
+                };
                 let pts = self.vfs.add_pts(n, now)?;
+                #[cfg(feature = "selinux")]
+                self.sel_set_label(pts, label, now);
                 let id = self.new_object_id();
                 let tty = Rc::new(RefCell::new(Tty::new(
                     id,

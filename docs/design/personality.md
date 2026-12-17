@@ -51,7 +51,8 @@ facility, `LOG_USER` and `KERN_WARNING` without one; at most 1024 bytes); each o
 records from the oldest, one a read, as `prio,seq,usec,-;text`, in a ring of 128 KiB of text
 (`CONFIG_LOG_BUF_SHIFT=17`) and 4096 records, with `EPIPE` once for a reader whose records were overwritten,
 `lseek` and `poll` as Linux has them. Writes are not rate limited (as with `printk.devkmsg=on`)
-and nothing is shown on a console; only programs write it. A checkpoint keeps it.
+and nothing is shown on a console. Programs write it; the kernel does only with the `selinux`
+feature, whose denials it records there ([selinux.md](selinux.md#the-log)). A checkpoint keeps it.
 
 The guest runs as root. Permission bits, owners and credentials are recorded and reported
 (`stat`, `getuid`, `/proc/<pid>/status`) but not enforced, except that `execve` needs an

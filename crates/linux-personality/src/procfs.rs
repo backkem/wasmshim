@@ -534,7 +534,17 @@ impl Kernel {
             ["uptime"] => file(format!("{}.{:02} 0.00\n", now_ns / 1_000_000_000, (now_ns / 10_000_000) % 100)),
             ["version"] => file(format!("Linux version {} ({}) {}\n", self.cfg.kernel_release, self.cfg.kernel_builder, self.cfg.kernel_version)),
             ["loadavg"] => file(format!("0.00 0.00 0.00 1/{} {}\n", self.core.tasks.len(), self.procs.keys().max().copied().unwrap_or(1))),
-            ["filesystems"] => file("nodev\tproc\nnodev\ttmpfs\n".to_owned()),
+            ["filesystems"] => {
+                // The file system types `mount` takes, as a library looks for them.
+                let mut s = "nodev\tproc\nnodev\ttmpfs\n".to_owned();
+                if cfg!(feature = "binder") {
+                    s.push_str("nodev\tbinder\n");
+                }
+                if cfg!(feature = "selinux") {
+                    s.push_str("nodev\tselinuxfs\n");
+                }
+                file(s)
+            }
             ["sys"] => Ok(ProcNode::Dir(vec![(b"kernel".to_vec(), dtype::DT_DIR), (b"vm".to_vec(), dtype::DT_DIR)])),
             ["sys", "kernel"] => Ok(ProcNode::Dir(
                 ["hostname", "osrelease", "ostype", "version", "pid_max", "ngroups_max", "cap_last_cap"]

@@ -23,7 +23,7 @@ mod support;
 
 use support::*;
 use wasmshim_linux_abi::consts::map::MAP_SHARED;
-use wasmshim_linux_abi::consts::open::{O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY};
+use wasmshim_linux_abi::consts::open::{O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY};
 use wasmshim_linux_abi::consts::prot::{PROT_READ, PROT_WRITE};
 use wasmshim_linux_selinux::testing::{base, write};
 
@@ -103,6 +103,10 @@ fn policy() -> Vec<u8> {
         }
     }
     s.rules.push((1, 6, 3, 1, 1 << 8));
+    // The kernel's new files under file_t are sm_exec, its new directories other.
+    s.rules.push((1, 6, 3, 0x10, 5));
+    s.rules.push((1, 6, 5, 0x10, 8));
+    s.genfs.push(("selinuxfs", "/", 0, 1, 1, 8));
     let bit = |n: &str| 1u32 << PROCESS.iter().position(|p| *p == n).unwrap();
     s.rules.push((1, 1, 1, 1, (1 << 13) - 1));
     s.rules.push((
@@ -382,6 +386,12 @@ fn exec_moves_by_the_policys_transition() {
                 .find(|(k, _)| *k == 23)
                 .map(|(_, v)| v);
             assert_eq!(secure, Some(1));
+            // What passes to init is asked, and each refusal logged (the test policy allows none).
+            let log = kernel_log(g);
+            for p in ["noatsecure", "siginh", "rlimitinh"] {
+                let want = format!("{{ {p} }} for  pid=1 comm=\"prog\" scontext=u:r:kernel:s0 tcontext=u:r:init:s0 tclass=process");
+                assert!(log.iter().any(|l| l.contains(&want)), "{p}: {log:?}");
+            }
             // In init, the same program has no transition and may not be run without one.
             assert_eq!(g.execve("/bin/prog", &["prog"], |g| g.exit(9)), EACCES);
             let log = kernel_log(g);
@@ -479,6 +489,129 @@ fn a_files_label_is_its_sids_context_once_a_policy_is_loaded() {
             )),
             "{log:?}"
         );
+        g.exit(0);
+    });
+}
+
+fn get_label(g: &mut Guest, path: &str) -> Result<Vec<u8>, i64> {
+    let p = g.cstr(path);
+    let name = g.cstr("security.selinux");
+    let buf = g.alloc(256);
+    let n = g.syscall(Sysno::getxattr, &[p, name, buf, 256]);
+    if n < 0 {
+        Err(n)
+    } else {
+        Ok(g.bytes(buf, n as usize))
+    }
+}
+
+fn set_label(g: &mut Guest, path: &str, value: &str) -> i64 {
+    let p = g.cstr(path);
+    let name = g.cstr("security.selinux");
+    let v = g.put(value.as_bytes());
+    g.syscall(Sysno::setxattr, &[p, name, v, value.len() as u64, 0])
+}
+
+#[test]
+fn new_files_are_labelled_as_the_policy_says() {
+    run(|g| {
+        // Before a policy nothing is labelled.
+        assert_eq!(g.mkdir("/data/early", 0o755), 0);
+        assert_eq!(get_label(g, "/data/early"), Err(ENODATA));
+        loaded(g);
+        // The policy's transitions from the maker and the directory, by class.
+        assert_eq!(g.mkdir("/data/new", 0o755), 0);
+        assert_eq!(
+            get_label(g, "/data/new"),
+            Ok(b"u:object_r:other:s0\0".to_vec())
+        );
+        let fd = g.open("/data/f", O_WRONLY | O_CREAT);
+        assert!(fd >= 0);
+        g.close(fd);
+        assert_eq!(
+            get_label(g, "/data/f"),
+            Ok(b"u:object_r:sm_exec:s0\0".to_vec())
+        );
+        // No rule from other: a new file takes its directory's type.
+        let fd = g.open("/data/new/g", O_WRONLY | O_CREAT);
+        g.close(fd);
+        assert_eq!(
+            get_label(g, "/data/new/g"),
+            Ok(b"u:object_r:other:s0\0".to_vec())
+        );
+        let (t, l) = (g.cstr("f"), g.cstr("/data/ln"));
+        assert_eq!(g.syscall(Sysno::symlinkat, &[t, (-100i64) as u64, l]), 0);
+        let p = g.cstr("/data/ln");
+        let name = g.cstr("security.selinux");
+        let buf = g.alloc(256);
+        let n = g.syscall(Sysno::lgetxattr, &[p, name, buf, 256]);
+        assert_eq!(g.bytes(buf, n as usize), b"u:object_r:file_t:s0\0");
+        // `fscreate` names the label outright.
+        assert_eq!(
+            put(g, "/proc/self/attr/fscreate", b"u:object_r:init_exec:s0"),
+            23
+        );
+        let p = g.cstr("/data/fifo");
+        assert_eq!(
+            g.syscall(Sysno::mknodat, &[(-100i64) as u64, p, 0o010_644, 0]),
+            0
+        );
+        assert_eq!(
+            get_label(g, "/data/fifo"),
+            Ok(b"u:object_r:init_exec:s0\0".to_vec())
+        );
+        assert_eq!(put(g, "/proc/self/attr/fscreate", b"\n"), 1);
+        // A directory is relabelled as a directory: the test policy gives `dir` no relabelling.
+        assert_eq!(set_label(g, "/data/new", "u:object_r:file_t:s0"), EACCES);
+        // No one removes a label.
+        let p = g.cstr("/data/f");
+        assert_eq!(g.syscall(Sysno::removexattr, &[p, name]), EACCES);
+        assert_eq!(
+            get_label(g, "/data/f"),
+            Ok(b"u:object_r:sm_exec:s0\0".to_vec())
+        );
+        g.exit(0);
+    });
+}
+
+#[test]
+fn generated_files_are_labelled_by_genfscon() {
+    run(|g| {
+        let filesystems = read_all(g, "/proc/filesystems");
+        assert!(filesystems.windows(15).any(|w| w == b"nodev\tselinuxfs"));
+        assert_eq!(
+            get_label(g, "/proc/cpuinfo"),
+            Err(-95),
+            "before a policy, EOPNOTSUPP"
+        );
+        loaded(g);
+        assert_eq!(
+            get_label(g, "/proc/cpuinfo"),
+            Ok(b"u:object_r:file_t:s0\0".to_vec())
+        );
+        assert_eq!(
+            get_label(g, "/proc/sys/kernel/hostname"),
+            Ok(b"u:object_r:other:s0\0".to_vec())
+        );
+        assert_eq!(
+            get_label(g, "/proc/self/stat"),
+            Ok(b"u:r:kernel:s0\0".to_vec())
+        );
+        assert_eq!(
+            get_label(g, "/sys/fs/selinux/enforce"),
+            Ok(b"u:object_r:other:s0\0".to_vec())
+        );
+        // No line covers sysfs: unlabeled.
+        assert_eq!(
+            get_label(g, "/sys/devices"),
+            Ok(b"u:object_r:unlabeled:s0\0".to_vec())
+        );
+        // Through a descriptor too.
+        let fd = g.open("/proc/sys/kernel/hostname", O_RDONLY);
+        let name = g.cstr("security.selinux");
+        let buf = g.alloc(64);
+        let n = g.syscall(Sysno::fgetxattr, &[fd as u64, name, buf, 64]);
+        assert_eq!(g.bytes(buf, n as usize), b"u:object_r:other:s0\0");
         g.exit(0);
     });
 }

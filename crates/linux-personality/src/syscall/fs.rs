@@ -14,6 +14,8 @@ use crate::objects::ObjectWait;
 use crate::procfs::ProcPath;
 use crate::uaccess::{MAX_IO, io_len, read_array, read_bytes, read_path, write_bytes, write_u64};
 use crate::vfs::{Device, Ino, Node, ROOT};
+#[cfg(feature = "selinux")]
+use wasmshim_linux_selinux::Class as SelClass;
 
 const UTIME_NOW: i64 = (1 << 30) - 1;
 const UTIME_OMIT: i64 = (1 << 30) - 2;
@@ -910,7 +912,12 @@ impl Kernel {
                     self.binderfs_may_create(parent, &name, true)?;
                     let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
                     created = true;
-                    self.vfs.create(parent, &name, perm, now)?
+                    #[cfg(feature = "selinux")]
+                    let label = self.sel_new_label(tid, parent, &name, SelClass::File)?;
+                    let ino = self.vfs.create(parent, &name, perm, now)?;
+                    #[cfg(feature = "selinux")]
+                    self.sel_set_label(ino, label, now);
+                    ino
                 }
                 Err(e) => return Err(e),
             }
@@ -1508,7 +1515,12 @@ impl Kernel {
         self.binderfs_may_create(dir, &name, false)?;
         let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
         let now = Timespec::from_nanos(host.realtime_ns());
-        self.vfs.mkdir(dir, &name, perm, now).map(|_| 0)
+        #[cfg(feature = "selinux")]
+        let label = self.sel_new_label(tid, dir, &name, SelClass::Dir)?;
+        let _ino = self.vfs.mkdir(dir, &name, perm, now)?;
+        #[cfg(feature = "selinux")]
+        self.sel_set_label(_ino, label, now);
+        Ok(0)
     }
 
     pub(super) fn sys_mknodat(
@@ -1532,10 +1544,22 @@ impl Kernel {
         self.binderfs_may_create(dir, &name, false)?;
         let perm = (kind as u32) & !self.umask_of(tid) & 0o7777;
         let now = Timespec::from_nanos(host.realtime_ns());
-        if ty == mode::S_IFIFO {
-            return self.vfs.mkfifo(dir, &name, perm, now).map(|_| 0);
-        }
-        self.vfs.create(dir, &name, perm, now).map(|_| 0)
+        #[cfg(feature = "selinux")]
+        let class = if ty == mode::S_IFIFO {
+            SelClass::FifoFile
+        } else {
+            SelClass::File
+        };
+        #[cfg(feature = "selinux")]
+        let label = self.sel_new_label(tid, dir, &name, class)?;
+        let _ino = if ty == mode::S_IFIFO {
+            self.vfs.mkfifo(dir, &name, perm, now)?
+        } else {
+            self.vfs.create(dir, &name, perm, now)?
+        };
+        #[cfg(feature = "selinux")]
+        self.sel_set_label(_ino, label, now);
+        Ok(0)
     }
 
     pub(super) fn sys_unlinkat(
@@ -1603,7 +1627,12 @@ impl Kernel {
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
         let now = Timespec::from_nanos(host.realtime_ns());
-        self.vfs.symlink(dir, &name, &target, now).map(|_| 0)
+        #[cfg(feature = "selinux")]
+        let label = self.sel_new_label(tid, dir, &name, SelClass::LnkFile)?;
+        let _ino = self.vfs.symlink(dir, &name, &target, now)?;
+        #[cfg(feature = "selinux")]
+        self.sel_set_label(_ino, label, now);
+        Ok(0)
     }
 
     #[allow(clippy::too_many_arguments)]

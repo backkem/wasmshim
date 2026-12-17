@@ -51,6 +51,26 @@ enum XattrTarget {
     None,
     /// A pipe, socket or other non-VFS object: a special inode without xattr support.
     Special,
+    /// A node of the generated tree (`/proc`, `/sys`), by its path and whether it is a
+    /// directory: [`XattrTarget::None`] when named by a path, [`XattrTarget::Special`] by a
+    /// descriptor, but for SELinux's label.
+    #[cfg_attr(not(feature = "selinux"), allow(dead_code))]
+    Generated {
+        path: Vec<u8>,
+        dir: bool,
+        fd: bool,
+    },
+}
+
+impl XattrTarget {
+    /// What a call other than SELinux's label sees.
+    fn plain(self) -> Self {
+        match self {
+            Self::Generated { fd: true, .. } => Self::Special,
+            Self::Generated { fd: false, .. } => Self::None,
+            t => t,
+        }
+    }
 }
 
 /// What a pipe-side argument of `splice`/`tee` is.
@@ -67,8 +87,19 @@ impl Kernel {
     /// The inode a path-based xattr call names.
     fn xattr_path(&self, tid: Tid, path: u64, follow: bool) -> Result<XattrTarget, Errno> {
         let p = self.read_path_arg(tid, path)?;
-        if self.proc_target(tid, at::AT_FDCWD as u64, &p).is_some() {
-            return Ok(XattrTarget::None);
+        if let Some(path) = self.proc_target(tid, at::AT_FDCWD as u64, &p) {
+            #[cfg(feature = "selinux")]
+            let dir = matches!(
+                self.proc_lookup(&path, 0, 0),
+                Ok(crate::procfs::ProcNode::Dir(_))
+            );
+            #[cfg(not(feature = "selinux"))]
+            let dir = false;
+            return Ok(XattrTarget::Generated {
+                path,
+                dir,
+                fd: false,
+            });
         }
         let flags = if follow { 0 } else { at::AT_SYMLINK_NOFOLLOW };
         Ok(self
@@ -86,6 +117,22 @@ impl Kernel {
         Ok(match f.kind {
             FileKind::Inode { ino, .. } if self.vfs.exists(ino) => XattrTarget::Inode(ino),
             FileKind::Tty { ino, .. } if self.vfs.exists(ino) => XattrTarget::Inode(ino),
+            FileKind::Proc { .. } => XattrTarget::Generated {
+                path: f.path.clone(),
+                dir: false,
+                fd: true,
+            },
+            #[cfg(feature = "selinux")]
+            FileKind::Selinux(_) => XattrTarget::Generated {
+                path: f.path.clone(),
+                dir: false,
+                fd: true,
+            },
+            FileKind::ProcDir { ref path } => XattrTarget::Generated {
+                path: path.clone(),
+                dir: true,
+                fd: true,
+            },
             _ => XattrTarget::Special,
         })
     }
@@ -147,10 +194,10 @@ impl Kernel {
             return Err(Errno::E2BIG);
         }
         let data = read_bytes(self.mm(tid).borrow_mut().mem.as_mut(), value, size as usize)?;
-        let ino = match target? {
+        let ino = match target?.plain() {
             XattrTarget::Inode(ino) => ino,
-            XattrTarget::Special => return Err(special_xattr(&name, true)),
             XattrTarget::None => return Err(Errno::EOPNOTSUPP),
+            _ => return Err(special_xattr(&name, true)),
         };
         self.xattr_check(tid, ino, &name, true)?;
         #[cfg(feature = "selinux")]
@@ -181,27 +228,43 @@ impl Kernel {
         size: u64,
     ) -> SysResult {
         let name = self.xattr_name(tid, name)?;
-        let ino = match target? {
-            XattrTarget::Inode(ino) => ino,
-            XattrTarget::Special => return Err(special_xattr(&name, false)),
-            XattrTarget::None => return Err(Errno::EOPNOTSUPP),
-        };
-        self.xattr_check(tid, ino, &name, false)?;
+        let target = target?;
+        // SELinux's label of a node of the generated tree: what `genfscon` gives it.
         #[cfg(feature = "selinux")]
-        let label = if name == crate::selinux::XATTR_NAME {
-            self.sel_getxattr(ino)
-        } else {
-            None
+        let generated = match &target {
+            XattrTarget::Generated { path, dir, .. } if name == crate::selinux::XATTR_NAME => {
+                self.sel_generated_label(tid, path, *dir)
+            }
+            _ => None,
         };
         #[cfg(not(feature = "selinux"))]
-        let label = None;
-        let data = match label {
+        let generated: Option<Vec<u8>> = None;
+        let data = match generated {
             Some(l) => l,
-            None => self
-                .vfs
-                .get_xattr(ino, &name)
-                .ok_or(Errno::ENODATA)?
-                .to_vec(),
+            None => {
+                let ino = match target.plain() {
+                    XattrTarget::Inode(ino) => ino,
+                    XattrTarget::None => return Err(Errno::EOPNOTSUPP),
+                    _ => return Err(special_xattr(&name, false)),
+                };
+                self.xattr_check(tid, ino, &name, false)?;
+                #[cfg(feature = "selinux")]
+                let label = if name == crate::selinux::XATTR_NAME {
+                    self.sel_getxattr(ino)
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "selinux"))]
+                let label = None;
+                match label {
+                    Some(l) => l,
+                    None => self
+                        .vfs
+                        .get_xattr(ino, &name)
+                        .ok_or(Errno::ENODATA)?
+                        .to_vec(),
+                }
+            }
         };
         if size == 0 {
             return Ok(data.len() as u64);
@@ -253,12 +316,16 @@ impl Kernel {
         host: &mut dyn Host,
     ) -> SysResult {
         let name = self.xattr_name(tid, name)?;
-        let ino = match target? {
+        let ino = match target?.plain() {
             XattrTarget::Inode(ino) => ino,
-            XattrTarget::Special => return Err(special_xattr(&name, true)),
             XattrTarget::None => return Err(Errno::EOPNOTSUPP),
+            _ => return Err(special_xattr(&name, true)),
         };
         self.xattr_check(tid, ino, &name, true)?;
+        #[cfg(feature = "selinux")]
+        if name == crate::selinux::XATTR_NAME {
+            self.sel_removexattr()?;
+        }
         if self.vfs.get_xattr(ino, &name).is_none() {
             return Err(Errno::ENODATA);
         }

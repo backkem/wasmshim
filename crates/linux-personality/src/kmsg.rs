@@ -11,7 +11,8 @@
 //! skipped) when the buffer is too small, and waits or says `EAGAIN` when it has read them all.
 //! `lseek(fd, 0, SEEK_SET | SEEK_DATA)` goes to the oldest record, `SEEK_END` past the newest.
 //! Writes are not rate limited: the kernel runs as with `printk.devkmsg=on`. Nothing is shown
-//! on the console. Only programs write the log; the kernel itself says nothing in it.
+//! on the console. Programs write the log; the kernel itself writes in it only with the feature
+//! `selinux`, whose denials it records there as Linux's `avc` lines.
 
 use std::collections::VecDeque;
 

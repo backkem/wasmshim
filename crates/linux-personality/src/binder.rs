@@ -708,3 +708,24 @@ impl Kernel {
         self.reap_dirs();
     }
 }
+
+impl Kernel {
+    /// The path of `ino` inside its binderfs instance (`/` for the root), if it is in one:
+    /// what Linux's `genfscon binder` lines match.
+    #[cfg(feature = "selinux")]
+    pub(crate) fn binderfs_path(&self, ino: Ino) -> Option<Vec<u8>> {
+        if self.binder.instances.is_empty() {
+            return None;
+        }
+        let p = self.vfs.path_of(ino);
+        self.binder.instances.values().find_map(|i| {
+            let root = self.vfs.path_of(i.root);
+            let rest = p.strip_prefix(root.as_slice())?;
+            match rest.first() {
+                None => Some(b"/".to_vec()),
+                Some(b'/') => Some(rest.to_vec()),
+                Some(_) => None,
+            }
+        })
+    }
+}

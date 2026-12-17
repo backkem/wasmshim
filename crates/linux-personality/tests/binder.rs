@@ -790,6 +790,9 @@ fn the_policy_answers_binders_hooks() {
     allow(1, 1, 2, 1 << 24); // process: setcurrent
     allow(1, 2, 2, 1 << 23); // dyntransition to init
     allow(1, 4, 2, 1 << 23); // and to sm
+    // binderfs by genfscon: its devices other, `binder` itself sm_exec.
+    s.genfs.push(("binder", "/", 0, 1, 1, 8));
+    s.genfs.push(("binder", "/binder", 0, 1, 1, 5));
     let policy = write(&s);
 
     fn set_current(g: &mut Guest, ctx: &str) {
@@ -823,6 +826,13 @@ fn the_policy_answers_binders_hooks() {
         assert_eq!(g.write_all(fd, b"1"), 1);
         g.close(fd);
         binderfs(g);
+        let label = |g: &mut Guest, path: &str| {
+            let (p, name, buf) = (g.cstr(path), g.cstr("security.selinux"), g.alloc(64));
+            let n = g.syscall(Sysno::getxattr, &[p, name, buf, 64]);
+            g.bytes(buf, n as usize)
+        };
+        assert_eq!(label(g, "/dev/binderfs/binder"), b"u:object_r:sm_exec:s0\0");
+        assert_eq!(label(g, "/dev/binderfs/hwbinder"), b"u:object_r:other:s0\0");
 
         // In the kernel's domain the policy does not let it be the manager.
         let mgr = FlatObject {
