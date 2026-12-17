@@ -100,7 +100,7 @@ impl Drm {
         let give_up = match self.waiters.get(&c.tid) {
             Some(w) => match w.kind {
                 WaitKind::Vblank { give_up } => Some(give_up),
-                WaitKind::Commit => None,
+                WaitKind::Commit { .. } => None,
             },
             None => None,
         };

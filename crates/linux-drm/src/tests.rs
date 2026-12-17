@@ -524,6 +524,9 @@ fn law_any_bytes_are_safe() {
         nr::MODE_ATOMIC,
         nr::MODE_CREATEPROPBLOB,
         nr::MODE_DESTROYPROPBLOB,
+        nr::MODE_SETCRTC,
+        nr::MODE_PAGE_FLIP,
+        nr::MODE_DIRTYFB,
         0x77,
     ];
     for seed in 1..400u64 {
@@ -1134,4 +1137,150 @@ fn wait_vblank_gives_up_and_ends_with_the_crtc() {
         .call(MASTER, nr::WAIT_VBLANK, size::WAIT_VBLANK, &saved)
         .unwrap();
     assert_eq!(r, Outcome::Done(0));
+}
+
+impl World {
+    /// `SETCRTC` of `fb` from (`x`, `y`) with `mode` on `conns`; no mode: off.
+    fn set_crtc(
+        &mut self,
+        fb: u32,
+        xy: (u32, u32),
+        conns: &[u32],
+        mode: Option<[u8; size::MODEINFO]>,
+    ) -> Result<Outcome, Errno> {
+        self.env.put(ARRAYS, &le32(conns));
+        let mut a = le64(&[ARRAYS]);
+        a.extend(le32(&[conns.len() as u32, CRTC, fb, xy.0, xy.1, 0]));
+        a.extend(le32(&[u32::from(mode.is_some())]));
+        a.extend(mode.unwrap_or([0; size::MODEINFO]));
+        self.call(MASTER, nr::MODE_SETCRTC, size::CRTC, &a)
+            .map(|r| r.0)
+    }
+
+    /// `PAGE_FLIP` to `fb` with `flags`.
+    fn page_flip(&mut self, fb: u32, flags: u32, user_data: u64) -> Result<Outcome, Errno> {
+        let mut a = le32(&[CRTC, fb, flags, 0]);
+        a.extend(le64(&[user_data]));
+        self.call(MASTER, nr::MODE_PAGE_FLIP, size::PAGE_FLIP, &a)
+            .map(|r| r.0)
+    }
+
+    /// `DIRTYFB` of `fb` with one clip.
+    fn dirty_fb(&mut self, fb: u32) -> Result<Outcome, Errno> {
+        self.env.put(ARRAYS, &[0, 0, 0, 0, 4, 0, 4, 0]);
+        let mut a = le32(&[fb, 0, 0, 1]);
+        a.extend(le64(&[ARRAYS]));
+        self.call(MASTER, nr::MODE_DIRTYFB, size::FB_DIRTY, &a)
+            .map(|r| r.0)
+    }
+}
+
+/// `SETCRTC`, `PAGE_FLIP` and `DIRTYFB` are commits of the same state as atomic ones: a
+/// modeset that blocks and is made once, a flip with its event, a framebuffer taken again;
+/// refused as the atomic check refuses, the mode's blob gone with a refusal and with the mode.
+#[test]
+fn the_legacy_calls_are_commits() {
+    let mut w = World::new();
+    let (h1, h2) = (w.dumb(MASTER), w.dumb(MASTER));
+    let (fb1, fb2) = (w.fb(MASTER, h1), w.fb(MASTER, h2));
+    let mode = crate::kms::modeinfo(MODE);
+    let blobs = w.drm.blobs.len();
+    // Refusals: no blob is left behind.
+    let other = crate::kms::modeinfo(Mode { width: 32, ..MODE });
+    let refused = [
+        (
+            w.set_crtc(fb1, (0, 0), &[CONNECTOR], Some(other)),
+            Errno::EINVAL,
+        ),
+        (w.set_crtc(fb1, (0, 0), &[], Some(mode)), Errno::EINVAL),
+        (w.set_crtc(fb1, (0, 0), &[CONNECTOR], None), Errno::EINVAL),
+        (w.set_crtc(fb1, (0, 0), &[CRTC], Some(mode)), Errno::ENOENT),
+        (
+            w.set_crtc(999, (0, 0), &[CONNECTOR], Some(mode)),
+            Errno::ENOENT,
+        ),
+        (
+            w.set_crtc(u32::MAX, (0, 0), &[CONNECTOR], Some(mode)),
+            Errno::EINVAL,
+        ),
+        (
+            w.set_crtc(fb1, (1, 0), &[CONNECTOR], Some(mode)),
+            Errno::ENOSPC,
+        ),
+        (
+            w.set_crtc(fb1, (1 << 16, 0), &[CONNECTOR], Some(mode)),
+            Errno::ERANGE,
+        ),
+        (w.page_flip(fb2, 0, 0), Errno::EBUSY),
+    ];
+    for (r, e) in refused {
+        assert_eq!(r, Err(e));
+    }
+    assert_eq!(w.drm.blobs.len(), blobs);
+    w.drm.audit();
+    // The modeset blocks until vblank 1 and, run again, is made once.
+    let until = 16_666_667;
+    let r = w.set_crtc(fb1, (0, 0), &[CONNECTOR], Some(mode));
+    let wait = Outcome::Block {
+        until,
+        signal: OnSignal::Wait,
+    };
+    assert_eq!(r, Ok(wait));
+    assert_eq!(w.set_crtc(fb1, (0, 0), &[CONNECTOR], Some(mode)), Ok(wait));
+    assert_eq!(w.drm.pending.len(), 1);
+    w.now = until;
+    assert_eq!(
+        w.set_crtc(fb1, (0, 0), &[CONNECTOR], Some(mode)),
+        Ok(Outcome::Done(0))
+    );
+    let s = w.drm.expire(w.now);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].view.map(|v| v.buf), w.drm.fbs.get(&fb1).map(|f| f.buf));
+    let blob = w.props(MASTER, CRTC)[1].1;
+    assert_ne!(blob, 0);
+    // The same mode again keeps its blob; a non-blocking flip with its event.
+    w.now += 1;
+    assert_eq!(
+        w.set_crtc(u32::MAX, (0, 0), &[CONNECTOR], Some(mode)),
+        Ok(Outcome::Block {
+            until: 33_333_334,
+            signal: OnSignal::Wait
+        })
+    );
+    assert_eq!(w.props(MASTER, CRTC)[1].1, blob);
+    w.settle();
+    assert_eq!(w.page_flip(fb2, 0x02, 0), Err(Errno::EINVAL));
+    assert_eq!(w.page_flip(fb2, 0x04, 0), Err(Errno::EINVAL));
+    assert_eq!(w.page_flip(999, 0, 0), Err(Errno::ENOENT));
+    assert_eq!(
+        w.page_flip(fb2, fl::PAGE_FLIP_EVENT, 0x77),
+        Ok(Outcome::Done(0))
+    );
+    assert_eq!(w.page_flip(fb1, 0, 0), Err(Errno::EBUSY));
+    w.settle();
+    assert_eq!(
+        w.drm.showing().map(|v| v.buf),
+        w.drm.fbs.get(&fb2).map(|f| f.buf)
+    );
+    let e = w.drm.read_events(MASTER, w.now, 64).unwrap();
+    assert_eq!(r32(&e, 0), uapi::event::FLIP_COMPLETE);
+    assert_eq!(u64::from_le_bytes(e[8..16].try_into().unwrap()), 0x77);
+    // DIRTYFB of what is shown takes it again at the next vblank; of another, nothing.
+    assert_eq!(w.dirty_fb(fb1), Ok(Outcome::Done(0)));
+    assert_eq!(w.drm.next_deadline(), None);
+    assert_eq!(w.dirty_fb(fb2), Ok(Outcome::Done(0)));
+    let next = w.drm.next_deadline().unwrap();
+    assert!(next > w.now);
+    let s = w.drm.expire(next);
+    assert_eq!(s[0].view.map(|v| v.buf), w.drm.fbs.get(&fb2).map(|f| f.buf));
+    // Off: the mode's blob goes with it.
+    w.now = next;
+    assert!(matches!(
+        w.set_crtc(0, (0, 0), &[], None),
+        Ok(Outcome::Block { .. })
+    ));
+    assert_eq!(w.drm.blobs.len(), blobs);
+    w.settle();
+    assert_eq!(w.drm.showing(), None);
+    w.drm.audit();
 }

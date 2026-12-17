@@ -241,6 +241,9 @@ pub(crate) fn def(n: u32) -> Option<Def> {
         nr::MODE_ATOMIC => d(size::ATOMIC, true, true, true, false),
         nr::MODE_CREATEPROPBLOB => d(size::CREATE_BLOB, true, true, false, false),
         nr::MODE_DESTROYPROPBLOB => d(size::DESTROY_BLOB, true, true, false, false),
+        nr::MODE_SETCRTC => d(size::CRTC, true, true, true, false),
+        nr::MODE_PAGE_FLIP => d(size::PAGE_FLIP, true, true, true, false),
+        nr::MODE_DIRTYFB => d(size::FB_DIRTY, true, true, true, false),
         _ => return None,
     })
 }
@@ -578,7 +581,7 @@ impl Drm {
         Ok(())
     }
 
-    fn new_object_id(&mut self) -> Result<u32, Errno> {
+    pub(crate) fn new_object_id(&mut self) -> Result<u32, Errno> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(Errno::ENOSPC)?;
         Ok(id)

@@ -20,6 +20,8 @@
 //!   `GETPLANERESOURCES`, `GETPLANE`, `OBJ_GETPROPERTIES`, `GETPROPERTY`), property blobs.
 //! * Atomic commits (`MODE_ATOMIC`): checked whole, applied at once to the state the properties
 //!   read, shown at the next vertical blank, with out-fences, in-fences and page-flip events.
+//! * The legacy `SETCRTC` and `PAGE_FLIP`, made atomic commits of the same state as Linux's atomic
+//!   helpers make them, and `DIRTYFB`.
 //! * Dumb buffers, framebuffers, GEM handles per open file, PRIME export and import.
 //! * The master, client capabilities, the driver's identity (`vkms`) and its capabilities.
 //! * Vertical blanks on the embedder's clock: vblank `k` falls at
@@ -34,6 +36,9 @@
 //!   names only PRIME among its buffer requests: this is a difference by that documentation.
 //! * Bounds of its own where Linux has only memory: handles, framebuffers, blobs and blob bytes
 //!   per file, and the objects and property assignments of one commit.
+//! * Writes into the shown buffer appear at the next commit or `DIRTYFB`, not at every vblank.
+//! * `DIRTYFB` answers 0 and has the shown framebuffer taken again at the next vblank. vkms has
+//!   no dirty hook, so Linux answers it `ENOSYS` there (from knowledge, unchecked).
 //!
 //! # From knowledge of Linux, unchecked against it
 //!
@@ -42,11 +47,15 @@
 //! it, or of a CRTC off before and after (`EINVAL`); a non-blocking commit while one is to be
 //! shown (`EBUSY`); `WAIT_VBLANK` with the CRTC off (`EINVAL`), giving up after 3 s (`EBUSY`) and
 //! ended with success by the CRTC turned off; a blocking commit's wait not interrupted by a
-//! signal; 4096 bytes of events a file (`ENOMEM`).
-//! * Writes into the shown buffer appear at the next commit or `DIRTYFB`, not at every vblank.
+//! signal; 4096 bytes of events a file (`ENOMEM`). `SETCRTC`: coordinates past 16 bits (`ERANGE`),
+//! a mode without connectors or connectors without a mode or framebuffer (`EINVAL`), `-1` for
+//! the framebuffer shown; its commit blocks. `PAGE_FLIP`: asynchronous and targeted flips
+//! (`EINVAL`), a CRTC showing nothing (`EBUSY`), another format (`EINVAL`). `DIRTYFB`: clips
+//! and their pointer both or neither, pairs with `ANNOTATE_COPY`, at most 256 (`EINVAL`).
 
 mod atomic;
 mod kms;
+mod legacy;
 #[cfg(test)]
 mod tests;
 pub mod uapi;
@@ -368,8 +377,9 @@ struct Waiter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitKind {
-    /// A blocking commit, made already: the run again only waits for its vblank.
-    Commit,
+    /// A blocking commit by request `nr`, made already: the run again only waits for its
+    /// vblank.
+    Commit { nr: u32 },
     /// `WAIT_VBLANK`: given up at `give_up` (`EBUSY`), ended by the CRTC turned off.
     Vblank { give_up: u64 },
 }
@@ -637,8 +647,8 @@ impl Drm {
         let req = Request::parse(cmd);
         let same = |w: &Waiter, n: u32| (w.file, w.pc, w.arg, req.nr) == (c.file, c.pc, arg, n);
         if let Some(w) = self.waiters.get(&c.tid).copied()
-            && w.kind == WaitKind::Commit
-            && same(&w, nr::MODE_ATOMIC)
+            && let WaitKind::Commit { nr } = w.kind
+            && same(&w, nr)
         {
             if c.now >= w.until {
                 self.waiters.remove(&c.tid);
@@ -731,6 +741,9 @@ impl Drm {
             nr::MODE_OBJ_GETPROPERTIES => done(self.obj_get_properties(c.file, b, env)),
             nr::MODE_ATOMIC => self.atomic(c, arg, b, env),
             nr::WAIT_VBLANK => self.wait_vblank(c, arg, b),
+            nr::MODE_SETCRTC => self.set_crtc(c, arg, b, env),
+            nr::MODE_PAGE_FLIP => self.page_flip(c, arg, b, env),
+            nr::MODE_DIRTYFB => done(self.dirty_fb(b, c.now, env)),
             _ => Err(Errno::EINVAL),
         }
     }

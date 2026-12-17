@@ -3,7 +3,7 @@
 use wasmshim_linux_abi::Errno;
 
 use crate::kms::{self, CRTC, p};
-use crate::uapi::{atomic as fl, event, object, size};
+use crate::uapi::{atomic as fl, event, nr, object, size};
 use crate::{
     Caller, Drm, Env, MAX_ASSIGNMENTS, OnSignal, Outcome, Pending, State, View, WaitKind, Waiter,
     get32, get64, user32, user64,
@@ -88,6 +88,26 @@ impl Drm {
         if flags & fl::TEST_ONLY != 0 {
             return Ok(Outcome::Done(0));
         }
+        self.commit(c, arg, nr::MODE_ATOMIC, st, &asks, flags, user_data, env)
+    }
+
+    /// Makes `st`, checked already, the state: shown at the next free vblank (not before
+    /// `asks`' in-fence signals), with the out-fence and the flip event `flags` ask. A
+    /// non-blocking commit while one is to be shown is `EBUSY`; a blocking one waits for its
+    /// vblank, its note kept for request `nr` (see [`Drm::ioctl`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit(
+        &mut self,
+        c: &Caller,
+        arg: u64,
+        nr: u32,
+        st: State,
+        asks: &Asks,
+        flags: u32,
+        user_data: u64,
+        env: &mut dyn Env,
+    ) -> Result<Outcome, Errno> {
+        let event = flags & fl::PAGE_FLIP_EVENT != 0;
         let nonblock = flags & fl::NONBLOCK != 0;
         if nonblock && !self.pending.is_empty() {
             return Err(Errno::EBUSY);
@@ -120,7 +140,7 @@ impl Drm {
                 pc: c.pc,
                 arg,
                 until: at,
-                kind: WaitKind::Commit,
+                kind: WaitKind::Commit { nr },
             },
         );
         Ok(Outcome::Block {
