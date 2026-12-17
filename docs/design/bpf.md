@@ -228,6 +228,10 @@ not a fresh machine's.
 - `BPF_F_PATH_FD`, `fd_array` and the index forms of a map reference, `syscall` programs, BPF
   tokens and links are not here (`EINVAL`).
 - `SO_ATTACH_FILTER` (classic BPF) is accepted and ignored ([known-issues.md](../known-issues.md)).
+- There is no `/sys/kernel/btf/vmlinux`. A loader built on libbpf fails to open an object whose
+  programs relocate against the kernel's types (CO-RE) or need them (iterators): libbpf finds no
+  kernel BTF and gives `ESRCH` ("No such process"), where a kernel built with
+  `CONFIG_DEBUG_INFO_BTF` loads it. Such a loader goes on with its other objects.
 
 ## What it was written from
 
