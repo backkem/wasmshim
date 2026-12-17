@@ -331,10 +331,17 @@ fn the_settings_under_proc_sys() {
         let jit = "/proc/sys/net/core/bpf_jit_enable";
         assert_eq!(read_text(g, k), "2\n");
         assert_eq!(read_text(g, jit), "1\n");
+        // A description opened before a write reads the new value from its start.
+        let old = g.open(k, O_RDONLY);
+        assert!(old >= 0);
+        assert_eq!(g.read_vec(old, 64), b"2\n");
         assert_eq!(write_text(g, jit, "1\n"), 2);
         assert_eq!(write_text(g, jit, "0\n"), -EINVAL);
         assert_eq!(write_text(g, k, "0\n"), 2);
         assert_eq!(read_text(g, k), "0\n");
+        assert_eq!(g.lseek(old, 0, 0), 0);
+        assert_eq!(g.read_vec(old, 64), b"0\n");
+        g.close(old);
         assert_eq!(write_text(g, k, "1\n"), 2);
         assert_eq!(write_text(g, k, "0\n"), -EPERM);
         assert_eq!(read_text(g, "/proc/sys/net/core/bpf_jit_kallsyms"), "1\n");
