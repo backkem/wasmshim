@@ -76,7 +76,8 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// after a local socket's labels its `SO_PASSCRED`, after its queued stream bytes the
 /// credentials they carry, and after each queued message's sender the credentials it carries.
 /// A local socket's peer's credentials replace the process that made it. 22: after bpf(2)'s
-/// objects the memory of each ring buffer mapped. One version for every build.
+/// objects the memory of each ring buffer mapped. 23: after each process's `oom_score_adj` floor
+/// whether it is dumpable. One version for every build.
 pub const SNAPSHOT_VERSION: u64 = 23;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).

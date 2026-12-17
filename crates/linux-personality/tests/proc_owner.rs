@@ -99,6 +99,41 @@ fn a_process_directory_has_linux_s_modes() {
     });
 }
 
+/// Another process's entries, looked at by its pid (as `ps` does), are that process's owner's,
+/// not the reader's: its directory its effective user's, the rest root's until it is dumpable.
+#[test]
+fn another_process_s_entries_carry_its_owner() {
+    run(|g| {
+        let (_, ready_r, ready_w) = g.pipe2(0);
+        let (_, go_r, go_w) = g.pipe2(0);
+        let child = g.fork(move |g| {
+            ids(g, 1036, 1037);
+            assert_eq!(g.write_all(ready_w, b"1"), 1);
+            assert_eq!(g.read_vec(go_r, 1), b"g");
+            assert_eq!(prctl(g, PR_SET_DUMPABLE, 1), 0);
+            assert_eq!(g.write_all(ready_w, b"2"), 1);
+            assert_eq!(g.read_vec(go_r, 1), b"g");
+            g.exit(0);
+        });
+        let dir = format!("/proc/{child}/");
+        let status = format!("/proc/{child}/status");
+        let fd = format!("/proc/{child}/fd");
+        let task = format!("/proc/{child}/task/{child}");
+        assert_eq!(g.read_vec(ready_r, 1), b"1");
+        assert_eq!(owner(g, &dir), (1036, 1037));
+        assert_eq!(owner(g, &task), (1036, 1037));
+        assert_eq!(owner(g, &status), (0, 0));
+        assert_eq!(owner(g, &fd), (0, 0));
+        assert_eq!(g.write_all(go_w, b"g"), 1);
+        assert_eq!(g.read_vec(ready_r, 1), b"2");
+        for p in [&dir, &status, &fd] {
+            assert_eq!(owner(g, p), (1036, 1037), "{p}");
+        }
+        assert_eq!(g.write_all(go_w, b"g"), 1);
+        assert_eq!(g.wait4(child, 0), (child, 0));
+    });
+}
+
 /// A process that takes other ids is no longer dumpable: its directory is its new effective
 /// user's, the rest root's until it says it is dumpable again. An open entry's `fstat` says
 /// the same.
