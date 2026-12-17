@@ -125,11 +125,12 @@ impl Kernel {
     }
 
     /// `unshare(2)`. Of the namespaces only the mount namespace is made (`EINVAL` for the
-    /// others). `CLONE_THREAD`, `CLONE_SIGHAND`, `CLONE_VM` and `CLONE_FS` of a process with one
-    /// thread change nothing, and of one with more are `EINVAL` (Linux gives a thread its own
-    /// root and working directory for `CLONE_FS`; here they are the process's). `CLONE_NEWNS`
-    /// is taken with threads, as on Linux, but moves the whole process, its other threads with
-    /// it: a thread has no namespace of its own here. `CLONE_FILES` gives the process a descriptor
+    /// others). `CLONE_THREAD`, `CLONE_SIGHAND` and `CLONE_VM` of a process with one thread
+    /// change nothing, and of one with more are `EINVAL`. `CLONE_FS` marks the caller's root
+    /// and working directory its own ([`crate::kernel::LinuxThread::own_fs`], which `setns` asks), and changes
+    /// nothing else: they are the process's here. `CLONE_NEWNS` marks them so too, and is taken
+    /// with threads, as on Linux, but moves the whole process, its other threads with it: a
+    /// thread has no namespace of its own here. `CLONE_FILES` gives the process a descriptor
     /// table of its own if it shares one; `CLONE_SYSVSEM` changes nothing (no process shares
     /// its semaphore adjustments here).
     pub(crate) fn sys_unshare(
@@ -151,7 +152,7 @@ impl Kernel {
         }
         let pid = self.pid_of(tid);
         let threads = self.procs.get(&pid).map_or(0, |p| p.threads.len());
-        let single = clone::CLONE_THREAD | clone::CLONE_SIGHAND | clone::CLONE_VM | clone::CLONE_FS;
+        let single = clone::CLONE_THREAD | clone::CLONE_SIGHAND | clone::CLONE_VM;
         if flags & single != 0 && threads > 1 {
             return Err(Errno::EINVAL);
         }
@@ -167,6 +168,12 @@ impl Kernel {
                 );
                 self.printk(4, line.as_bytes(), host.monotonic_ns());
             }
+        }
+        // Linux gives the caller an `fs_struct` of its own; here it is marked so (docs).
+        if flags & (clone::CLONE_FS | clone::CLONE_NEWNS) != 0
+            && let Some(t) = self.core.tasks.get_mut(&tid)
+        {
+            t.own_fs = true;
         }
         if flags & clone::CLONE_FILES != 0
             && let Some(p) = self.procs.get_mut(&pid)
@@ -356,7 +363,7 @@ impl Kernel {
             return Err(Errno::EPERM);
         }
         let pid = self.pid_of(tid);
-        if self.procs.get(&pid).map_or(0, |p| p.threads.len()) > 1 {
+        if self.shares_fs(tid, pid) {
             return Err(Errno::EINVAL);
         }
         let m = &self.vfs.mounts;
@@ -368,6 +375,20 @@ impl Kernel {
         self.roots_moved = true;
         self.reap_dirs();
         Ok(0)
+    }
+}
+
+impl Kernel {
+    /// Whether thread `tid` of process `pid` shares its root and working directory with
+    /// another thread, as Linux counts it: it has not made them its own, and another thread
+    /// that has not either is there.
+    fn shares_fs(&self, tid: Tid, pid: Pid) -> bool {
+        let own = |t: &Tid| self.core.tasks.get(t).is_some_and(|t| t.own_fs);
+        !own(&tid)
+            && self
+                .procs
+                .get(&pid)
+                .is_some_and(|p| p.threads.iter().any(|t| *t != tid && !own(t)))
     }
 }
 

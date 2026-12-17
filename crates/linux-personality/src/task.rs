@@ -163,6 +163,7 @@ impl Kernel {
         // `copy_seccomp`: the creator's mode, and its filters shared.
         ext.seccomp = seccomp;
         ext.name = name;
+        ext.own_fs = flags & clone::CLONE_FS == 0;
         if flags & clone::CLONE_CHILD_CLEARTID != 0 {
             ext.clear_child_tid = ctid;
         }

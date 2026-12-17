@@ -134,6 +134,7 @@ impl Ckpt for LinuxThread {
         self.name.save(w);
         crate::caps::save_caps(&self.caps, w);
         self.no_new_privs.save(w);
+        self.own_fs.save(w);
     }
     fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
         Ok(Self {
@@ -148,6 +149,7 @@ impl Ckpt for LinuxThread {
             name: Ckpt::load(r)?,
             caps: crate::caps::load_caps(r)?,
             no_new_privs: Ckpt::load(r)?,
+            own_fs: Ckpt::load(r)?,
             seccomp: Default::default(),
         })
     }
@@ -3099,6 +3101,8 @@ pub(crate) mod tests {
         let pid = *k.procs.keys().next().unwrap();
         k.procs.get_mut(&pid).unwrap().cwd = crate::vfs::Loc { mnt, ino: root };
         k.unshare_mnt_ns(pid).unwrap();
+        let tid = *k.procs[&pid].threads.iter().next().unwrap();
+        k.core.tasks.get_mut(&tid).unwrap().own_fs = true;
         let p = &k.procs[&pid];
         let (ns, at) = (p.mnt_ns, p.root);
         assert_ne!(ns, INIT_NS);
@@ -3120,6 +3124,7 @@ pub(crate) mod tests {
         assert_eq!(r.vfs.mounts_text(true, ns, Some(at)), text);
         assert_eq!(r.vfs.mounts_text(true, INIT_NS, None), first);
         assert_eq!(r.procs[&pid].cwd, k.procs[&pid].cwd);
+        assert!(r.core.tasks[&tid].own_fs, "the thread's own fs");
         // The process back in the first namespace without letting go of the second.
         k.procs.get_mut(&pid).unwrap().mnt_ns = INIT_NS;
         let bytes = saved(&mut k);

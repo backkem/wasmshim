@@ -424,31 +424,73 @@ fn a_mount_moves() {
 
 /// A process with threads may take a namespace of its own (Linux implies `CLONE_FS`, which
 /// only `CLONE_THREAD`, `CLONE_SIGHAND` and `CLONE_VM` ask to be alone for). Here the whole
-/// process moves to the copy, its other threads with it; on Linux only the caller does.
-/// Unsharing `CLONE_FS` itself with threads is refused (`EINVAL`).
+/// process moves to the copy, its other threads with it; on Linux only the caller does, and
+/// the kernel's log says so. A thread whose root and working directory are its own (after
+/// `unshare` of `CLONE_NEWNS` or `CLONE_FS`), or the last that shares them, may `setns`; any
+/// other is refused, as on Linux. The sequence a process manager runs (open its namespace,
+/// unshare, setns back) ends where Linux's does.
 #[test]
 fn a_process_with_threads_takes_a_namespace() {
     run(|g| {
-        let (_, r, w) = g.pipe2(0);
+        let (_, to_b, b_in) = g.pipe2(0);
+        let (_, to_c, c_in) = g.pipe2(0);
         let (_, back_r, back_w) = g.pipe2(0);
+        let first = g.open("/proc/self/ns/mnt", O_RDONLY);
+        let first_link = g.readlink("/proc/self/ns/mnt").1;
+        // Thread b: told which namespace to join, answers what setns said and where it is.
         g.spawn_thread(move |g| {
-            assert_eq!(g.read_vec(r, 1), b"x");
-            assert!(
-                points(g).contains(&"/data/t".to_owned()),
-                "moved with the process"
-            );
-            g.write_all(back_w, b"y");
+            loop {
+                let fd = g.read_vec(to_b, 1)[0];
+                if fd == 0 {
+                    break;
+                }
+                let r = setns(g, i64::from(fd), CLONE_NEWNS);
+                let at = g.readlink("/proc/thread-self/ns/mnt").1;
+                g.write_all(back_w, &[u8::from(r == 0), u8::from(r == -EINVAL)]);
+                g.write_all(back_w, &[at.len() as u8]);
+                g.write_all(back_w, &at);
+            }
             g.exit(0);
         });
-        let first = g.open("/proc/self/ns/mnt", O_RDONLY);
-        assert_eq!(unshare(g, CLONE_FS), -EINVAL);
-        assert_eq!(unshare(g, CLONE_NEWNS), 0);
-        // Joining a namespace is refused while another thread shares the caller's fs.
+        // Thread c: unshares CLONE_FS when told.
+        g.spawn_thread(move |g| {
+            assert_eq!(g.read_vec(to_c, 1), b"c");
+            assert_eq!(unshare(g, CLONE_FS), 0);
+            g.write_all(back_w, b"C");
+            assert_eq!(g.read_vec(to_c, 1), b"q");
+            g.exit(0);
+        });
+        let ask_b = |g: &mut Guest, fd: i64| -> (bool, bool, Vec<u8>) {
+            g.write_all(b_in, &[fd as u8]);
+            let r = g.read_vec(back_r, 3);
+            let at = g.read_vec(back_r, r[2] as usize);
+            (r[0] == 1, r[1] == 1, at)
+        };
+        // Three threads share one fs: no setns.
         assert_eq!(setns(g, first, CLONE_NEWNS), -EINVAL);
-        assert_eq!(g.mkdir("/data/t", 0o755), 0);
-        assert_eq!(mount(g, "none", "/data/t", "tmpfs", 0), 0);
-        g.write_all(w, b"x");
-        assert_eq!(g.read_vec(back_r, 1), b"y");
+        assert_eq!(unshare(g, CLONE_NEWNS), 0);
+        let new_link = g.readlink("/proc/self/ns/mnt").1;
+        assert_ne!(new_link, first_link);
+        let new = g.open("/proc/self/ns/mnt", O_RDONLY);
+        // Thread b moved with the process (on Linux it would not have).
+        let (_, _, at) = ask_b(g, new);
+        assert_eq!(at, new_link, "b in the new namespace");
+        // The caller unshared: back to the first, the whole process with it.
+        assert_eq!(setns(g, first, CLONE_NEWNS), 0);
+        assert_eq!(g.readlink("/proc/self/ns/mnt").1, first_link);
+        // b and c still share: b may not.
+        let (ok, einval, at) = ask_b(g, new);
+        assert!(!ok && einval, "b shares with c");
+        assert_eq!(at, first_link);
+        // c makes its own; b is the last that shares, and may.
+        g.write_all(c_in, b"c");
+        assert_eq!(g.read_vec(back_r, 1), b"C");
+        let (ok, _, at) = ask_b(g, new);
+        assert!(ok, "the last that shares");
+        assert_eq!(at, new_link);
+        assert_eq!(g.readlink("/proc/self/ns/mnt").1, new_link);
+        g.write_all(b_in, &[0]);
+        g.write_all(c_in, b"q");
         // The kernel's log says the whole process moved.
         let kmsg = g.open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
         assert!(kmsg >= 0);
@@ -460,7 +502,7 @@ fn a_process_with_threads_takes_a_namespace() {
                 break;
             }
             let rec = g.bytes(buf, n);
-            said |= String::from_utf8_lossy(&rec).contains("moved all 2 threads");
+            said |= String::from_utf8_lossy(&rec).contains("moved all 3 threads");
         }
         assert!(said, "the kernel's log says so");
         g.exit(0);
