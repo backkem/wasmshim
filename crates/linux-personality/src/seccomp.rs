@@ -84,6 +84,14 @@ impl Kernel {
         let ret = match &t.seccomp {
             Seccomp::Off => return None,
             Seccomp::Strict if STRICT_ALLOWED.contains(&frame.number) => return None,
+            // The calling thread ends; the process, killed by SIGKILL, only with its last.
+            Seccomp::Strict if self.procs.get(&pid).is_some_and(|p| p.threads.len() > 1) => {
+                host.diag(&format!(
+                    "[{pid}] thread {tid} killed by SIGKILL: system call {} in seccomp's strict mode",
+                    frame.number
+                ));
+                return Some(Flow::ExitThread(0));
+            }
             Seccomp::Strict => {
                 host.diag(&format!(
                     "[{pid}] killed by SIGKILL: system call {} in seccomp's strict mode",

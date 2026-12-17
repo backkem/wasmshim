@@ -292,6 +292,25 @@ fn trap_sends_sigsys_with_the_call() {
     });
 }
 
+/// Strict mode is the calling thread's: a call it forbids ends that thread, and the process
+/// (killed by `SIGKILL`) only when it is the last.
+#[test]
+fn strict_mode_ends_the_thread() {
+    run(|g| {
+        let st = in_child(g, |g| {
+            g.spawn_thread(|g| {
+                assert_eq!(prctl(g, PR_SET_SECCOMP, &[1]), 0);
+                g.syscall(Sysno::getpid, &[]);
+                unreachable!("the thread was killed");
+            });
+            g.nanosleep(100_000_000);
+            assert_eq!(status(g, "/proc/self/status", "Threads"), "1");
+            assert_eq!(prctl(g, PR_GET_SECCOMP, &[]), 0, "the other thread's mode");
+        });
+        assert_eq!(st, 0);
+    });
+}
+
 #[test]
 fn kill_thread_ends_one_thread() {
     run(|g| {

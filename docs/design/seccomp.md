@@ -35,7 +35,7 @@ run as before, with the same instruction counts.
 
 | Call | What it does |
 |---|---|
-| `seccomp(SECCOMP_SET_MODE_STRICT, 0, NULL)` | Strict mode for the calling thread: `read`, `write`, `exit` and `rt_sigreturn` only; any other call kills the process with `SIGKILL`. Other flags or arguments are `EINVAL`; a thread with filters cannot change mode (`EINVAL`). |
+| `seccomp(SECCOMP_SET_MODE_STRICT, 0, NULL)` | Strict mode for the calling thread: `read`, `write`, `exit` and `rt_sigreturn` only; any other call ends the thread, and the process (killed by `SIGKILL`) when it is the last. Other flags or arguments are `EINVAL`; a thread with filters cannot change mode (`EINVAL`). |
 | `seccomp(SECCOMP_SET_MODE_FILTER, flags, prog)` | Checks, in Linux's order: the flags (`EINVAL` for an unknown one, `TSYNC` with `NEW_LISTENER` without `TSYNC_ESRCH`, `WAIT_KILLABLE_RECV` without `NEW_LISTENER`), the `sock_fprog` (`EFAULT`), its length (1 to 4096, `EINVAL`), `no_new_privs` or `CAP_SYS_ADMIN` (`EACCES`), the instructions (`EFAULT`), the program (`EINVAL`), the mode (`EINVAL` in strict mode), the total length (`ENOMEM`), and with `TSYNC` every other thread of the process (its filters must be the caller's or older ones of them; else the first such thread's id, or `ESRCH` with `TSYNC_ESRCH`). Then adds the filter to the caller's, with `TSYNC` to every thread's, which also get the caller's `no_new_privs`. `LOG` and `SPEC_ALLOW` are taken and change nothing. |
 | `seccomp(SECCOMP_GET_ACTION_AVAIL, 0, &action)` | 0 for the eight actions, `EOPNOTSUPP` for anything else (an action with data included). |
 | `seccomp(SECCOMP_GET_NOTIF_SIZES, 0, &sizes)` | 80, 24, 64. |
@@ -116,8 +116,9 @@ and `Documentation/networking/filter.rst`, and the headers `<linux/seccomp.h>`,
 `<linux/filter.h>` and `<linux/bpf_common.h>`. The opcodes seccomp takes, the order of its
 checks, the priority among actions, what a division by zero answers and what a `TRAP` leaves
 in `x0` came from general knowledge of the kernel and were then checked against Linux 6.12
-(below). Not checked: that a restarted call asks the filters again, and `KILL_THREAD` of a thread
-that is not the last while others wait in a system call.
+(below). Not checked: that a restarted call asks the filters again, that strict mode ends only the
+thread when others remain, and `KILL_THREAD` of a thread that is not the last while others wait in
+a system call.
 
 ## Checked against Linux
 
