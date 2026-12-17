@@ -55,26 +55,29 @@ fn mount_flags(ms: u64) -> u32 {
         (MS_NODEV, flags::NODEV),
         (MS_NOEXEC, flags::NOEXEC),
         (MS_NOSYMFOLLOW, flags::NOSYMFOLLOW),
-        (MS_NODIRATIME, flags::NODIRATIME),
     ] {
         if ms & m != 0 {
             f |= x;
         }
     }
-    f | atime_flags(ms).unwrap_or(flags::RELATIME)
+    f | atime_flags(ms)
 }
 
-/// The access time mode `flags` names, if any: `relatime` unless `noatime` or `strictatime`.
-fn atime_flags(ms: u64) -> Option<u32> {
-    if ms & MS_NOATIME != 0 {
-        Some(flags::NOATIME)
-    } else if ms & MS_STRICTATIME != 0 {
-        Some(0)
-    } else if ms & MS_RELATIME != 0 {
-        Some(flags::RELATIME)
+/// The access time mode `ms` gives: `relatime` unless `noatime`, `nodiratime` with either,
+/// and `strictatime` taking away `relatime` and `noatime` both (it wins over `noatime`).
+fn atime_flags(ms: u64) -> u32 {
+    let mut f = if ms & MS_NOATIME != 0 {
+        flags::NOATIME
     } else {
-        None
+        flags::RELATIME
+    };
+    if ms & MS_NODIRATIME != 0 {
+        f |= flags::NODIRATIME;
     }
+    if ms & MS_STRICTATIME != 0 {
+        f &= !(flags::RELATIME | flags::NOATIME);
+    }
+    f
 }
 
 /// A number as mount options give them: decimal, or octal with a leading 0 for a mode.
@@ -432,8 +435,8 @@ impl Kernel {
             return Err(Errno::EINVAL);
         };
         // Unless the call names an access time mode, the mount keeps its own.
-        let atime_mask = flags::NOATIME | flags::RELATIME;
-        let keep = ms & (MS_NOATIME | MS_RELATIME | MS_STRICTATIME) == 0;
+        let atime_mask = flags::NOATIME | flags::NODIRATIME | flags::RELATIME;
+        let keep = ms & (MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME) == 0;
         let mut new = mount_flags(ms) & !atime_mask;
         new |= if keep {
             m.flags & atime_mask

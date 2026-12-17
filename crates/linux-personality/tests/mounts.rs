@@ -998,3 +998,41 @@ fn no_xdev_refuses_an_absolute_link_out_of_a_mount() {
         g.exit(0);
     });
 }
+
+/// The access time mode: `strictatime` wins over `noatime`; `nodiratime` goes with the mode,
+/// kept by a remount that names none and replaced by one that names any.
+#[test]
+fn a_remount_keeps_the_whole_access_time_mode() {
+    const MS_NOATIME: u64 = 1024;
+    const MS_NODIRATIME: u64 = 2048;
+    const MS_STRICTATIME: u64 = 1 << 24;
+    let opts = |g: &mut Guest| -> String {
+        let mounts = read(g, -100, "/proc/self/mounts").unwrap();
+        let line = mounts.lines().find(|l| l.contains(" /data/m ")).unwrap();
+        line.split(' ').nth(3).unwrap().to_string()
+    };
+    run(move |g| {
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(
+            mount(g, "x", "/data/m", "tmpfs", MS_NOATIME | MS_STRICTATIME, ""),
+            0
+        );
+        assert_eq!(opts(g), "rw");
+        assert_eq!(
+            mount(g, "x", "/data/m", "tmpfs", MS_REMOUNT | MS_NODIRATIME, ""),
+            0
+        );
+        assert_eq!(opts(g), "rw,nodiratime,relatime");
+        assert_eq!(
+            mount(g, "x", "/data/m", "tmpfs", MS_REMOUNT | MS_NOSUID, ""),
+            0
+        );
+        assert_eq!(opts(g), "rw,nosuid,nodiratime,relatime");
+        assert_eq!(
+            mount(g, "x", "/data/m", "tmpfs", MS_REMOUNT | MS_NOATIME, ""),
+            0
+        );
+        assert_eq!(opts(g), "rw,noatime");
+        g.exit(0);
+    });
+}
