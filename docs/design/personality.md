@@ -67,22 +67,32 @@ of at least 1 (`EINVAL` otherwise), and a checkpoint keeps it.
 is none of is `ENODEV`); every inode belongs to one superblock, whose device number `stat`
 reports. A tmpfs takes tmpfs(5)'s `size` (with a suffix or a share of `MemTotal`), `nr_inodes`,
 `mode`, `uid` and `gid`, its defaults those Linux derives for this machine's 4 GiB (2 GiB,
-524288 inodes, 01777); proc takes `hidepid` and `gid`; devpts `mode`, `ptmxmode` and `gid`. An
+524288 inodes, 01777; a `size` or `nr_inodes` of 0 is no bound); proc takes `hidepid` and `gid`,
+which it keeps and lists but which hide nothing yet; devpts `mode`, `ptmxmode` and `gid`. An
 option a type does not take is `EINVAL`. Every proc mount is a superblock of its own; sysfs and
 devpts have one each, which a second mount shows again. The flags `MS_RDONLY`, `MS_NOSUID`,
 `MS_NODEV`, `MS_NOEXEC`, `MS_NOSYMFOLLOW`, `MS_NODIRATIME` and the access time modes are kept
-per mount (`relatime` unless another is named). `MS_REMOUNT` changes a superblock's options and
+per mount. The access time mode is `relatime` unless `noatime` is named, `strictatime` taking
+away both (it wins over `noatime`), `nodiratime` going with either; a remount that names no mode
+keeps the mount's whole mode, `nodiratime` with it. `nosymfollow`: a symbolic link met in such a
+mount, in the middle of a path or at its end, is not followed (`ELOOP`), nor are proc's `self`,
+`thread-self` and magic links in a proc mounted so; what counts is the mount the link is in, and
+reading a link still works. `MS_REMOUNT` changes a superblock's options and
 read-only state (`EBUSY` while one of its files is open for writing; a tmpfs's `size` or
 `nr_inodes` below what it holds is `EINVAL`) and the mount's flags, or with `MS_BIND` the mount's
 flags alone; its target must be a mount's root (`EINVAL`). `MS_BIND`, `MS_MOVE` and the
 propagation flags are `EINVAL` for now. `umount2(2)` takes a mount's root (`EINVAL` otherwise;
 `/` is `EBUSY`): busy (`EBUSY`) while a mount is under it, a working directory or a descriptor is
-on it, or a file of its superblock is open and no other mount shows it; `MNT_DETACH` takes it
-out of the tree at once and keeps it while it is used, then frees it and, when no mount shows
+through it (in a descriptor table or in flight, `SCM_RIGHTS`), or a file of its superblock is
+open and no other mount shows it; `MNT_DETACH` takes it, and every mount under it, out of the
+tree at once and keeps it while it is used, then frees it and, when no mount shows
 its superblock, the superblock's files; `MNT_EXPIRE` marks it the first time (`EAGAIN`) and
 unmounts it the second if it is not busy, the mark kept until then (Linux clears it when the
 mount is used; here nothing clears it, and a restore does); `MNT_FORCE` is an ordinary unmount
-(no type here has a forced one). `MNT_EXPIRE` with `MNT_FORCE` or `MNT_DETACH` is `EINVAL`. An
+(no type here has a forced one). `MNT_EXPIRE` with `MNT_FORCE` or `MNT_DETACH` is `EINVAL`. A mount
+out of the tree is no longer unmounted or remounted, and nothing is mounted in it (`EINVAL`).
+When a superblock goes, each inotify watch on one of its inodes hears `IN_UNMOUNT`, then
+`IN_IGNORED`, and ends (inotify(7)). An
 open file or directory of proc or sysfs keeps its mount as one of the VFS does; a file mapped
 from a mount does not keep it busy. A tmpfs holds at most its `size` in bytes of file data
 (counted in bytes, not in pages as Linux counts them) and its `nr_inodes` inodes, its root among
@@ -91,8 +101,8 @@ again. Its bytes count against the bound on all written files as well (Limits); 
 bytes moved into a page cache object (mapped shared) no longer counts against its tmpfs.
 
 A mountpoint is busy: `rmdir`, `unlink` and `rename` of it or onto it are `EBUSY`. A mountpoint
-is a directory as one mount shows it (mount and inode); only directories are mountpoints until
-bind mounts, so a file's other names are no question yet. A read-only mount, or one whose
+is an inode a mount is on, through whichever mount it is reached; only directories are
+mountpoints until bind mounts, so a file's other names are no question yet. A read-only mount, or one whose
 superblock is read-only, refuses every change to its files with `EROFS`: opening one for writing
 or with `O_TRUNC` (a device is opened for writing all the same), `truncate`, `chmod`, `chown`,
 `utimensat`, `setxattr`, `removexattr`, and making, removing or renaming a name. A remount that

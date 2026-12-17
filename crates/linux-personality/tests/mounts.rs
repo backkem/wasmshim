@@ -1135,3 +1135,33 @@ fn thirty_thousand_mounts() {
         g.exit(0);
     });
 }
+
+/// A watch on a file system's inode hears `IN_UNMOUNT` when the file system goes, then
+/// `IN_IGNORED`, and ends (inotify(7)).
+#[test]
+fn an_unmount_ends_a_watch() {
+    const IN_UNMOUNT: u32 = 0x2000;
+    const IN_IGNORED: u32 = 0x8000;
+    run(|g| {
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, ""), 0);
+        assert_eq!(g.mkdir("/data/m/d", 0o755), 0);
+        let fd = g.syscall(Sysno::inotify_init1, &[0o4000]);
+        assert!(fd >= 0);
+        let p = g.cstr("/data/m/d");
+        let wd = g.syscall(Sysno::inotify_add_watch, &[fd as u64, p, 0x100]);
+        assert!(wd >= 0);
+        assert_eq!(umount(g, "/data/m", 0), 0);
+        let buf = g.alloc(256);
+        assert_eq!(g.read(fd, buf, 256), 32);
+        let ev = g.bytes(buf, 32usize);
+        let field = |at: usize| u32::from_le_bytes(ev[at..at + 4].try_into().unwrap());
+        assert_eq!((field(0), field(4)), (wd as u32, IN_UNMOUNT));
+        assert_eq!((field(16), field(20)), (wd as u32, IN_IGNORED));
+        assert_eq!(
+            g.syscall(Sysno::inotify_rm_watch, &[fd as u64, wd as u64]),
+            -EINVAL
+        );
+        g.exit(0);
+    });
+}

@@ -295,7 +295,7 @@ impl Kernel {
                     parent,
                 } => {
                     let isdir = if isdir { IN_ISDIR } else { 0 };
-                    let selfish = mask & (IN_DELETE_SELF | IN_MOVE_SELF) != 0;
+                    let selfish = mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT) != 0;
                     // Linux tells the parent's watchers (by name) first, then the inode's own.
                     if let Some((dir, name)) = parent {
                         targets.push((dir, mask | isdir, 0, name));
@@ -322,14 +322,18 @@ impl Kernel {
                     };
                     let bits = mask & IN_ALL_EVENTS;
                     let deleted = mask & IN_DELETE_SELF != 0;
-                    if bits & wmask == 0 && !deleted {
+                    // Its file system gone, a watch hears so whatever it asked for, and ends.
+                    let unmounted = mask & IN_UNMOUNT != 0;
+                    if bits & wmask == 0 && !deleted && !unmounted {
                         continue;
                     }
-                    if bits & wmask != 0 {
+                    if unmounted {
+                        i.push(wd, IN_UNMOUNT, 0, b"");
+                    } else if bits & wmask != 0 {
                         i.push(wd, mask & (wmask | IN_ISDIR), cookie, &name);
                     }
                     // A deleted inode, or a one-shot watch that fired, ends the watch.
-                    if deleted || wmask & IN_ONESHOT != 0 {
+                    if deleted || unmounted || wmask & IN_ONESHOT != 0 {
                         i.watches.remove(&wd);
                         i.push(wd, IN_IGNORED, 0, b"");
                         drop(i);

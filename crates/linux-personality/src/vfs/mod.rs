@@ -1504,6 +1504,10 @@ impl Vfs {
                 _ => {}
             }
         }
+        // Each watch on one of its inodes hears `IN_UNMOUNT` and ends (inotify(7)).
+        for &ino in &seen {
+            self.note(ino, fsmask::IN_UNMOUNT);
+        }
         for ino in seen {
             self.dead_dirs.remove(&ino);
             self.forget(ino);
@@ -1515,6 +1519,9 @@ impl Vfs {
                 .filter(|i| i.sb == sb)
                 .map(|i| i.ino)
                 .collect();
+            for &ino in &left {
+                self.note(ino, fsmask::IN_UNMOUNT);
+            }
             for ino in left {
                 self.dead_dirs.remove(&ino);
                 self.forget(ino);
@@ -2148,7 +2155,8 @@ impl Vfs {
         if self.events.is_none() {
             return;
         }
-        let selfish = mask & (fsmask::IN_DELETE_SELF | fsmask::IN_MOVE_SELF) != 0;
+        let selfish =
+            mask & (fsmask::IN_DELETE_SELF | fsmask::IN_MOVE_SELF | fsmask::IN_UNMOUNT) != 0;
         let parent = if selfish {
             None
         } else {
