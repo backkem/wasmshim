@@ -2,9 +2,10 @@
 //! `BPF_LINK_CREATE`, `BPF_RAW_TRACEPOINT_OPEN`, `SO_ATTACH_BPF` on a socket) asks
 //! [`admit`], and nothing attaches a program anywhere else.
 //!
-//! The attach points that exist here are in [`ATTACHABLE`]: a cgroup's hooks of socket
-//! creation and of `getsockopt` and `setsockopt`, whose programs run, and its per-packet hooks
-//! and `sock_ops`, whose programs are attached and never run (no packet passes through this
+//! The attach points that exist here are in [`ATTACHABLE`]: a cgroup's hooks of a socket's
+//! creation and release, `bind` (before and after), `connect`, a UDP send to an address and a
+//! UDP receive's source, `getsockopt` and `setsockopt`, whose programs run, and its per-packet
+//! hooks and `sock_ops`, whose programs are attached and never run (no packet passes through this
 //! kernel, and no TCP segment is made in it). Any other point is refused: one that does not
 //! exist here (a tracepoint by name) is `ENOENT`, as Linux answers for a name it does not know;
 //! a hook that exists here (a cgroup's other hooks, a socket's filter) and would run the
@@ -51,6 +52,32 @@ pub const INET_EGRESS: u32 = 1;
 pub const INET_SOCK_CREATE: u32 = 2;
 /// `BPF_CGROUP_SOCK_OPS`: a `sock_ops` program, of TCP's segments and states.
 pub const SOCK_OPS: u32 = 3;
+/// `BPF_CGROUP_INET4_BIND`: address programs, before `bind()`.
+pub const INET4_BIND: u32 = 8;
+/// The same, of IPv6.
+pub const INET6_BIND: u32 = 9;
+/// `BPF_CGROUP_INET4_CONNECT`: address programs, before
+/// `connect()`.
+pub const INET4_CONNECT: u32 = 10;
+/// The same, of IPv6.
+pub const INET6_CONNECT: u32 = 11;
+/// `BPF_CGROUP_INET4_POST_BIND`: socket programs, after
+/// `bind()`.
+pub const INET4_POST_BIND: u32 = 12;
+/// The same, of IPv6.
+pub const INET6_POST_BIND: u32 = 13;
+/// `BPF_CGROUP_UDP4_SENDMSG`: address programs, of a UDP send
+/// to an address.
+pub const UDP4_SENDMSG: u32 = 14;
+/// The same, of IPv6.
+pub const UDP6_SENDMSG: u32 = 15;
+/// `BPF_CGROUP_UDP4_RECVMSG`: address programs, of the source a
+/// UDP receive reports.
+pub const UDP4_RECVMSG: u32 = 19;
+/// The same, of IPv6.
+pub const UDP6_RECVMSG: u32 = 20;
+/// `BPF_CGROUP_INET_SOCK_RELEASE`: a socket program, at a socket's last close.
+pub const INET_SOCK_RELEASE: u32 = 34;
 /// `BPF_CGROUP_GETSOCKOPT`: an option program, after `getsockopt`'s own answer.
 pub const GETSOCKOPT: u32 = 21;
 /// `BPF_CGROUP_SETSOCKOPT`: an option program, before `setsockopt` is carried out.
@@ -75,11 +102,55 @@ pub const ATTACHABLE: &[Attachable] = &[
         runs: false,
     },
     Attachable::Cgroup {
+        attach_type: INET4_BIND,
+        runs: true,
+    },
+    Attachable::Cgroup {
+        attach_type: INET6_BIND,
+        runs: true,
+    },
+    Attachable::Cgroup {
+        attach_type: INET4_CONNECT,
+        runs: true,
+    },
+    Attachable::Cgroup {
+        attach_type: INET6_CONNECT,
+        runs: true,
+    },
+    Attachable::Cgroup {
+        attach_type: INET4_POST_BIND,
+        runs: true,
+    },
+    Attachable::Cgroup {
+        attach_type: INET6_POST_BIND,
+        runs: true,
+    },
+    Attachable::Cgroup {
+        attach_type: UDP4_SENDMSG,
+        runs: true,
+    },
+    Attachable::Cgroup {
+        attach_type: UDP6_SENDMSG,
+        runs: true,
+    },
+    Attachable::Cgroup {
+        attach_type: UDP4_RECVMSG,
+        runs: true,
+    },
+    Attachable::Cgroup {
+        attach_type: UDP6_RECVMSG,
+        runs: true,
+    },
+    Attachable::Cgroup {
         attach_type: GETSOCKOPT,
         runs: true,
     },
     Attachable::Cgroup {
         attach_type: SETSOCKOPT,
+        runs: true,
+    },
+    Attachable::Cgroup {
+        attach_type: INET_SOCK_RELEASE,
         runs: true,
     },
 ];

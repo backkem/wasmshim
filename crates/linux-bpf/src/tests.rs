@@ -971,9 +971,9 @@ fn points_that_are_not_here_take_nothing() {
     let a = Attr8::new(16).u64(0, name).u32(8, raw);
     assert_eq!(w.call(cmd::RAW_TRACEPOINT_OPEN, &a.0), Err(Errno::ENOENT));
     let skb = w.load(8, &ret0()).unwrap();
-    // A socket program of a hook not here (post-bind).
-    let post = w.load(9, &ret0()).unwrap();
-    let a = Attr8::new(28).u32(0, 99).u32(4, post).u32(8, 12);
+    // An address program of a hook not here (getpeername).
+    let peer = w.load_as(18, 29, &ret0()).unwrap();
+    let a = Attr8::new(28).u32(0, 99).u32(4, peer).u32(8, 29);
     assert_eq!(w.call(cmd::PROG_ATTACH, &a.0), Err(Errno::EOPNOTSUPP));
     let a = Attr8::new(28).u32(0, 99).u32(4, skb).u32(8, 34);
     assert_eq!(w.call(cmd::PROG_ATTACH, &a.0), Err(Errno::EINVAL));

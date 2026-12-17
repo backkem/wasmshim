@@ -1,8 +1,9 @@
 //! Where a socket call runs the programs attached to its cgroup (the `bpf` feature): at
-//! `socket()` of an `AF_INET` or `AF_INET6` socket, after `getsockopt`'s own answer and before
-//! `setsockopt` is carried out. The programs and their rules are
-//! [`wasmshim_linux_bpf`]'s ([`Bpf::run_hook`]); here are a socket's facts, its group, the
-//! memory of the ring buffers its programs write, and what their answer does to the call.
+//! `socket()` of an `AF_INET` or `AF_INET6` socket and at its last close; at `bind()` (before
+//! and after), `connect()`, a UDP send to an address and a UDP receive that reports its source;
+//! after `getsockopt`'s own answer and before `setsockopt` is carried out. The programs and their
+//! rules are [`wasmshim_linux_bpf`]'s ([`Bpf::run_hook`]); here are a socket's facts, its group,
+//! the memory of the ring buffers its programs write, and what their answer does to the call.
 //!
 //! A call pays nothing for this while no program that runs is attached anywhere: each hook
 //! tests one bit of [`Bpf::attached`] before anything else, and looks up no group and makes
@@ -12,17 +13,17 @@
 //! [`Bpf::attached`]: wasmshim_linux_bpf::Bpf::attached
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV6};
 
 use wasmshim_linux_abi::Errno;
-use wasmshim_linux_bpf::ctx::{Sock, Sockopt};
+use wasmshim_linux_bpf::ctx::{Sock, SockAddr, Sockopt};
 use wasmshim_linux_bpf::{Context, Hooked, ObjId, RunEnv, Task, attach};
 use wasmshim_linux_cgroup::GroupId;
 
 use crate::fd::{FileKind, FileRef};
 use crate::kernel::{Kernel, Tid, WaitKey};
 use crate::net::Proto;
-use crate::objects::unix::{SockName, UnixSocket};
+use crate::objects::unix::{SockName, UnixRef, UnixSocket};
 use crate::syscall::{OptSrc, SysResult};
 use crate::uaccess::{read_bytes, write_bytes, write_u32};
 
@@ -69,8 +70,34 @@ fn put_addr(a: SocketAddr, ip4: &mut [u8; 4], ip6: &mut [u8; 16]) -> u16 {
     a.port()
 }
 
+/// A socket of the host's network (the network half of an `AF_INET` or `AF_INET6` socket,
+/// or one accepted there) as a program sees it.
+pub(crate) fn net_facts(b: &crate::net::NetSocket) -> Sock {
+    let (ty, protocol) = match b.proto {
+        Proto::Tcp => (1, 6),
+        Proto::Udp => (2, 17),
+        Proto::Icmp if b.v6 => (2, 58),
+        Proto::Icmp => (2, 1),
+    };
+    let mut s = Sock {
+        cookie: b.id,
+        family: if b.v6 { 10 } else { 2 },
+        ty,
+        protocol,
+        rx_queue_mapping: -1,
+        ..Sock::default()
+    };
+    if let Some(a) = b.local {
+        s.src_port = put_addr(a, &mut s.src_ip4, &mut s.src_ip6);
+    }
+    if let Some(a) = b.remote {
+        s.dst_port = put_addr(a, &mut s.dst_ip4, &mut s.dst_ip6);
+    }
+    s
+}
+
 /// An in-kernel socket as a program sees it.
-fn unix_facts(b: &UnixSocket) -> Sock {
+pub(crate) fn unix_facts(b: &UnixSocket) -> Sock {
     let mut s = Sock {
         cookie: b.id,
         family: u32::from(b.family),
@@ -138,14 +165,56 @@ impl Kernel {
         g
     }
 
-    /// Socket `id`'s last description is closed: what programs kept for it goes.
-    pub(crate) fn bpf_sock_closed(&mut self, id: u64) {
+    /// Descriptions are let go of by `tid`'s call from here until [`Kernel::bpf_closing_done`]: a
+    /// socket's release programs run as it. Nothing is looked up while no socket is kept.
+    pub(crate) fn bpf_closing(&mut self, tid: Tid) {
         if self.bpf_socks.is_empty() {
             return;
         }
-        if self.bpf_socks.remove(&id).is_some() {
-            self.bpf.sock_gone(id);
+        let tgid = self.pid_of(tid);
+        let Some(p) = self.procs.get(&tgid) else {
+            return;
+        };
+        self.bpf_closer = Some(Task {
+            pid: tid,
+            tgid,
+            uid: p.creds.ruid,
+            gid: p.creds.rgid,
+            now_ns: 0,
+        });
+    }
+
+    /// The call that let go of descriptions is over.
+    pub(crate) fn bpf_closing_done(&mut self) {
+        if self.bpf_closer.is_some() {
+            self.bpf_closer = None;
         }
+    }
+
+    /// Socket `id`'s last description is closed: the release programs of its group run on
+    /// `facts` (an `AF_INET` or `AF_INET6` socket's), and what programs kept for it goes. They
+    /// run as the task whose call closed it ([`Kernel::bpf_closing`]), or as the kernel (pid 0)
+    /// where none is named. A socket whose group was never kept (made while nothing was attached, and no program ran for it)
+    /// runs none.
+    pub(crate) fn bpf_sock_closed(&mut self, id: u64, facts: impl FnOnce() -> Option<Sock>) {
+        if self.bpf_socks.is_empty() {
+            return;
+        }
+        let Some(g) = self.bpf_socks.remove(&id) else {
+            return;
+        };
+        if self.bpf.attached() & 1 << attach::INET_SOCK_RELEASE != 0
+            && let Some(sock) = facts()
+            && matches!(sock.family, 2 | 10)
+        {
+            let task = Task {
+                now_ns: self.core.slice_now,
+                ..self.bpf_closer.unwrap_or_default()
+            };
+            // A release cannot be refused: the programs' answer is not asked.
+            self.bpf_run(g, task, attach::INET_SOCK_RELEASE, &mut Context::Sock(sock));
+        }
+        self.bpf.sock_gone(id);
     }
 
     /// Runs the programs attached for `attach_type` for socket `id` on `ctx`: what they
@@ -153,6 +222,19 @@ impl Kernel {
     /// they wrote wake their readers.
     fn bpf_hook(&mut self, tid: Tid, id: u64, attach_type: u32, ctx: &mut Context) -> Hooked {
         let g = self.bpf_sock_group(tid, id);
+        let creds = self.creds(tid);
+        let task = Task {
+            pid: tid,
+            tgid: self.pid_of(tid),
+            uid: creds.ruid,
+            gid: creds.rgid,
+            now_ns: self.core.slice_now,
+        };
+        self.bpf_run(g, task, attach_type, ctx)
+    }
+
+    /// Runs the programs attached for `attach_type` for group `g` on `ctx`, as `task`.
+    fn bpf_run(&mut self, g: GroupId, task: Task, attach_type: u32, ctx: &mut Context) -> Hooked {
         let chain = self.bpf_chain(g);
         let mut rings = BTreeMap::new();
         for (obj, bytes) in self.bpf.hook_rings(&chain, attach_type) {
@@ -160,15 +242,7 @@ impl Kernel {
                 rings.insert(obj, mem);
             }
         }
-        let creds = self.creds(tid);
-        let now = self.core.slice_now;
-        let task = Task {
-            pid: tid,
-            tgid: self.pid_of(tid),
-            uid: creds.ruid,
-            gid: creds.rgid,
-            now_ns: now,
-        };
+        let now = task.now_ns;
         let mut env = HookRings(rings);
         let h = self.bpf.run_hook(&chain, attach_type, ctx, task, &mut env);
         drop(env);
@@ -192,30 +266,7 @@ impl Kernel {
         let f = file.borrow();
         Some(match &f.kind {
             FileKind::Unix(u) => unix_facts(&u.borrow()),
-            FileKind::Inet(n) => {
-                let b = n.borrow();
-                let (ty, protocol) = match b.proto {
-                    Proto::Tcp => (1, 6),
-                    Proto::Udp => (2, 17),
-                    Proto::Icmp if b.v6 => (2, 58),
-                    Proto::Icmp => (2, 1),
-                };
-                let mut s = Sock {
-                    cookie: b.id,
-                    family: if b.v6 { 10 } else { 2 },
-                    ty,
-                    protocol,
-                    rx_queue_mapping: -1,
-                    ..Sock::default()
-                };
-                if let Some(a) = b.local {
-                    s.src_port = put_addr(a, &mut s.src_ip4, &mut s.src_ip6);
-                }
-                if let Some(a) = b.remote {
-                    s.dst_port = put_addr(a, &mut s.dst_ip4, &mut s.dst_ip6);
-                }
-                s
-            }
+            FileKind::Inet(n) => net_facts(&n.borrow()),
             FileKind::Netlink(n) => {
                 let b = n.borrow();
                 Sock {
@@ -243,7 +294,7 @@ impl Kernel {
             let mut ctx = Context::Sock(unix_facts(&s.borrow()));
             let h = self.bpf_hook(tid, id, attach::INET_SOCK_CREATE, &mut ctx);
             if h.retval < 0 {
-                self.bpf_sock_closed(id);
+                self.bpf_sock_closed(id, || None);
                 return Err(refusal(h.retval));
             }
             if let Context::Sock(c) = ctx {
@@ -261,7 +312,7 @@ impl Kernel {
         }
         let out = self.install_sock(tid, s, flags);
         if out.is_err() {
-            self.bpf_sock_closed(id);
+            self.bpf_sock_closed(id, || None);
         }
         out
     }
@@ -397,6 +448,156 @@ impl Kernel {
         let src = OptSrc::Kernel(bytes.to_vec());
         self.setsockopt_own(tid, fd, level, opt, &src, n as u64)
     }
+
+    /// Runs the address programs of `attach_type` for `sock` on `to`: the address they left,
+    /// or their refusal. A send program's source address is not taken (the docs say so).
+    fn bpf_addr(
+        &mut self,
+        tid: Tid,
+        sock: Sock,
+        attach_type: u32,
+        to: SocketAddr,
+    ) -> Result<SocketAddr, Errno> {
+        let id = sock.cookie;
+        let mut a = SockAddr {
+            user_family: sock.family,
+            sock,
+            ..SockAddr::default()
+        };
+        a.user_port = put_addr(to, &mut a.user_ip4, &mut a.user_ip6);
+        let mut ctx = Context::SockAddr(a);
+        let h = self.bpf_hook(tid, id, attach_type, &mut ctx);
+        if h.retval < 0 {
+            return Err(refusal(h.retval));
+        }
+        let Context::SockAddr(a) = ctx else {
+            return Err(Errno::EPERM);
+        };
+        Ok(match to {
+            SocketAddr::V4(_) => SocketAddr::from((a.user_ip4, a.user_port)),
+            SocketAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(
+                a.user_ip6.into(),
+                a.user_port,
+                v6.flowinfo(),
+                v6.scope_id(),
+            )),
+        })
+    }
+
+    /// The facts of an in-kernel `AF_INET` or `AF_INET6` socket and the one of a pair of
+    /// attach types (IPv4, IPv6) for its family, if a program is attached for it.
+    fn bpf_addr_hook(&self, s: &UnixRef, pair: (u32, u32)) -> Option<(Sock, u32)> {
+        let m = self.bpf.attached();
+        if m & (1 << pair.0 | 1 << pair.1) == 0 {
+            return None;
+        }
+        let b = s.borrow();
+        let t = match b.family {
+            2 => pair.0,
+            10 => pair.1,
+            _ => return None,
+        };
+        (m & 1 << t != 0 && !b.icmp).then(|| (unix_facts(&b), t))
+    }
+
+    /// `bind()` of an `AF_INET` or `AF_INET6` socket to `to`: the address its bind programs
+    /// leave, or their refusal.
+    pub(crate) fn bpf_bind_addr(
+        &mut self,
+        tid: Tid,
+        s: &UnixRef,
+        to: SocketAddr,
+    ) -> Result<SocketAddr, Errno> {
+        match self.bpf_addr_hook(s, (attach::INET4_BIND, attach::INET6_BIND)) {
+            Some((sock, t)) => self.bpf_addr(tid, sock, t, to),
+            None => Ok(to),
+        }
+    }
+
+    /// After `bind()` of an `AF_INET` or `AF_INET6` socket: its post-bind programs, on the
+    /// socket as it is bound. A refusal takes the bind back.
+    pub(crate) fn bpf_post_bind(&mut self, tid: Tid, s: &UnixRef) -> Result<(), Errno> {
+        let Some((sock, t)) =
+            self.bpf_addr_hook(s, (attach::INET4_POST_BIND, attach::INET6_POST_BIND))
+        else {
+            return Ok(());
+        };
+        let id = sock.cookie;
+        let h = self.bpf_hook(tid, id, t, &mut Context::Sock(sock));
+        if h.retval < 0 {
+            self.unbind_inet(s);
+            return Err(refusal(h.retval));
+        }
+        Ok(())
+    }
+
+    /// `connect()` of an `AF_INET` or `AF_INET6` socket to `to`: the address its connect
+    /// programs leave, or their refusal.
+    pub(crate) fn bpf_connect_addr(
+        &mut self,
+        tid: Tid,
+        s: &UnixRef,
+        to: SockName,
+    ) -> Result<SockName, Errno> {
+        let SockName::Inet(a) = to else {
+            return Ok(to);
+        };
+        match self.bpf_addr_hook(s, (attach::INET4_CONNECT, attach::INET6_CONNECT)) {
+            Some((sock, t)) => self.bpf_addr(tid, sock, t, a).map(SockName::Inet),
+            _ => Ok(SockName::Inet(a)),
+        }
+    }
+
+    /// The UDP socket behind `fd` and the attach type of its family of a pair, if a program is
+    /// attached for it.
+    fn bpf_udp_hook(&self, tid: Tid, fd: u64, pair: (u32, u32)) -> Option<(Sock, u32)> {
+        let m = self.bpf.attached();
+        if m & (1 << pair.0 | 1 << pair.1) == 0 {
+            return None;
+        }
+        let sock = Self::bpf_sock_of(&self.file(tid, fd).ok()?)?;
+        let t = match sock.family {
+            2 => pair.0,
+            10 => pair.1,
+            _ => return None,
+        };
+        (m & 1 << t != 0 && sock.protocol == 17).then_some((sock, t))
+    }
+
+    /// A UDP send to `dest`: the destination its send programs leave, or their refusal. A
+    /// send with no address (on a connected socket) runs none.
+    pub(crate) fn bpf_send_addr(
+        &mut self,
+        tid: Tid,
+        fd: u64,
+        dest: Option<SockName>,
+    ) -> Result<Option<SockName>, Errno> {
+        let Some(SockName::Inet(a)) = dest else {
+            return Ok(dest);
+        };
+        match self.bpf_udp_hook(tid, fd, (attach::UDP4_SENDMSG, attach::UDP6_SENDMSG)) {
+            Some((sock, t)) => Ok(Some(SockName::Inet(self.bpf_addr(tid, sock, t, a)?))),
+            None => Ok(dest),
+        }
+    }
+
+    /// A UDP receive whose caller asked for the source: the source its receive programs
+    /// report. They cannot refuse; one that faults or answers 0 refuses the call, the
+    /// datagram taken.
+    pub(crate) fn bpf_recv_addr(
+        &mut self,
+        tid: Tid,
+        fd: u64,
+        from: Option<SockName>,
+    ) -> Result<Option<SockName>, Errno> {
+        let Some(SockName::Inet(a)) = from else {
+            return Ok(from);
+        };
+        match self.bpf_udp_hook(tid, fd, (attach::UDP4_RECVMSG, attach::UDP6_RECVMSG)) {
+            Some((sock, t)) => Ok(Some(SockName::Inet(self.bpf_addr(tid, sock, t, a)?))),
+            None => Ok(from),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -430,6 +631,12 @@ mod tests {
     const CLOSE: u64 = 57;
     const WRITE: u64 = 64;
     const SOCKET: u64 = 198;
+    const BIND: u64 = 200;
+    const CONNECT: u64 = 203;
+    const GETSOCKNAME: u64 = 204;
+    const GETPEERNAME: u64 = 205;
+    const SENDTO: u64 = 206;
+    const RECVFROM: u64 = 207;
     const SETSOCKOPT: u64 = 208;
     const GETSOCKOPT: u64 = 209;
     const BPF: u64 = 280;
@@ -507,6 +714,16 @@ mod tests {
         call(k, BPF, [8, SCRATCH, 32, 0, 0, 0])
     }
 
+    /// `BPF_PROG_DETACH` of `prog` from the group behind `cg`.
+    fn detach(k: &mut Kernel, cg: u64, prog: u64, at: u32) -> i64 {
+        let mut a = vec![0u8; 32];
+        for (o, v) in [(0, cg as u32), (4, prog as u32), (8, at)] {
+            a[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        put(k, SCRATCH, &a);
+        call(k, BPF, [9, SCRATCH, 32, 0, 0, 0])
+    }
+
     /// A machine with cgroup2 at `/cg`: it, and a descriptor of its root.
     fn with_cgroups() -> (Kernel, u64) {
         let mut k = machine();
@@ -551,13 +768,98 @@ mod tests {
             .count()
     }
 
-    /// A socket, an option set and read, its close.
+    /// A socket, an option set and read, its close; two UDP sockets bound, one connected to
+    /// the other, a datagram each way, their close.
     fn socket_calls(k: &mut Kernel) {
         let s = tcp(k);
         assert!(s >= 0);
         assert_eq!(setopt(k, s, SOL_SOCKET, SO_KEEPALIVE, 1), 0);
         assert_eq!(getopt(k, s, SOL_SOCKET, SO_KEEPALIVE, 4).0, 0);
         assert_eq!(call(k, CLOSE, [s as u64, 0, 0, 0, 0, 0]), 0);
+        let (a, b) = (udp(k), udp(k));
+        assert_eq!(bind(k, a, 5000), 0);
+        assert_eq!(bind(k, b, 5001), 0);
+        assert_eq!(connect(k, b, 5000), 0);
+        assert_eq!(sendto(k, a, 5001), 1);
+        assert_eq!(recvfrom(k, b), (1, 5000));
+        assert_eq!(sendto(k, b, 0), 1);
+        assert_eq!(recvfrom(k, a), (1, 5001));
+        for s in [a, b] {
+            assert_eq!(call(k, CLOSE, [s as u64, 0, 0, 0, 0, 0]), 0);
+        }
+    }
+
+    fn udp(k: &mut Kernel) -> i64 {
+        call(k, SOCKET, [2, 2, 0, 0, 0, 0])
+    }
+
+    /// `127.0.0.1:port` at `at`.
+    fn sin(k: &Kernel, at: u64, port: u16) -> u64 {
+        let mut a = [0u8; 16];
+        a[0] = 2;
+        a[2..4].copy_from_slice(&port.to_be_bytes());
+        a[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        put(k, at, &a);
+        at
+    }
+
+    fn bind(k: &mut Kernel, s: i64, port: u16) -> i64 {
+        let a = sin(k, SCRATCH + 0x400, port);
+        call(k, BIND, [s as u64, a, 16, 0, 0, 0])
+    }
+
+    fn connect(k: &mut Kernel, s: i64, port: u16) -> i64 {
+        let a = sin(k, SCRATCH + 0x400, port);
+        call(k, CONNECT, [s as u64, a, 16, 0, 0, 0])
+    }
+
+    /// One byte to `127.0.0.1:port`, or (port 0) to the socket's peer.
+    fn sendto(k: &mut Kernel, s: i64, port: u16) -> i64 {
+        put(k, SCRATCH + 0x500, b"x");
+        let (a, n) = if port == 0 {
+            (0, 0)
+        } else {
+            (sin(k, SCRATCH + 0x400, port), 16)
+        };
+        call(k, SENDTO, [s as u64, SCRATCH + 0x500, 1, 0, a, n])
+    }
+
+    /// A datagram's length and its source's port.
+    fn recvfrom(k: &mut Kernel, s: i64) -> (i64, u16) {
+        put(k, SCRATCH + 0x600, &16u32.to_le_bytes());
+        let n = call(
+            k,
+            RECVFROM,
+            [
+                s as u64,
+                SCRATCH + 0x500,
+                16,
+                0x40,
+                SCRATCH + 0x610,
+                SCRATCH + 0x600,
+            ],
+        );
+        let p = get(k, SCRATCH + 0x612, 2);
+        (n, u16::from_be_bytes([p[0], p[1]]))
+    }
+
+    /// The port of the socket's own name (`getsockname`) or its peer's (`getpeername`).
+    fn port_of(k: &mut Kernel, s: i64, which: u64) -> u16 {
+        put(k, SCRATCH + 0x700, &16u32.to_le_bytes());
+        put(k, SCRATCH + 0x710, &[0; 16]);
+        call(
+            k,
+            which,
+            [s as u64, SCRATCH + 0x710, SCRATCH + 0x700, 0, 0, 0],
+        );
+        let p = get(k, SCRATCH + 0x712, 2);
+        u16::from_be_bytes([p[0], p[1]])
+    }
+
+    /// An address program that makes the port `port`, then answers `ret`.
+    fn to_port(port: u16, ret: i32) -> Vec<u64> {
+        let be = i32::from(u16::from_le_bytes(port.to_be_bytes()));
+        vec![ins(0x62, 1, 0, 24, be), ins(0xb7, 0, 0, 0, ret), 0x95]
     }
 
     #[test]
@@ -724,6 +1026,97 @@ mod tests {
     }
 
     #[test]
+    fn address_programs_move_binds_connects_sends_and_sources() {
+        let (mut k, cg) = with_cgroups();
+        let (a, b, c) = (udp(&mut k), udp(&mut k), udp(&mut k));
+        // Bind to 5000, put at 7000.
+        let p = load(&mut k, 18, 8, &to_port(7000, 1));
+        assert_eq!(attach(&mut k, cg, p, 8, 0), 0);
+        assert_eq!(bind(&mut k, a, 5000), 0);
+        assert_eq!(port_of(&mut k, a, GETSOCKNAME), 7000);
+        // Connect to 5001, connected to 7000.
+        let p = load(&mut k, 18, 10, &to_port(7000, 1));
+        assert_eq!(attach(&mut k, cg, p, 10, 0), 0);
+        assert_eq!(connect(&mut k, b, 5001), 0);
+        assert_eq!(port_of(&mut k, b, GETPEERNAME), 7000);
+        assert_eq!(sendto(&mut k, b, 0), 1);
+        assert_eq!(recvfrom(&mut k, a).0, 1);
+        // A send to 5002, sent to 7000; a send with no address runs none.
+        let p = load(&mut k, 18, 14, &to_port(7000, 1));
+        assert_eq!(attach(&mut k, cg, p, 14, 0), 0);
+        let runs = k.bpf_hook_runs;
+        assert_eq!(sendto(&mut k, b, 0), 1);
+        assert_eq!(k.bpf_hook_runs, runs);
+        assert_eq!(sendto(&mut k, c, 5002), 1);
+        assert_eq!(recvfrom(&mut k, a).0, 1);
+        // The source a receive reports: 1234.
+        let p = load(&mut k, 18, 19, &to_port(1234, 1));
+        assert_eq!(attach(&mut k, cg, p, 19, 0), 0);
+        assert_eq!(recvfrom(&mut k, a), (1, 1234));
+        // Across a checkpoint.
+        let bytes = saved(&mut k);
+        let mut k = restored(&bytes).unwrap();
+        assert_eq!(sendto(&mut k, c, 5002), 1);
+        assert_eq!(recvfrom(&mut k, a), (1, 1234));
+    }
+
+    #[test]
+    fn a_refused_bind_connect_or_send_leaves_the_socket_as_it_was() {
+        let (mut k, cg) = with_cgroups();
+        let s = udp(&mut k);
+        let no = load(&mut k, 18, 8, &to_port(6000, 0));
+        assert_eq!(attach(&mut k, cg, no, 8, 0), 0);
+        assert_eq!(bind(&mut k, s, 5000), -1, "EPERM");
+        assert_eq!(port_of(&mut k, s, GETSOCKNAME), 0);
+        assert_eq!(detach(&mut k, cg, no, 8), 0);
+        // After the bind: the bind is taken back, its port free again.
+        let post = load(&mut k, 9, 12, &[0xb7, 0x95]);
+        assert_eq!(attach(&mut k, cg, post, 12, 0), 0);
+        assert_eq!(bind(&mut k, s, 5000), -1);
+        assert_eq!(port_of(&mut k, s, GETSOCKNAME), 0);
+        assert_eq!(detach(&mut k, cg, post, 12), 0);
+        assert_eq!(bind(&mut k, s, 5000), 0);
+        let t = udp(&mut k);
+        assert_eq!(bind(&mut k, t, 5001), 0);
+        // A connect and a send refused; a fault said once.
+        let no = load(&mut k, 18, 10, &to_port(6000, 0));
+        assert_eq!(attach(&mut k, cg, no, 10, 0), 0);
+        assert_eq!(connect(&mut k, t, 5000), -1);
+        assert_eq!(port_of(&mut k, t, GETPEERNAME), 0);
+        let bad = load(&mut k, 18, 14, &[ins(0x61, 2, 1, 200, 0), RET1[0], RET1[1]]);
+        assert_eq!(attach(&mut k, cg, bad, 14, 0), 0);
+        assert_eq!(sendto(&mut k, t, 5000), -1);
+        assert_eq!(sendto(&mut k, t, 5000), -1);
+        assert_eq!(said(&k, "program hook"), 1);
+        assert_eq!(recvfrom(&mut k, s).0, -11, "nothing sent");
+    }
+
+    #[test]
+    fn release_programs_run_at_the_last_close_and_refuse_nothing() {
+        let (mut k, cg) = with_cgroups();
+        let bad = load(&mut k, 9, 34, &[ins(0x61, 2, 1, 200, 0), RET1[0], RET1[1]]);
+        assert_eq!(attach(&mut k, cg, bad, 34, 0), 0);
+        let s = udp(&mut k);
+        let d = call(&mut k, 23, [s as u64, 0, 0, 0, 0, 0]);
+        assert_eq!(call(&mut k, CLOSE, [s as u64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(k.bpf_hook_runs, 0, "not the last close");
+        assert_eq!(call(&mut k, CLOSE, [d as u64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(k.bpf_hook_runs, 1);
+        assert_eq!(said(&k, "program hook"), 1);
+        // A local socket and a refusing program: closed all the same, nothing run.
+        let u = call(&mut k, SOCKET, [1, 2, 0, 0, 0, 0]);
+        assert_eq!(call(&mut k, CLOSE, [u as u64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(k.bpf_hook_runs, 1);
+        let no = load(&mut k, 9, 34, &[0xb7, 0x95]);
+        assert_eq!(detach(&mut k, cg, bad, 34), 0);
+        assert_eq!(attach(&mut k, cg, no, 34, 0), 0);
+        let s = udp(&mut k);
+        assert_eq!(call(&mut k, CLOSE, [s as u64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(k.bpf_hook_runs, 2);
+        assert!(k.bpf_socks.is_empty());
+    }
+
+    #[test]
     fn an_option_program_that_leaves_no_length_keeps_the_callers_value_and_the_kernels_answer() {
         let (mut k, cg) = with_cgroups();
         let none = [ins(0x62, 1, 0, 32, 0), RET1[0], RET1[1]];
@@ -737,5 +1130,49 @@ mod tests {
             getopt(&mut k, s, SOL_SOCKET, SO_KEEPALIVE, 16),
             (0, 4, vec![1, 0, 0, 0])
         );
+    }
+
+    #[test]
+    fn a_release_program_runs_as_the_task_that_closes() {
+        let (mut k, cg) = with_cgroups();
+        let mut a = vec![0u8; 32];
+        for (o, v) in [(0, 2u32), (4, 4), (8, 8), (12, 1)] {
+            a[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        put(&k, SCRATCH, &a);
+        let m = call(&mut k, BPF, [0, SCRATCH, 32, 0, 0, 0]);
+        assert!(m >= 0, "the map: {m}");
+        let rel = load(
+            &mut k,
+            9,
+            34,
+            &[
+                ins(0x85, 0, 0, 0, 14), // r0 = pid and tgid
+                ins(0x7b, 10, 0, -8, 0),
+                ins(0x62, 10, 0, -12, 0),
+                ins(0x18, 1, 1, 0, m as i32), // r1 = the map
+                0,
+                ins(0xbf, 2, 10, 0, 0),
+                ins(0x07, 2, 0, 0, -12),
+                ins(0xbf, 3, 10, 0, 0),
+                ins(0x07, 3, 0, 0, -8),
+                ins(0xb7, 4, 0, 0, 0),
+                ins(0x85, 0, 0, 0, 2), // map_update_elem
+                RET1[0],
+                RET1[1],
+            ],
+        );
+        assert_eq!(attach(&mut k, cg, rel, 34, 0), 0);
+        let s = udp(&mut k);
+        assert_eq!(call(&mut k, CLOSE, [s as u64, 0, 0, 0, 0, 0]), 0);
+        assert!(k.bpf_closer.is_none());
+        let mut a = vec![0u8; 32];
+        a[0..4].copy_from_slice(&(m as u32).to_le_bytes());
+        a[8..16].copy_from_slice(&(SCRATCH + 0x100).to_le_bytes());
+        a[16..24].copy_from_slice(&(SCRATCH + 0x200).to_le_bytes());
+        put(&k, SCRATCH + 0x100, &[0; 4]);
+        put(&k, SCRATCH, &a);
+        assert_eq!(call(&mut k, BPF, [1, SCRATCH, 32, 0, 0, 0]), 0);
+        assert_eq!(get(&k, SCRATCH + 0x200, 8), (1u64 << 32 | 1).to_le_bytes());
     }
 }

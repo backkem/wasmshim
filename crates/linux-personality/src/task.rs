@@ -258,6 +258,8 @@ impl Kernel {
         let fds: Vec<_> = p.fds.borrow().iter().map(|(_, f)| f.file.clone()).collect();
         let semundo = p.semundo.clone();
         let uid = p.creds.ruid;
+        #[cfg(feature = "bpf")]
+        let gid_at_exit = p.creds.rgid;
         let (ppid, pgid, exit_signal, children, vfork_parent) = (
             p.ppid,
             p.pgid,
@@ -269,9 +271,21 @@ impl Kernel {
         let mnt_ns = p.mnt_ns;
         drop(p);
         self.sem_exit(pid, semundo);
+        #[cfg(feature = "bpf")]
+        if !self.bpf_socks.is_empty() {
+            self.bpf_closer = Some(wasmshim_linux_bpf::Task {
+                pid,
+                tgid: pid,
+                uid,
+                gid: gid_at_exit,
+                now_ns: 0,
+            });
+        }
         for f in fds {
             self.release_file(&f);
         }
+        #[cfg(feature = "bpf")]
+        self.bpf_closing_done();
         self.release_ns(mnt_ns);
         // Its working directory may have been removed.
         self.reap_dirs();

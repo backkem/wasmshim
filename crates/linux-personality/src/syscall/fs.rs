@@ -1369,7 +1369,11 @@ impl Kernel {
         let slot = self.fds(tid).borrow_mut().remove(fd as i32)?;
         let pid = self.pid_of(tid);
         self.locks_fd_closed(pid, &slot.file);
+        #[cfg(feature = "bpf")]
+        self.bpf_closing(tid);
         self.release_file(&slot.file);
+        #[cfg(feature = "bpf")]
+        self.bpf_closing_done();
         Ok(0)
     }
 
@@ -1401,7 +1405,11 @@ impl Kernel {
                 if let Ok(slot) = slot {
                     let pid = self.pid_of(tid);
                     self.locks_fd_closed(pid, &slot.file);
+                    #[cfg(feature = "bpf")]
+                    self.bpf_closing(tid);
                     self.release_file(&slot.file);
+                    #[cfg(feature = "bpf")]
+                    self.bpf_closing_done();
                 }
             }
         }
@@ -1426,7 +1434,11 @@ impl Kernel {
         if let Some(r) = replaced {
             let pid = self.pid_of(tid);
             self.locks_fd_closed(pid, &r.file);
+            #[cfg(feature = "bpf")]
+            self.bpf_closing(tid);
             self.release_file(&r.file);
+            #[cfg(feature = "bpf")]
+            self.bpf_closing_done();
         }
         Ok(new)
     }
@@ -2702,16 +2714,20 @@ impl Kernel {
             }
             FileKind::Unix(s) => {
                 #[cfg(feature = "bpf")]
-                self.bpf_sock_closed(s.borrow().id);
+                self.bpf_sock_closed(s.borrow().id, || {
+                    Some(crate::bpf_hooks::unix_facts(&s.borrow()))
+                });
                 self.unix_closed(&s)
             }
             FileKind::Inet(s) => {
                 #[cfg(feature = "bpf")]
-                self.bpf_sock_closed(s.borrow().id);
+                self.bpf_sock_closed(s.borrow().id, || {
+                    Some(crate::bpf_hooks::net_facts(&s.borrow()))
+                });
                 self.inet_closed(&s)
             }
             #[cfg(feature = "bpf")]
-            FileKind::Netlink(n) => self.bpf_sock_closed(n.borrow().id),
+            FileKind::Netlink(n) => self.bpf_sock_closed(n.borrow().id, || None),
             FileKind::Userfaultfd(u) => self.userfaultfd_closed(&u),
             FileKind::MntNs { ns } => self.release_ns(ns),
             #[cfg(feature = "binder")]

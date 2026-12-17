@@ -36,7 +36,7 @@
 //!   modules `vm`, `helpers` and `ctx`. With no verifier before it, every access is checked as
 //!   it is made; a fault or [`MAX_STEPS`] ends the run.
 //! * Attaching: every way of attaching a program asks [`attach::admit`]. A cgroup's hooks of
-//!   socket creation, `getsockopt` and `setsockopt` take programs that run, and its hooks of
+//!   sockets, addresses and options take programs that run, and its hooks of
 //!   packets and segments programs that never run; every other attach is refused (`ENOENT` for
 //!   a point that does not exist here, `EOPNOTSUPP` for a hook that would run the program).
 //!   `BPF_PROG_ATTACH`, `BPF_PROG_DETACH` and `BPF_PROG_QUERY` keep the programs of each group

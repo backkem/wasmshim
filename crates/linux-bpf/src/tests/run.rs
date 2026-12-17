@@ -96,7 +96,7 @@ fn task() -> Task {
 
 impl World {
     /// Loads a program of type `ty` attached as `attach`.
-    fn load_as(&mut self, ty: u32, attach: u32, insns: &[u64]) -> Result<u32, Errno> {
+    pub(super) fn load_as(&mut self, ty: u32, attach: u32, insns: &[u64]) -> Result<u32, Errno> {
         let raw: Vec<u8> = insns.iter().flat_map(|i| i.to_le_bytes()).collect();
         let p = self.m.put(&raw);
         let lic = self.m.put(b"GPL\0");

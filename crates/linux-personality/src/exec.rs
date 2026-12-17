@@ -372,10 +372,14 @@ impl Kernel {
         }
         #[cfg(feature = "selinux")]
         self.sel_exec_commit(pid, &sel);
+        #[cfg(feature = "bpf")]
+        self.bpf_closing(pid);
         for fd in closed {
             self.locks_fd_closed(pid, &fd.file);
             self.release_file(&fd.file);
         }
+        #[cfg(feature = "bpf")]
+        self.bpf_closing_done();
         // Other threads die; the caller's thread is the one that keeps running.
         for tid in others {
             if Some(tid) != caller {

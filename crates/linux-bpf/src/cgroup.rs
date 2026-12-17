@@ -127,7 +127,8 @@ impl Bpf {
     /// `ctx`, one after another, each seeing what the one before left: what they decided.
     /// `retval` is the call's own answer so far (0, or the kernel's error for `getsockopt`).
     /// A program that answers 0 makes the answer `-EPERM` unless it is already an error; one
-    /// that answers other than 0 or 1, or faults, ends the runs: the call is refused (`-EPERM`)
+    /// that answers what its hook does not take (other than 0 or 1; a bind program's 2 and 3
+    /// are 0 and 1, and a receive program's only answer is 1), or faults, ends the runs: the call is refused (`-EPERM`)
     /// and `ctx` is put back as it was. The first fault of each attachment is said in the log
     /// ([`Bpf::take_notes`]).
     pub fn run_hook(
@@ -155,8 +156,11 @@ impl Bpf {
                     }
                     retval = ran.retval;
                     match ran.ret {
-                        1 => continue,
-                        0 => {
+                        r if !answers(attach_type, r) => {
+                            (None, format!("answered {r}, which its hook does not take"))
+                        }
+                        r if r & 1 == 1 => continue,
+                        _ => {
                             if retval >= 0 {
                                 retval = -(Errno::EPERM.0 as i32);
                             }
@@ -165,7 +169,6 @@ impl Bpf {
                             }
                             continue;
                         }
-                        r => (None, format!("answered {r}, neither 0 nor 1")),
                     }
                 }
                 Ok(Err(f)) => (Some(f.insn), f.why.to_string()),
@@ -501,5 +504,16 @@ impl Bpf {
             return Err(Errno::ENOSPC);
         }
         Ok(Outcome::Value(0))
+    }
+}
+
+/// Whether a program attached for `attach_type` may answer `r`. A bind program's second bit
+/// asks the kernel not to check the capability to bind a low port; a receive program may only
+/// let the call go on; every other answers 0 or 1 (gk: what Linux's verifier takes at load).
+fn answers(attach_type: u32, r: u64) -> bool {
+    match attach_type {
+        attach::INET4_BIND | attach::INET6_BIND => r <= 3,
+        attach::UDP4_RECVMSG | attach::UDP6_RECVMSG => r == 1,
+        _ => r <= 1,
     }
 }

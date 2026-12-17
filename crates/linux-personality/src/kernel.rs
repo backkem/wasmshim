@@ -481,6 +481,11 @@ pub struct Kernel {
     /// for; let go at its last close.
     #[cfg(feature = "bpf")]
     pub(crate) bpf_socks: BTreeMap<u64, wasmshim_linux_cgroup::GroupId>,
+    /// The task whose call is letting go of descriptions (`close`, `close_range`, `dup3`, an
+    /// exec or an exit) while a socket is kept: the release programs run as it. Only within
+    /// that call, so never saved.
+    #[cfg(feature = "bpf")]
+    pub(crate) bpf_closer: Option<wasmshim_linux_bpf::Task>,
     /// Hooks that entered the programs' machine (a test's count).
     #[cfg(all(test, feature = "bpf"))]
     pub(crate) bpf_hook_runs: u64,
@@ -578,6 +583,8 @@ impl Kernel {
             bpf_rings: Default::default(),
             #[cfg(feature = "bpf")]
             bpf_socks: BTreeMap::new(),
+            #[cfg(feature = "bpf")]
+            bpf_closer: None,
             #[cfg(all(test, feature = "bpf"))]
             bpf_hook_runs: 0,
         }

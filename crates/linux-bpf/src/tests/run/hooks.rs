@@ -251,11 +251,11 @@ fn attaching_is_asked_of_the_right_program_and_group() {
     assert_eq!(w.attach(10, get, SETSOCKOPT, 0), Err(Errno::EINVAL));
     // Not a cgroup.
     assert_eq!(w.attach(3, get, GETSOCKOPT, 0), Err(Errno::EBADF));
-    // A hook not here.
-    let bind = w
-        .load_as(ADDR, 8, &[ins(MOV_K, 0, 0, 0, 1), exit()])
+    // A hook not here (getsockname).
+    let name = w
+        .load_as(ADDR, 31, &[ins(MOV_K, 0, 0, 0, 1), exit()])
         .unwrap();
-    assert_eq!(w.attach(10, bind, 8, 0), Err(Errno::EOPNOTSUPP));
+    assert_eq!(w.attach(10, name, 31, 0), Err(Errno::EOPNOTSUPP));
     // Who may: attach and detach whoever holds the descriptors, query only with
     // CAP_NET_ADMIN (seen).
     w.m.who.net_admin = false;
@@ -387,6 +387,52 @@ fn an_option_hook_carries_retval_from_program_to_program() {
     w.detach(10, answer, GETSOCKOPT).unwrap();
     assert_eq!(run(&mut w), -92, "an error already there is kept");
     w.checkpoint();
+}
+
+#[test]
+fn each_hook_takes_its_own_answers() {
+    // (attach type, answer, the call's answer, a fault)
+    let cases = [
+        (attach::INET4_BIND, 3, 0, false),
+        (attach::INET4_BIND, 2, EPERM, false),
+        (attach::INET4_BIND, 4, EPERM, true),
+        (attach::UDP4_RECVMSG, 1, 0, false),
+        (attach::UDP4_RECVMSG, 0, EPERM, true),
+        (attach::INET4_CONNECT, 2, EPERM, true),
+        (attach::INET4_POST_BIND, 2, EPERM, true),
+        (attach::INET_SOCK_RELEASE, 0, EPERM, false),
+    ];
+    for (at, answer, retval, faulted) in cases {
+        let mut w = five_deep();
+        let ty = if matches!(at, attach::INET4_POST_BIND | attach::INET_SOCK_RELEASE) {
+            9
+        } else {
+            18
+        };
+        let p = w
+            .load_as(ty, at, &[ins(MOV_K, 0, 0, 0, answer), exit()])
+            .unwrap();
+        assert_eq!(w.attach(10, p, at, 0), Ok(0), "{at}");
+        let mut ctx = if ty == 9 {
+            Context::Sock(sock(7))
+        } else {
+            Context::SockAddr(SockAddr {
+                user_family: 2,
+                user_port: 80,
+                sock: sock(7),
+                ..SockAddr::default()
+            })
+        };
+        let h = w
+            .bpf
+            .run_hook(&[0], at, &mut ctx, task(), &mut Rings::default());
+        assert_eq!(
+            (h.retval, h.faulted),
+            (retval, faulted),
+            "{at} answering {answer}"
+        );
+        assert_eq!(w.bpf.take_notes().len(), usize::from(faulted));
+    }
 }
 
 #[test]

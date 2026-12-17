@@ -493,6 +493,26 @@ impl Kernel {
         }
     }
 
+    /// Takes back the bind of an `AF_INET` or `AF_INET6` socket (a post-bind program refused
+    /// it): its name, its registration and its network half go.
+    #[cfg(feature = "bpf")]
+    pub(crate) fn unbind_inet(&mut self, s: &UnixRef) {
+        let key = {
+            let mut b = s.borrow_mut();
+            b.name = None;
+            b.reg.take()
+        };
+        if let Some(key) = key
+            && self
+                .unix_names
+                .get(&key)
+                .is_some_and(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(s)))
+        {
+            self.unix_names.remove(&key);
+        }
+        self.detach_net(s);
+    }
+
     /// Drops a socket's network half (it now talks only to this host).
     fn detach_net(&mut self, s: &UnixRef) {
         let net = s.borrow_mut().net.take();
@@ -867,7 +887,11 @@ impl Kernel {
                 (SockName::Unix(p), UnixName::Ino(ino))
             }
             SockName::Inet(a) => {
+                #[cfg(feature = "bpf")]
+                let a = self.bpf_bind_addr(tid, &s, a)?;
                 self.bind_inet(&s, a)?;
+                #[cfg(feature = "bpf")]
+                self.bpf_post_bind(tid, &s)?;
                 return Ok(0);
             }
         };
@@ -1002,6 +1026,8 @@ impl Kernel {
             (b.family, b.ty)
         };
         let name = self.read_addr(tid, addr, len, family)?;
+        #[cfg(feature = "bpf")]
+        let name = self.bpf_connect_addr(tid, &s, name)?;
         if s.borrow().icmp {
             return self.connect_icmp(&s, name).map(|()| 0);
         }
@@ -1274,6 +1300,14 @@ impl Kernel {
         dest: Option<SockName>,
         scm: Scm,
     ) -> SysResult {
+        #[cfg(feature = "bpf")]
+        let dest = match self.bpf_send_addr(tid, fd, dest) {
+            Ok(d) => d,
+            Err(e) => {
+                self.release_files(scm.fds);
+                return Err(e);
+            }
+        };
         let (sock, nb) = self.any_sock(tid, fd)?;
         let nonblock = nb || flags & MSG_DONTWAIT != 0;
         let result = match sock {
@@ -1500,6 +1534,8 @@ impl Kernel {
         let (n, from, full, family) = r?;
         write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &data[..n])?;
         if src != 0 {
+            #[cfg(feature = "bpf")]
+            let from = self.bpf_recv_addr(tid, fd, from)?;
             let addr = match self.netlink_of(tid, fd)? {
                 Some((nl, _)) => Self::netlink_source(&nl),
                 None => encode(from.as_ref(), family),
@@ -1843,6 +1879,12 @@ impl Kernel {
             off += take;
         }
         let name = u64::from_le_bytes(h[0..8].try_into().unwrap_or_default());
+        #[cfg(feature = "bpf")]
+        let from = if name != 0 && netlink.is_none() {
+            self.bpf_recv_addr(tid, fd, from)?
+        } else {
+            from
+        };
         let mm = self.mm(tid);
         let mut m = mm.borrow_mut();
         if name != 0 {

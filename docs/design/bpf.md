@@ -2,9 +2,10 @@
 
 bpf(2)'s objects as a loader and its consumers see them, behind the `bpf` feature: maps and their
 elements, BTF, programs checked and translated at load, the bpf file system that pins them, and
-the settings under `/proc/sys`. Programs attached to a cgroup run where a socket is made and where
-its options are got and set. Programs of packets and of TCP's segments are attached and never run.
-Every other attach is refused.
+the settings under `/proc/sys`. Programs attached to a cgroup run where a socket is made, bound,
+connected and released, where a UDP datagram is sent to an address and its source reported, and
+where its options are got and set. Programs of packets and of TCP's segments are attached and never
+run. Every other attach is refused.
 
 ## Turning it on
 
@@ -190,6 +191,12 @@ that exist here, `ATTACHABLE`, holds a cgroup's hooks:
 | Attach type | Program type | Here |
 |---|---|---|
 | `INET_SOCK_CREATE` (2) | cgroup sock | Runs at `socket()` (below) |
+| `INET4_BIND` (8), `INET6_BIND` (9) | cgroup sock addr | Run at `bind()`, before it |
+| `INET4_POST_BIND` (12), `INET6_POST_BIND` (13) | cgroup sock | Run at `bind()`, after it |
+| `INET4_CONNECT` (10), `INET6_CONNECT` (11) | cgroup sock addr | Run at `connect()` |
+| `UDP4_SENDMSG` (14), `UDP6_SENDMSG` (15) | cgroup sock addr | Run at a UDP send to an address |
+| `UDP4_RECVMSG` (19), `UDP6_RECVMSG` (20) | cgroup sock addr | Run at a UDP receive that reports its source |
+| `INET_SOCK_RELEASE` (34) | cgroup sock | Runs at a socket's last close |
 | `GETSOCKOPT` (21), `SETSOCKOPT` (22) | cgroup sockopt | Run at `getsockopt` and `setsockopt` (below) |
 | `INET_INGRESS` (0), `INET_EGRESS` (1) | cgroup skb | **Attached and never run**: no packet passes through this kernel |
 | `SOCK_OPS` (3) | sock ops | **Attached and never run**: no TCP segment is made in this kernel |
@@ -204,7 +211,7 @@ Everything else is refused:
 | Asked | Answer |
 |---|---|
 | A point that does not exist here (a tracepoint name) | `ENOENT`, as a kernel without that event |
-| A hook that exists here and would run the program (a cgroup's bind, connect, post-bind, sendmsg, recvmsg, release and the others; `SO_ATTACH_BPF` and `SO_ATTACH_REUSEPORT_EBPF` on a socket of any family) | `EOPNOTSUPP` |
+| A hook that exists here and would run the program (a cgroup's `getsockname` and `getpeername` hooks; `SO_ATTACH_BPF` and `SO_ATTACH_REUSEPORT_EBPF` on a socket of any family) | `EOPNOTSUPP` |
 | A program of the wrong type for the hook, or (socket, address and option programs) loaded for another attach type (seen for an option program) | `EINVAL` |
 | `LINK_CREATE` for a cgroup hook that takes the program | `EOPNOTSUPP`: programs are attached by `PROG_ATTACH` here |
 
@@ -247,7 +254,7 @@ comment on the attach flags:
 
 ### Hooks
 
-The personality runs the programs at three hooks (`bpf_hooks.rs`), each by `Bpf::run_hook`:
+The personality runs the programs at its hooks (`bpf_hooks.rs`), each by `Bpf::run_hook`:
 
 - **`socket()`** of an `AF_INET` or `AF_INET6` socket: the programs of `INET_SOCK_CREATE`, before
   the descriptor is made. A refusal is the call's error and the socket is gone. The `mark`,
@@ -256,6 +263,28 @@ The personality runs the programs at three hooks (`bpf_hooks.rs`), each by `Bpf:
   that reaches another host is made here first, and given its half in the host's network later
   under the same cookie and group, so its creation runs the programs as any other's; one
   accepted from the host's network runs none, as an accepted socket.
+- **`bind()`** of a TCP or UDP socket of `AF_INET` or `AF_INET6` (the hook of its family): the
+  address programs before the bind, on the address asked for. The address and port they leave
+  are bound. A bind program's answer of 2 or 3 is 0 or 1 (Linux's second bit skips the
+  capability check of a low port; this kernel makes none). Then the post-bind programs, on the
+  socket as bound; a refusal takes the bind back (the name, its port and any network half go)
+  and is the call's error. A socket bound by `connect`, `listen` or a send runs neither.
+- **`connect()`** of a TCP or UDP socket: the address programs, on the address asked for. The
+  socket connects to what they leave.
+- **A UDP send to an address** (`sendto`, `sendmsg`, `sendmmsg` with a name): the address
+  programs, on the destination. The datagram goes to what they leave. A send without an address
+  (a connected socket's) runs none. A source they set (`msg_src_ip4`, `msg_src_ip6`) is not
+  taken: the datagram leaves from the socket's own address.
+- **A UDP receive that reports its source** (`recvfrom` and `recvmsg` given room for a name):
+  the address programs, on the source, which the caller is given as they leave it. They may
+  only answer 1; any other answer refuses the call, the datagram taken (Linux's verifier refuses
+  such a program at load).
+- **The last close** of an `AF_INET` or `AF_INET6` socket: the release programs of its group,
+  as the task that closed it by `close`, `close_range` or `dup3`, an exec or its exit (at
+  an exit, as the process's first thread). Let go of another way (a descriptor in flight dropped
+  with its message, a mount namespace's), as the kernel, pid and uid 0. They cannot refuse; a
+  fault is said and the socket closed all the same. A socket whose group was never kept (below)
+  runs none.
 - **`getsockopt`**, of any socket (local, network and netlink sockets), after the kernel's own
   answer, as `Documentation/bpf/prog_cgroup_sockopt.rst` says. The programs see at most a page of
   the caller's buffer as the kernel left it, the length it wrote, and `retval`, the kernel's
@@ -273,13 +302,14 @@ At each hook:
 - Every program runs, each on what the one before left. One that answers 0 makes the call's
   answer `EPERM` unless an error is already set; `bpf_set_retval` and an option context's
   `retval` set it to another.
-- **A fault refuses the call.** A run that faults, reaches its bound or answers other than 0 or 1
-  is a check that could not be completed, and is not passed. The call is `EPERM`, the context is
-  put back as it was before the first program ran (an option's level, name, value and length; a
-  socket's mark), and the kernel's log says, once for each attachment, the program's name and
-  id, the attach type, the instruction and what it did. What the programs wrote to maps before
-  the fault stays written. A program attached by a service that faults is a finding about the
-  service or this machine, not something to let through.
+- **A fault refuses the call.** A run that faults, reaches its bound or answers what its hook
+  does not take (other than 0 or 1, but for those above) is a check that could not be completed,
+  and is not passed. The call is `EPERM`, the context is put back as it was before the first
+  program ran (an option's level, name, value and length; an address; a socket's mark), and the
+  kernel's log says, once for each attachment, the program's name and id, the attach type, the
+  instruction and what it did. What the programs wrote to maps before the fault stays written. A
+  program attached by a service that faults is a finding about the service or this machine, not
+  something to let through.
 - The ring buffers the programs wrote wake their readers. A ring buffer's memory is made before
   the run if no mapping made it yet.
 - **With nothing attached, a call pays one test.** Each hook tests one bit of `Bpf::attached`
@@ -517,8 +547,11 @@ not a fresh machine's.
 
 ## Where it is not Linux's
 
-- Programs run at three hooks of a cgroup only (above); the others are refused, and those of
-  packets and segments are attached and never run. A program is checked for structure, not
+- Programs run at a cgroup's hooks of sockets, addresses and options only (above); those of
+  packets and segments are attached and never run, and the others are refused. A UDP send
+  program's source address is not taken; a release program runs as pid 0 where the socket is
+  let go of by no call of a task (above); a socket's group is the first caller's if it was made
+  while nothing was attached (below). A program is checked for structure, not
   verified; run, every step is checked instead, and what Linux's verifier would refuse at load
   (a return value out of range, an access past the context) is a fault when it is reached, and
   refuses the call.
@@ -579,9 +612,10 @@ the crate's documentation:
 - the id ranges;
 - the SELinux hooks.
 - what a socket program reads at each attach point, and the ring buffer's room rule;
-- the attach flags' details the header leaves open: which group above decides, `PROG_DETACH`
-  naming no program, `PROG_QUERY`'s `ENOSPC` and per-program flags, the most programs of a group,
-  the capability.
+- the attach flags' details the header leaves open and Linux was not yet asked:
+  `PROG_QUERY`'s `ENOSPC` and per-program flags, `BPF_F_REPLACE`'s refusals;
+- the hooks of addresses for a socket of `AF_INET6` given an IPv4-mapped address (here, its
+  family's hook).
 
 ### Checked against Linux
 
@@ -611,7 +645,17 @@ Of the attach flags, Linux 6.12 was seen to answer as here: a program attached w
 one attached with none takes its place (0), the same program again 0, `BPF_F_ALLOW_MULTI` or
 `BPF_F_ALLOW_OVERRIDE` over one attached with none `EPERM`, a program of the wrong type `EINVAL`,
 a target that is no cgroup `EBADF`, a detach of what is not attached `ENOENT`; and the hooks of
-packets and `SOCK_OPS` take a program. Not yet checked: the flags' other rules, the hooks, and the
-option programs' rules as run here. Where Linux takes a program
+packets and `SOCK_OPS` take a program. And (asked of it on purpose): a group above may be given a
+program whatever groups below it hold; flags given otherwise than a group's are `EPERM`, for the
+same program too; the 65th program `E2BIG`; `PROG_DETACH` naming no program detaches a group of
+one and is `EINVAL` for a group of many; an option program loaded for `setsockopt` attached for
+`getsockopt` `EINVAL`; a process with no capability may attach and detach with the descriptors
+it holds and not query (`EPERM`); an option program that leaves `optlen` 0 keeps the caller's
+value for `setsockopt` and the kernel's answer for `getsockopt`; a receive program answering 0
+and a connect program answering 3 refused at load, a bind program answering 3 taken; a refused
+post-bind leaves the socket unbound; no post-bind program at a bind made by `connect`, `listen`
+or a send; a send program at a send to an address only; release programs run as the task that
+closes, at a socket's last close, for network sockets only, and refuse nothing; creation
+programs for network sockets only. Not yet compared: the same programs run here and on Linux. Where Linux takes a program
 and this kernel does not (a cgroup's other hooks, `SO_ATTACH_BPF`, a raw tracepoint, a link, a test
 run), it refuses, as above.
