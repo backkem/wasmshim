@@ -444,3 +444,54 @@ fn syslog_sets_the_consoles_level() {
     let lines = console_lines(&out.stderr);
     assert_eq!(&lines[..3], ["an error", "emergency", "on again"]);
 }
+
+/// While `kernel.dmesg_restrict` is 1, an open of `/dev/kmsg` to read is a read of the whole log
+/// and needs `CAP_SYSLOG` (`EPERM`), with `O_RDWR` as with `O_RDONLY`; an open to write only does
+/// not, and a descriptor opened before keeps reading. `syslog(2)` asks the permission before it
+/// looks at its arguments: an unknown action, a read into no buffer and a level out of bounds are
+/// `EPERM` to a caller without `CAP_SYSLOG`, a whole-log read into no buffer `EINVAL` to anyone
+/// while the log is not restricted. Each as Linux 6.18 was seen to.
+#[test]
+fn dmesg_restrict_holds_for_dev_kmsg_and_syslog_asks_first() {
+    run(|g| {
+        devkmsg(g, b"<6>before\n");
+        let child = g.fork(|g| {
+            lower(g, &[CAP_SYSLOG]);
+            assert_eq!(g.syscall(Sysno::syslog, &[99, 0, 64]), -EPERM);
+            assert_eq!(g.syscall(Sysno::syslog, &[u64::MAX, 0, 64]), -EPERM);
+            assert_eq!(g.syscall(Sysno::syslog, &[READ, 0, 64]), -EPERM);
+            assert_eq!(g.syscall(Sysno::syslog, &[CONSOLE_LEVEL, 0, 9]), -EPERM);
+            assert_eq!(g.syscall(Sysno::syslog, &[READ_ALL, 0, 64]), -EINVAL);
+            g.exit(0);
+        });
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        let (_, go_r, go_w) = g.pipe2(0);
+        let (_, back_r, back_w) = g.pipe2(0);
+        let child = g.fork(move |g| {
+            lower(g, &[CAP_SYSLOG]);
+            let early = g.open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+            assert!(early >= 0, "{early}");
+            g.write_all(back_w, b"1");
+            assert_eq!(g.read_vec(go_r, 1), b"2");
+            assert_eq!(g.open("/dev/kmsg", O_RDONLY), -EPERM);
+            assert_eq!(g.open("/dev/kmsg", O_RDWR), -EPERM);
+            let w = g.open("/dev/kmsg", O_WRONLY);
+            assert!(w >= 0, "{w}");
+            let buf = g.alloc(256);
+            assert!(
+                g.read(early, buf, 256) > 0,
+                "a descriptor opened before reads"
+            );
+            assert_eq!(syslog(g, READ_ALL, 64).0, -EPERM);
+            g.exit(0);
+        });
+        assert_eq!(g.read_vec(back_r, 1), b"1");
+        let w = g.open("/proc/sys/kernel/dmesg_restrict", O_WRONLY);
+        assert_eq!(g.write_all(w, b"1\n"), 2);
+        g.write_all(go_w, b"2");
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        // Root, with CAP_SYSLOG, reads as before.
+        let r = g.open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+        assert!(r >= 0, "{r}");
+    });
+}

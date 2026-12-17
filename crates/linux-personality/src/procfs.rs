@@ -204,8 +204,8 @@ const DMESG_RESTRICT: std::ops::RangeInclusive<u32> = 0..=1;
 
 /// Settings of `/proc/sys` that are kept as written and read back, each within its bounds. The
 /// first two change nothing the machine does: it places mappings without a random offset and
-/// shows no kernel addresses whatever they say. `dmesg_restrict` decides who reads the log by
-/// `syslog(2)` ([`crate::kmsg`]).
+/// shows no kernel addresses whatever they say. `dmesg_restrict` decides who reads the whole
+/// log, by `syslog(2)` and by an open of `/dev/kmsg` to read ([`crate::kmsg`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sysctl {
     /// `vm.mmap_rnd_bits`: its least value at boot (Linux's default, `ARCH_MMAP_RND_BITS`,

@@ -268,9 +268,12 @@ record as `<prio>[seconds.micros] line`; when not even the first fits, as much o
 the next read the rest. `/proc/kmsg` waits or says `EAGAIN` while nothing is unread, is readable
 to `poll` (and `epoll`) while something is, and takes no writes (`EIO`). It is root's (mode 0400,
 `EACCES` for others) and its open needs `CAP_SYSLOG` (`EPERM`, with `CAP_SYS_ADMIN` or not), as
-does every action of `syslog(2)` but reading the whole log and its size, unless
-`kernel.dmesg_restrict` is 1. With the `selinux` feature its open and reads are checked as
-`system:syslog_mod` of the kernel ([selinux.md](selinux.md#the-kernels-log)). A checkpoint keeps
+does every action of `syslog(2)` but reading the whole log and its size; while
+`kernel.dmesg_restrict` is 1 those two need it too, and so does an open of `/dev/kmsg` to read (to
+write only, it does not). The permission is asked before the arguments are looked at (an unknown
+action is `EPERM` to a caller without it), and at an open only: a descriptor keeps what its open
+was allowed (seen). With the `selinux` feature an open of `/proc/kmsg` and its reads are checked
+as `system:syslog_mod` of the kernel, an open of `/dev/kmsg` to read as `system:syslog_read` ([selinux.md](selinux.md#the-kernels-log)). A checkpoint keeps
 the position; the console's level, which `syslog(2)` can change, is the embedder's and is not
 kept.
 
@@ -468,7 +471,7 @@ least at boot; root's only), `sys/kernel/kptr_restrict` (0 to 2, a writer withou
 `EPERM`) and `sys/kernel/dmesg_restrict` (0 or 1, 0 at boot, the same `EPERM`, seen on Linux 6.18).
 The first three change nothing the machine does: no process is chosen when memory runs out,
 mappings take no random offset and no kernel address is shown; `dmesg_restrict` decides who reads
-the log (above). The bounds of `mmap_rnd_bits`, the floor's start and `kptr_restrict`'s `EPERM` are
+the whole log, by `syslog(2)` and `/dev/kmsg` (above). The bounds of `mmap_rnd_bits`, the floor's start and `kptr_restrict`'s `EPERM` are
 from general knowledge, not checked.
 [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA
 node, transparent huge page settings; the devices are added to it from their table (below). With

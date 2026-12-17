@@ -637,7 +637,7 @@ mod tests {
         1u8.save(&mut w);
         (7u32, 200u8, 3u64).save(&mut w);
         assert!(Ctl::load(&mut Reader::new(&w.into_bytes())).is_err());
-        assert!(Ctl::load(&mut Reader::new(&[9])).is_err());
+        assert!(Ctl::load(&mut Reader::new(&[11])).is_err());
     }
 
     /// A thread stopped by a freeze is stopped after a checkpoint and runs at the thaw; a

@@ -806,6 +806,17 @@ fn the_policy_answers_binders_hooks() {
     // binderfs by genfscon: its devices other, `binder` itself sm_exec.
     s.genfs.push(("binder", "/", 0, 1, 1, 8));
     s.genfs.push(("binder", "/binder", 0, 1, 1, 5));
+    // The kernel's log, read through `/dev/kmsg` from each domain: `system:syslog_read`.
+    s.classes.push((
+        "system",
+        0,
+        vec!["ipc_info", "syslog_read", "syslog_mod", "syslog_console"],
+        vec![],
+    ));
+    let system = s.classes.len() as u16;
+    for domain in [1, 2, 4] {
+        s.rules.push((domain, 1, system, 1, 1 << 1));
+    }
     let policy = write(&s);
 
     fn set_current(g: &mut Guest, ctx: &str) {

@@ -4,8 +4,8 @@
 //! A write is one record: an optional `<N>` prefix (the low three bits the level, the rest the
 //! facility, `LOG_USER` if none), then the text up to the first NUL, without one trailing
 //! newline, at most 1023 bytes. Records live in a ring of [`LOG_BUF_LEN`] bytes of text and
-//! [`LOG_RECORDS`] records; the oldest go first. Each open reads from its own sequence number, kept as the description's
-//! offset, starting at the oldest record: a read gives one record as
+//! [`LOG_RECORDS`] records; the oldest go first. Each open reads from its own sequence number,
+//! kept as the description's offset, starting at the oldest record: a read gives one record as
 //! `prio,seq,usec,-;text\n` (bytes below space, from 127 and `\` as `\xNN`), `EPIPE` once when
 //! the records it was at were overwritten (and goes on from the oldest), `EINVAL` (the record
 //! skipped) when the buffer is too small, and waits or says `EAGAIN` when it has read them all.
@@ -20,15 +20,22 @@
 //!
 //! `/proc/kmsg` and `syslog(2)`'s reads share one reading position, the kernel's: what one
 //! reader is given, no other reader is, and a new open goes on from there. A read gives whole
-//! records while they fit, each line of a record as `<prio>[seconds.micros] line\n`; when not even
-//! the first fits, as much of it as does, and the next read, whoever makes it, the rest. Records
-//! overwritten before they were read are skipped without a word (from knowledge). `/proc/kmsg` waits, or says
-//! `EAGAIN`, while nothing is unread, is readable to `poll` while something is, and takes no
-//! writes (`EIO`); it is root's (mode 0400) and its open needs `CAP_SYSLOG`, as does every action
-//! of `syslog(2)` but reading the whole log (the newest records that fit, taking nothing) and its
-//! size, unless `kernel.dmesg_restrict` is 1. The console level `syslog(2)` sets, like the
-//! embedder's, is not kept by a checkpoint; the reading position is. Each was seen on Linux 6.18
-//! but the SELinux check (`system:syslog_*`, from knowledge), which `poll` does not ask here.
+//! records while they fit, each line of a record as `<prio>[seconds.micros] line\n`; when not
+//! even the first fits, as much of it as does, and the next read, whoever makes it, the rest.
+//! Records overwritten before they were read are skipped without a word (from knowledge).
+//! `/proc/kmsg` waits, or says `EAGAIN`, while nothing is unread, is readable to `poll` while
+//! something is, and takes no writes (`EIO`).
+//!
+//! Who reads: `/proc/kmsg` is root's (mode 0400) and its open needs `CAP_SYSLOG`, as does every
+//! action of `syslog(2)` but reading the whole log (the newest records that fit, taking nothing)
+//! and its size; those two, and an open of `/dev/kmsg` to read, need it too while
+//! `kernel.dmesg_restrict` is 1, and an open to write only does not. The permission is asked
+//! before the arguments are looked at, and at the open only: a descriptor keeps what its open was
+//! allowed. Each was seen on Linux 6.18 but the SELinux check (`system:syslog_*`, from
+//! knowledge), which `poll` does not ask here.
+//!
+//! The console level `syslog(2)` sets, like the embedder's, is not kept by a checkpoint; the
+//! reading position is.
 //!
 //! Programs write the log; the kernel itself writes in it with the feature `selinux`, whose
 //! denials it records there as Linux's `avc` lines, and when process 1 ends (Linux's panic
@@ -464,12 +471,14 @@ impl Kernel {
         len: u64,
         host: &mut dyn crate::Host,
     ) -> Result<u64, Errno> {
-        // The type and the length are C `int`s.
+        // The type and the length are C `int`s. The permission is asked first: an action no
+        // one may take, a read into no buffer and a level out of bounds are `EPERM` to a caller
+        // the action would be refused to (Linux 6.18 seen).
         let (act, len) = (u64::from(act as u32), i64::from(len as u32 as i32));
+        self.syslog_check(tid, act, false, host)?;
         if act > action::SIZE_BUFFER {
             return Err(Errno::EINVAL);
         }
-        self.syslog_check(tid, act, false, host)?;
         let reading = matches!(act, action::READ | action::READ_ALL | action::READ_CLEAR);
         if reading {
             if buf == 0 || len < 0 {

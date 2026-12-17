@@ -121,6 +121,18 @@ fn spec() -> wasmshim_linux_selinux::testing::Spec {
         bit("setexec") | bit("setcurrent") | bit("setfscreate"),
     ));
     s.rules.push((1, 4, 2, 1, bit("dyntransition")));
+    // The kernel's log, which the tests read through `/dev/kmsg` from any domain: `syslog_read`
+    // of the kernel (`system`), as a policy must allow for it.
+    s.classes.push((
+        "system",
+        0,
+        vec!["ipc_info", "syslog_read", "syslog_mod", "syslog_console"],
+        vec![],
+    ));
+    let system = s.classes.len() as u16;
+    for domain in [1, 2, 3, 4, 5, 6, 8, 9, 10] {
+        s.rules.push((domain, 1, system, 1, 1 << 1));
+    }
     s
 }
 

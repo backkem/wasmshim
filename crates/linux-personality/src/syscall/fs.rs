@@ -1278,6 +1278,12 @@ impl Kernel {
             Some(_) => return Err(Errno::ENXIO),
             None => {}
         }
+        // `/dev/kmsg` opened to read is a read of the whole log, asked as `syslog(2)` asks one;
+        // an open to write only is not asked (Linux 6.18 seen). A descriptor keeps what its open
+        // was allowed.
+        if device == Some(Device::Kmsg) && flags & open::O_PATH == 0 && acc != open::O_WRONLY {
+            self.syslog_check(tid, crate::kmsg::action::READ_ALL, false, host)?;
+        }
         // A file this call created is empty already (Linux skips the truncate, and its event).
         if flags & open::O_TRUNC != 0
             && !created
