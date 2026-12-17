@@ -87,20 +87,21 @@ mount's flags, or with `MS_BIND` the mount's flags alone; its target must be a m
 (`EINVAL`). `MS_BIND` alone mounts the directory its source names again at the target: the same
 superblock from that directory, with the source mount's flags and source (the call's other flags are
 a remount's to change), and with `MS_REC` the mounts under the directory too, each again under its
-copy (all found before any is made, so a target under the source copies nothing twice);
-`mountinfo`'s fourth field is then the directory's path in its superblock. A source in proc or
-sysfs, out of the tree, or a file is `EINVAL` here (Linux binds those). `MS_MOVE` and the
-propagation flags are `EINVAL` for now. `umount2(2)` checks its flags (`EINVAL`), looks the target
-up, then refuses a caller without `CAP_SYS_ADMIN` (`EPERM`); it takes a mount's root (`EINVAL`
-otherwise; `/` is `EBUSY`): busy (`EBUSY`) while a mount is under it, a working directory or a
-descriptor is through it (in a descriptor table or in flight, `SCM_RIGHTS`), or a file of its
-superblock is open and no other mount shows it; `MNT_DETACH` takes it, and every mount under it, out
-of the tree at once and keeps it while it is used, then frees it and, when no mount shows its
-superblock, the superblock's files; `MNT_EXPIRE` marks it the first time (`EAGAIN`) and unmounts it
-the second if it is not busy, the mark kept until then (Linux clears it when the mount is used; here
-nothing clears it, and a restore does); `MNT_FORCE` is an ordinary unmount (no type here has a
-forced one). `MNT_EXPIRE` with `MNT_FORCE` or `MNT_DETACH` is `EINVAL`. A mount out of the tree is
-no longer unmounted or remounted (`EINVAL`), and nothing is mounted in it (`ENOENT`).
+copy (one on a directory of proc or sysfs at the same place in the copy of that mount; all found
+before any is made, so a target under the source copies nothing twice); `mountinfo`'s fourth field
+is then the directory's path in its superblock. A source in proc or sysfs, out of the tree, or a
+file is `EINVAL` here (Linux binds those). `MS_MOVE` and the propagation flags are `EINVAL` for now.
+`umount2(2)` checks its flags (`EINVAL`), looks the target up, then refuses a caller without
+`CAP_SYS_ADMIN` (`EPERM`); it takes a mount's root (`EINVAL` otherwise; `/` is `EBUSY`): busy
+(`EBUSY`) while a mount is under it, a working directory or a descriptor is through it (in a
+descriptor table or in flight, `SCM_RIGHTS`), or a file of its superblock is open and no other mount
+shows it; `MNT_DETACH` takes it, and every mount under it, out of the tree at once and keeps it
+while it is used, then frees it and, when no mount shows its superblock, the superblock's files;
+`MNT_EXPIRE` marks it the first time (`EAGAIN`) and unmounts it the second if it is not busy, the
+mark kept until then (Linux clears it when the mount is used; here nothing clears it, and a restore
+does); `MNT_FORCE` is an ordinary unmount (no type here has a forced one). `MNT_EXPIRE` with
+`MNT_FORCE` or `MNT_DETACH` is `EINVAL`. A mount out of the tree is no longer unmounted or remounted
+(`EINVAL`), and nothing is mounted in it (`ENOENT`).
 When a superblock goes, each inotify watch on one of its inodes hears `IN_UNMOUNT`, then
 `IN_IGNORED`, and ends (inotify(7)). An open file or directory of proc or sysfs keeps its mount as
 one of the VFS does; a file mapped from a mount does not keep it busy. A tmpfs holds at most its

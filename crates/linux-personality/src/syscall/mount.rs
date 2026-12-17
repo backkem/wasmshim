@@ -518,15 +518,15 @@ impl Kernel {
             let Some(cm) = self.vfs.mounts.get(c).cloned() else {
                 continue;
             };
-            let (Some(&parent), crate::vfs::mounts::Point::Ino(point)) =
-                (copies.get(&cm.parent), cm.point)
-            else {
+            let Some(&parent) = copies.get(&cm.parent) else {
                 continue;
             };
-            let at = Target::Loc(Loc {
-                mnt: parent,
-                ino: point,
-            });
+            // On a directory of the copied parent: by its inode, or by its generator's key
+            // (`/sys/fs/cgroup` on a sysfs).
+            let at = match cm.point {
+                crate::vfs::mounts::Point::Ino(ino) => Target::Loc(Loc { mnt: parent, ino }),
+                crate::vfs::mounts::Point::Key(key) => Target::Key(GenLoc { mnt: parent, key }),
+            };
             let copy = self.attach_new(at, (cm.sb, cm.root), cm.flags, &cm.source);
             copies.insert(c, copy);
         }

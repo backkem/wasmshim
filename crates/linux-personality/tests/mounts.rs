@@ -74,6 +74,7 @@ fn relative_walks_reach_proc_and_leave_it() {
 const MS_RDONLY: u64 = 1;
 const MS_REMOUNT: u64 = 32;
 const MS_BIND: u64 = 4096;
+const MS_REC: u64 = 16384;
 const MNT_FORCE: u64 = 1;
 const MNT_DETACH: u64 = 2;
 const MNT_EXPIRE: u64 = 4;
@@ -1243,6 +1244,32 @@ fn answers_on_read_only_mounts_and_in_proc() {
         assert_eq!(g.rename("/proc/self/comm", "/proc/self/x"), -ENOENT);
         assert_eq!(mount(g, "proc", "/data/p", "proc", MS_RDONLY, ""), 0);
         assert_eq!(g.open("/data/p/self/comm", O_WRONLY), -EROFS);
+        g.exit(0);
+    });
+}
+
+/// `MS_BIND | MS_REC` copies a mount on a directory of a generated file system too, under the
+/// copy of that file system's mount, at the same place in it.
+#[test]
+fn a_recursive_bind_takes_mounts_on_generated_directories() {
+    run(|g| {
+        for d in ["/data/r", "/data/r/sys", "/data/s"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "x", "/data/r/sys", "sysfs", 0, ""), 0);
+        assert_eq!(mount(g, "x", "/data/r/sys/fs/cgroup", "tmpfs", 0, ""), 0);
+        assert_eq!(write_file(g, "/data/r/sys/fs/cgroup/f", "c"), 0);
+        assert_eq!(mount(g, "/data/r", "/data/s", "", MS_BIND | MS_REC, ""), 0);
+        assert_eq!(g.stat("/data/s/sys/kernel").0, 0);
+        assert_eq!(read(g, -100, "/data/s/sys/fs/cgroup/f"), Ok("c".to_owned()));
+        let info = read(g, -100, "/proc/self/mountinfo").unwrap();
+        assert!(
+            info.lines().any(|l| l.contains(" /data/s/sys/fs/cgroup ")),
+            "{info}"
+        );
+        assert_eq!(umount(g, "/data/s", MNT_DETACH), 0);
+        assert_eq!(g.stat("/data/s/sys").0, -ENOENT);
+        assert_eq!(read(g, -100, "/data/r/sys/fs/cgroup/f"), Ok("c".to_owned()));
         g.exit(0);
     });
 }
