@@ -66,6 +66,16 @@ impl Kernel {
             cpu.set_thread_pointer(tls);
         }
         let child = self.alloc_pid();
+        // The pids controller: `EAGAIN` past a `pids.max` above the maker, before anything of
+        // the child is made (the pid is spent, as Linux spends it).
+        let charged = if thread {
+            self.cgroup_new_thread(child, parent_pid)
+        } else {
+            self.cgroup_fork(child, parent_pid)
+        };
+        if let Err(e) = charged {
+            return Flow::Ret(e.ret());
+        }
 
         if !thread {
             let mm_id = self.alloc_mm_id();
@@ -177,6 +187,7 @@ impl Kernel {
             return;
         };
         self.core.retired_dead += t.own_retired();
+        self.cgroup_exit(tid);
         if let ThreadState::Blocked(Blocker::Restart { key, .. }) = t.state {
             #[cfg(feature = "binder")]
             self.binder_wait_ended(key, tid);

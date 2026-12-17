@@ -81,7 +81,7 @@ fn components(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
 }
 
 /// The key of `name` in generated directory `key`.
-fn child_key(key: &[u8], name: &[u8]) -> Vec<u8> {
+pub(crate) fn child_key(key: &[u8], name: &[u8]) -> Vec<u8> {
     let mut k = Vec::with_capacity(key.len() + 1 + name.len());
     k.extend_from_slice(key);
     k.push(b'/');

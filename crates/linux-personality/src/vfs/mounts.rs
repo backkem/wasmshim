@@ -75,6 +75,8 @@ pub enum FsKind {
     Selinuxfs,
     /// `binder`: binderfs, a set of binder devices of its own for each mount.
     Binderfs,
+    /// `cgroup2`: the cgroup v2 hierarchy (one instance, whatever mounts it).
+    Cgroup2,
 }
 
 impl FsKind {
@@ -86,6 +88,7 @@ impl FsKind {
             Self::Sysfs => Some(b"/sys"),
             // A key of its own: sysfs's `fs/selinux` is an empty directory, mounted on or not.
             Self::Selinuxfs => Some(b"/selinuxfs"),
+            Self::Cgroup2 => Some(crate::cgroupfs::ROOT_KEY),
             Self::Rootfs | Self::Tmpfs | Self::Devpts | Self::Binderfs => None,
         }
     }
@@ -100,6 +103,7 @@ impl FsKind {
             Self::Devpts => "devpts",
             Self::Selinuxfs => "selinuxfs",
             Self::Binderfs => "binder",
+            Self::Cgroup2 => "cgroup2",
         }
     }
 
@@ -114,6 +118,7 @@ impl FsKind {
             b"selinuxfs" => Self::Selinuxfs,
             #[cfg(feature = "binder")]
             b"binder" => Self::Binderfs,
+            b"cgroup2" => Self::Cgroup2,
             _ => return None,
         })
     }
@@ -127,6 +132,7 @@ impl FsKind {
             Self::Devpts => 4,
             Self::Selinuxfs => 5,
             Self::Binderfs => 6,
+            Self::Cgroup2 => 7,
         }
     }
 
@@ -139,6 +145,7 @@ impl FsKind {
             4 => Self::Devpts,
             5 => Self::Selinuxfs,
             6 => Self::Binderfs,
+            7 => Self::Cgroup2,
             _ => return None,
         })
     }

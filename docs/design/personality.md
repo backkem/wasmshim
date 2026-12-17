@@ -55,7 +55,7 @@ tmpfs's options where they are not the defaults, proc's `hidepid` and `gid`, dev
 `mode` and `ptmxmode`), names' blanks and backslashes as octal escapes; `mountinfo` adds the
 mount's number (from 1, the root's), its parent's (the root its own), the device as
 `major:minor` and the superblock's own `ro` or `rw`. No mount has peers, so no optional fields
-precede the `-`. `statfs` answers for the file system a path is on: proc, sysfs and devpts
+precede the `-`. `statfs` answers for the file system a path is on: proc, sysfs, devpts and cgroup2
 with their magic numbers (statfs(2)) and no blocks, a tmpfs with its size and what it holds in
 4096-byte blocks and inodes, the image's file system with `TMPFS_MAGIC` and fixed amounts as
 before; `f_flags` holds the mount's flags and `ST_VALID`. `/proc/sys/fs/mount-max` (100000)
@@ -63,8 +63,9 @@ bounds the mounts in the tree: a mount past it is `ENOSPC`; root writes it as a 
 of at least 1 (`EINVAL` otherwise), and a checkpoint keeps it.
 
 `mount(2)` ([`syscall/mount.rs`](../../crates/linux-personality/src/syscall/mount.rs)) mounts
-`tmpfs`, `proc`, `sysfs` and `devpts` on a directory, and with their features `selinuxfs`
-([selinux.md](selinux.md#selinuxfs)) and `binder` ([binder.md](binder.md)), with `CAP_SYS_ADMIN`. The target is looked
+`tmpfs`, `proc`, `sysfs`, `devpts` and `cgroup2` ([cgroup.md](cgroup.md#in-the-personality)) on a
+directory, and with their features `selinuxfs` ([selinux.md](selinux.md#selinuxfs)) and `binder`
+([binder.md](binder.md)), with `CAP_SYS_ADMIN`. The target is looked
 up first (its `ENOENT` and the like come before all else), then `EPERM` without the capability,
 then the
 flags; a new mount with no type is `EINVAL`, one of a type there is none of `ENODEV`; every inode belongs to one superblock, whose device number `stat`
@@ -72,8 +73,8 @@ reports. A tmpfs takes tmpfs(5)'s `size` (with a suffix or a share of `MemTotal`
 `mode`, `uid`, `gid` and `inode64` (listed always: inode numbers are 64 bits wide), its defaults those Linux derives for this machine's 4 GiB (2 GiB,
 524288 inodes, 01777; a `size` or `nr_inodes` of 0 is no bound); proc takes `hidepid` and `gid`,
 which it keeps and lists but which hide nothing yet; devpts `mode`, `ptmxmode` and `gid`. An
-option a type does not take is `EINVAL`. Every proc mount is a superblock of its own; sysfs and
-devpts have one each, which a second mount shows again. The flags `MS_RDONLY`, `MS_NOSUID`,
+option a type does not take is `EINVAL`. Every proc mount is a superblock of its own; sysfs,
+devpts and cgroup2 have one each, which a second mount shows again. The flags `MS_RDONLY`, `MS_NOSUID`,
 `MS_NODEV`, `MS_NOEXEC`, `MS_NOSYMFOLLOW`, `MS_NODIRATIME` and the access time modes are kept
 per mount. The access time mode is `relatime` unless `noatime` is named, `strictatime` taking
 away both (it wins over `noatime`), `nodiratime` going with either; a remount that names no mode
@@ -298,7 +299,7 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
 they are opened: `cpuinfo`, `meminfo`, `stat`, `uptime`, `version`, `loadavg`, `filesystems`,
 `cmdline` and `bootconfig` (the configuration's `cmdline` and `bootconfig`, as a boot loader gives
 them; empty unless set), `mounts`, `sys/fs/mount-max`, `sys/kernel/*`, `sys/vm/*`, and per process
-`cmdline`, `comm`, `environ`, `auxv`, `maps`, `mounts`, `mountinfo`, `stat`, `statm`, `status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`; and
+`cgroup`, `cmdline`, `comm`, `environ`, `auxv`, `maps`, `mounts`, `mountinfo`, `stat`, `statm`, `status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`; and
 `net/dev`, `net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`;
 the counters are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`).
 A process's `mounts` and `mountinfo` report a change of the mount table (a mount, an unmount,
@@ -331,7 +332,8 @@ rules: `RESOLVE_NO_XDEV` at every change of mount, `RESOLVE_BENEATH` and `RESOLV
 a generated directory as from any other, `RESOLVE_NO_SYMLINKS` for `self`.
 
 A change to a generated directory's entries is a question to its file system's type, the
-place a type whose directories take changes plugs in. None here does, and these are their
+place a type whose directories take changes plugs in. cgroup2's do: `mkdir` and `rmdir` there
+make and remove groups ([cgroup.md](cgroup.md#in-the-personality)). For the others these are the
 answers (checked against Linux 6.12 for proc and a writable sysfs, above): proc says `ENOENT`
 for any name it lacks, so making one in it is `ENOENT` (`EEXIST` for a name it has); sysfs (and selinuxfs)
 says `EEXIST` for a name it has, `EROFS` while read-only, and otherwise `EACCES` for

@@ -392,9 +392,9 @@ impl Kernel {
             },
             _ => SbOpts::None,
         };
-        // A shared instance (sysfs, devpts, selinuxfs) takes no options from a second mount.
+        // A shared instance (sysfs, devpts, selinuxfs, cgroup2) takes no options from a second mount.
         let shared = match kind {
-            FsKind::Sysfs | FsKind::Devpts | FsKind::Selinuxfs => self
+            FsKind::Sysfs | FsKind::Devpts | FsKind::Selinuxfs | FsKind::Cgroup2 => self
                 .vfs
                 .mounts
                 .sbs

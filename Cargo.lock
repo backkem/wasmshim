@@ -1572,6 +1572,7 @@ dependencies = [
  "wasmshim-linux-abi",
  "wasmshim-linux-binder",
  "wasmshim-linux-capability",
+ "wasmshim-linux-cgroup",
  "wasmshim-linux-elf",
  "wasmshim-linux-seccomp",
  "wasmshim-linux-selinux",

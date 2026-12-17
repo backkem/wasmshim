@@ -57,8 +57,10 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// after the filesystem's counters, the mount each open file and working directory was reached
 /// through, and a reboot asked for after the status process 1 ended with; 13: each thread's
 /// capability sets, securebits and `no_new_privs`, and before the network provider's record
-/// each thread's seccomp mode and filters. One version for every build.
-pub const SNAPSHOT_VERSION: u64 = 13;
+/// each thread's seccomp mode and filters; 14: after the seccomp filters the cgroup hierarchy and
+/// its files' event counts, and an open cgroup interface file's group, file and events seen.
+/// One version for every build.
+pub const SNAPSHOT_VERSION: u64 = 14;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -659,7 +661,10 @@ impl Saver<'_> {
                 3u8.save(w);
                 mnt.save(w);
                 w.bytes(data);
-                ctl.map(crate::procfs::Ctl::code).save(w);
+                ctl.is_some().save(w);
+                if let Some(c) = ctl {
+                    c.save(w);
+                }
             }
             FileKind::ProcDir { mnt, path } => {
                 4u8.save(w);
@@ -1137,12 +1142,10 @@ impl Loader<'_> {
                     return Err(CkptError::new("an open generated file not of its mount"));
                 }
                 let data = Rc::new(r.bytes()?.to_vec());
-                let ctl = match Option::<u8>::load(r)? {
-                    None => None,
-                    Some(c) => Some(
-                        crate::procfs::Ctl::from_code(c)
-                            .ok_or_else(|| CkptError::new("a bad setting"))?,
-                    ),
+                let ctl = if bool::load(r)? {
+                    Some(crate::procfs::Ctl::load(r)?)
+                } else {
+                    None
                 };
                 FileKind::Proc {
                     mnt,
@@ -1573,6 +1576,12 @@ impl Kernel {
             self.save_seccomp(&mut sw);
             sw.into_bytes()
         };
+        // The cgroup hierarchy, written after them.
+        let cgroups = {
+            let mut cw = Writer::new();
+            self.save_cgroups(&mut cw);
+            cw.into_bytes()
+        };
         let orphans = self.orphan_objects(&files);
         let mut s = Saver {
             objs: Objects::default(),
@@ -1742,6 +1751,7 @@ impl Kernel {
             }
         }
         w.bytes(&seccomp);
+        w.bytes(&cgroups);
         // The provider's own record, required once a provider socket was saved.
         let provider = match s.net.map(|n| n.checkpoint_provider()) {
             Some(Ok(b)) => Some(b),
@@ -2274,6 +2284,13 @@ impl Kernel {
             k.load_seccomp(&mut sr)?;
             if !sr.done() {
                 return Err(CkptError::new("trailing bytes after the seccomp filters"));
+            }
+        }
+        {
+            let mut cr = Reader::new(r.bytes()?);
+            k.load_cgroups(&mut cr)?;
+            if !cr.done() {
+                return Err(CkptError::new("trailing bytes after the cgroup hierarchy"));
             }
         }
         let provider = Ckpt::load(r)?;

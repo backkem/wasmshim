@@ -369,6 +369,11 @@ impl Kernel {
         {
             return self.sel_genfs(b"selinuxfs", rest, class);
         }
+        if let Some(rest) = path.strip_prefix(crate::cgroupfs::ROOT_KEY)
+            && (rest.is_empty() || rest[0] == b'/')
+        {
+            return self.sel_genfs(b"cgroup2", rest, class);
+        }
         if let Some(rest) = path.strip_prefix(b"/sys".as_slice())
             && (rest.is_empty() || rest[0] == b'/')
         {

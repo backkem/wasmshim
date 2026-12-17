@@ -187,7 +187,13 @@ impl Kernel {
         path_ptr: u64,
         flags: u64,
     ) -> Result<Option<Loc>, Errno> {
-        match self.found_at(tid, dirfd, path_ptr, flags)? {
+        let found = self.found_at(tid, dirfd, path_ptr, flags)?;
+        self.loc_found(found)
+    }
+
+    /// The VFS place of what a walk found ([`Kernel::lookup_at`]).
+    fn loc_found(&self, found: Found) -> Result<Option<Loc>, Errno> {
+        match found {
             Found::Loc(l) => Ok(Some(l)),
             Found::Gen(g) => self.loc_of(&Place::Gen(g)).map(Some).ok_or(Errno::ENOENT),
             Found::Desc => Ok(None),
@@ -268,24 +274,23 @@ impl Kernel {
                 mnt, ref data, ctl, ..
             } => {
                 let st = crate::procfs::ProcNode::File(data.to_vec()).stat(&file.borrow().path);
-                Stat {
+                let st = Stat {
                     dev: self.gen_dev(mnt),
-                    mode: if ctl.is_some() {
-                        mode::S_IFREG | 0o644
-                    } else {
-                        st.mode
-                    },
                     ..st
-                }
+                };
+                self.ctl_stat(ctl, st)
             }
             #[cfg(feature = "selinux")]
             FileKind::Selinux(ref s) => {
                 crate::procfs::ProcNode::File(s.data.clone()).stat(&file.borrow().path)
             }
-            FileKind::ProcDir { mnt, ref path } => Stat {
-                dev: self.gen_dev(mnt),
-                ..crate::procfs::ProcNode::Dir(Vec::new()).stat(path)
-            },
+            FileKind::ProcDir { mnt, ref path } => self.gen_dir_stat(
+                path,
+                Stat {
+                    dev: self.gen_dev(mnt),
+                    ..crate::procfs::ProcNode::Dir(Vec::new()).stat(path)
+                },
+            ),
             FileKind::Inode { ino, .. } => self.vfs.stat(ino),
             // A named FIFO is its inode.
             FileKind::Pipe { fifo: Some(at), .. } => self.vfs.stat(at.ino),
@@ -314,7 +319,27 @@ impl Kernel {
             return Err(Errno::EBADF);
         }
         match f.kind.clone() {
-            FileKind::Proc { data, .. } => {
+            FileKind::Proc {
+                mnt,
+                mut data,
+                ctl,
+                watch,
+            } => {
+                // A cgroup interface file is read afresh at offset 0, as seq_file reads, and is
+                // `ENODEV` once gone.
+                if let Some(c @ crate::procfs::Ctl::Cgroup { .. }) = ctl {
+                    let at = at_offset.unwrap_or(f.offset);
+                    let (fresh, seen) = self.cgroup_reading(c, at == 0)?;
+                    if let Some(d) = fresh {
+                        data = std::rc::Rc::new(d);
+                    }
+                    f.kind = FileKind::Proc {
+                        mnt,
+                        data: data.clone(),
+                        ctl: Some(seen),
+                        watch,
+                    };
+                }
                 let pos = at_offset.unwrap_or(f.offset).min(data.len() as u64) as usize;
                 let n = buf.len().min(data.len() - pos);
                 buf[..n].copy_from_slice(&data[pos..pos + n]);
@@ -512,7 +537,7 @@ impl Kernel {
         match f.kind.clone() {
             FileKind::Proc { ctl: Some(ctl), .. } => {
                 drop(f);
-                self.ctl_write(ctl, data)?;
+                self.ctl_write(tid, ctl, data)?;
                 Ok(data.len())
             }
             FileKind::Proc { .. } | FileKind::ProcDir { .. } => Err(Errno::EACCES),
@@ -1632,6 +1657,7 @@ impl Kernel {
             (FsKind::Devpts, _) => none(DEVPTS_SUPER_MAGIC),
             (FsKind::Selinuxfs, _) => none(SELINUX_MAGIC),
             (FsKind::Binderfs, _) => none(BINDERFS_SUPER_MAGIC),
+            (FsKind::Cgroup2, _) => none(crate::cgroupfs::CGROUP2_SUPER_MAGIC),
             _ => FsStat {
                 magic: TMPFS_MAGIC,
                 blocks: 1 << 20,
@@ -1766,7 +1792,12 @@ impl Kernel {
         if exists {
             return Err(Errno::EEXIST);
         }
-        let (parent, name) = self.parent_of(tid, dirfd, &full, Change::Mkdir)?;
+        let (place, name) = self.find_parent(tid, dirfd, &full, Rules::default())?;
+        if let Some((here, g)) = self.cgroup_dir(&place) {
+            let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
+            return self.cgroup_mkdir(tid, &here, g, &name, perm).map(|()| 0);
+        }
+        let parent = self.may_change(&place, &name, Change::Mkdir)?;
         let dir = parent.ino;
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
@@ -1841,7 +1872,13 @@ impl Kernel {
         if flags & !at::AT_REMOVEDIR != 0 {
             return Err(Errno::EINVAL);
         }
-        let (parent, name) = self.parent_at(tid, dirfd, path, Change::Remove)?;
+        let full = self.read_path_arg(tid, path)?;
+        let (place, name) = self.find_parent(tid, dirfd, &full, Rules::default())?;
+        if let Some((here, g)) = self.cgroup_dir(&place) {
+            let rmdir = flags & at::AT_REMOVEDIR != 0;
+            return self.cgroup_remove(&here, g, &name, rmdir).map(|()| 0);
+        }
+        let parent = self.may_change(&place, &name, Change::Remove)?;
         let dir = parent.ino;
         // The name's type is checked before whether a mount is on it.
         if let Ok(ino) = self.vfs.lookup(dir, &name) {
@@ -2006,6 +2043,8 @@ impl Kernel {
         if let Some(ino) = self.fd_ino(tid, fd)? {
             let now = Timespec::from_nanos(host.realtime_ns());
             self.vfs.chmod(ino, perm as u32, now);
+        } else if let Some(node) = self.cgroup_fd_node(tid, fd)? {
+            self.cgroup_chmod(node, perm as u32)?;
         }
         Ok(0)
     }
@@ -2018,7 +2057,11 @@ impl Kernel {
         perm: u64,
         host: &mut dyn Host,
     ) -> SysResult {
-        let at = self.lookup_at(tid, dirfd, path, 0)?.ok_or(Errno::EBADF)?;
+        let found = self.found_at(tid, dirfd, path, 0)?;
+        if let Some(node) = self.cgroup_found(&found)? {
+            return self.cgroup_chmod(node, perm as u32).map(|()| 0);
+        }
+        let at = self.loc_found(found)?.ok_or(Errno::EBADF)?;
         let ino = self.changeable(at)?;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.chmod(ino, perm as u32, now);
@@ -2041,9 +2084,11 @@ impl Kernel {
         if flags & !(at::AT_SYMLINK_NOFOLLOW | at::AT_EMPTY_PATH) != 0 {
             return Err(Errno::EINVAL);
         }
-        let at = self
-            .lookup_at(tid, dirfd, path, flags)?
-            .ok_or(Errno::EBADF)?;
+        let found = self.found_at(tid, dirfd, path, flags)?;
+        if let Some(node) = self.cgroup_found(&found)? {
+            return self.cgroup_chmod(node, perm as u32).map(|()| 0);
+        }
+        let at = self.loc_found(found)?.ok_or(Errno::EBADF)?;
         let ino = at.ino;
         if self.vfs.stat(ino).mode & mode::S_IFMT == mode::S_IFLNK {
             return Err(Errno::EOPNOTSUPP);
@@ -2065,6 +2110,8 @@ impl Kernel {
         if let Some(ino) = self.fd_ino(tid, fd)? {
             let now = Timespec::from_nanos(host.realtime_ns());
             self.vfs.chown(ino, uid as u32, gid as u32, now);
+        } else if let Some(node) = self.cgroup_fd_node(tid, fd)? {
+            self.cgroup_chown(node, uid as u32, gid as u32)?;
         }
         Ok(0)
     }
@@ -2080,9 +2127,11 @@ impl Kernel {
         flags: u64,
         host: &mut dyn Host,
     ) -> SysResult {
-        let at = self
-            .lookup_at(tid, dirfd, path, flags)?
-            .ok_or(Errno::EBADF)?;
+        let found = self.found_at(tid, dirfd, path, flags)?;
+        if let Some(node) = self.cgroup_found(&found)? {
+            return self.cgroup_chown(node, uid as u32, gid as u32).map(|()| 0);
+        }
+        let at = self.loc_found(found)?.ok_or(Errno::EBADF)?;
         let ino = self.changeable(at)?;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.chown(ino, uid as u32, gid as u32, now);
@@ -2217,15 +2266,16 @@ impl Kernel {
         Ok(u64::from(old))
     }
 
-    /// Readiness of a description at `now`: (readable, writable, hang-up, error).
-    fn readiness(&self, file: &FileRef, now: u64) -> (bool, bool, bool, bool) {
-        use crate::objects::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT};
+    /// Readiness of a description at `now`: (readable, writable, hang-up, error, priority).
+    fn readiness(&self, file: &FileRef, now: u64) -> (bool, bool, bool, bool, bool) {
+        use crate::objects::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLPRI};
         let (ev, _) = self.poll_events(file, now);
         (
             ev & EPOLLIN != 0,
             ev & EPOLLOUT != 0,
             ev & EPOLLHUP != 0,
             ev & EPOLLERR != 0,
+            ev & EPOLLPRI != 0,
         )
     }
 
@@ -2341,23 +2391,24 @@ impl Kernel {
                 read_set(&mut m, eset)?,
             )
         };
-        let (mut r_out, mut w_out) = (vec![0u64; words], vec![0u64; words]);
+        let (mut r_out, mut w_out, mut e_out) =
+            (vec![0u64; words], vec![0u64; words], vec![0u64; words]);
         let mut ready = 0;
         let mut wait = ObjectWait::default();
         let now = host.monotonic_ns();
         for fd in 0..nfds as usize {
             let (w, b) = (fd / 64, 1u64 << (fd % 64));
-            if (r_in[w] | w_in[w]) & b == 0 {
-                // select(2): EBADF for a closed descriptor in any set. Exceptional
-                // conditions (POLLPRI: out-of-band data) are never reported, so `exceptfds`
-                // comes back empty.
-                if e_in[w] & b != 0 {
-                    self.fds(tid).borrow().get(fd as i32)?;
-                }
+            // select(2): EBADF for a closed descriptor in any set; `exceptfds` reports
+            // exceptional conditions (`POLLPRI`).
+            if (r_in[w] | w_in[w] | e_in[w]) & b == 0 {
                 continue;
             }
             let file = self.fds(tid).borrow().get(fd as i32)?;
-            let (readable, writable, hup, _) = self.readiness(&file, now);
+            let (readable, writable, hup, _, pri) = self.readiness(&file, now);
+            if e_in[w] & b != 0 && pri {
+                e_out[w] |= b;
+                ready += 1;
+            }
             wait.watch(self, &file, now, !readable && r_in[w] & b != 0);
             if r_in[w] & b != 0 && (readable || hup) {
                 r_out[w] |= b;
@@ -2373,7 +2424,7 @@ impl Kernel {
             return Err(self.wait_objects(wait, deadline));
         }
         let mut m = mm.borrow_mut();
-        for (p, set) in [(rset, &r_out), (wset, &w_out), (eset, &vec![0u64; words])] {
+        for (p, set) in [(rset, &r_out), (wset, &w_out), (eset, &e_out)] {
             if p != 0 {
                 for (w, v) in set.iter().enumerate() {
                     write_u64(m.mem.as_mut(), p + 8 * w as u64, *v)?;
@@ -2530,14 +2581,13 @@ impl Kernel {
             }
             ProcNode::Link(_) => return Err(Errno::ELOOP),
             ProcNode::File(data) => {
-                // A setting (`/proc/sys/...`) takes root's writes; nothing else does.
+                // A setting (`/proc/sys/...`) takes root's writes, a cgroup interface file the
+                // access it has; nothing else is written.
                 if acc != open::O_RDONLY && self.vfs.mounts.read_only(g.mnt) {
                     return Err(Errno::EROFS);
                 }
-                let ctl = crate::procfs::Ctl::of(&g.key);
-                if acc != open::O_RDONLY && (ctl.is_none() || self.creds(tid).euid != 0) {
-                    return Err(Errno::EACCES);
-                }
+                let ctl = self.ctl_of(&g.key);
+                self.ctl_may_open(tid, ctl, acc)?;
                 if flags & open::O_DIRECTORY != 0 {
                     return Err(Errno::ENOTDIR);
                 }
@@ -2640,12 +2690,13 @@ impl Kernel {
             let node = self.proc_lookup(&g.key, 0, 0)?;
             let dev = self.gen_dev(g.mnt);
             let ProcNode::Link(target) = &node else {
-                let st = node.stat(&g.key);
-                let ctl = crate::procfs::Ctl::of(&g.key).is_some();
-                return Ok(Stat {
+                let st = Stat {
                     dev,
-                    mode: if ctl { mode::S_IFREG | 0o644 } else { st.mode },
-                    ..st
+                    ..node.stat(&g.key)
+                };
+                return Ok(match node {
+                    ProcNode::Dir(_) => self.gen_dir_stat(&g.key, st),
+                    _ => self.ctl_stat(self.ctl_of(&g.key), st),
                 });
             };
             if !follow {

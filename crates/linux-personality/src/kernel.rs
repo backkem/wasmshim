@@ -408,6 +408,8 @@ pub struct Kernel {
     pub(crate) boot_id: Option<[u8; 16]>,
     /// Some thread has ever been put under seccomp: until then a system call asks no filter.
     pub(crate) seccomp_on: bool,
+    /// The cgroup v2 hierarchy, which every `cgroup2` mount shows.
+    pub(crate) cgroups: crate::cgroupfs::Cgroups,
     /// The kernel's log, which `/dev/kmsg` reads and writes.
     pub(crate) kmsg: crate::kmsg::Kmsg,
     /// Linux's binder driver and the binderfs instances mounted.
@@ -489,6 +491,7 @@ impl Kernel {
             programs: crate::symbols::Programs::default(),
             boot_id: None,
             seccomp_on: false,
+            cgroups: Default::default(),
             kmsg: crate::kmsg::Kmsg::default(),
             #[cfg(feature = "binder")]
             binder: crate::binder::Binders::default(),
@@ -665,6 +668,7 @@ impl Kernel {
         let mut ext = LinuxThread::new(pid, 0);
         ext.caps = caps;
         self.add_thread(Thread::new(pid, cpu, 0, ext));
+        self.cgroup_first(pid);
         Ok(pid)
     }
 

@@ -49,7 +49,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 |---|---|
 | `openat` | `O_TMPFILE` is `EOPNOTSUPP`. Paths under `/proc` and `/sys` are generated, not read from the VFS; a path through one of `/proc`'s magic links (`/proc/self/fd/<n>/name`) goes on in the file the link stands for, in this call and every other that takes a path ([personality.md](design/personality.md#proc-and-sys)). |
 | `openat2` | Its `RESOLVE_*` rules hold for the whole walk, in `/proc` and `/sys` as in the VFS ([personality.md](design/personality.md#proc-and-sys)). |
-| `mount`, `umount2` | `tmpfs`, `proc`, `sysfs`, `devpts`, and with their features binderfs ([design/binder.md](design/binder.md)) and selinuxfs ([design/selinux.md](design/selinux.md)); `MS_BIND`, `MS_MOVE` and propagation are `EINVAL` ([personality.md](design/personality.md#files-and-the-vfs)). |
+| `mount`, `umount2` | `tmpfs`, `proc`, `sysfs`, `devpts`, `cgroup2` ([design/cgroup.md](design/cgroup.md)), and with their features binderfs ([design/binder.md](design/binder.md)) and selinuxfs ([design/selinux.md](design/selinux.md)); `MS_BIND`, `MS_MOVE` and propagation are `EINVAL` ([personality.md](design/personality.md#files-and-the-vfs)). |
 | `close` | |
 | `close_range` | `CLOSE_RANGE_CLOEXEC` honoured; other flags ignored. |
 | `read`, `write`, `readv`, `writev` | |
@@ -192,7 +192,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | Call | Note |
 |---|---|
 | `ppoll` | `revents` is what was asked for, and `POLLERR` and `POLLHUP` always (`POLLPRI` and the `RDNORM`-style bits included). |
-| `pselect6` | No exceptional conditions are reported (`exceptfds` comes back empty); `nfds` at most 1024. |
+| `pselect6` | `exceptfds` reports `POLLPRI` (a cgroup interface file's event, `/dev/kmsg` with lost messages); `nfds` at most 1024. |
 | `epoll_create1` | |
 | `epoll_ctl` | Regular files are `EPERM`, and of `/proc`'s files all but a process's `mounts` and `mountinfo`. |
 | `epoll_pwait` | |

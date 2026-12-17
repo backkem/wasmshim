@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use wasmshim_cpu::Perms;
+use wasmshim_kernel::checkpoint::{Ckpt, CkptError, Reader, Writer};
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::{dtype, mode};
 use wasmshim_linux_abi::structs::Stat;
@@ -39,11 +40,19 @@ pub(crate) const PROC_DEV: u64 = 0x16;
 /// `st_dev` of sysfs.
 pub(crate) const SYS_DEV: u64 = 0x15;
 
-/// A generated file that is a setting: a write changes it (proc(5), `/proc/sys`).
+/// A generated file whose writes change the kernel: a setting (proc(5), `/proc/sys`) or an
+/// interface file of the cgroup hierarchy ([`crate::cgroupfs`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ctl {
     /// `/proc/sys/fs/mount-max`: the most mounts the tree holds.
     MountMax,
+    /// An interface file of a cgroup, open: its group and file, and how many of the file's
+    /// events it had seen at its last read.
+    Cgroup {
+        group: wasmshim_linux_cgroup::GroupId,
+        file: wasmshim_linux_cgroup::File,
+        seen: u64,
+    },
 }
 
 impl Ctl {
@@ -62,18 +71,33 @@ impl Ctl {
         }
     }
 
-    /// Its code in a checkpoint.
-    pub(crate) fn code(self) -> u8 {
+    /// Writes it for a checkpoint.
+    pub(crate) fn save(self, w: &mut Writer) {
         match self {
-            Self::MountMax => 0,
+            Self::MountMax => 0u8.save(w),
+            Self::Cgroup { group, file, seen } => {
+                1u8.save(w);
+                (group.raw(), file.code(), seen).save(w);
+            }
         }
     }
 
-    /// The setting of a checkpoint's code.
-    pub(crate) fn from_code(code: u8) -> Option<Self> {
-        match code {
-            0 => Some(Self::MountMax),
-            _ => None,
+    /// Reads what [`Ctl::save`] wrote. A group no longer there is taken: its file is one
+    /// left open after `rmdir`.
+    pub(crate) fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
+        match u8::load(r)? {
+            0 => Ok(Self::MountMax),
+            1 => {
+                let (group, code, seen): (u32, u8, u64) = Ckpt::load(r)?;
+                let file = wasmshim_linux_cgroup::File::from_code(code)
+                    .ok_or_else(|| CkptError::new("a bad cgroup file"))?;
+                Ok(Self::Cgroup {
+                    group: wasmshim_linux_cgroup::GroupId::from_raw(group),
+                    file,
+                    seen,
+                })
+            }
+            _ => Err(CkptError::new("a bad setting")),
         }
     }
 }
@@ -86,9 +110,10 @@ fn written_int(data: &[u8]) -> Result<i64, Errno> {
 }
 
 impl Kernel {
-    /// A write of `data` to setting `ctl`.
-    pub(crate) fn ctl_write(&mut self, ctl: Ctl, data: &[u8]) -> Result<(), Errno> {
+    /// A write of `data` by `tid` to `ctl`.
+    pub(crate) fn ctl_write(&mut self, tid: Tid, ctl: Ctl, data: &[u8]) -> Result<(), Errno> {
         match ctl {
+            Ctl::Cgroup { group, file, .. } => return self.cgroup_write(tid, group, file, data),
             Ctl::MountMax => {
                 let n = written_int(data)?;
                 if !(1..=i64::from(i32::MAX)).contains(&n) {
@@ -98,6 +123,49 @@ impl Kernel {
             }
         }
         Ok(())
+    }
+
+    /// What generated file `key` is, if its writes change the kernel.
+    pub(crate) fn ctl_of(&self, key: &[u8]) -> Option<Ctl> {
+        match self.cgroup_node(key) {
+            Some(Ok(crate::cgroupfs::Node::File(g, f))) => Some(self.cgroup_ctl(g, f)),
+            Some(_) => None,
+            None => Ctl::of(key),
+        }
+    }
+
+    /// Whether `tid` may open generated file `ctl` with access `acc` (`O_ACCMODE`): any file
+    /// for reading, a setting for writing as root, a cgroup interface file as it is read and
+    /// written. `EACCES` else.
+    pub(crate) fn ctl_may_open(&self, tid: Tid, ctl: Option<Ctl>, acc: u64) -> Result<(), Errno> {
+        use wasmshim_linux_abi::consts::open::O_RDONLY;
+        match ctl {
+            Some(Ctl::Cgroup { file, .. }) => Self::cgroup_may_open(file, acc),
+            _ if acc == O_RDONLY => Ok(()),
+            Some(Ctl::MountMax) if self.creds(tid).euid == 0 => Ok(()),
+            _ => Err(Errno::EACCES),
+        }
+    }
+
+    /// `stat` of generated file `ctl` from what the generator gave (`st`).
+    pub(crate) fn ctl_stat(&self, ctl: Option<Ctl>, st: Stat) -> Stat {
+        match ctl {
+            Some(Ctl::MountMax) => Stat {
+                mode: mode::S_IFREG | 0o644,
+                ..st
+            },
+            Some(Ctl::Cgroup { group, file, .. }) => self.cgroup_stat(group, Some(file), st),
+            None => st,
+        }
+    }
+
+    /// `stat` of generated directory `key` from what the generator gave (`st`): a group's
+    /// directory has its own mode and owner.
+    pub(crate) fn gen_dir_stat(&self, key: &[u8], st: Stat) -> Stat {
+        match self.cgroup_node(key) {
+            Some(Ok(crate::cgroupfs::Node::Dir(g))) => self.cgroup_stat(g, None, st),
+            _ => st,
+        }
     }
 }
 
@@ -390,6 +458,9 @@ impl Kernel {
         now_ns: u64,
         wall_ns: u64,
     ) -> Result<ProcNode, Errno> {
+        if let Some(node) = self.cgroup_node(path) {
+            return self.cgroup_lookup(node?);
+        }
         let text = std::str::from_utf8(path).map_err(|_| Errno::ENOENT)?;
         let first = text.split('/').find(|c| !c.is_empty());
         // selinuxfs, under its own key: what a selinuxfs mount shows.
@@ -460,7 +531,7 @@ impl Kernel {
             ["loadavg"] => file(format!("0.00 0.00 0.00 1/{} {}\n", self.core.tasks.len(), self.procs.keys().max().copied().unwrap_or(1))),
             ["filesystems"] => {
                 // The file system types `mount` takes, as a library looks for them.
-                let mut s = "nodev\tproc\nnodev\ttmpfs\n".to_owned();
+                let mut s = "nodev\tproc\nnodev\ttmpfs\nnodev\tcgroup2\n".to_owned();
                 if cfg!(feature = "binder") {
                     s.push_str("nodev\tbinder\n");
                 }
@@ -534,6 +605,7 @@ impl Kernel {
                     .map(|n| (n.as_bytes().to_vec(), dtype::DT_LNK))
                     .collect();
                 for n in [
+                    "cgroup",
                     "cmdline",
                     "comm",
                     "environ",
@@ -560,6 +632,7 @@ impl Kernel {
             ["exe"] => Ok(ProcNode::Link(p.exe.clone())),
             ["cwd"] => Ok(ProcNode::Link(self.vfs.path_of(p.cwd))),
             ["root"] => Ok(ProcNode::Link(b"/".to_vec())),
+            ["cgroup"] => Ok(ProcNode::File(self.cgroup_of_proc(pid))),
             ["cmdline"] => Ok(ProcNode::File(p.cmdline.clone())),
             ["environ"] => Ok(ProcNode::File(p.environ.clone())),
             ["auxv"] => Ok(ProcNode::File(p.auxv.clone())),

@@ -22,7 +22,7 @@ snapshot::Snapshot            container: kind, version, meta, body, content-addr
 
 **The container** ([`wasmshim-snapshot`](../../crates/snapshot/src/lib.rs)) is one deterministic CBOR map
 ([`wasmshim-cbor`](../../crates/det-cbor/src/lib.rs)): `format`, `kind` (`"linux"`), `version` (the
-body's version, 11 for Linux, with or without a feature), `meta` (text keys, scalar values: what the state is valid for),
+body's version, 14 for Linux, with or without a feature), `meta` (text keys, scalar values: what the state is valid for),
 `body`, `pages` (`[key, digest]` pairs in increasing key order) and `chunks` (digest to bytes).
 A chunk is named by the SHA-256 of its bytes, so equal pages are stored once.
 `Snapshot::id` is the SHA-256 of the manifest (everything but the chunks): the same whether the
@@ -58,11 +58,15 @@ binder driver; bit 1, added later with no new version as a body without it is un
 SELinux) and the boot's id (`/proc/sys/kernel/random/boot_id`, if it was read), and is
 the one version of every build: a build without a feature refuses a body that holds it, in
 words; a build with it loads a body without it, the feature's state empty. Version 11 keeps
-the kernel's log (`/dev/kmsg`'s records) after the boot's id. Version 13 keeps each thread's
+the kernel's log (`/dev/kmsg`'s records) after the boot's id. Version 12 keeps the mount table
+after the file system's counters, the mount each open file and working directory was reached
+through, and a reboot asked for after the status process 1 ended with. Version 13 keeps each thread's
 capability sets, securebits and `no_new_privs` with its other state, refusing sets no thread can
 hold, and before the network provider's record each thread's seccomp mode and filters: each
 filter once however many threads share it, every program checked again as `seccomp(2)` checks
-it and the chain held to its length ([capabilities.md](capabilities.md), [seccomp.md](seccomp.md)). With the
+it and the chain held to its length ([capabilities.md](capabilities.md), [seccomp.md](seccomp.md)). Version 14
+keeps, after the seccomp filters, the cgroup hierarchy, how many events each of its files has
+had, and each open interface file's group, file and events seen ([cgroup.md](cgroup.md#checkpoints)). With the
 `binder` feature the body holds, after the framebuffers, the binder driver's state, the descriptions it holds in
 flight, the processes' areas and the binderfs instances ([binder.md](binder.md)).
 With the `selinux` feature it holds SELinux's section after that ([selinux.md](selinux.md#checkpoints)).

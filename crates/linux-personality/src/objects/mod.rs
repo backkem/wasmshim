@@ -137,6 +137,11 @@ impl Kernel {
                 }
                 (ev, event)
             }
+            // A cgroup interface file: kernfs's mask, and `POLLPRI` for an event not read past.
+            FileKind::Proc {
+                ctl: Some(c @ crate::procfs::Ctl::Cgroup { .. }),
+                ..
+            } => self.cgroup_poll(*c),
             // Regular files, devices, /proc and the host's streams never block.
             _ => (EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM, 0),
         }
