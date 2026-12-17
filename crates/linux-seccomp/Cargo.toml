@@ -1,0 +1,14 @@
+[package]
+name = "wasmshim-linux-seccomp"
+version = "0.0.0"
+description = "seccomp's filter machine: classic BPF checked as Linux checks it, run on a system call's seccomp_data, and a chain's actions combined."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wasmshim-linux-abi.workspace = true
+
+[lints]
+workspace = true

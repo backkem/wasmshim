@@ -1573,6 +1573,7 @@ dependencies = [
  "wasmshim-linux-binder",
  "wasmshim-linux-capability",
  "wasmshim-linux-elf",
+ "wasmshim-linux-seccomp",
  "wasmshim-linux-selinux",
  "wasmshim-snapshot",
 ]
@@ -1624,6 +1625,13 @@ dependencies = [
  "wasmshim-linux",
  "wasmshim-linux-abi",
  "wit-bindgen 0.61.1",
+]
+
+[[package]]
+name = "wasmshim-linux-seccomp"
+version = "0.0.0"
+dependencies = [
+ "wasmshim-linux-abi",
 ]
 
 [[package]]
