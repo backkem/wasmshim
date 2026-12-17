@@ -39,8 +39,8 @@ use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entri
 
 /// The usage of `cargo xtask aot`.
 pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] [--selinux] \
-     [--ext4] | cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] [--binder] \
-     [--selinux] [--ext4]";
+     [--ext4] [--drm] | cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] \
+     [--binder] [--selinux] [--ext4] [--drm]";
 
 /// Where the pages to translate come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +62,7 @@ pub struct Request {
     /// `--out DIR`; otherwise [`Request::dir`]'s default.
     pub out: Option<PathBuf>,
     /// Features of the node to build (`jit`: with the run-time tier; `binder`: with Linux's
-    /// binder driver; `selinux`: with SELinux).
+    /// binder driver; `selinux`: with SELinux; `ext4`: with ext4; `drm`: with the DRM display).
     pub features: Vec<String>,
 }
 
@@ -80,10 +80,12 @@ impl Request {
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--profile" => profiles = true,
-                // The node with Linux's binder driver, with SELinux, with ext4 (as `cargo xtask build`'s).
+                // The node with Linux's binder driver, with SELinux, with ext4, with the DRM display (as
+                // `cargo xtask build`'s).
                 "--binder" => features.push("binder".to_owned()),
                 "--selinux" => features.push("selinux".to_owned()),
                 "--ext4" => features.push("ext4".to_owned()),
+                "--drm" => features.push("drm".to_owned()),
                 "--max-pages" => {
                     let n = it.next().context("--max-pages needs a number")?;
                     let n: usize = n.parse().with_context(|| format!("--max-pages {n}"))?;
@@ -533,7 +535,7 @@ mod tests {
                 max_pages: Some(8),
             }
         );
-        // `--binder`: the node with the binder driver, wherever the option stands.
+        // `--binder`, `--selinux`, `--ext4`, `--drm`: the node's features, wherever the options stand.
         let features = |v: &[&str]| Request::parse(&args(v)).unwrap().features;
         assert_eq!(features(&["toybox"]), Vec::<String>::new());
         assert_eq!(
@@ -543,6 +545,10 @@ mod tests {
         assert_eq!(
             features(&["toybox", "--selinux", "--binder"]),
             ["selinux", "binder"]
+        );
+        assert_eq!(
+            features(&["toybox", "--binder", "--selinux", "--drm", "--ext4"]),
+            ["binder", "selinux", "drm", "ext4"]
         );
         assert_eq!(
             parse(&["toybox", "--binder", "--profile", "p"]).unwrap().1,
