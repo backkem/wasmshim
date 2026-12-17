@@ -129,11 +129,11 @@ others, and for a socket, which only `bind` makes). A character device opens its
 whatever its name and wherever it is: the memory devices (1:3 `null`, 1:5 `zero`, 1:7 `full`, 1:8
 and 1:9 `random`, 1:11 `kmsg`), the terminals (5:0, 5:1 the console, 5:2 `ptmx`, 136:n a
 pseudoterminal's other side), and attached framebuffers (29:n), HID devices (241:n) and the DRM
-display ([below](#the-display-drm)). A number no driver has, and any block device, is made and not opened (`ENXIO`; `O_PATH` takes it), as in Linux
-with no driver loaded; so is binderfs's number, whatever the minor: its devices open through its own
-inodes only, as Linux registers no character device for them (general knowledge, not checked); on a
-`nodev` mount any device node is `EACCES` first. `stat` gives the number as Linux's `dev_t` (minor
-numbers past 255 included).
+display ([below](#the-display-drm)). A number no driver has, and any block device, is made and not
+opened (`ENXIO`; `O_PATH` takes it), as in Linux with no driver loaded; so is binderfs's number,
+whatever the minor: its devices open through its own inodes only, as Linux registers no character
+device for them (general knowledge, not checked); on a `nodev` mount any device node is `EACCES`
+first. `stat` gives the number as Linux's `dev_t` (minor numbers past 255 included).
 
 A FIFO (`mknod`, `mkfifo`, or one of the image) is a pipe between the opens of its name
 (fifo(7)): an open for reading waits for a writer and one for writing for a reader, `O_RDWR`
@@ -238,9 +238,9 @@ one alike. A checkpoint keeps the display ([checkpoints.md](checkpoints.md)).
 - Bounds of its own where Linux has only memory: handles, framebuffers and blobs a file holds,
   the property assignments of one commit, a heap allocation of at most 4 GiB (`ENOMEM`).
 
-Its numbers and layouts are from drm(7), drm-kms(7), drm-memory(7), libdrm's headers (MIT) and
-what the programs run on it asked of it. The order of its errors and the cases its crate lists as "from knowledge of Linux, unchecked against it" were not
-compared with a kernel.
+Its numbers and layouts are from drm(7), drm-kms(7), drm-memory(7), libdrm's headers (MIT) and what
+the programs run on it asked of it. The order of its errors and the cases its crate lists as "from
+knowledge of Linux, unchecked against it" were not compared with a kernel.
 
 ## Processes and threads
 

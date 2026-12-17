@@ -251,9 +251,9 @@ calls `shared.wake.notify()`.
 
 ## `wasmshim-run`, the reference embedder
 
-[`wasmshim-run`](../../crates/linux-run/src/main.rs) runs a node under wasmtime:
-`wasmshim-run [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel] [--sample US
-[--sample-out FILE]] [--profile-out FILE] [--display-out DIR] NODE.wasm [NODE ARGS...]`. Its clocks are virtual
+[`wasmshim-run`](../../crates/linux-run/src/main.rs) runs a node under wasmtime: `wasmshim-run
+[--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel] [--sample US [--sample-out FILE]]
+[--profile-out FILE] [--display-out DIR] NODE.wasm [NODE ARGS...]`. Its clocks are virtual
 (monotonic from 0, wall clock from 2026-01-01T00:00:00Z) and jump to the next timer whenever the
 node waits; every `wasi:random` stream is a splitmix64 generator from `--seed` (default 1);
 `--image` serves the tar as blob `rootfs`. It prints a timing line on stderr unless `--quiet`.

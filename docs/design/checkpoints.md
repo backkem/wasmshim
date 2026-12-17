@@ -52,12 +52,12 @@ tagged-address ABI is on (`PR_SET_TAGGED_ADDR_CTRL`, version 5). An address spac
 names programs gave its anonymous mappings (`PR_SET_VMA_ANON_NAME`, version 6): a restored
 process reads the same `/proc/self/maps`. A pipe keeps the capacity `F_SETPIPE_SZ` gave it
 (version 7). A range registered with a userfaultfd keeps its registration and its missing
-pages, the pages that hold nothing, and the userfaultfd its features (version 8). Version 10
-puts after the header a word saying which of the build's features the body holds (bit 0: the
-binder driver; bit 1, added later with no new version as a body without it is unchanged:
-SELinux; bit 2, the same way: the DRM display) and the boot's id (`/proc/sys/kernel/random/boot_id`, if it was read), and is
-the one version of every build: a build without a feature refuses a body that holds it, in
-words; a build with it loads a body without it, the feature's state empty. Version 11 keeps
+pages, the pages that hold nothing, and the userfaultfd its features (version 8). Version 10 puts
+after the header a word saying which of the build's features the body holds (bit 0: the binder
+driver; bit 1, added later with no new version as a body without it is unchanged: SELinux; bit 2,
+the same way: the DRM display) and the boot's id (`/proc/sys/kernel/random/boot_id`, if it was
+read), and is the one version of every build: a build without a feature refuses a body that holds
+it, in words; a build with it loads a body without it, the feature's state empty. Version 11 keeps
 the kernel's log (`/dev/kmsg`'s records) after the boot's id. Version 12 keeps the mount table
 after the file system's counters, the mount each open file and working directory was reached
 through, and a reboot asked for after the status process 1 ended with. Version 13 keeps each thread's
@@ -85,17 +85,18 @@ Each address space and memory object gets its own key space
 
 ## What is saved
 
-Host stdio; VFS files and directories; pipes; `/proc` files (their generated contents);
-eventfds, timerfds, epoll sets, signalfds, pidfds, userfaultfds, inotify instances and watches; every
-address space; private file mappings (replayed from the restored filesystem); shared anonymous
-memory, files mapped shared and memfds (including ones unlinked while mapped); SysV shared
-memory; native AIO contexts; file locks; netlink sockets (route and uevent); binder devices with everything the
-driver holds (with the `binder` feature); SELinux's policy, contexts, selinuxfs and its open files (with the
-`selinux` feature); the DRM display with its device's state, buffers, dma-bufs and sync files (with the `drm`
-feature); HID devices and framebuffers with their pending frames; local sockets (`AF_UNIX`, and loopback `AF_INET`/`AF_INET6`) unconnected,
-listening or connected, with queued bytes, datagrams and unaccepted connections; and provider
-sockets that are idle or listening with nothing queued, together with the provider's own
-record (`Network::checkpoint`, `checkpoint_provider`).
+Host stdio; VFS files and directories; pipes; `/proc` files (their generated contents); eventfds,
+timerfds, epoll sets, signalfds, pidfds, userfaultfds, inotify instances and watches; every address
+space; private file mappings (replayed from the restored filesystem); shared anonymous memory, files
+mapped shared and memfds (including ones unlinked while mapped); SysV shared memory; native AIO
+contexts; file locks; netlink sockets (route and uevent); binder devices with everything the driver
+holds (with the `binder` feature); SELinux's policy, contexts, selinuxfs and its open files (with
+the `selinux` feature); the DRM display with its device's state, buffers, dma-bufs and sync files
+(with the `drm` feature); HID devices and framebuffers with their pending frames; local sockets
+(`AF_UNIX`, and loopback `AF_INET`/`AF_INET6`) unconnected, listening or connected, with queued
+bytes, datagrams and unaccepted connections; and provider sockets that are idle or listening with
+nothing queued, together with the provider's own record (`Network::checkpoint`,
+`checkpoint_provider`).
 
 ## What blocks a checkpoint
 
