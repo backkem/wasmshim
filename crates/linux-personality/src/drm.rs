@@ -257,7 +257,7 @@ impl Kernel {
             file: id,
             tid,
             pc: self.core.current_pc,
-            may_admin: self.drm_may_admin(tid),
+            may_admin: self.drm_may_admin(tid, cmd),
             now: self.core.slice_now,
         };
         // What is due is shown first: a commit then sees the vblanks that passed.
@@ -311,10 +311,15 @@ impl Kernel {
         Ok(kind)
     }
 
-    /// Whether `tid` may take the master without having held it (Linux: `CAP_SYS_ADMIN`). The
-    /// one place the device asks for a capability.
-    fn drm_may_admin(&self, tid: Tid) -> bool {
-        self.creds(tid).euid == 0
+    /// Whether `tid` may take or drop the master without having held it (`drm_master_check_perm`:
+    /// `CAP_SYS_ADMIN`), asked for those two requests only: the one place the device asks for a
+    /// capability. Linux asks only of a file that never held the master; asking a file that did
+    /// changes no answer.
+    fn drm_may_admin(&mut self, tid: Tid, cmd: u32) -> bool {
+        let nr = cmd & 0xff;
+        (nr == wasmshim_linux_drm::uapi::nr::SET_MASTER
+            || nr == wasmshim_linux_drm::uapi::nr::DROP_MASTER)
+            && self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_SYS_ADMIN)
     }
 
     /// `read` of an open card: whole events (`drm_read`), waiting for one unless `nonblock`.
