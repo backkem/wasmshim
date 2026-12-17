@@ -1546,7 +1546,7 @@ impl Kernel {
                 FsStat {
                     magic: TMPFS_MAGIC,
                     blocks,
-                    bfree: blocks.saturating_sub(self.vfs.sb_bytes(id).div_ceil(4096)),
+                    bfree: blocks.saturating_sub(self.vfs.sb_use(id).bytes.div_ceil(4096)),
                     files: nr_inodes,
                     ffree: nr_inodes.saturating_sub(self.vfs.sb_use(id).inodes),
                     flags: f,
@@ -2285,6 +2285,8 @@ impl Kernel {
             FileKind::Userfaultfd(u) => self.userfaultfd_closed(&u),
             #[cfg(feature = "binder")]
             FileKind::Binder { id, ino } => self.binder_release(id, ino),
+            // The last use of a detached proc or sysfs mount may be gone.
+            FileKind::Proc { .. } | FileKind::ProcDir { .. } => self.reap_mounts(),
             _ => {}
         }
     }

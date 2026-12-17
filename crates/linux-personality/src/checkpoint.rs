@@ -2692,6 +2692,57 @@ mod tests {
         }
     }
 
+    /// A file open in a mount taken out of the tree (`umount2(MNT_DETACH)`) survives a
+    /// restore with its mount and superblock, which go when the file is closed.
+    #[test]
+    fn an_open_file_in_a_detached_mount_round_trips() {
+        use crate::vfs::mounts::{FsKind, SbOpts};
+        let mut k = machine();
+        let t = wasmshim_linux_abi::structs::Timespec::default();
+        let tmp = k.vfs.resolve(crate::vfs::ROOT_LOC, b"/tmp", true).unwrap();
+        let opts = SbOpts::Tmpfs {
+            size: 1 << 20,
+            nr_inodes: 100,
+            mode: 0o1777,
+            uid: 0,
+            gid: 0,
+        };
+        let (sb, root) = k
+            .vfs
+            .new_superblock(FsKind::Tmpfs, None, false, opts, (0o1777, 0, 0), t);
+        let mnt = k.vfs.mounts.attach(tmp, sb, root, 0);
+        let f = k.vfs.create(root, b"kept", 0o644, t).unwrap();
+        k.vfs.write(f, 0, b"held", t).unwrap();
+        k.vfs.retain(f);
+        let file = open_file(
+            FileKind::Inode {
+                mnt,
+                ino: f,
+                device: None,
+            },
+            wasmshim_linux_abi::consts::open::O_RDWR,
+            b"/tmp/kept",
+        );
+        let pid = *k.procs.keys().next().unwrap();
+        let fd = k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert(file, false, 0)
+            .unwrap();
+        k.vfs.mounts.detach(mnt);
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        assert_eq!(r.vfs.mounts.detached().collect::<Vec<_>>(), [mnt]);
+        assert_eq!(r.vfs.read_all(f).unwrap(), b"held");
+        assert_eq!(r.vfs.sb_use(sb).bytes, 4);
+        let slot = r.procs[&pid].fds.borrow_mut().remove(fd).unwrap();
+        r.release_file(&slot.file);
+        assert!(r.vfs.mounts.get(mnt).is_none());
+        assert!(!r.vfs.exists(f));
+        assert_eq!(r.vfs.written_bytes(), k.vfs.written_bytes() - 4);
+    }
+
     /// A netlink socket, an inotify instance with a watch (and the kernel's
     /// watcher table) and file locks by a process and by a description round-trip.
     #[test]

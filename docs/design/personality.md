@@ -82,8 +82,13 @@ out of the tree at once and keeps it while it is used, then frees it and, when n
 its superblock, the superblock's files; `MNT_EXPIRE` marks it the first time (`EAGAIN`) and
 unmounts it the second if it is not busy, the mark kept until then (Linux clears it when the
 mount is used; here nothing clears it, and a restore does); `MNT_FORCE` is an ordinary unmount
-(no type here has a forced one). `MNT_EXPIRE` with `MNT_FORCE` or `MNT_DETACH` is `EINVAL`. A
-file mapped from a mount does not keep it busy.
+(no type here has a forced one). `MNT_EXPIRE` with `MNT_FORCE` or `MNT_DETACH` is `EINVAL`. An
+open file or directory of proc or sysfs keeps its mount as one of the VFS does; a file mapped
+from a mount does not keep it busy. A tmpfs holds at most its `size` in bytes of file data
+(counted in bytes, not in pages as Linux counts them) and its `nr_inodes` inodes, its root among
+them: a write, a truncation or a new name past either is `ENOSPC`, and what is removed is free
+again. Its bytes count against the bound on all written files as well (Limits); a file whose
+bytes moved into a page cache object (mapped shared) no longer counts against its tmpfs.
 
 The tree always has `/dev` (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`,
 `ptmx`, `kmsg`, `pts/`, `shm/`, and `stdin`/`stdout`/`stderr`/`fd` links into `/proc/self`) and

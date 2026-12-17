@@ -193,8 +193,13 @@ impl Kernel {
         for p in self.procs.values() {
             used.insert(p.cwd.mnt);
             for (_, fd) in p.fds.borrow().iter() {
-                if let FileKind::Inode { mnt, .. } = fd.file.borrow().kind {
-                    used.insert(mnt);
+                match fd.file.borrow().kind {
+                    FileKind::Inode { mnt, .. }
+                    | FileKind::Proc { mnt, .. }
+                    | FileKind::ProcDir { mnt, .. } => {
+                        used.insert(mnt);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -445,7 +450,7 @@ impl Kernel {
             } = opts
             {
                 let used = self.vfs.sb_use(m.sb);
-                let bytes = self.vfs.sb_bytes(m.sb);
+                let bytes = self.vfs.sb_use(m.sb).bytes;
                 if (nr_inodes != 0 && used.inodes > nr_inodes) || (size != 0 && bytes > size) {
                     return Err(Errno::EINVAL);
                 }

@@ -699,3 +699,86 @@ fn a_second_proc_s_links_stay_in_it() {
         g.exit(0);
     });
 }
+
+/// A tmpfs holds at most its `size` in bytes of files and its `nr_inodes` inodes, its root
+/// among them (tmpfs(5)): past either, a write or a new name is `ENOSPC`; what is removed is
+/// free again.
+#[test]
+fn a_tmpfs_holds_its_size_and_its_inodes() {
+    use wasmshim_linux_abi::consts::open::{O_CREAT, O_WRONLY};
+    run(|g| {
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(
+            mount(g, "x", "/data/m", "tmpfs", 0, "size=8k,nr_inodes=4"),
+            0
+        );
+        let fd = g.openat(-100, "/data/m/a", O_WRONLY | O_CREAT, 0o644);
+        assert_eq!(g.write_all(fd, &[7; 8192]), 8192);
+        assert_eq!(g.write_all(fd, b"x"), -ENOSPC);
+        let p = g.cstr("/data/m/a");
+        assert_eq!(g.syscall(Sysno::truncate, &[p, 8193]), -ENOSPC);
+        assert_eq!(g.syscall(Sysno::truncate, &[p, 4096]), 0);
+        assert_eq!(g.lseek(fd, 4096, 0), 4096);
+        assert_eq!(g.write_all(fd, &[7; 100]), 100);
+        g.close(fd);
+        assert_eq!(g.mkdir("/data/m/d", 0o755), 0);
+        assert_eq!(g.symlink("a", "/data/m/l"), 0);
+        assert_eq!(g.mkdir("/data/m/e", 0o755), -ENOSPC);
+        assert_eq!(
+            g.openat(-100, "/data/m/b", O_WRONLY | O_CREAT, 0o644),
+            -ENOSPC
+        );
+        assert_eq!(g.unlinkat(-100, "/data/m/l", 0), 0);
+        assert_eq!(g.mkdir("/data/m/e", 0o755), 0);
+        assert_eq!(g.unlinkat(-100, "/data/m/a", 0), 0);
+        let fd = g.openat(-100, "/data/m/b", O_WRONLY | O_CREAT, 0o644);
+        assert_eq!(g.write_all(fd, &[7; 8192]), 8192);
+        g.exit(0);
+    });
+}
+
+/// Mounting, writing and taking a mount away again and again holds nothing more: the mount's
+/// number, its device and the bytes written are those of the first time.
+#[test]
+fn mounting_again_and_again_holds_nothing_more() {
+    use wasmshim_linux_abi::consts::open::{O_CREAT, O_RDWR};
+    let out = run(|g| {
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        // Buffers made once: the scratch arena does not grow back.
+        let (src, point, ty) = (g.cstr("x"), g.cstr("/data/m"), g.cstr("tmpfs"));
+        let (data, info_path) = (g.put(&[1; 65536]), g.cstr("/proc/self/mountinfo"));
+        let buf = g.alloc(8192);
+        let mut first = None;
+        for i in 0..300 {
+            assert_eq!(g.syscall(Sysno::mount, &[src, point, ty, 0, 0]), 0);
+            let dev = g.stat("/data/m").1.dev;
+            let fd = g.syscall(Sysno::openat, &[-100i64 as u64, info_path, O_RDONLY, 0]);
+            let n = g.read(fd, buf, 8192);
+            g.close(fd);
+            let info = String::from_utf8(g.bytes(buf, n)).unwrap();
+            let id = info
+                .lines()
+                .last()
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                *first.get_or_insert((id.clone(), dev)),
+                (id, dev),
+                "round {i}"
+            );
+            let fd = g.syscall(Sysno::openat, &[-100i64 as u64, point, O_RDONLY, 0]);
+            let f = g.openat(fd as i32, "f", O_RDWR | O_CREAT, 0o644);
+            g.close(fd);
+            assert_eq!(g.write(f, data, 65536), 65536);
+            // Taken away while the file is open; gone when it is closed.
+            assert_eq!(g.syscall(Sysno::umount2, &[point, MNT_DETACH]), 0);
+            assert_eq!(g.write(f, data, 4096), 4096);
+            g.close(f);
+        }
+        g.exit(0);
+    });
+    assert_eq!(out.kernel.vfs.written_bytes(), 0);
+}

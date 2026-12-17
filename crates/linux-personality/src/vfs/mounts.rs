@@ -8,8 +8,17 @@
 //! keyed by (parent mount, inode). Mounts stacked on one mountpoint hide each other: the walk
 //! enters the last.
 //!
-//! Superblocks whose files are inodes of the [`super::Vfs`] (the root's, and later tmpfs,
-//! devpts and binderfs instances) keep them in the one inode map.
+//! Superblocks whose files are inodes of the [`super::Vfs`] (the root's, tmpfs and devpts
+//! instances) keep them in the one inode map, each inode marked with its superblock, which
+//! counts its inodes, its open files and its bytes (a tmpfs's `size` and `nr_inodes` bound
+//! them). Generated file systems (proc, sysfs) hold no inodes: a walk goes on in their
+//! generator ([`FsKind::generated`]).
+//!
+//! A read-only file system whose inodes are read on demand from a reader (an image or a disk)
+//! is not built, and the table leaves room for it: a type of its own here and a superblock
+//! holding the reader; nothing in a superblock or a mount assumes its inodes were all made at
+//! mount. [`super::Vfs::lookup`] takes the VFS shared, so such a type would make a directory's
+//! inodes the first time a walk reaches it through a cell of its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 

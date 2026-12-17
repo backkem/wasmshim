@@ -198,6 +198,8 @@ pub struct SbUse {
     pub inodes: u64,
     /// Open file descriptions of its inodes.
     pub opens: u64,
+    /// Bytes of its written files held in memory (as [`Vfs::written_bytes`] counts them).
+    pub bytes: u64,
 }
 
 /// The filesystem.
@@ -731,6 +733,7 @@ impl Vfs {
         if self.lookup(dir, name).is_ok() {
             return Err(Errno::EEXIST);
         }
+        self.room_for_inode(dir)?;
         let ino = self.alloc(
             mode::S_IFDIR | (perm & 0o7777),
             dir,
@@ -792,6 +795,7 @@ impl Vfs {
         if self.lookup(dir, name).is_ok() {
             return Err(Errno::EEXIST);
         }
+        self.room_for_inode(dir)?;
         let ino = self.alloc(
             mode::S_IFREG | (perm & 0o7777),
             dir,
@@ -807,10 +811,12 @@ impl Vfs {
     /// A regular file with no name (a memfd): it lives while open file descriptions refer to
     /// it ([`Vfs::retain`]), with `data` as its contents.
     pub fn create_unlinked(&mut self, perm: u32, data: FileData, now: Timespec) -> Ino {
-        if let FileData::Mem(v) = &data {
-            self.written += v.len() as u64;
-        }
+        let bytes = match &data {
+            FileData::Mem(v) => v.len() as u64,
+            _ => 0,
+        };
         let ino = self.alloc(mode::S_IFREG | (perm & 0o7777), ROOT, Node::File(data), now);
+        self.add_written(self.inode(ino).sb, bytes);
         self.inode_mut(ino).nlink = 0;
         ino
     }
@@ -833,6 +839,7 @@ impl Vfs {
         if self.lookup(dir, name).is_ok() {
             return Err(Errno::EEXIST);
         }
+        self.room_for_inode(dir)?;
         let ino = self.alloc(mode::S_IFSOCK | (perm & 0o7777), dir, Node::Socket, now);
         self.link_into(dir, name, ino);
         self.touch(dir, now);
@@ -853,6 +860,7 @@ impl Vfs {
         if self.lookup(dir, name).is_ok() {
             return Err(Errno::EEXIST);
         }
+        self.room_for_inode(dir)?;
         let ino = self.alloc(mode::S_IFIFO | (perm & 0o7777), dir, Node::Special, now);
         self.link_into(dir, name, ino);
         self.touch(dir, now);
@@ -873,6 +881,7 @@ impl Vfs {
         if self.lookup(dir, name).is_ok() {
             return Err(Errno::EEXIST);
         }
+        self.room_for_inode(dir)?;
         let ino = self.alloc(
             mode::S_IFLNK | 0o777,
             dir,
@@ -1043,10 +1052,13 @@ impl Vfs {
             Node::Device(d) => d.rdev(),
             _ => (0, 0),
         };
-        if let Node::File(FileData::Mem(v)) = &node {
-            self.written += v.len() as u64;
-        }
+        self.room_for_inode(dir)?;
+        let bytes = match &node {
+            Node::File(FileData::Mem(v)) => v.len() as u64,
+            _ => 0,
+        };
         let ino = self.alloc(mode, dir, node, now);
+        self.add_written(self.inode(ino).sb, bytes);
         self.inode_mut(ino).rdev = rdev;
         self.link_into(dir, name, ino);
         self.touch(dir, now);
@@ -1307,7 +1319,7 @@ impl Vfs {
     pub fn set_file_pages(&mut self, ino: Ino, mem: crate::shm::MemRef) -> Result<(), Errno> {
         let len = self.size(ino);
         let id = mem.id;
-        let origin = match &mut self.inode_mut(ino).node {
+        let (origin, in_memory) = match &mut self.inode_mut(ino).node {
             node @ Node::File(_) => {
                 let (origin, in_memory) = match node {
                     Node::File(FileData::Image { offset, len }) => (Some((*offset, *len)), 0),
@@ -1315,13 +1327,13 @@ impl Vfs {
                     _ => (None, 0),
                 };
                 *node = Node::File(FileData::Pages { mem, len });
-                // The bytes live in the memory object now.
-                self.written -= in_memory;
-                origin
+                (origin, in_memory)
             }
             Node::Dir(_) => return Err(Errno::EISDIR),
             _ => return Err(Errno::EINVAL),
         };
+        // The bytes live in the memory object now.
+        self.uncharge(self.inode(ino).sb, in_memory);
         if let Some(o) = origin {
             self.origins.insert(id, o);
         }
@@ -1384,13 +1396,53 @@ impl Vfs {
             .sum()
     }
 
-    /// Accounts for `bytes` more of written file data, or fails with `ENOSPC` at the limit.
-    fn reserve(&mut self, bytes: u64) -> Result<(), Errno> {
+    /// Accounts for `bytes` more of written data of file `ino`, or fails with `ENOSPC` at
+    /// the limit of all written files or at the `size` of the tmpfs it is in.
+    fn charge(&mut self, ino: Ino, bytes: u64) -> Result<(), Errno> {
         let total = self.written.checked_add(bytes).ok_or(Errno::ENOSPC)?;
         if total > self.limits.total_bytes {
             return Err(Errno::ENOSPC);
         }
-        self.written = total;
+        let sb = self.inode(ino).sb;
+        let held = self
+            .sb_use(sb)
+            .bytes
+            .checked_add(bytes)
+            .ok_or(Errno::ENOSPC)?;
+        if let Some(mounts::SbOpts::Tmpfs { size, .. }) = self.mounts.sbs.get(&sb).map(|s| &s.opts)
+            && held > *size
+        {
+            return Err(Errno::ENOSPC);
+        }
+        self.add_written(sb, bytes);
+        Ok(())
+    }
+
+    /// Accounts for `bytes` more of written data of superblock `sb`, unbounded (what the
+    /// kernel makes, or a restore).
+    fn add_written(&mut self, sb: mounts::SbId, bytes: u64) {
+        self.written += bytes;
+        self.sb_use.entry(sb).or_default().bytes += bytes;
+    }
+
+    /// Accounts for `bytes` fewer of written data of superblock `sb`.
+    fn uncharge(&mut self, sb: mounts::SbId, bytes: u64) {
+        self.written = self.written.saturating_sub(bytes);
+        if let Some(u) = self.sb_use.get_mut(&sb) {
+            u.bytes = u.bytes.saturating_sub(bytes);
+        }
+    }
+
+    /// `ENOSPC` if directory `dir`'s file system holds all the inodes it may (a tmpfs's
+    /// `nr_inodes`).
+    fn room_for_inode(&self, dir: Ino) -> Result<(), Errno> {
+        let sb = self.inode(dir).sb;
+        if let Some(mounts::SbOpts::Tmpfs { nr_inodes, .. }) =
+            self.mounts.sbs.get(&sb).map(|s| &s.opts)
+            && self.sb_use(sb).inodes >= *nr_inodes
+        {
+            return Err(Errno::ENOSPC);
+        }
         Ok(())
     }
 
@@ -1404,7 +1456,7 @@ impl Vfs {
             u.opens = u.opens.saturating_sub(u64::from(i.opens));
         }
         if let Node::File(FileData::Mem(v)) = &i.node {
-            self.written -= v.len() as u64;
+            self.uncharge(i.sb, v.len() as u64);
         }
     }
 
@@ -1415,20 +1467,11 @@ impl Vfs {
             let u = out.entry(i.sb).or_default();
             u.inodes += 1;
             u.opens += u64::from(i.opens);
+            if let Node::File(FileData::Mem(v)) = &i.node {
+                u.bytes += v.len() as u64;
+            }
         }
         out
-    }
-
-    /// Bytes of written files superblock `sb` holds in memory.
-    pub(crate) fn sb_bytes(&self, sb: mounts::SbId) -> u64 {
-        self.inodes
-            .values()
-            .filter(|i| i.sb == sb)
-            .map(|i| match &i.node {
-                Node::File(FileData::Mem(v)) => v.len() as u64,
-                _ => 0,
-            })
-            .sum()
     }
 
     /// What superblock `sb` holds.
@@ -1459,16 +1502,17 @@ impl Vfs {
     /// Copies an image file into memory so it can be modified.
     fn copy_up(&mut self, ino: Ino) -> Result<&mut Vec<u8>, Errno> {
         if let Node::File(FileData::Image { len, .. }) = self.inode(ino).node {
-            self.reserve(len)?;
+            self.charge(ino, len)?;
+            let sb = self.inode(ino).sb;
             let data = match self.read_all(ino) {
                 Ok(data) => data,
                 Err(e) => {
-                    self.written -= len;
+                    self.uncharge(sb, len);
                     return Err(e);
                 }
             };
             // A short read (a damaged image) holds less than was reserved.
-            self.written -= len - data.len() as u64;
+            self.uncharge(sb, len - data.len() as u64);
             self.inode_mut(ino).node = Node::File(FileData::Mem(Rc::new(data)));
         }
         match &mut self.inode_mut(ino).node {
@@ -1514,7 +1558,7 @@ impl Vfs {
         } else {
             let old = self.copy_up(ino)?.len();
             if old < end {
-                self.reserve((end - old) as u64)?;
+                self.charge(ino, (end - old) as u64)?;
             }
             let v = self.copy_up(ino)?;
             if old < end {
@@ -1547,9 +1591,9 @@ impl Vfs {
             let len = usize::try_from(len).map_err(|_| Errno::EFBIG)?;
             let old = self.copy_up(ino)?.len();
             if old < len {
-                self.reserve((len - old) as u64)?;
+                self.charge(ino, (len - old) as u64)?;
             } else {
-                self.written -= (old - len) as u64;
+                self.uncharge(self.inode(ino).sb, (old - len) as u64);
             }
             self.copy_up(ino)?.resize(len, 0);
         }
@@ -1864,6 +1908,50 @@ mod tests {
             vfs.resolve_parent(ROOT_LOC, b"/tmp/inner/x"),
             Ok((on(inner), b"x".to_vec()))
         );
+    }
+
+    #[test]
+    fn a_superblock_freed_leaves_nothing_behind() {
+        let mut vfs = Vfs::new();
+        let t = Timespec::default();
+        let tmp = vfs.ino_at(b"/tmp", true).unwrap();
+        let opts = |size| mounts::SbOpts::Tmpfs {
+            size,
+            nr_inodes: 100,
+            mode: 0o1777,
+            uid: 0,
+            gid: 0,
+        };
+        let held = |vfs: &Vfs| {
+            (
+                vfs.inodes.len(),
+                vfs.written,
+                vfs.sb_use.clone(),
+                vfs.mounts.sbs.clone(),
+                vfs.mounts.mounts.clone(),
+            )
+        };
+        let before = held(&vfs);
+        for _ in 0..1000 {
+            let (sb, root) = vfs.new_superblock(
+                mounts::FsKind::Tmpfs,
+                None,
+                false,
+                opts(1 << 20),
+                (0o1777, 0, 0),
+                t,
+            );
+            let mnt = vfs.mounts.attach(Loc::root_fs(tmp), sb, root, 0);
+            let d = vfs.mkdir(root, b"d", 0o755, t).unwrap();
+            let f = vfs.create(d, b"f", 0o644, t).unwrap();
+            vfs.write(f, 0, &[1; 5000], t).unwrap();
+            assert_eq!(vfs.sb_use(sb).bytes, 5000);
+            assert_eq!(vfs.write(f, 1, &[1; 1 << 20], t), Err(Errno::ENOSPC));
+            vfs.mounts.detach(mnt);
+            assert_eq!(vfs.mounts.forget(mnt), Some(sb));
+            vfs.free_superblock(sb);
+        }
+        assert_eq!(held(&vfs), before);
     }
 
     #[test]
