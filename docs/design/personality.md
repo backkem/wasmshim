@@ -128,10 +128,11 @@ Root makes device nodes (`mknod` of a character or block device; `EPERM` for oth
 a socket, which only `bind` makes). A character device opens its number's driver, whatever its
 name and wherever it is: the memory devices (1:3 `null`, 1:5 `zero`, 1:7 `full`, 1:8 and 1:9
 `random`, 1:11 `kmsg`), the terminals (5:0, 5:1 the console, 5:2 `ptmx`, 136:n a
-pseudoterminal's other side), and attached framebuffers (29:n) and HID devices (241:n); with
-the `binder` feature, binderfs's numbers (its `binder-control`, and its devices). A number no
-driver has, and any block device, is made and not opened (`ENXIO`; `O_PATH` takes it), as in
-Linux with no driver loaded; on a `nodev` mount any device node is `EACCES` first. `stat`
+pseudoterminal's other side), and attached framebuffers (29:n) and HID devices (241:n). A
+number no driver has, and any block device, is made and not opened (`ENXIO`; `O_PATH` takes
+it), as in Linux with no driver loaded; so is binderfs's number, whatever the minor: its
+devices open through its own inodes only, as Linux registers no character device for them
+(general knowledge, not checked); on a `nodev` mount any device node is `EACCES` first. `stat`
 gives the number as Linux's `dev_t` (minor numbers past 255 included).
 
 A FIFO (`mknod`, `mkfifo`, or one of the image) is a pipe between the opens of its name

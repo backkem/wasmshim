@@ -933,3 +933,36 @@ fn the_policy_answers_binders_hooks() {
         );
     });
 }
+
+/// binderfs's devices are opened through its own inodes only: a node made elsewhere with the
+/// number of one of them, of its `binder-control`, or of a minor number none has, is `ENXIO`
+/// (Linux registers no character device for binderfs's numbers).
+#[test]
+fn binderfs_numbers_open_nothing_elsewhere() {
+    run(|g| {
+        binderfs(g);
+        let devices = ["/dev/binderfs/binder", "/dev/binderfs/binder-control"];
+        for (k, path) in devices.into_iter().enumerate() {
+            let rdev = g.stat(path).1.rdev;
+            let copy = format!("/tmp/copy{k}");
+            let p = g.cstr(&copy);
+            assert_eq!(
+                g.syscall(Sysno::mknodat, &[-100i64 as u64, p, 0o20_600, rdev]),
+                0
+            );
+            assert_eq!(g.open(&copy, O_RDWR), -ENXIO, "{path}");
+        }
+        let major = g.stat("/dev/binderfs/binder").1.rdev >> 8 & 0xfff;
+        // Minor 999: its low 8 bits, then the rest from bit 20.
+        let dev = (major << 8) | (999 & 0xff) | ((999 & !0xff) << 12);
+        let p = g.cstr("/tmp/none");
+        assert_eq!(
+            g.syscall(Sysno::mknodat, &[-100i64 as u64, p, 0o20_600, dev]),
+            0
+        );
+        assert_eq!(g.open("/tmp/none", O_RDWR), -ENXIO);
+        // The devices themselves open as before.
+        assert!(g.open("/dev/binderfs/binder", O_RDWR) >= 0);
+        g.exit(0);
+    });
+}
