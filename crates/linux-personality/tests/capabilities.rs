@@ -40,6 +40,7 @@ const CAP_SETPCAP: u32 = 8;
 const CAP_SYS_ADMIN: u32 = 21;
 const CAP_SYS_BOOT: u32 = 22;
 const CAP_SYS_RESOURCE: u32 = 24;
+const CAP_MKNOD: u32 = 27;
 const CAP_SETFCAP: u32 = 31;
 
 const AT_UID: u64 = 11;
@@ -868,5 +869,27 @@ fn a_nosuid_mount_gives_no_privileges() {
                 });
             });
         }
+    });
+}
+
+/// mknod(2): a device node asks for `CAP_MKNOD`; a FIFO or a regular file asks for nothing.
+#[test]
+fn a_device_node_asks_for_cap_mknod() {
+    const EPERM: i64 = -1;
+    let mknod = |g: &mut Guest, path: &str, mode: u64| {
+        let p = g.cstr(path);
+        g.syscall(Sysno::mknodat, &[-100i64 as u64, p, mode, (1 << 8) | 3])
+    };
+    run(move |g| {
+        assert_eq!(mknod(g, "/tmp/null", 0o20_666), 0);
+        in_child(g, move |g| {
+            lower(g, CAP_MKNOD);
+            assert_eq!(mknod(g, "/tmp/null2", 0o20_666), EPERM);
+            assert_eq!(mknod(g, "/tmp/disk", 0o60_600), EPERM);
+            assert_eq!(mknod(g, "/tmp/fifo", 0o10_600), 0);
+            assert_eq!(mknod(g, "/tmp/plain", 0o100_600), 0);
+            g.exit(0);
+        });
+        g.exit(0);
     });
 }

@@ -91,6 +91,7 @@ calling thread's effective set:
 | `setuid` and friends beyond one's own ids | `CAP_SETUID` |
 | `setgid` and friends beyond one's own ids, `setgroups` | `CAP_SETGID` |
 | `mount` (binderfs and selinuxfs among them) and `umount2`, after the target is looked up | `CAP_SYS_ADMIN` |
+| `mknod` of a character or block device, after the parent is looked up (`EPERM`; a FIFO, a regular file and a socket's refusal ask nothing) | `CAP_MKNOD` |
 | `setxattr` and `removexattr` of `trusted.*` (`EPERM`), `getxattr` of it (`ENODATA`) | `CAP_SYS_ADMIN` |
 | `listxattr`: whether `trusted.*` names are listed | `CAP_SYS_ADMIN` |
 | `setxattr` and `removexattr` of `security.*` but `security.capability` (and SELinux's label with the feature) | `CAP_SYS_ADMIN` |
@@ -122,7 +123,7 @@ shared mapping takes nothing away, as on Linux.
   here only writes and truncates do ([below](#writes-and-truncates)).
 - **Not asked for:** `CAP_KILL` (`kill` does not compare user ids), `CAP_NET_BIND_SERVICE` and
   `CAP_NET_ADMIN` (the network provider decides; raw sockets are refused to every process, as
-  to one without `CAP_NET_RAW`), `CAP_MKNOD`,
+  to one without `CAP_NET_RAW`),
   `CAP_SYS_NICE`, `CAP_SYS_PTRACE` (there is no `ptrace`), `CAP_IPC_LOCK`, `CAP_SYS_TIME`,
   `CAP_SYS_CHROOT` (`chroot` is `EPERM`), `CAP_AUDIT_*`, `CAP_SYSLOG`, `CAP_BPF`,
   `CAP_PERFMON`, `CAP_CHECKPOINT_RESTORE`.

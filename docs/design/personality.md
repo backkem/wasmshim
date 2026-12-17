@@ -125,7 +125,7 @@ whether it may become executable. `nodev`: a device on such a mount is not opene
 its file capabilities ([capabilities.md](capabilities.md#exec)), and with the `selinux` feature
 a change of domain there is restricted ([selinux.md](selinux.md#exec)).
 
-Root makes device nodes (`mknod` of a character or block device; `EPERM` for others, and for
+A process with `CAP_MKNOD` makes device nodes (`mknod` of a character or block device; `EPERM` for others, and for
 a socket, which only `bind` makes). A character device opens its number's driver, whatever its
 name and wherever it is: the memory devices (1:3 `null`, 1:5 `zero`, 1:7 `full`, 1:8 and 1:9
 `random`, 1:11 `kmsg`), the terminals (5:0, 5:1 the console, 5:2 `ptmx`, 136:n a

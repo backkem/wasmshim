@@ -1800,7 +1800,7 @@ impl Kernel {
         }
         let (parent, name) = self.parent_at(tid, dirfd, path, Change::Mknod)?;
         let device = ty == mode::S_IFCHR || ty == mode::S_IFBLK;
-        if device && self.creds(tid).euid != 0 {
+        if device && !self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_MKNOD) {
             return Err(Errno::EPERM);
         }
         let rdev = crate::vfs::decode_dev(dev as u32);
