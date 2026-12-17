@@ -230,7 +230,7 @@ impl Kernel {
 
     /// The mounts a working directory is in.
     fn cwd_mounts(&self) -> BTreeSet<MntId> {
-        self.procs.values().map(|p| p.cwd.mnt).collect()
+        self.root_and_cwd_mounts()
     }
 
     /// Whether mount `mnt` is busy for `umount2`: mounts under it, a working directory

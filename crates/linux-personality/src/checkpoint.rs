@@ -59,9 +59,11 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// through, and a reboot asked for after the status process 1 ended with; 13: each thread's
 /// capability sets, securebits and `no_new_privs`, and before the network provider's record
 /// each thread's seccomp mode and filters; 14: after the seccomp filters the cgroup hierarchy and
-/// its files' event counts, and an open cgroup interface file's group, file and events seen.
+/// its files' event counts, and an open cgroup interface file's group, file and events seen; 15:
+/// after the mounts the mount namespaces but the first and the propagation state, and after the
+/// cgroup hierarchy the processes whose root or mount namespace is not the first's.
 /// One version for every build.
-pub const SNAPSHOT_VERSION: u64 = 14;
+pub const SNAPSHOT_VERSION: u64 = 15;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -1551,6 +1553,8 @@ impl Loader<'_> {
             mm,
             fds,
             cwd,
+            root: crate::vfs::ROOT_LOC,
+            mnt_ns: crate::vfs::mounts::INIT_NS,
             umask,
             sigactions,
             exe: Ckpt::load(r)?,
@@ -1667,6 +1671,12 @@ impl Kernel {
             let mut cw = Writer::new();
             self.save_cgroups(&mut cw);
             cw.into_bytes()
+        };
+        // The processes' roots and mount namespaces, after the cgroup hierarchy.
+        let roots = {
+            let mut nw = Writer::new();
+            self.save_proc_roots(&mut nw);
+            nw.into_bytes()
         };
         let orphans = self.orphan_objects(&files);
         let mut s = Saver {
@@ -1855,6 +1865,7 @@ impl Kernel {
         }
         w.bytes(&seccomp);
         w.bytes(&cgroups);
+        w.bytes(&roots);
         // The provider's own record, required once a provider socket was saved.
         let provider = match s.net.map(|n| n.checkpoint_provider()) {
             Some(Ok(b)) => Some(b),
@@ -2460,11 +2471,20 @@ impl Kernel {
                 return Err(CkptError::new("trailing bytes after the cgroup hierarchy"));
             }
         }
+        let roots = {
+            let mut nr = Reader::new(r.bytes()?);
+            let roots = Kernel::load_proc_roots(&mut nr)?;
+            if !nr.done() {
+                return Err(CkptError::new("trailing bytes after the processes' roots"));
+            }
+            roots
+        };
         let provider = Ckpt::load(r)?;
         if !r.done() {
             return Err(CkptError::new("trailing bytes after the checkpoint"));
         }
         k.procs = procs;
+        k.set_proc_roots(roots)?;
         k.net_restored = (provider, inet);
         k.unix_names = names.into_iter().collect();
         // A FIFO's ends are its descriptions': openers that waited are not kept, and count
@@ -2579,6 +2599,8 @@ pub(crate) mod tests {
             mm: Rc::new(RefCell::new(mm)),
             fds,
             cwd: crate::vfs::ROOT_LOC,
+            root: crate::vfs::ROOT_LOC,
+            mnt_ns: crate::vfs::mounts::INIT_NS,
             umask: 0o022,
             sigactions: Rc::new(RefCell::new([KernelSigaction::default(); 64])),
             exe: b"/bin/x".to_vec(),
@@ -3040,6 +3062,57 @@ pub(crate) mod tests {
         assert!(r.vfs.mounts.get(mnt).is_none());
         assert!(!r.vfs.exists(f));
         assert_eq!(r.vfs.written_bytes(), k.vfs.written_bytes() - 4);
+    }
+
+    /// A second mount namespace round-trips: its mounts, the process in it with its root and
+    /// working directory there, a peer group across the two, what holds it; a namespace that
+    /// nothing holds is refused.
+    #[test]
+    fn mount_namespaces_and_propagation_round_trip() {
+        use crate::vfs::mounts::{FsKind, INIT_NS, SbOpts};
+        let mut k = machine();
+        let t = wasmshim_linux_abi::structs::Timespec::default();
+        let tmp = k.vfs.resolve(crate::vfs::ROOT_LOC, b"/tmp", true).unwrap();
+        let opts = SbOpts::Tmpfs {
+            size: 1 << 20,
+            nr_inodes: 100,
+            mode: 0o1777,
+            uid: 0,
+            gid: 0,
+        };
+        let (sb, root) = k
+            .vfs
+            .new_superblock(FsKind::Tmpfs, None, false, opts, (0o1777, 0, 0), t);
+        let mnt = k.vfs.mounts.attach(tmp, sb, root, 0);
+        k.vfs.mounts.prop.make_shared(mnt);
+        let pid = *k.procs.keys().next().unwrap();
+        k.procs.get_mut(&pid).unwrap().cwd = crate::vfs::Loc { mnt, ino: root };
+        k.unshare_mnt_ns(pid).unwrap();
+        let p = &k.procs[&pid];
+        let (ns, at) = (p.mnt_ns, p.root);
+        assert_ne!(ns, INIT_NS);
+        assert_ne!(p.cwd.mnt, mnt, "the working directory moved to the copy");
+        let text = k.vfs.mounts_text(true, ns, Some(at));
+        let first = k.vfs.mounts_text(true, INIT_NS, None);
+        assert!(
+            text.windows(9).any(|w| w == b"shared:1 "),
+            "{}",
+            String::from_utf8_lossy(&text)
+        );
+        assert!(first.windows(9).any(|w| w == b"shared:1 "));
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        assert_eq!(r.vfs.mounts.namespaces(), 2);
+        assert_eq!(r.vfs.mounts.ns_refs(ns), 1);
+        assert!(r.roots_moved);
+        assert_eq!(r.vfs.mounts_text(true, ns, Some(at)), text);
+        assert_eq!(r.vfs.mounts_text(true, INIT_NS, None), first);
+        assert_eq!(r.procs[&pid].cwd, k.procs[&pid].cwd);
+        // The process back in the first namespace without letting go of the second.
+        k.procs.get_mut(&pid).unwrap().mnt_ns = INIT_NS;
+        let bytes = saved(&mut k);
+        assert!(restored(&bytes).is_err(), "a namespace nothing holds");
     }
 
     /// A netlink socket, an inotify instance with a watch (and the kernel's

@@ -1032,6 +1032,21 @@ impl Guest {
         self.call(Sysno::clone.generic(), &[flags], Some(start), None)
     }
 
+    /// [`Guest::fork`] with more of `clone`'s flags (`CLONE_NEWNS`): the child runs `child`.
+    pub fn clone_with(
+        &mut self,
+        flags: u64,
+        child: impl FnOnce(&mut Guest) + Send + 'static,
+    ) -> i64 {
+        let start = Start {
+            body: Box::new(child),
+            arena: Some(self.arena),
+            thread: false,
+        };
+        let flags = flags | u64::from(wasmshim_linux_abi::consts::signal::SIGCHLD);
+        self.call(Sysno::clone.generic(), &[flags], Some(start), None)
+    }
+
     /// A thread of this process (`CLONE_VM | CLONE_THREAD | ...`) running `body`, with a stack
     /// and an arena of its own carved from this program's. Returns its tid.
     pub fn spawn_thread(&mut self, body: impl FnOnce(&mut Guest) + Send + 'static) -> i64 {

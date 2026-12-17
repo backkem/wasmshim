@@ -26,6 +26,9 @@ use wasmshim_kernel::checkpoint::{Ckpt, CkptError, Reader, Writer};
 
 use super::{Ino, ROOT};
 
+mod ns;
+pub use ns::{INIT_NS, MAX_NAMESPACES, Ns, NsId};
+
 /// A mount's id, as `/proc/<pid>/mountinfo` shows it.
 pub type MntId = u32;
 /// A superblock's id.
@@ -362,6 +365,16 @@ pub struct Mounts {
     /// namespace event, which `/proc/<pid>/mounts` and `mountinfo` report to `poll`). Not
     /// saved: a restored machine counts from 0, and its open files of the table with it.
     pub(crate) event: u64,
+    /// The mount namespaces, the first ([`INIT_NS`], whose root is [`ROOT_MNT`]) among them.
+    nss: BTreeMap<NsId, Ns>,
+    /// The namespace of each mount in the tree that is not in the first (empty while there is
+    /// one namespace).
+    ns_of: BTreeMap<MntId, NsId>,
+    /// How many mounts in the tree each namespace holds, its root among them.
+    ns_mounts: BTreeMap<NsId, u64>,
+    ns_ids: Ids,
+    /// Which mounts are shared, slaves or unbindable (none, until a mount says so).
+    pub(crate) prop: wasmshim_linux_propagation::Groups,
 }
 
 impl Default for Mounts {
@@ -399,11 +412,16 @@ impl Mounts {
                 source: b"rootfs".to_vec(),
             },
         );
-        Self::indexed(sbs, mounts)
+        Self::indexed(sbs, mounts, ns::first())
     }
 
-    /// A table with its indexes built from its superblocks and mounts.
-    fn indexed(sbs: BTreeMap<SbId, Superblock>, mounts: BTreeMap<MntId, Mount>) -> Self {
+    /// A table with its indexes built from its superblocks, mounts and namespaces.
+    fn indexed(
+        sbs: BTreeMap<SbId, Superblock>,
+        mounts: BTreeMap<MntId, Mount>,
+        nss: BTreeMap<NsId, Ns>,
+    ) -> Self {
+        let roots: BTreeSet<MntId> = nss.values().map(|n| n.root).collect();
         let devs: BTreeSet<u32> = sbs.values().filter_map(|sb| anon_minor(sb.dev)).collect();
         let mut t = Self {
             sb_ids: Ids::of(&sbs),
@@ -421,13 +439,18 @@ impl Mounts {
             sb_mounts: BTreeMap::new(),
             uses: BTreeMap::new(),
             event: 0,
+            ns_ids: Ids::of(&nss),
+            nss,
+            ns_of: BTreeMap::new(),
+            ns_mounts: BTreeMap::new(),
+            prop: Default::default(),
         };
         for s in t.sbs.values() {
             *t.dev_users.entry(s.dev).or_default() += 1;
         }
         for (&id, m) in &t.mounts {
             *t.sb_mounts.entry(m.sb).or_default() += 1;
-            if m.parent == id && id != ROOT_MNT {
+            if m.parent == id && !roots.contains(&id) {
                 t.out_of_tree.insert(id);
             }
         }
@@ -446,6 +469,7 @@ impl Mounts {
         for (id, parent, point) in attached {
             t.index(id, parent, point);
         }
+        t.count_namespaces();
         t
     }
 
@@ -668,6 +692,7 @@ impl Mounts {
         self.next_seq = self.next_seq.saturating_add(1);
         self.event = self.event.wrapping_add(1);
         self.index(id, parent, point);
+        self.joined(id, parent);
         id
     }
 
@@ -732,6 +757,7 @@ impl Mounts {
                 m.parent = id;
                 m.point = Point::Ino(m.root);
             }
+            self.left(id);
             self.out_of_tree.insert(id);
             out.push(id);
         }
@@ -747,7 +773,7 @@ impl Mounts {
     /// no other mount shows it.
     pub(crate) fn forget(&mut self, mnt: MntId) -> Option<SbId> {
         let m = self.mounts.get(&mnt)?;
-        if m.parent != mnt || mnt == ROOT_MNT {
+        if m.parent != mnt || mnt == ROOT_MNT || !self.out_of_tree.contains(&mnt) {
             return None;
         }
         let sb = m.sb;
@@ -847,7 +873,7 @@ impl Ckpt for Loc {
 }
 
 /// The most mounts a checkpoint may hold: more than any table a guest can make.
-const MAX_SAVED_MOUNTS: u64 = 1 << 20;
+pub(crate) const MAX_SAVED_MOUNTS: u64 = 1 << 20;
 /// The longest key of a mountpoint in a generated directory a checkpoint may hold.
 pub(crate) const MAX_KEY: usize = 4096;
 
@@ -982,6 +1008,7 @@ impl Mounts {
             m.seq.save(w);
             m.source.save(w);
         }
+        self.save_namespaces(w);
     }
 
     /// Loads a saved table, as untrusted bytes: every mount's superblock and parent exist,
@@ -995,7 +1022,9 @@ impl Mounts {
         exists: impl Fn(Ino) -> bool,
     ) -> Result<Self, CkptError> {
         let bad = |what| Err(CkptError::new(what));
-        let max = MAX_SAVED_MOUNTS.min(max_mounts);
+        // `max_mounts` bounds each namespace ([`Mounts::set_loaded_prop`] checks); all of them
+        // together hold at most what any checkpoint may.
+        let max = MAX_SAVED_MOUNTS;
         let n = u64::load(r)?;
         if n > max {
             return bad("too many superblocks");
@@ -1053,6 +1082,7 @@ impl Mounts {
                 return bad("bad mount");
             }
         }
+        let (nss, prop) = Self::load_namespaces(r, &mounts)?;
         match (mounts.get(&ROOT_MNT), sbs.get(&ROOT_SB)) {
             (Some(m), Some(sb))
                 if m.parent == ROOT_MNT
@@ -1066,7 +1096,7 @@ impl Mounts {
         // chain of parents ends at the root mount. Each mount is walked from once: a chain
         // stops at a mount already known to end well, so the whole check is linear in the
         // mounts; a chain longer than the table is a cycle.
-        let mut ends: BTreeSet<MntId> = BTreeSet::from([ROOT_MNT]);
+        let mut ends: BTreeSet<MntId> = nss.values().map(|n| n.root).collect();
         for (&id, m) in &mounts {
             if m.parent == id {
                 continue;
@@ -1106,7 +1136,9 @@ impl Mounts {
                 return bad("two mounts on one mountpoint");
             }
         }
-        Ok(Self::indexed(sbs, mounts))
+        let mut t = Self::indexed(sbs, mounts, nss);
+        t.set_loaded_prop(prop, max_mounts)?;
+        Ok(t)
     }
 }
 
@@ -1216,25 +1248,28 @@ fn type_opts(out: &mut Vec<u8>, opts: &SbOpts) {
 
 impl super::Vfs {
     /// `/proc/<pid>/mounts` (`info` false) or `/proc/<pid>/mountinfo` (proc(5)): the mounts in
-    /// the tree, in the order they were attached. Every process's root is `/`.
-    pub fn mounts_text(&self, info: bool) -> Vec<u8> {
+    /// namespace `ns`, in the order they were attached, their mountpoints from `from` (the
+    /// process's root, `None` while every root is `/`), those outside it left out.
+    pub fn mounts_text(&self, info: bool, ns: NsId, from: Option<Loc>) -> Vec<u8> {
         let t = &self.mounts;
         let mut out = Vec::new();
         let mut names = super::Names::default();
-        for id in t.in_order() {
+        let ns_root = t.ns_root(ns).unwrap_or(ROOT_MNT);
+        for id in t.in_ns_order(ns) {
             let (Some(m), Some(sb)) = (t.get(id), t.sb_of(id)) else {
                 continue;
             };
-            let point = if id == ROOT_MNT {
+            let here = super::Loc {
+                mnt: id,
+                ino: m.root,
+            };
+            let point = if from.is_none() && id == ns_root {
                 b"/".to_vec()
             } else {
-                self.path_with(
-                    super::Loc {
-                        mnt: id,
-                        ino: m.root,
-                    },
-                    &mut names,
-                )
+                match self.path_rooted(here, from, &mut names) {
+                    (_, false) if from.is_some() => continue,
+                    (p, _) => p,
+                }
             };
             let source: &[u8] = if m.source.is_empty() {
                 b"none"
@@ -1242,7 +1277,7 @@ impl super::Vfs {
                 &m.source
             };
             if info {
-                let parent = if id == ROOT_MNT { id } else { m.parent };
+                let parent = if id == ns_root { id } else { m.parent };
                 let (major, minor) = super::decode_dev(sb.dev as u32);
                 out.extend_from_slice(format!("{id} {parent} {major}:{minor} ").as_bytes());
                 let root = self.path_in_sb(m.root, &mut names);
@@ -1251,6 +1286,7 @@ impl super::Vfs {
                 escaped(&mut out, &point);
                 out.push(b' ');
                 mount_opts(&mut out, m.flags, m.flags & flags::RDONLY != 0);
+                self.optional_fields(&mut out, id, ns, from, &mut names);
                 out.extend_from_slice(b" - ");
                 out.extend_from_slice(sb.kind.name().as_bytes());
                 out.push(b' ');

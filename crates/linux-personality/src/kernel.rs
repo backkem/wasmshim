@@ -295,6 +295,10 @@ pub(crate) struct Process {
     pub mm: Rc<RefCell<AddressSpace>>,
     pub fds: Rc<RefCell<FdTable>>,
     pub cwd: Loc,
+    /// Its root (`chroot`, a mount namespace's root): `/` of every walk it makes.
+    pub root: Loc,
+    /// Its mount namespace.
+    pub mnt_ns: crate::vfs::mounts::NsId,
     pub umask: u32,
     pub sigactions: Rc<RefCell<[KernelSigaction; 64]>>,
     pub exe: Vec<u8>,
@@ -420,6 +424,11 @@ pub struct Kernel {
     pub(crate) boot_id: Option<[u8; 16]>,
     /// Some thread has ever been put under seccomp: until then a system call asks no filter.
     pub(crate) seccomp_on: bool,
+    /// Some process's root has ever been other than the first namespace's `/`: until then a walk
+    /// takes [`crate::vfs::ROOT_LOC`] as `/` without asking its process.
+    pub(crate) roots_moved: bool,
+    /// `/proc/sys/user/max_mnt_namespaces`: the most mount namespaces at once.
+    pub(crate) mnt_ns_max: u64,
     /// The cgroup v2 hierarchy, which every `cgroup2` mount shows.
     pub(crate) cgroups: crate::cgroupfs::Cgroups,
     /// The kernel's log, which `/dev/kmsg` reads and writes.
@@ -507,6 +516,8 @@ impl Kernel {
             programs: crate::symbols::Programs::default(),
             boot_id: None,
             seccomp_on: false,
+            roots_moved: false,
+            mnt_ns_max: crate::mntns::MNT_NS_MAX,
             cgroups: Default::default(),
             kmsg: crate::kmsg::Kmsg::default(),
             #[cfg(feature = "binder")]
@@ -661,6 +672,8 @@ impl Kernel {
                 mm: Rc::new(RefCell::new(mm)),
                 fds: Rc::new(RefCell::new(fds)),
                 cwd: ROOT_LOC,
+                root: ROOT_LOC,
+                mnt_ns: crate::vfs::mounts::INIT_NS,
                 umask: 0o022,
                 sigactions: Rc::new(RefCell::new([KernelSigaction::default(); 64])),
                 exe: Vec::new(),

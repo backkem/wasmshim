@@ -422,6 +422,7 @@ impl Kernel {
         }
         Some(match link {
             LinkName::Cwd => Ok(MagicLink::Dir(p.cwd)),
+            LinkName::Root if self.roots_moved => Ok(MagicLink::Dir(p.root)),
             LinkName::Root => Ok(MagicLink::Root),
             // The program is a regular file.
             LinkName::Exe => Err(Errno::ENOTDIR),
@@ -643,8 +644,16 @@ impl Kernel {
                 c.push(b'\n');
                 Ok(ProcNode::File(c))
             }
-            ["mounts"] => Ok(ProcNode::File(self.vfs.mounts_text(false))),
-            ["mountinfo"] => Ok(ProcNode::File(self.vfs.mounts_text(true))),
+            ["mounts"] => Ok(ProcNode::File(self.vfs.mounts_text(
+                false,
+                p.mnt_ns,
+                self.roots_moved.then_some(p.root),
+            ))),
+            ["mountinfo"] => Ok(ProcNode::File(self.vfs.mounts_text(
+                true,
+                p.mnt_ns,
+                self.roots_moved.then_some(p.root),
+            ))),
             ["limits"] => file(format!(
                 "Limit                     Soft Limit           Hard Limit           Units     \nMax stack size            {:<21}unlimited            bytes     \nMax open files            {:<21}{:<21}files     \n",
                 crate::mm::STACK_SIZE,

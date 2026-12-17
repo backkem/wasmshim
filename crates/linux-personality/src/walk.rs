@@ -201,7 +201,7 @@ impl Kernel {
     /// checked, openat(2)), else the working directory or the directory `dirfd` holds.
     pub(crate) fn start_place(&self, tid: Tid, dirfd: u64, path: &[u8]) -> Result<Place, Errno> {
         if path.starts_with(b"/") {
-            return Ok(self.place(ROOT_LOC));
+            return Ok(self.place(self.root_of(tid)));
         }
         if dirfd as i32 == at::AT_FDCWD {
             return Ok(self.place(self.procs[&self.pid_of(tid)].cwd));
@@ -318,6 +318,9 @@ impl Kernel {
         let r = rules.restrict;
         let confined = r.beneath || r.in_root;
         let anchor = start.clone();
+        // The process's root: `/`, and where `..` stops (only asked once some root moved).
+        let root = self.root_of(tid);
+        let at_root = |p: &Place| self.roots_moved && *p == self.place(root);
         // The places walked from the anchor, for `..` of a confined walk.
         let mut stack: Vec<Place> = Vec::new();
         let mut cur = start;
@@ -330,7 +333,7 @@ impl Kernel {
             let root = if r.in_root {
                 anchor.clone()
             } else {
-                self.place(ROOT_LOC)
+                self.place(root)
             };
             if link && r.no_xdev && cur.mnt() != root.mnt() {
                 return Err(Errno::EXDEV);
@@ -384,7 +387,7 @@ impl Kernel {
                             return Err(Errno::EXDEV);
                         }
                         // IN_ROOT: `..` of the root is the root.
-                    } else {
+                    } else if !at_root(&cur) {
                         let up = self.up(cur.clone())?;
                         cur = crossing(&cur, up)?;
                     }

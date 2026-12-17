@@ -143,6 +143,7 @@ impl Kernel {
             Sysno::rt_tgsigqueueinfo => self.sys_rt_tgsigqueueinfo(tid, a[0], a[1], a[2], a[3]),
             Sysno::signalfd4 => self.sys_signalfd4(tid, a[0], a[1], a[2], a[3]),
             Sysno::pidfd_open => self.sys_pidfd_open(tid, a[0], a[1]),
+            Sysno::unshare => self.sys_unshare(tid, a[0]),
             Sysno::userfaultfd => self.sys_userfaultfd(tid, a[0]),
             Sysno::pidfd_send_signal => self.sys_pidfd_send_signal(tid, a[0], a[1], a[2], a[3]),
             Sysno::pidfd_getfd => self.sys_pidfd_getfd(tid, a[0], a[1], a[2]),

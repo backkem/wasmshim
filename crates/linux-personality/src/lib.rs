@@ -39,6 +39,7 @@ mod kernel;
 mod kmsg;
 mod locks;
 mod mm;
+mod mntns;
 pub mod net;
 mod objects;
 mod pipe;

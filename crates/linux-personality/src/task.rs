@@ -37,9 +37,13 @@ impl Kernel {
         if (thread && !sighand) || (sighand && !vm) {
             return Flow::Ret(Errno::EINVAL.ret());
         }
-        let unsupported = clone::CLONE_NEWNS | clone::CLONE_PIDFD | 0x7e00_0000 /* other namespaces */;
+        let unsupported = clone::CLONE_PIDFD | 0x7e00_0000 /* other namespaces */;
         if flags & unsupported != 0 {
             return Flow::Ret(Errno::EINVAL.ret());
+        }
+        let newns = flags & clone::CLONE_NEWNS != 0;
+        if newns && let Err(e) = self.may_clone_newns(tid, flags) {
+            return Flow::Ret(e.ret());
         }
         // RLIMIT_NPROC: fork(2), "EAGAIN: ... the RLIMIT_NPROC soft resource limit ... was
         // reached". Linux counts per user; this machine has one.
@@ -110,6 +114,8 @@ impl Kernel {
                 mm,
                 fds,
                 cwd: parent.cwd,
+                root: parent.root,
+                mnt_ns: parent.mnt_ns,
                 umask: parent.umask,
                 sigactions,
                 exe: parent.exe.clone(),
@@ -128,6 +134,12 @@ impl Kernel {
                 semundo: Default::default(),
             };
             self.procs.insert(child, proc_);
+            let ns = self.procs[&child].mnt_ns;
+            self.vfs.mounts.hold_ns(ns);
+            // Room for the copy was checked above, before the child was made.
+            if newns {
+                let _ = self.unshare_mnt_ns(child);
+            }
             #[cfg(feature = "selinux")]
             self.sel_fork(parent_pid, child);
             if let Some(p) = self.procs.get_mut(&ppid) {
@@ -248,11 +260,13 @@ impl Kernel {
             p.vfork_parent,
         );
         let leader = p.sid == pid;
+        let mnt_ns = p.mnt_ns;
         drop(p);
         self.sem_exit(pid, semundo);
         for f in fds {
             self.release_file(&f);
         }
+        self.release_ns(mnt_ns);
         // Its working directory may have been removed.
         self.reap_dirs();
         if leader {

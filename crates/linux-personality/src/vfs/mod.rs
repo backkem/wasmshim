@@ -1860,9 +1860,41 @@ impl Vfs {
     /// directory met by its inode: a path of many directories with names in one, as the
     /// mount table's, searches that one once.
     pub(crate) fn path_with(&self, dir: Loc, names: &mut Names) -> Vec<u8> {
+        self.path_rooted(dir, None, names).0
+    }
+
+    /// The path of `dir` from `root` (a process's root), and whether `root` was met on the way
+    /// up: a directory outside it is not (`getcwd`'s `(unreachable)`). With no `root`, the
+    /// path from the first directory met that is a root file system's top ([`ROOT`]), as
+    /// [`Vfs::path_with`] has it.
+    pub(crate) fn path_rooted(
+        &self,
+        dir: Loc,
+        root: Option<Loc>,
+        names: &mut Names,
+    ) -> (Vec<u8>, bool) {
+        let leave = |at: Loc| match root {
+            None => self.mounts.leave(at),
+            Some(r) => {
+                let mut at = at;
+                while at != r {
+                    let out = self.mounts.leave_once(at);
+                    if out == at {
+                        break;
+                    }
+                    at = out;
+                }
+                at
+            }
+        };
         let mut parts = Vec::new();
-        let mut at = self.mounts.leave(dir);
-        while at.ino != ROOT {
+        let mut at = leave(dir);
+        let mut reached = false;
+        loop {
+            if root.map_or(at.ino == ROOT, |r| at == r) {
+                reached = true;
+                break;
+            }
             // The root of a mount in a generated directory: on through the generator's path
             // of that directory, then the generated mount's own place.
             if let Some((parent, key)) = self.mounts.key_point(at) {
@@ -1874,11 +1906,16 @@ impl Vfs {
                 let Some(m) = self.mounts.get(parent) else {
                     break;
                 };
-                at = self.mounts.leave(Loc {
+                at = leave(Loc {
                     mnt: parent,
                     ino: m.root,
                 });
                 continue;
+            }
+            // From a given root: a mount that cannot be left (another namespace's root, a
+            // mount out of the tree) ends the path short of it.
+            if root.is_some() && self.mounts.is_mount_root(at) {
+                break;
             }
             let d = at.ino;
             let parent = self.inode(d).parent;
@@ -1897,20 +1934,20 @@ impl Vfs {
                 Some(name) => parts.push(name.clone()),
                 None => break,
             }
-            at = self.mounts.leave(Loc {
+            at = leave(Loc {
                 mnt: at.mnt,
                 ino: parent,
             });
         }
         if parts.is_empty() {
-            return b"/".to_vec();
+            return (b"/".to_vec(), reached);
         }
         let mut out = Vec::new();
         for p in parts.iter().rev() {
             out.push(b'/');
             out.extend_from_slice(p);
         }
-        out
+        (out, reached)
     }
 }
 
