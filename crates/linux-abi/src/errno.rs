@@ -38,6 +38,8 @@ errnos! {
     ETIMEDOUT = 110, ECONNREFUSED = 111, EHOSTDOWN = 112, EHOSTUNREACH = 113,
     EALREADY = 114, EINPROGRESS = 115, ESTALE = 116, EDQUOT = 122, ECANCELED = 125,
     ELIBACC = 79, ELIBBAD = 80, EOWNERDEAD = 130, ENOTRECOVERABLE = 131,
+    // Not in the uapi headers: a number some calls give user space all the same.
+    ENOTSUPP = 524,
 }
 
 impl Errno {

@@ -5,7 +5,6 @@
 //! it lets go of whatever nothing holds ([`Bpf::settle`]). A program's translation is not kept
 //! either: it is made again from the instructions, which checks them again.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use wasmshim_linux_abi::Errno;
@@ -151,7 +150,7 @@ impl Bpf {
                     put32(&mut w, m.btf_value);
                     w.push(u8::from(m.frozen));
                     put32(&mut w, m.elems.len() as u32);
-                    for (k, v) in &m.elems {
+                    for (k, v) in m.in_order() {
                         w.extend_from_slice(k);
                         w.extend_from_slice(v);
                     }
@@ -213,9 +212,11 @@ impl Bpf {
         if next_obj == 0 || !(1..=1024).contains(&cpus) || unpriv > 2 || kallsyms > 1 {
             return Err(bad("a setting out of range"));
         }
+        // The LRU hash and the LPM trie were held only before their elements were used: a body of
+        // then may have said so.
         let held: u64 = MapType::ALL
             .iter()
-            .filter(|t| !t.usable())
+            .filter(|t| !t.usable() || matches!(t, MapType::LruHash | MapType::LpmTrie))
             .fold(0, |a, t| a | 1 << (t.code() & 63));
         if noted & !held != 0 {
             return Err(bad("a usable map type noted"));
@@ -379,18 +380,19 @@ fn read_map(r: &mut Reader<'_>, cpus: u32) -> Result<Map, DecodeError> {
         return Err(bad("more elements than the map holds"));
     }
     let (ks, vs) = (m.key_size as usize, m.user_value_size());
-    let mut elems = BTreeMap::new();
+    // An LRU hash's elements come in their order of use, every other map's by their keys.
+    let rising = ty != MapType::LruHash;
+    let mut elems = Vec::new();
     let mut last: Option<&[u8]> = None;
     for _ in 0..n {
         let k = r.take(ks)?;
-        if last.is_some_and(|l| l >= k) {
+        if rising && last.is_some_and(|l| l >= k) {
             return Err(bad("keys not rising"));
         }
         last = Some(k);
-        elems.insert(k.to_vec(), r.take(vs)?.to_vec());
+        elems.push((k.to_vec(), r.take(vs)?.to_vec()));
     }
-    m.elems = elems;
-    if !m.elems_valid() {
+    if !m.restore(elems) {
         return Err(bad("elements the map cannot hold"));
     }
     Ok(m)

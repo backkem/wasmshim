@@ -3,7 +3,9 @@
 //! Elements are kept as they are written, in a `BTreeMap`: a map declared with many entries
 //! costs its declared size against the limit at creation (as Linux charges a map that
 //! allocates its elements then) but holds only what was written. An array's element that is
-//! all zero is not kept: it reads as zero, as an element never written does.
+//! all zero is not kept: it reads as zero, as an element never written does. An LRU hash keeps
+//! the order its elements were used in beside them ([`crate::lru`]), an LPM trie its prefixes
+//! ([`crate::lpm`]).
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -12,6 +14,8 @@ use alloc::vec::Vec;
 use wasmshim_linux_abi::Errno;
 
 use crate::attr::{self, Attr};
+use crate::lpm::{self, Prefix, Trie};
+use crate::lru::Order;
 use crate::{Caller, F_RDONLY, F_WRONLY, ObjId, PAGE};
 
 /// A map's type (`enum bpf_map_type`): those this machine makes.
@@ -26,9 +30,9 @@ pub enum MapType {
     PercpuHash,
     /// `BPF_MAP_TYPE_PERCPU_ARRAY`.
     PercpuArray,
-    /// `BPF_MAP_TYPE_LRU_HASH`: made and held; its elements are not used here.
+    /// `BPF_MAP_TYPE_LRU_HASH`: a hash that, full, lets go of the element used longest ago.
     LruHash,
-    /// `BPF_MAP_TYPE_LPM_TRIE`: made and held.
+    /// `BPF_MAP_TYPE_LPM_TRIE`: prefixes, looked up by the longest that matches.
     LpmTrie,
     /// `BPF_MAP_TYPE_SK_STORAGE`: made and held.
     SkStorage,
@@ -96,7 +100,12 @@ impl MapType {
     pub fn usable(self) -> bool {
         matches!(
             self,
-            Self::Hash | Self::Array | Self::PercpuHash | Self::PercpuArray
+            Self::Hash
+                | Self::Array
+                | Self::PercpuHash
+                | Self::PercpuArray
+                | Self::LruHash
+                | Self::LpmTrie
         )
     }
 
@@ -145,6 +154,13 @@ pub(crate) const MMAPABLE: u32 = 1024;
 /// The access flags every type takes.
 const ACCESS: u32 = F_RDONLY | F_WRONLY | RDONLY_PROG | WRONLY_PROG;
 
+/// What an element of an LRU hash costs beside what a hash's costs: its key twice more and two
+/// places in ordered maps ([`crate::lru::Order`]), each counted as a kept element is.
+const LRU_COST: u64 = 2 * ELEM_COST;
+/// What an element of an LPM trie costs beside what a hash's costs: its prefix and its key again
+/// in the trie's ordered map, and its place there ([`crate::lpm::Trie`]).
+const LPM_COST: u64 = ELEM_COST;
+
 /// `BPF_ANY`, `BPF_NOEXIST`, `BPF_EXIST`.
 const NOEXIST: u64 = 1;
 const EXIST: u64 = 2;
@@ -153,8 +169,13 @@ const EXIST: u64 = 2;
 const VALUE_MAX: u32 = 4 << 20;
 /// The largest value per CPU (`PCPU_MIN_UNIT_SIZE`, gk).
 const PERCPU_VALUE_MAX: u32 = 32 << 10;
-/// The largest hash key (`MAX_BPF_STACK`).
-const KEY_MAX: u32 = 512;
+/// The most a hash's key and value may hold together: an element, its own header (gk: 48
+/// bytes) and both, below `KMALLOC_MAX_SIZE` (4 MiB). As Linux 6.12 answers, for a hash, a hash
+/// allocated as it is written and an LRU hash alike.
+const HASH_KV_MAX: u64 = (4 << 20) - 49;
+/// The largest value of an LPM trie (`EINVAL` past it): 4 MiB less 256 bytes of data and its
+/// node's header of 40 (gk on the parts; the sum as Linux 6.12 answers).
+const LPM_VALUE_MAX: u32 = (4 << 20) - 256 - 40;
 /// The largest value of socket and task storage (gk: below a page, less its header).
 const STORAGE_VALUE_MAX: u32 = 4096 - 64;
 
@@ -213,9 +234,25 @@ pub(crate) struct Map {
     pub(crate) frozen: bool,
     /// Possible CPUs, for a per-CPU map's values.
     pub(crate) cpus: u32,
+    /// The elements it holds as one CPU writes them: `max_entries`, or for an LRU hash with lists
+    /// of its own for each CPU, one list's share. Every call here is taken as one CPU's.
+    room: u32,
     /// Elements written: key to the value as the system calls see it (a per-CPU map's values
     /// for every CPU, each in a slot of eight-byte multiples).
     pub(crate) elems: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// What its type keeps beside its elements.
+    index: Index,
+}
+
+/// What a map keeps beside its elements, by its type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Index {
+    /// Nothing.
+    None,
+    /// An LRU hash's order of use.
+    Lru(Order),
+    /// An LPM trie's prefixes.
+    Lpm(Trie),
 }
 
 fn round8(n: u32) -> u64 {
@@ -244,6 +281,10 @@ impl Map {
         }
         let (k, v, n, f) = (req.key_size, req.value_size, req.max_entries, req.flags);
         let flags_ok = |allowed: u32| f & !allowed == 0;
+        // An LRU hash is always allocated in full (`ENOTSUPP`, as Linux 6.12 answers).
+        if ty == MapType::LruHash && f & NO_PREALLOC != 0 {
+            return Err(Errno::ENOTSUPP);
+        }
         let ok = match ty {
             MapType::Array | MapType::PercpuArray => {
                 let mmap = if ty == MapType::Array { MMAPABLE } else { 0 };
@@ -257,7 +298,7 @@ impl Map {
             }
             MapType::LpmTrie => {
                 (5..=4 + 256).contains(&k)
-                    && v > 0
+                    && (1..=LPM_VALUE_MAX).contains(&v)
                     && n > 0
                     && f & NO_PREALLOC != 0
                     && flags_ok(NO_PREALLOC | NUMA_NODE | ACCESS)
@@ -286,17 +327,29 @@ impl Map {
             return Err(Errno::EINVAL);
         }
         let too_big = match ty {
-            MapType::Hash | MapType::LruHash => k > KEY_MAX || v > VALUE_MAX,
-            MapType::PercpuHash => k > KEY_MAX || v > PERCPU_VALUE_MAX,
+            MapType::Hash | MapType::LruHash => u64::from(k) + u64::from(v) > HASH_KV_MAX,
+            // An element holds a pointer to its values (gk: 8 bytes).
+            MapType::PercpuHash => u64::from(k) + 8 > HASH_KV_MAX || v > PERCPU_VALUE_MAX,
             MapType::Array => v > VALUE_MAX,
             MapType::PercpuArray => v > PERCPU_VALUE_MAX,
             MapType::SkStorage | MapType::TaskStorage => v > STORAGE_VALUE_MAX,
-            MapType::LpmTrie => v > VALUE_MAX,
+            MapType::LpmTrie => false,
             MapType::DevmapHash | MapType::Ringbuf => false,
         };
         if too_big {
             return Err(Errno::E2BIG);
         }
+        // Lists of its own for each CPU: as many elements on each, as Linux 6.12 rounds them; the
+        // count rounded down where up would not fit (gk).
+        let lists = if ty == MapType::LruHash && f & NO_COMMON_LRU != 0 {
+            cpus.max(1)
+        } else {
+            1
+        };
+        let n = n
+            .checked_next_multiple_of(lists)
+            .unwrap_or(n - n % lists)
+            .max(lists);
         Ok(Self {
             ty,
             key_size: k,
@@ -309,7 +362,13 @@ impl Map {
             btf_value: req.btf_value,
             frozen: false,
             cpus: if ty.percpu() { cpus } else { 1 },
+            room: n / lists,
             elems: BTreeMap::new(),
+            index: match ty {
+                MapType::LruHash => Index::Lru(Order::default()),
+                MapType::LpmTrie => Index::Lpm(Trie::default()),
+                _ => Index::None,
+            },
         })
     }
 
@@ -320,10 +379,13 @@ impl Map {
     pub(crate) fn declared_bytes(&self) -> u64 {
         let n = u64::from(self.max_entries);
         let value = round8(self.value_size).saturating_mul(u64::from(self.cpus));
+        let key = round8(self.key_size);
         let per = match self.ty {
             MapType::Ringbuf => return n.saturating_add(256),
-            t if t.usable() => ELEM_COST + round8(self.key_size) + value,
-            _ => round8(self.key_size) + value,
+            MapType::LruHash => ELEM_COST + LRU_COST + 3 * key + value,
+            MapType::LpmTrie => ELEM_COST + LPM_COST + 3 * key + value,
+            t if t.usable() => ELEM_COST + key + value,
+            _ => key + value,
         };
         n.saturating_mul(per).saturating_add(256)
     }
@@ -353,25 +415,43 @@ impl Map {
         }
     }
 
-    fn index(&self, key: &[u8]) -> Option<u32> {
+    /// An array's index of `key`, if it is below `max_entries`.
+    fn slot(&self, key: &[u8]) -> Option<u32> {
         let b: [u8; 4] = key.try_into().ok()?;
         Some(u32::from_le_bytes(b)).filter(|&i| i < self.max_entries)
     }
 
+    /// The largest `prefixlen` of an LPM trie: every bit of its keys' data.
+    fn max_prefixlen(&self) -> u32 {
+        self.key_size.saturating_sub(4).saturating_mul(8)
+    }
+
     /// `BPF_MAP_LOOKUP_ELEM`: no flags are taken (`BPF_F_LOCK` needs a lock this machine does
-    /// not keep).
+    /// not keep). An LPM trie answers the value of the longest prefix that matches the key's
+    /// first `prefixlen` bits.
     pub(crate) fn lookup(&self, key: &[u8], flags: u64) -> Result<Vec<u8>, Errno> {
         self.usable()?;
         if flags != 0 {
             return Err(Errno::EINVAL);
         }
         if self.ty.is_array() {
-            self.index(key).ok_or(Errno::ENOENT)?;
+            self.slot(key).ok_or(Errno::ENOENT)?;
             return Ok(self
                 .elems
                 .get(key)
                 .cloned()
                 .unwrap_or_else(|| vec![0; self.user_value_size()]));
+        }
+        if let Index::Lpm(trie) = &self.index {
+            // gk: a `prefixlen` past the largest matches nothing.
+            let (len, data) = lpm::split(key).ok_or(Errno::EINVAL)?;
+            let found = (len <= self.max_prefixlen())
+                .then(|| trie.longest(data, len))
+                .flatten();
+            return found
+                .and_then(|k| self.elems.get(k))
+                .cloned()
+                .ok_or(Errno::ENOENT);
         }
         self.elems.get(key).cloned().ok_or(Errno::ENOENT)
     }
@@ -391,7 +471,10 @@ impl Map {
         v
     }
 
-    /// `BPF_MAP_UPDATE_ELEM` with `BPF_ANY`, `BPF_NOEXIST` or `BPF_EXIST`.
+    /// `BPF_MAP_UPDATE_ELEM` with `BPF_ANY`, `BPF_NOEXIST` or `BPF_EXIST`. A hash that is full
+    /// refuses a new key (`E2BIG`), an LPM trie too (`ENOSPC`, gk); an LRU hash lets go of the
+    /// element used longest ago. An LPM trie's element is its prefix: a key of the same prefix
+    /// replaces it, bits past the prefix and all.
     pub(crate) fn update(&mut self, key: &[u8], value: &[u8], flags: u64) -> Result<(), Errno> {
         self.usable()?;
         if flags > EXIST {
@@ -399,7 +482,7 @@ impl Map {
         }
         let value = self.normal(value);
         if self.ty.is_array() {
-            self.index(key).ok_or(Errno::E2BIG)?;
+            self.slot(key).ok_or(Errno::E2BIG)?;
             if flags == NOEXIST {
                 return Err(Errno::EEXIST);
             }
@@ -410,35 +493,78 @@ impl Map {
             }
             return Ok(());
         }
-        let exists = self.elems.contains_key(key);
-        if flags == NOEXIST && exists {
-            return Err(Errno::EEXIST);
-        }
-        if flags == EXIST && !exists {
-            return Err(Errno::ENOENT);
-        }
-        if !exists && self.elems.len() >= self.max_entries as usize {
-            return Err(Errno::E2BIG);
+        let full = self.elems.len() >= self.room as usize;
+        match &mut self.index {
+            Index::Lpm(trie) => {
+                let p = Prefix::of(key).ok_or(Errno::EINVAL)?;
+                let exists = trie.get(&p).is_some();
+                Self::may_write(exists, flags)?;
+                if !exists && full {
+                    return Err(Errno::ENOSPC);
+                }
+                if let Some(old) = trie.insert(p, key.to_vec()) {
+                    self.elems.remove(&old);
+                }
+            }
+            Index::Lru(order) => {
+                let exists = self.elems.contains_key(key);
+                Self::may_write(exists, flags)?;
+                if !exists
+                    && full
+                    && let Some(oldest) = order.oldest().cloned()
+                {
+                    order.remove(&oldest);
+                    self.elems.remove(&oldest);
+                }
+                order.touch(key);
+            }
+            _ => {
+                let exists = self.elems.contains_key(key);
+                Self::may_write(exists, flags)?;
+                if !exists && full {
+                    return Err(Errno::E2BIG);
+                }
+            }
         }
         self.elems.insert(key.to_vec(), value);
         Ok(())
     }
 
-    /// `BPF_MAP_DELETE_ELEM`: an array's elements cannot be deleted (`EINVAL`).
+    /// Whether `flags` let an element be written that does or does not exist.
+    fn may_write(exists: bool, flags: u64) -> Result<(), Errno> {
+        match flags {
+            NOEXIST if exists => Err(Errno::EEXIST),
+            EXIST if !exists => Err(Errno::ENOENT),
+            _ => Ok(()),
+        }
+    }
+
+    /// `BPF_MAP_DELETE_ELEM`: an array's elements cannot be deleted (`EINVAL`); an LPM trie's
+    /// key names its prefix exactly, not a match.
     pub(crate) fn delete(&mut self, key: &[u8]) -> Result<(), Errno> {
         self.usable()?;
         if self.ty.is_array() {
             return Err(Errno::EINVAL);
         }
-        self.elems.remove(key).map(|_| ()).ok_or(Errno::ENOENT)
+        let key = if let Index::Lpm(trie) = &mut self.index {
+            let p = Prefix::of(key).ok_or(Errno::EINVAL)?;
+            trie.remove(&p).ok_or(Errno::ENOENT)?
+        } else {
+            key.to_vec()
+        };
+        if let Index::Lru(order) = &mut self.index {
+            order.remove(&key);
+        }
+        self.elems.remove(&key).map(|_| ()).ok_or(Errno::ENOENT)
     }
 
     /// `BPF_MAP_GET_NEXT_KEY`: the key after `key`, or the first if `key` is none or not in
-    /// the map. A hash's keys come in the order of their bytes, not of a hash as in Linux.
+    /// the map. A hash's keys (an LRU hash's too) come in the order of their bytes, not of a
+    /// hash as in Linux; an LPM trie's in the order of [`Prefix`], each as it was last written.
     pub(crate) fn next_key(&self, key: Option<&[u8]>) -> Result<Vec<u8>, Errno> {
         self.usable()?;
         if self.ty.is_array() {
-            let next = match key.and_then(|k| self.index(k)) {
+            let next = match key.and_then(|k| self.slot(k)) {
                 None => 0,
                 Some(i) => i.checked_add(1).ok_or(Errno::ENOENT)?,
             };
@@ -446,6 +572,11 @@ impl Map {
                 return Err(Errno::ENOENT);
             }
             return Ok(next.to_le_bytes().to_vec());
+        }
+        if let Index::Lpm(trie) = &self.index {
+            // gk: a key past the largest `prefixlen` is one not in the trie.
+            let p = key.and_then(Prefix::of);
+            return trie.after(p.as_ref()).cloned().ok_or(Errno::ENOENT);
         }
         let after = match key {
             Some(k) if self.elems.contains_key(k) => {
@@ -457,19 +588,49 @@ impl Map {
         after.map(|(k, _)| k.clone()).ok_or(Errno::ENOENT)
     }
 
-    /// Whether the elements are what this map could hold (for bytes read back).
-    pub(crate) fn elems_valid(&self) -> bool {
-        if !self.ty.usable() && !self.elems.is_empty() {
+    /// The elements in the order a checkpoint keeps them: an LRU hash's from the least recently
+    /// used, every other map's in the order of their keys' bytes.
+    pub(crate) fn in_order(&self) -> Vec<(&Vec<u8>, &Vec<u8>)> {
+        match &self.index {
+            Index::Lru(order) => order
+                .keys()
+                .filter_map(|k| self.elems.get_key_value(k))
+                .collect(),
+            _ => self.elems.iter().collect(),
+        }
+    }
+
+    /// Takes `elems` read back from a checkpoint, in the order [`Map::in_order`] gives them, as
+    /// written to an empty map. `false` if they are not what this map could hold: more than it
+    /// holds, a key or a value of another size, a key twice (for an LPM trie, a prefix twice or
+    /// past the largest), a per-CPU value with bytes in its padding, an array's element out of
+    /// range or all zero.
+    pub(crate) fn restore(&mut self, elems: Vec<(Vec<u8>, Vec<u8>)>) -> bool {
+        if !self.ty.usable() && !elems.is_empty() || elems.len() > self.room as usize {
             return false;
         }
-        if self.elems.len() > self.max_entries as usize {
-            return false;
-        }
-        self.elems.iter().all(|(k, v)| {
-            k.len() == self.key_size as usize
+        for (k, v) in elems {
+            let fits = k.len() == self.key_size as usize
                 && v.len() == self.user_value_size()
-                && *v == self.normal(v)
-                && (!self.ty.is_array() || (self.index(k).is_some() && v.iter().any(|&b| b != 0)))
-        })
+                && v == self.normal(&v)
+                && (!self.ty.is_array() || (self.slot(&k).is_some() && v.iter().any(|&b| b != 0)));
+            if !fits || self.elems.contains_key(&k) {
+                return false;
+            }
+            match &mut self.index {
+                Index::Lru(order) => order.touch(&k),
+                Index::Lpm(trie) => {
+                    let Some(p) = Prefix::of(&k) else {
+                        return false;
+                    };
+                    if trie.insert(p, k.clone()).is_some() {
+                        return false;
+                    }
+                }
+                Index::None => {}
+            }
+            self.elems.insert(k, v);
+        }
+        true
     }
 }

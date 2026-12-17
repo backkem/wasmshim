@@ -416,9 +416,10 @@ fn step(w: &mut World, r: &mut Rng) {
     };
     match r.below(15) {
         0 => {
-            let ty = [1, 2, 5, 6, 9, 27][r.below(6) as usize];
+            let ty = [1, 2, 5, 6, 9, 11, 27][r.below(7) as usize];
             let (k, v) = match ty {
                 2 | 6 => (4, 1 + r.below(16) as u32),
+                11 => (5 + r.below(4) as u32, 1 + r.below(16) as u32),
                 27 => (0, 0),
                 _ => (1 + r.below(8) as u32, 1 + r.below(16) as u32),
             };
@@ -427,7 +428,7 @@ fn step(w: &mut World, r: &mut Rng) {
             } else {
                 1 + r.below(6) as u32
             };
-            let _ = w.map(ty, k, v, max, 0);
+            let _ = w.map(ty, k, v, max, u32::from(ty == 11));
         }
         1 | 2 => {
             let f = fd(r);
@@ -660,16 +661,19 @@ fn a_per_cpu_value_has_a_slot_for_each_cpu() {
 #[test]
 fn held_maps_are_made_and_said_once() {
     let mut w = World::new();
-    let a = w.map(9, 4, 4, 8, 0).unwrap();
-    let _ = w.map(9, 4, 4, 8, 0).unwrap();
+    let a = w.map(25, 4, 4, 8, 0).unwrap();
+    let _ = w.map(25, 4, 4, 8, 0).unwrap();
     assert_eq!(w.lookup(a, &[0; 4], 4), Err(Errno::EOPNOTSUPP));
     assert_eq!(w.update(a, &[0; 4], &[0; 4], 0), Err(Errno::EOPNOTSUPP));
+    // The LRU hash and the LPM trie are used, and not said.
+    let _ = w.map(9, 4, 4, 8, 0).unwrap();
+    let _ = w.map(11, 8, 4, 8, 1).unwrap();
     let rb = w.map(27, 0, 0, 4096, 0).unwrap();
     assert_eq!(w.next_key(rb, None, 4), Err(Errno::EINVAL));
     assert_eq!(w.map(27, 0, 0, 4095, 0), Err(Errno::EINVAL));
     let notes = w.bpf.take_notes();
     assert_eq!(notes.len(), 2, "{notes:?}");
-    assert!(notes[0].contains("lru_hash") && notes[0].contains("can't be used here"));
+    assert!(notes[0].contains("devmap_hash") && notes[0].contains("can't be used here"));
     assert!(w.bpf.take_notes().is_empty());
     // A type this machine does not make.
     assert_eq!(w.map(12, 4, 4, 1, 0), Err(Errno::EINVAL));
@@ -1125,4 +1129,331 @@ fn an_ordinary_caller_goes_by_its_descriptors_while_unprivileged_bpf_is_off() {
     assert_eq!(w.lookup(got, &0u32.to_le_bytes(), 4), Ok(vec![7, 0, 0, 0]));
     assert!(w.info(got, 88, &[]).is_ok());
     assert_eq!(w.pin(got, b"n"), Ok(0));
+}
+
+// ---- the LPM trie and the LRU hash ----
+
+/// An IPv4 key of an LPM trie.
+fn v4(len: u32, a: [u8; 4]) -> Vec<u8> {
+    let mut k = len.to_le_bytes().to_vec();
+    k.extend_from_slice(&a);
+    k
+}
+
+fn walk(w: &mut World, fd: u32, len: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut key: Option<Vec<u8>> = None;
+    while let Ok(k) = w.next_key(fd, key.as_deref(), len) {
+        out.push(k.clone());
+        key = Some(k);
+    }
+    out
+}
+
+#[test]
+fn an_lpm_trie_answers_the_longest_prefix() {
+    let mut w = World::new();
+    // `BPF_F_NO_PREALLOC` is needed; data of 1 to 256 bytes.
+    assert_eq!(w.map(11, 8, 8, 4, 0), Err(Errno::EINVAL));
+    assert_eq!(w.map(11, 4, 8, 4, 1), Err(Errno::EINVAL));
+    assert_eq!(w.map(11, 261, 8, 4, 1), Err(Errno::EINVAL));
+    let fd = w.map(11, 8, 8, 4, 1).unwrap();
+    let val = |v: u64| v.to_le_bytes();
+    assert_eq!(w.lookup(fd, &v4(32, [10, 1, 2, 3]), 8), Err(Errno::ENOENT));
+    assert_eq!(
+        w.update(fd, &v4(33, [10, 0, 0, 0]), &val(1), 0),
+        Err(Errno::EINVAL)
+    );
+    // Bits past the prefix are kept as written.
+    w.update(fd, &v4(8, [10, 1, 2, 3]), &val(8), 0).unwrap();
+    w.update(fd, &v4(16, [10, 1, 0, 0]), &val(16), 0).unwrap();
+    w.update(fd, &v4(0, [0, 0, 0, 0]), &val(0), 0).unwrap();
+    w.update(fd, &v4(24, [192, 168, 1, 0]), &val(24), 0)
+        .unwrap();
+    assert_eq!(
+        w.update(fd, &v4(8, [11, 0, 0, 0]), &val(11), 0),
+        Err(Errno::ENOSPC)
+    );
+    // The same prefix with other bits past it is the same element.
+    w.update(fd, &v4(8, [10, 7, 7, 7]), &val(9), 0).unwrap();
+    assert_eq!(
+        w.update(fd, &v4(8, [10, 0, 0, 0]), &val(1), 1),
+        Err(Errno::EEXIST)
+    );
+    let look = |w: &mut World, len, a| w.lookup(fd, &v4(len, a), 8).map(|v| v[0]);
+    assert_eq!(look(&mut w, 32, [10, 1, 5, 5]), Ok(16));
+    assert_eq!(look(&mut w, 32, [10, 2, 0, 0]), Ok(9));
+    assert_eq!(look(&mut w, 12, [10, 1, 5, 5]), Ok(9));
+    assert_eq!(look(&mut w, 32, [1, 2, 3, 4]), Ok(0));
+    assert_eq!(look(&mut w, 23, [192, 168, 1, 77]), Ok(0));
+    assert_eq!(look(&mut w, 33, [10, 1, 5, 5]), Err(Errno::ENOENT));
+    // Each subtree before its root, the 0 side first.
+    let order = [
+        v4(16, [10, 1, 0, 0]),
+        v4(8, [10, 7, 7, 7]),
+        v4(24, [192, 168, 1, 0]),
+        v4(0, [0, 0, 0, 0]),
+    ];
+    assert_eq!(walk(&mut w, fd, 8), order);
+    // A key not in the trie walks from the first.
+    let next = w.next_key(fd, Some(&v4(17, [10, 1, 0, 0])), 8).unwrap();
+    assert_eq!(next, order[0]);
+    // A delete names a prefix exactly.
+    let del = |w: &mut World, k: Vec<u8>| {
+        let k = w.m.put(&k);
+        let a = Attr8::new(16).u32(0, fd).u64(8, k);
+        w.call(cmd::MAP_DELETE_ELEM, &a.0)
+    };
+    assert_eq!(del(&mut w, v4(17, [10, 1, 0, 0])), Err(Errno::ENOENT));
+    assert_eq!(del(&mut w, v4(33, [10, 1, 0, 0])), Err(Errno::EINVAL));
+    del(&mut w, v4(16, [10, 1, 255, 255])).unwrap();
+    assert_eq!(look(&mut w, 32, [10, 1, 5, 5]), Ok(9));
+    w.checkpoint();
+    assert_eq!(walk(&mut w, fd, 8), order[1..]);
+}
+
+/// A prefix as a string of bits, for the model.
+fn bits(key: &[u8]) -> String {
+    let len = u32::from_le_bytes(key[..4].try_into().unwrap()) as usize;
+    let all: String = key[4..].iter().map(|b| format!("{b:08b}")).collect();
+    all[..len].into()
+}
+
+#[test]
+fn an_lpm_trie_is_what_a_list_of_prefixes_would_answer() {
+    for seed in 1..=30u64 {
+        let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut w = World::new();
+        let max = 1 + r.below(12) as u32;
+        let fd = w.map(11, 6, 2, max, 1).unwrap();
+        // The model: prefix bits to the key last written and its value.
+        let mut model: BTreeMap<String, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
+        let key = |r: &mut Rng| {
+            let mut k = (r.below(18) as u32).to_le_bytes().to_vec();
+            // Few distinct addresses, so that prefixes meet.
+            k.extend_from_slice(&[
+                [0x0a, 0x80, 0xff, 0x00][r.below(4) as usize],
+                r.below(4) as u8,
+            ]);
+            k
+        };
+        for _ in 0..400 {
+            let k = key(&mut r);
+            let valid = u32::from_le_bytes(k[..4].try_into().unwrap()) <= 16;
+            match r.below(6) {
+                0 | 1 => {
+                    let v = [r.below(256) as u8, 0];
+                    let flags = r.below(3);
+                    let got = w.update(fd, &k, &v, flags).map(|_| ());
+                    let want = if !valid {
+                        Err(Errno::EINVAL)
+                    } else {
+                        let b = bits(&k);
+                        let exists = model.contains_key(&b);
+                        if flags == 1 && exists {
+                            Err(Errno::EEXIST)
+                        } else if flags == 2 && !exists {
+                            Err(Errno::ENOENT)
+                        } else if !exists && model.len() >= max as usize {
+                            Err(Errno::ENOSPC)
+                        } else {
+                            model.insert(b, (k.clone(), v.to_vec()));
+                            Ok(())
+                        }
+                    };
+                    assert_eq!(got, want);
+                }
+                2 => {
+                    let p = w.m.put(&k);
+                    let a = Attr8::new(16).u32(0, fd).u64(8, p);
+                    let got = w.call(cmd::MAP_DELETE_ELEM, &a.0).map(|_| ());
+                    let want = if !valid {
+                        Err(Errno::EINVAL)
+                    } else {
+                        model.remove(&bits(&k)).map(|_| ()).ok_or(Errno::ENOENT)
+                    };
+                    assert_eq!(got, want);
+                }
+                3 | 4 => {
+                    let got = w.lookup(fd, &k, 2);
+                    let want = if valid {
+                        let b = bits(&k);
+                        let best = model
+                            .iter()
+                            .filter(|(p, _)| b.starts_with(p.as_str()))
+                            .max_by_key(|(p, _)| p.len());
+                        best.map(|(_, (_, v))| v.clone()).ok_or(Errno::ENOENT)
+                    } else {
+                        Err(Errno::ENOENT)
+                    };
+                    assert_eq!(got, want);
+                }
+                _ => w.checkpoint(),
+            }
+            // The walk: a prefix after every prefix it covers, the 0 side first.
+            let mut want: Vec<(String, Vec<u8>)> = model
+                .iter()
+                .map(|(b, (k, _))| (b.clone(), k.clone()))
+                .collect();
+            want.sort_by(|(a, _), (b, _)| {
+                if a.starts_with(b.as_str()) && a != b {
+                    core::cmp::Ordering::Less
+                } else if b.starts_with(a.as_str()) && a != b {
+                    core::cmp::Ordering::Greater
+                } else {
+                    a.cmp(b)
+                }
+            });
+            let want: Vec<Vec<u8>> = want.into_iter().map(|(_, k)| k).collect();
+            assert_eq!(walk(&mut w, fd, 6), want, "seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn a_full_lru_hash_lets_go_of_the_element_written_longest_ago() {
+    for seed in 1..=30u64 {
+        let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut w = World::new();
+        let max = 1 + r.below(6) as u32;
+        let fd = w.map(9, 1, 1, max, 0).unwrap();
+        // The model: keys from the least recently written, and their values.
+        let mut order: Vec<u8> = Vec::new();
+        let mut values: BTreeMap<u8, u8> = BTreeMap::new();
+        for _ in 0..400 {
+            let k = r.below(10) as u8;
+            match r.below(6) {
+                0 | 1 => {
+                    let (v, flags) = (r.below(256) as u8, r.below(3));
+                    let exists = values.contains_key(&k);
+                    let want = if flags == 1 && exists {
+                        Err(Errno::EEXIST)
+                    } else if flags == 2 && !exists {
+                        Err(Errno::ENOENT)
+                    } else {
+                        if !exists && order.len() >= max as usize {
+                            let gone = order.remove(0);
+                            values.remove(&gone);
+                        }
+                        order.retain(|&o| o != k);
+                        order.push(k);
+                        values.insert(k, v);
+                        Ok(())
+                    };
+                    assert_eq!(w.update(fd, &[k], &[v], flags).map(|_| ()), want);
+                }
+                2 => {
+                    let p = w.m.put(&[k]);
+                    let a = Attr8::new(16).u32(0, fd).u64(8, p);
+                    let got = w.call(cmd::MAP_DELETE_ELEM, &a.0).map(|_| ());
+                    order.retain(|&o| o != k);
+                    assert_eq!(got, values.remove(&k).map(|_| ()).ok_or(Errno::ENOENT));
+                }
+                // A lookup by the system call is not a use.
+                3 | 4 => {
+                    let want = values.get(&k).map(|&v| vec![v]).ok_or(Errno::ENOENT);
+                    assert_eq!(w.lookup(fd, &[k], 1), want);
+                }
+                _ => w.checkpoint(),
+            }
+            let held: Vec<Vec<u8>> = values.keys().map(|&k| vec![k]).collect();
+            assert_eq!(walk(&mut w, fd, 1), held, "seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn an_lpm_trie_walks_each_subtree_before_its_root() {
+    // The reference's order for these fourteen prefixes, written in this order.
+    let written = [
+        v4(24, [192, 168, 1, 0]),
+        v4(0, [0, 0, 0, 0]),
+        v4(1, [128, 0, 0, 0]),
+        v4(1, [0, 0, 0, 0]),
+        v4(8, [10, 0, 0, 0]),
+        v4(16, [10, 1, 0, 0]),
+        v4(9, [10, 128, 0, 0]),
+        v4(16, [192, 168, 0, 0]),
+        v4(25, [192, 168, 1, 128]),
+        v4(12, [172, 16, 0, 0]),
+        v4(32, [10, 1, 2, 3]),
+        v4(32, [10, 1, 2, 2]),
+        v4(31, [10, 1, 2, 2]),
+        v4(2, [64, 0, 0, 0]),
+    ];
+    let walked = [
+        v4(32, [10, 1, 2, 2]),
+        v4(32, [10, 1, 2, 3]),
+        v4(31, [10, 1, 2, 2]),
+        v4(16, [10, 1, 0, 0]),
+        v4(9, [10, 128, 0, 0]),
+        v4(8, [10, 0, 0, 0]),
+        v4(2, [64, 0, 0, 0]),
+        v4(1, [0, 0, 0, 0]),
+        v4(12, [172, 16, 0, 0]),
+        v4(25, [192, 168, 1, 128]),
+        v4(24, [192, 168, 1, 0]),
+        v4(16, [192, 168, 0, 0]),
+        v4(1, [128, 0, 0, 0]),
+        v4(0, [0, 0, 0, 0]),
+    ];
+    let mut w = World::new();
+    let fd = w.map(11, 8, 4, 32, 1).unwrap();
+    for k in &written {
+        w.update(fd, k, &k[..4], 0).unwrap();
+    }
+    assert_eq!(walk(&mut w, fd, 8), walked);
+    let look = |w: &mut World, len, a| w.lookup(fd, &v4(len, a), 4).map(|v| v[0]);
+    assert_eq!(look(&mut w, 32, [10, 200, 0, 0]), Ok(9));
+    assert_eq!(look(&mut w, 32, [100, 0, 0, 0]), Ok(2));
+    // One byte of data: prefixes up to 8 bits.
+    let fd = w.map(11, 5, 4, 4, 1).unwrap();
+    w.update(fd, &[8, 0, 0, 0, 0xab], &[8; 4], 0).unwrap();
+    assert_eq!(
+        w.update(fd, &[9, 0, 0, 0, 0xab], &[9; 4], 0),
+        Err(Errno::EINVAL)
+    );
+    w.update(fd, &[4, 0, 0, 0, 0xa5], &[4; 4], 0).unwrap();
+    assert_eq!(w.lookup(fd, &[8, 0, 0, 0, 0xa0], 4), Ok(vec![4; 4]));
+    assert_eq!(w.next_key(fd, None, 5), Ok(vec![8, 0, 0, 0, 0xab]));
+}
+
+#[test]
+fn an_lru_hash_is_allocated_in_full_and_may_keep_a_list_for_each_cpu() {
+    let mut w = World::new();
+    assert_eq!(w.map(9, 4, 8, 8, 1), Err(Errno::ENOTSUPP));
+    // Two CPUs here: three entries become four, two on each CPU's list.
+    let fd = w.map(9, 4, 1, 3, 2).unwrap();
+    let info = w.info(fd, 24, &[]).unwrap();
+    assert_eq!(info[16..20], 4u32.to_le_bytes());
+    for k in 0..3u32 {
+        w.update(fd, &k.to_le_bytes(), &[1], 0).unwrap();
+    }
+    let held = walk(&mut w, fd, 4);
+    assert_eq!(held, [1u32.to_le_bytes(), 2u32.to_le_bytes()]);
+    w.checkpoint();
+    w.update(fd, &1u32.to_le_bytes(), &[2], 0).unwrap();
+    w.update(fd, &7u32.to_le_bytes(), &[2], 0).unwrap();
+    let held = walk(&mut w, fd, 4);
+    assert_eq!(held, [1u32.to_le_bytes(), 7u32.to_le_bytes()]);
+}
+
+#[test]
+fn a_hash_key_and_value_share_one_bound_and_a_trie_value_has_its_own() {
+    // The largest sizes Linux 6.12 takes, and one more, by type.
+    let mut w = World::with(Limits { bytes: 1 << 40 });
+    let max = (4 << 20) - 49;
+    for ty in [1, 9] {
+        assert!(w.map(ty, max - 8, 8, 1, 0).is_ok());
+        assert_eq!(w.map(ty, max - 7, 8, 1, 0), Err(Errno::E2BIG));
+        assert!(w.map(ty, 4, max - 4, 1, 0).is_ok());
+        assert_eq!(w.map(ty, 4, max - 3, 1, 0), Err(Errno::E2BIG));
+    }
+    assert!(w.map(5, max - 8, 8, 1, 0).is_ok());
+    assert_eq!(w.map(5, max - 7, 8, 1, 0), Err(Errno::E2BIG));
+    assert_eq!(w.map(5, 4, (32 << 10) + 1, 1, 0), Err(Errno::E2BIG));
+    let lpm = (4 << 20) - 296;
+    assert!(w.map(11, 8, lpm, 1, 1).is_ok());
+    assert_eq!(w.map(11, 8, lpm + 1, 1, 1), Err(Errno::EINVAL));
+    assert!(w.map(11, 260, lpm, 1, 1).is_ok());
 }

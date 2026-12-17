@@ -75,8 +75,34 @@ end. One longer must be zero past it, or the call is `E2BIG`. So is one past a p
   - A hash is walked in the order of its keys' bytes. Linux's order is its hash table's.
   - Per-CPU values are one slot of 8 bytes for each possible CPU, and there is one (sysfs says
     `0`).
-- **LRU hash, LPM trie, socket and task storage, devmap hash:** made and held. Their element calls
-  are `EOPNOTSUPP`.
+  - Sizes, as Linux 6.12 answers: a hash's (and an LRU hash's) key and value together at most
+    4 MiB less 49 bytes (`E2BIG` past it); a per-CPU hash's key at most 4 MiB less 57, its value
+    32 KiB.
+- **LRU hash:** a hash that, full, takes a new key by letting go of the element written longest
+  ago.
+  - A use is a write: making an element and writing it again. A lookup by `bpf(2)` is not a use,
+    as in Linux.
+  - The order is exact, and the same on every run. Linux keeps an approximate one and promises
+    none. It lets go of several elements at once: on the reference, the first new key past a
+    full map of 8 took 2 of the oldest, of 64 took 16, of 1024 took 128. Here exactly one goes.
+  - `BPF_F_NO_PREALLOC` is `ENOTSUPP` (524), as Linux 6.12 answers.
+  - `BPF_F_NO_COMMON_LRU` gives each possible CPU a list of its own: `max_entries` is rounded
+    up to a multiple of the CPUs, and a CPU's writes fill its own list. There is one CPU here,
+    so one list of `max_entries`.
+  - Walked in the order of its keys' bytes, as a hash is.
+- **LPM trie:** keys of `prefixlen` (host order) and 1 to 256 bytes of data, needing
+  `BPF_F_NO_PREALLOC`.
+  - A lookup answers the value of the longest prefix that matches the key's first `prefixlen`
+    bits; one past the largest `prefixlen` matches nothing (`ENOENT`).
+  - An update or a delete names a prefix exactly; a `prefixlen` past the data's bits is
+    `EINVAL`. A key of the same prefix replaces the element, and the bits past the prefix are
+    kept as last written: a walk gives them back.
+  - A value at most 4 MiB less 296 bytes (`EINVAL` past it, as Linux 6.12 answers).
+  - `BPF_NOEXIST` and `BPF_EXIST` are honoured. A full trie refuses a new prefix with `ENOSPC`
+    and takes a write of one it holds.
+  - Walked as Linux walks it: each subtree before its root, the side of a 0 bit first, so a
+    longer prefix before one that covers it. A key not in the trie walks from the first.
+- **Socket and task storage, devmap hash:** made and held. Their element calls are `EOPNOTSUPP`.
 - **Ring buffer:** made and held. Its element calls are `EINVAL`, as Linux's are for a ring buffer.
 - **Kernel log:** the first map of each held type made says so there, once: "bpf: a map of type N
   (name) was created; its elements can't be used here".
@@ -195,6 +221,8 @@ object is made, as Linux charges a map that allocates its elements at creation. 
 
 - **A map** is charged for its elements at their most. Each element costs its key, its value in
   slots of 8 bytes, and 144 bytes for keeping it (`ELEM_COST`, a bound of this implementation).
+  An LRU hash's element costs 288 bytes more and its key twice more (its place in the order of
+  use), an LPM trie's 144 more and its key twice more (its prefix).
   Elements are stored only as they are written, so a large map costs little until it fills.
 - **A program** is charged its instructions, translation, records and list of maps; each map
   `PROG_BIND_MAP` adds costs 8 bytes.
@@ -223,6 +251,11 @@ not a fresh machine's.
 - No program runs, and no attach is taken (above). A program is checked for structure, not
   verified.
 - The held map types' elements, and `mmap` of a ring buffer or an mmapable array.
+- A full LRU hash lets go of exactly the element written longest ago, one at a time; Linux's
+  choice is approximate and takes several.
+- An array's value past 4 MiB is `E2BIG` here; Linux 6.12 made an array of one value of 1 GiB.
+- A map whose size Linux refuses with `E2BIG` before allocating it (an LRU hash of 2^31 entries,
+  say) is refused here by the kernel's limit, `ENOMEM`.
 - One possible CPU: a per-CPU value has one slot.
 - A pin's owner and mode are kept and not enforced: no file's are in this kernel
   ([personality.md](personality.md#files-and-the-vfs)), and a pin is a file. So an ordinary
@@ -263,6 +296,10 @@ here, answers the same in all but the lines this note names as different:
 
 - the attribute's size rules;
 - each map command on arrays, per-CPU arrays and hashes, and the creation of a ring buffer;
+- an LPM trie's creation, lookups, updates and their flags, deletes, the bits past a prefix, a
+  full trie and the walk's order;
+- an LRU hash's creation, its flags and what counts as a use;
+- the largest key and value of each hash and of an LPM trie;
 - the refusals of malformed programs and a map reference that names no map;
 - a program's description;
 - BTF;

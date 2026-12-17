@@ -17,11 +17,13 @@
 //!   BTF loaded; programs loaded and bound to maps; objects pinned and got by path, found by
 //!   id, and described (`BPF_OBJ_GET_INFO_BY_FD`). Every other command is `EINVAL`, as a
 //!   command a kernel does not know.
-//! * Map types: array, percpu array, hash and percpu hash, made and used. LRU hash, LPM trie,
-//!   socket and task storage, the device hash map and the ring buffer are made and held, and
-//!   their elements cannot be used here: an element call is `EOPNOTSUPP` (`EINVAL` for the
-//!   ring buffer), and the first map of each such type since boot is said in the kernel's log
-//!   ([`Bpf::take_notes`]). Every other type is `EINVAL`.
+//! * Map types: array, percpu array, hash, percpu hash, LRU hash and LPM trie, made and used.
+//!   A full LRU hash lets go of the element written longest ago, exactly (the module `lru`); an
+//!   LPM trie answers the longest prefix that matches (the module `lpm`). Socket and task
+//!   storage, the device hash map and the ring buffer are made and held, and their elements
+//!   cannot be used here: an element call is `EOPNOTSUPP` (`EINVAL` for the ring buffer), and the
+//!   first map of each such type since boot is said in the kernel's log ([`Bpf::take_notes`]).
+//!   Every other type is `EINVAL`.
 //! * Programs are checked for structure at load, not proved safe as Linux's verifier proves
 //!   them (the module `prog` says what is checked), and translated into the form this machine
 //!   would execute. That form is not machine code, and nothing runs it yet: no program is ever
@@ -47,6 +49,8 @@ mod attr;
 mod btf;
 mod ckpt;
 mod info;
+mod lpm;
+mod lru;
 mod map;
 mod prog;
 #[cfg(test)]
