@@ -221,3 +221,197 @@ fn a_namespace_goes_with_its_last_process() {
         g.exit(0);
     });
 }
+
+const MS_RDONLY: u64 = 1;
+const MS_NOSUID: u64 = 2;
+const MS_BIND: u64 = 4096;
+const MS_MOVE: u64 = 8192;
+const MS_REC: u64 = 16384;
+const MS_UNBINDABLE: u64 = 1 << 17;
+const MS_PRIVATE: u64 = 1 << 18;
+const MS_SLAVE: u64 = 1 << 19;
+const MS_SHARED: u64 = 1 << 20;
+const MNT_DETACH: u64 = 2;
+
+/// The optional fields of the row whose mountpoint is `point` (the last such row).
+fn optional(g: &mut Guest, point: &str) -> Vec<String> {
+    let rows = mountinfo(g);
+    let row = rows
+        .iter()
+        .rev()
+        .find(|r| r[4] == point)
+        .unwrap_or_else(|| panic!("no {point} in {rows:?}"));
+    let dash = row.iter().position(|f| f == "-").unwrap();
+    row[6..dash].to_vec()
+}
+
+/// MS_SHARED, MS_SLAVE, MS_PRIVATE and MS_UNBINDABLE, with MS_REC each mount under the target
+/// too: shared mounts get groups numbered from 1 in the order of the tree; `mountinfo` says
+/// each state. The target must be a mount's root, and the call name one of the four alone.
+#[test]
+fn the_four_propagation_types() {
+    run(|g| {
+        assert_eq!(g.mkdir("/data/a", 0o755), 0);
+        assert_eq!(mount(g, "none", "/data/a", "tmpfs", 0), 0);
+        assert_eq!(mount(g, "", "/", "", MS_SHARED | MS_REC), 0);
+        assert_eq!(optional(g, "/"), ["shared:1"]);
+        assert_eq!(optional(g, "/proc"), ["shared:2"]);
+        assert_eq!(optional(g, "/sys"), ["shared:3"]);
+        assert_eq!(optional(g, "/data/a"), ["shared:4"]);
+        // A shared mount with no peer made a slave is private.
+        assert_eq!(mount(g, "", "/data/a", "", MS_SLAVE), 0);
+        assert!(optional(g, "/data/a").is_empty());
+        assert_eq!(mount(g, "", "/data/a", "", MS_UNBINDABLE), 0);
+        assert_eq!(optional(g, "/data/a"), ["unbindable"]);
+        assert_eq!(mount(g, "", "/data/a", "", MS_SHARED), 0);
+        assert_eq!(optional(g, "/data/a"), ["shared:4"], "the lowest free id");
+        assert_eq!(mount(g, "", "/data/a", "", MS_PRIVATE | MS_NOSUID), 0);
+        assert!(optional(g, "/data/a").is_empty());
+        // Not a mount's root; two types; a type with MS_RDONLY.
+        assert_eq!(mount(g, "", "/data", "", MS_SHARED), -EINVAL);
+        assert_eq!(mount(g, "", "/data/a", "", MS_SHARED | MS_SLAVE), -EINVAL);
+        assert_eq!(mount(g, "", "/data/a", "", MS_SHARED | MS_RDONLY), -EINVAL);
+        g.exit(0);
+    });
+}
+
+/// A mount on a shared mount is propagated to its peers, and an unmount with it: a bind of
+/// a shared mount is its peer.
+#[test]
+fn mounts_and_unmounts_reach_peers() {
+    run(|g| {
+        for d in ["/data/a", "/data/b"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "none", "/data/a", "tmpfs", 0), 0);
+        assert_eq!(g.mkdir("/data/a/x", 0o755), 0);
+        assert_eq!(mount(g, "", "/data/a", "", MS_SHARED), 0);
+        assert_eq!(mount(g, "/data/a", "/data/b", "", MS_BIND), 0);
+        assert_eq!(optional(g, "/data/b"), optional(g, "/data/a"));
+        assert_eq!(mount(g, "inner", "/data/a/x", "tmpfs", 0), 0);
+        assert_eq!(write_file(g, "/data/a/x/f", "seen"), 0);
+        assert_eq!(read(g, "/data/b/x/f"), Ok("seen".to_owned()));
+        let pts = points(g);
+        assert_eq!(&pts[pts.len() - 2..], ["/data/a/x", "/data/b/x"]);
+        // The two are peers too: a new group of their own.
+        assert_eq!(optional(g, "/data/a/x"), optional(g, "/data/b/x"));
+        assert_ne!(optional(g, "/data/a/x"), optional(g, "/data/a"));
+        // A busy copy keeps the whole unmount from happening.
+        assert_eq!(g.chdir("/data/b/x"), 0);
+        assert_eq!(umount(g, "/data/a/x", 0), -EBUSY);
+        assert_eq!(g.chdir("/"), 0);
+        assert_eq!(umount(g, "/data/a/x", 0), 0);
+        assert_eq!(g.stat("/data/b/x/f").0, -ENOENT);
+        assert!(!points(g).contains(&"/data/b/x".to_owned()));
+        g.exit(0);
+    });
+}
+
+/// What the zygote does: a namespace of its own whose mounts are slaves of the first's. The
+/// first's new mounts reach it; its own reach nobody.
+#[test]
+fn a_slave_namespace_receives_and_sends_nothing() {
+    run(|g| {
+        for d in ["/data/s", "/data/s/x", "/data/s/y"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "none", "/data/s", "tmpfs", 0), 0);
+        for d in ["/data/s/x", "/data/s/y"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "", "/", "", MS_SHARED | MS_REC), 0);
+        let (_, up_r, up_w) = g.pipe2(0);
+        let (_, down_r, down_w) = g.pipe2(0);
+        let child = g.fork(move |g| {
+            assert_eq!(unshare(g, CLONE_NEWNS), 0);
+            // A copy of a shared mount is its peer, until made a slave.
+            assert_eq!(optional(g, "/data/s"), ["shared:4"]);
+            assert_eq!(mount(g, "", "/", "", MS_SLAVE | MS_REC), 0);
+            assert_eq!(optional(g, "/data/s"), ["master:4"]);
+            assert_eq!(optional(g, "/"), ["master:1"]);
+            assert_eq!(mount(g, "mine", "/data/s/y", "tmpfs", 0), 0);
+            g.write_all(up_w, b"1");
+            assert_eq!(g.read_vec(down_r, 1), b"2");
+            assert!(points(g).contains(&"/data/s/x".to_owned()));
+            assert_eq!(optional(g, "/data/s/x"), ["master:5"]);
+            g.write_all(up_w, b"3");
+            assert_eq!(g.read_vec(down_r, 1), b"4");
+            assert!(
+                !points(g).contains(&"/data/s/x".to_owned()),
+                "the unmount reached it"
+            );
+            g.exit(0);
+        });
+        assert_eq!(g.read_vec(up_r, 1), b"1");
+        assert!(!points(g).contains(&"/data/s/y".to_owned()));
+        assert_eq!(mount(g, "theirs", "/data/s/x", "tmpfs", 0), 0);
+        assert_eq!(optional(g, "/data/s/x"), ["shared:5"]);
+        g.write_all(down_w, b"2");
+        assert_eq!(g.read_vec(up_r, 1), b"3");
+        assert_eq!(umount(g, "/data/s/x", 0), 0);
+        g.write_all(down_w, b"4");
+        assert_eq!(reap(g, child), 0);
+        g.exit(0);
+    });
+}
+
+/// An unbindable mount is not bound (EINVAL), and a recursive bind leaves it and what is
+/// under it out.
+#[test]
+fn unbindable_mounts_are_not_bound() {
+    run(|g| {
+        for d in ["/data/t", "/data/c"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "none", "/data/t", "tmpfs", 0), 0);
+        for d in ["/data/t/u", "/data/t/k"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "u", "/data/t/u", "tmpfs", 0), 0);
+        assert_eq!(mount(g, "k", "/data/t/k", "tmpfs", 0), 0);
+        assert_eq!(mount(g, "", "/data/t/u", "", MS_UNBINDABLE), 0);
+        assert_eq!(mount(g, "/data/t/u", "/data/c", "", MS_BIND), -EINVAL);
+        assert_eq!(mount(g, "/data/t", "/data/c", "", MS_BIND | MS_REC), 0);
+        let pts = points(g);
+        assert!(pts.contains(&"/data/c/k".to_owned()));
+        assert!(!pts.contains(&"/data/c/u".to_owned()), "{pts:?}");
+        g.exit(0);
+    });
+}
+
+/// MS_MOVE takes a mount (and those under it) to another place; not one under a shared
+/// mount, not into itself, not the root; onto a shared mount it is propagated there.
+#[test]
+fn a_mount_moves() {
+    run(|g| {
+        for d in ["/data/m", "/data/to", "/data/p", "/data/q"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "none", "/data/m", "tmpfs", 0), 0);
+        assert_eq!(g.mkdir("/data/m/in", 0o755), 0);
+        assert_eq!(mount(g, "in", "/data/m/in", "tmpfs", 0), 0);
+        assert_eq!(write_file(g, "/data/m/in/f", "x"), 0);
+        assert_eq!(mount(g, "/data/m", "/data/to", "", MS_MOVE), 0);
+        assert_eq!(read(g, "/data/to/in/f"), Ok("x".to_owned()));
+        assert_eq!(g.stat("/data/m/in").0, -ENOENT);
+        assert_eq!(mount(g, "/data/to", "/data/to/in", "", MS_MOVE), -ELOOP);
+        assert_eq!(
+            mount(g, "/data", "/data/p", "", MS_MOVE),
+            -EINVAL,
+            "not a mount's root"
+        );
+        assert_eq!(mount(g, "/", "/data/p", "", MS_MOVE), -EINVAL, "the root");
+        // Onto a shared mount: propagated to its peer.
+        assert_eq!(mount(g, "none", "/data/p", "tmpfs", 0), 0);
+        assert_eq!(g.mkdir("/data/p/d", 0o755), 0);
+        assert_eq!(mount(g, "", "/data/p", "", MS_SHARED), 0);
+        assert_eq!(mount(g, "/data/p", "/data/q", "", MS_BIND), 0);
+        assert_eq!(mount(g, "/data/to", "/data/p/d", "", MS_MOVE), 0);
+        assert_eq!(read(g, "/data/q/d/in/f"), Ok("x".to_owned()));
+        // Under a shared mount it stays.
+        assert_eq!(g.mkdir("/data/m/z", 0o755), 0);
+        assert_eq!(mount(g, "/data/p/d", "/data/m/z", "", MS_MOVE), -EINVAL);
+        assert_eq!(umount(g, "/data/q/d", MNT_DETACH), 0);
+        g.exit(0);
+    });
+}

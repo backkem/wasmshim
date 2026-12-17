@@ -20,6 +20,8 @@ use crate::vfs::Loc;
 use crate::vfs::mounts::{FsKind, MntId, ROOT_MNT, SbOpts, TMPFS_INODES, TMPFS_SIZE, flags};
 use crate::walk::{GenLoc, Place};
 
+mod propagate;
+
 // mount(2)'s flags.
 const MS_RDONLY: u64 = 1;
 const MS_NOSUID: u64 = 2;
@@ -357,13 +359,17 @@ impl Kernel {
             let data = read(self, data)?;
             return self.remount(tid, target, flags, &data);
         }
-        if flags & MS_BIND != 0 && flags & (MS_MOVE | MS_PROPAGATION) == 0 {
+        // In Linux's order: a bind, a change of propagation type, a move, a new mount.
+        if flags & MS_BIND != 0 {
             let source = read(self, source)?;
             return self.bind_mount(tid, &source, target, flags & MS_REC != 0);
         }
-        if flags & (MS_BIND | MS_MOVE | MS_PROPAGATION) != 0 {
-            // Move mounts and propagation: not yet (one mount namespace, no peers).
-            return Err(Errno::EINVAL);
+        if flags & MS_PROPAGATION != 0 {
+            return self.change_type(tid, target, flags);
+        }
+        if flags & MS_MOVE != 0 {
+            let source = read(self, source)?;
+            return self.move_mount(tid, &source, target);
         }
         // A new mount names its type (EINVAL); an unknown one is ENODEV below.
         if fstype == 0 {
@@ -374,10 +380,12 @@ impl Kernel {
         let kind = FsKind::by_name(&ty).ok_or(Errno::ENODEV)?;
         let data = read(self, data)?;
         let at = self.mount_target(tid, target)?;
-        let attached = self.vfs.mounts.count() - self.vfs.mounts.detached_count();
-        if attached as u64 >= self.vfs.mount_max {
-            return Err(Errno::ENOSPC);
+        let dest = propagate::Dest::of(&at);
+        if !self.in_my_ns(tid, dest.parent) {
+            return Err(Errno::EINVAL);
         }
+        // The new mount, and its copies where it is propagated, counted before any is made.
+        let plan = self.plan_propagation(&dest, 1, 1)?;
         let ro = flags & MS_RDONLY != 0;
         #[cfg(feature = "ext4")]
         if kind == FsKind::Ext4 {
@@ -390,7 +398,8 @@ impl Kernel {
                 return Err(Errno::EACCES);
             }
             let made = self.ext4_mount(n, now)?;
-            self.attach_new(at, made, mount_flags(flags), &source);
+            let mnt = self.attach_new(at, made, mount_flags(flags), &source);
+            self.propagate_tree(&[mnt], plan);
             return Ok(0);
         }
         let mut opts = match kind {
@@ -447,7 +456,8 @@ impl Kernel {
                 made
             }
         };
-        self.attach_new(at, (sb, root), mount_flags(flags), &source);
+        let mnt = self.attach_new(at, (sb, root), mount_flags(flags), &source);
+        self.propagate_tree(&[mnt], plan);
         Ok(0)
     }
 
@@ -484,6 +494,8 @@ impl Kernel {
         if !m.attached(from.mnt)
             || m.generated(from.mnt).is_some()
             || !self.vfs.inode(from.ino).is_dir()
+            || m.prop.state(from.mnt).unbindable
+            || !self.in_my_ns(tid, from.mnt)
         {
             return Err(Errno::EINVAL);
         }
@@ -499,20 +511,28 @@ impl Kernel {
                 .collect();
             todo.reverse();
             while let Some(c) = todo.pop() {
+                // An unbindable mount is left out, and every mount under it.
+                if self.vfs.mounts.prop.state(c).unbindable {
+                    continue;
+                }
                 under.push(c);
                 let mut next: Vec<MntId> = self.vfs.mounts.children(c).collect();
                 next.reverse();
                 todo.extend(next);
             }
         }
-        let attached = self.vfs.mounts.count() - self.vfs.mounts.detached_count();
-        if (attached + 1 + under.len()) as u64 > self.vfs.mount_max {
-            return Err(Errno::ENOSPC);
+        let dest = propagate::Dest::of(&at);
+        if !self.in_my_ns(tid, dest.parent) {
+            return Err(Errno::EINVAL);
         }
+        let n = 1 + under.len() as u64;
+        let plan = self.plan_propagation(&dest, n, n)?;
         let Some(m) = self.vfs.mounts.get(from.mnt).cloned() else {
             return Err(Errno::EINVAL);
         };
         let top = self.attach_new(at, (m.sb, from.ino), m.flags, &m.source);
+        self.vfs.mounts.prop.copy_state(top, from.mnt);
+        let mut tree = vec![top];
         let mut copies = std::collections::BTreeMap::from([(from.mnt, top)]);
         for c in under {
             let Some(cm) = self.vfs.mounts.get(c).cloned() else {
@@ -528,8 +548,11 @@ impl Kernel {
                 crate::vfs::mounts::Point::Key(key) => Target::Key(GenLoc { mnt: parent, key }),
             };
             let copy = self.attach_new(at, (cm.sb, cm.root), cm.flags, &cm.source);
+            self.vfs.mounts.prop.copy_state(copy, c);
+            tree.push(copy);
             copies.insert(c, copy);
         }
+        self.propagate_tree(&tree, plan);
         Ok(0)
     }
 
@@ -658,7 +681,19 @@ impl Kernel {
             return Err(Errno::EPERM);
         }
         let at = self.mount_root_at(tid, target, flags & UMOUNT_NOFOLLOW == 0)?;
-        if at.mnt == ROOT_MNT {
+        if !self.in_my_ns(tid, at.mnt) {
+            return Err(Errno::EINVAL);
+        }
+        // The namespace's root, and the caller's root.
+        let mine = self
+            .procs
+            .get(&self.pid_of(tid))
+            .map(|p| (p.mnt_ns, p.root.mnt));
+        if at.mnt == ROOT_MNT
+            || mine.is_some_and(|(ns, root)| {
+                self.vfs.mounts.ns_root(ns) == Some(at.mnt) || root == at.mnt
+            })
+        {
             return Err(Errno::EBUSY);
         }
         let cwds = self.cwd_mounts();
@@ -672,7 +707,25 @@ impl Kernel {
         } else if flags & MNT_DETACH == 0 && self.mount_busy(at.mnt, &cwds) {
             return Err(Errno::EBUSY);
         }
+        // What propagation takes with it: a lazy unmount takes every mount under the target,
+        // and so their copies too; any other is refused if one of those it takes is busy.
+        let set: BTreeSet<MntId> = if flags & MNT_DETACH != 0 {
+            self.vfs.mounts.tree_order(at.mnt).into_iter().collect()
+        } else {
+            BTreeSet::from([at.mnt])
+        };
+        let taken = self.umount_propagated(&set);
+        if flags & MNT_DETACH == 0
+            && taken
+                .iter()
+                .any(|&c| self.vfs.mounts.children(c).next().is_none() && self.mount_busy(c, &cwds))
+        {
+            return Err(Errno::EBUSY);
+        }
         self.vfs.mounts.detach(at.mnt);
+        for c in taken {
+            self.vfs.mounts.detach(c);
+        }
         self.reap_mounts();
         self.object_changed(crate::objects::MOUNT_TABLE);
         Ok(0)

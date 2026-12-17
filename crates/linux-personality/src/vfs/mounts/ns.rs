@@ -411,3 +411,71 @@ impl Mounts {
         }
     }
 }
+
+impl Mounts {
+    /// The mount attached directly at `point` of mount `parent`, if any.
+    pub fn child_at(&self, parent: MntId, point: &Point) -> Option<MntId> {
+        match point {
+            Point::Ino(ino) => self.over.get(&(*ino, parent)).copied(),
+            Point::Key(key) => self.over_key.get(&(parent, key.clone())).copied(),
+        }
+    }
+
+    /// Attaches superblock `sb` (from `root`) at `point` of mount `parent` itself, not on top
+    /// of what is there: a mount already at that point is moved onto the new one's root (a
+    /// propagated mount goes beneath what the receiving mount had there).
+    pub(crate) fn attach_beneath(
+        &mut self,
+        parent: MntId,
+        point: Point,
+        sb: SbId,
+        root: Ino,
+        flags: u32,
+    ) -> MntId {
+        let over = self.child_at(parent, &point);
+        if let Some(e) = over {
+            self.unindex(e);
+        }
+        let id = self.attach_at(parent, point, sb, root, flags);
+        if let Some(e) = over {
+            self.reindex(e, id, Point::Ino(root));
+        }
+        id
+    }
+
+    /// Takes mount `id` from where it is attached (its index entries only).
+    fn unindex(&mut self, id: MntId) {
+        let Some(m) = self.mounts.get(&id) else {
+            return;
+        };
+        let (parent, point) = (m.parent, m.point.clone());
+        match point {
+            Point::Ino(ino) => self.over.remove(&(ino, parent)),
+            Point::Key(key) => self.over_key.remove(&(parent, key)),
+        };
+        if let Some(c) = self.children.get_mut(&parent) {
+            c.remove(&id);
+            if c.is_empty() {
+                self.children.remove(&parent);
+            }
+        }
+    }
+
+    /// Attaches mount `id`, unindexed, at `point` of `parent`.
+    fn reindex(&mut self, id: MntId, parent: MntId, point: Point) {
+        if let Some(m) = self.mounts.get_mut(&id) {
+            m.parent = parent;
+            m.point = point.clone();
+        }
+        self.index(id, parent, point);
+    }
+
+    /// `MS_MOVE`: mount `id`, and every mount under it, from where it is to `point` of mount
+    /// `parent`, which is in the same namespace and not under it (the caller has checked).
+    /// The order of the table stays: mountinfo lists a moved mount where it was.
+    pub(crate) fn move_mount(&mut self, id: MntId, parent: MntId, point: Point) {
+        self.unindex(id);
+        self.reindex(id, parent, point);
+        self.event = self.event.wrapping_add(1);
+    }
+}
