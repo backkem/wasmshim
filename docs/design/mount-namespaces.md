@@ -216,11 +216,11 @@ paraphrase, not copied:
 No code of Linux was read or copied.
 
 A probe of its own, run on Linux 6.12 (Debian's arm64 kernel 6.12.111) and on the node, compares
-the two over 15 cases: the four types and their changes, propagation between peers and to
+the two over 16 cases: the four types and their changes, propagation between peers and to
 slaves, tucking and its undoing, unbindable mounts, moves, a namespace made a slave as a
 process manager makes it, the order of a copy, unmounting one's root, `propagate_from`, the
-namespace files and `setns`, capabilities, `chroot`, `pivot_root`, `mount-max`, and a process
-of two threads. The node answers as Linux does but for what the section before lists. The
+namespace files and `setns`, capabilities, `chroot`, `pivot_root`, `mount-max`, a process
+of two threads, and one of three joining and leaving a namespace as a process manager does. The node answers as Linux does but for what the section before lists. The
 probe compares group numbers only by which mounts share them.
 
 Some behaviour is from general knowledge of Linux and was not checked against a running kernel:
