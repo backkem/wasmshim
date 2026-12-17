@@ -474,11 +474,12 @@ impl Groups {
     }
 
     /// Reads [`Groups::encode`]'s bytes as untrusted: ids in rising order and not 0, at most
-    /// `max` groups and mounts, no group numbered above `max_id` (numbers are the lowest free, so
-    /// none is above the most groups there can ever have been at once; the free numbers below
-    /// the highest are rebuilt, so this bounds the memory a load takes), every group with a member and a master that is a group, no
-    /// chain of masters that goes round, a shared mount's master its group's, an unbindable
-    /// mount neither shared nor a slave, no private mount listed, no byte left over.
+    /// `max` groups and mounts, no group numbered above `max_id`, every group with a member
+    /// and a master that is a group, no chain of masters that goes round, a shared mount's
+    /// master its group's, an unbindable mount neither shared nor a slave, no private mount
+    /// listed, no byte left over. Numbers are the lowest free, so none is above the most groups
+    /// there can ever have been at once; the free numbers below the highest are rebuilt, so
+    /// `max_id` bounds the memory a load takes.
     pub fn decode(bytes: &[u8], max: u32, max_id: u32) -> Result<Self, DecodeError> {
         let bad = |what| Err(DecodeError(what));
         let mut r = bytes

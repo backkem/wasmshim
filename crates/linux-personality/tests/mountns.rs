@@ -309,8 +309,8 @@ fn mounts_and_unmounts_reach_peers() {
     });
 }
 
-/// What the zygote does: a namespace of its own whose mounts are slaves of the first's. The
-/// first's new mounts reach it; its own reach nobody.
+/// What a process manager does: a namespace of its own whose mounts are slaves of the first's.
+/// The first's new mounts reach it; its own reach nobody.
 #[test]
 fn a_slave_namespace_receives_and_sends_nothing() {
     run(|g| {

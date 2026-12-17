@@ -127,10 +127,10 @@ impl Kernel {
     /// `unshare(2)`. Of the namespaces only the mount namespace is made (`EINVAL` for the
     /// others). `CLONE_THREAD`, `CLONE_SIGHAND` and `CLONE_VM` of a process with one thread
     /// change nothing, and of one with more are `EINVAL`. `CLONE_FS` marks the caller's root
-    /// and working directory its own ([`crate::kernel::LinuxThread::own_fs`], which `setns` asks), and changes
-    /// nothing else: they are the process's here. `CLONE_NEWNS` marks them so too, and is taken
-    /// with threads, as on Linux, but moves the whole process, its other threads with it: a
-    /// thread has no namespace of its own here. `CLONE_FILES` gives the process a descriptor
+    /// and working directory its own ([`crate::kernel::LinuxThread::own_fs`], which `setns`
+    /// asks), and changes nothing else: they are the process's here. `CLONE_NEWNS` marks them
+    /// so too, and is taken with threads, as on Linux, but moves the whole process, its other
+    /// threads with it: a thread has no namespace of its own here. `CLONE_FILES` gives the process a descriptor
     /// table of its own if it shares one; `CLONE_SYSVSEM` changes nothing (no process shares
     /// its semaphore adjustments here).
     pub(crate) fn sys_unshare(
@@ -164,7 +164,8 @@ impl Kernel {
             if threads > 1 {
                 // Linux moves the caller alone; here the process moves (docs).
                 let line = format!(
-                    "wasmshim: unshare(CLONE_NEWNS) by thread {tid} moved all {threads} threads of process {pid}"
+                    "wasmshim: unshare(CLONE_NEWNS) by thread {tid} moved all {threads} threads \
+                     of process {pid}"
                 );
                 self.printk(4, line.as_bytes(), host.monotonic_ns());
             }
@@ -328,11 +329,12 @@ impl Kernel {
 impl Kernel {
     /// setns(2) with a namespace's file (`nstype` 0 or `CLONE_NEWNS`) or a pidfd (`nstype` the
     /// namespaces to join). Joining a mount namespace needs `CAP_SYS_ADMIN` and
-    /// `CAP_SYS_CHROOT` (`EPERM`) and a process of one thread (`EINVAL`), and puts the caller's
-    /// root and working directory at the namespace's root. Every other namespace is one the
-    /// whole machine shares here, so a pidfd's other flags join what the caller is in already
-    /// (`CAP_SYS_ADMIN` all the same); `CLONE_NEWUSER` is `EINVAL`, as joining one's own user
-    /// namespace is.
+    /// `CAP_SYS_CHROOT` (`EPERM`) and a caller whose root and working directory no other thread
+    /// shares ([`Kernel::shares_fs`]; `EINVAL`), and puts the caller's root and working
+    /// directory, and its whole process's, at the namespace's root. Every other namespace is
+    /// one the whole machine shares here, so a pidfd's other flags join what the caller is in
+    /// already (`CAP_SYS_ADMIN` all the same); `CLONE_NEWUSER` is `EINVAL`, as joining one's
+    /// own user namespace is.
     pub(crate) fn sys_setns(&mut self, tid: Tid, fd: u64, nstype: u64) -> SysResult {
         let file = self.file(tid, fd)?;
         let kind = file.borrow().kind.clone();

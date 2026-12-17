@@ -220,8 +220,9 @@ the two over 16 cases: the four types and their changes, propagation between pee
 slaves, tucking and its undoing, unbindable mounts, moves, a namespace made a slave as a
 process manager makes it, the order of a copy, unmounting one's root, `propagate_from`, the
 namespace files and `setns`, capabilities, `chroot`, `pivot_root`, `mount-max`, a process
-of two threads, and one of three joining and leaving a namespace as a process manager does. The node answers as Linux does but for what the section before lists. The
-probe compares group numbers only by which mounts share them.
+of two threads, and one of three joining and leaving a namespace as a process manager does.
+The node answers as Linux does but for what the section before lists. The probe compares
+group numbers only by which mounts share them.
 
 Some behaviour is from general knowledge of Linux and was not checked against a running kernel:
 - that group numbers are the lowest free;
