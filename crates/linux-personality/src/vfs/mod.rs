@@ -191,7 +191,9 @@ pub enum Node {
     /// An AF_UNIX socket bound to this path (the kernel maps the inode to the socket).
     Socket,
     /// A pin of a bpf(2) object in a bpf file system: the object's handle
-    /// (`wasmshim_linux_bpf::ObjId`), which the pin holds while it has a name.
+    /// (`wasmshim_linux_bpf::ObjId`), which the pin holds until its inode is freed: after its
+    /// last name is gone (unlink, or the unmount of its instance) and no open file, an `O_PATH`
+    /// descriptor among them, keeps the inode.
     #[cfg(feature = "bpf")]
     Bpf(u32),
 }

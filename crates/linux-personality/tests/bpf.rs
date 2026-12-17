@@ -254,6 +254,31 @@ fn each_mount_is_an_instance_and_an_unmount_lets_go() {
         assert_eq!(umount(g, "/tmp/a"), 0);
         assert_eq!(get(g, "/tmp/a/n", 0), -ENOENT);
         assert_eq!(ids(g), [2], "the first namespace's mount holds the pin");
+
+        // A pin holds its object until its inode goes: an `O_PATH` descriptor keeps it past
+        // its last name, and past a lazy unmount of its instance.
+        assert_eq!(g.mkdir("/tmp/c", 0o755), 0);
+        assert_eq!(mount_bpf(g, "/tmp/c"), 0);
+        let m = array(g, 1);
+        assert_eq!(pin(g, m, "/tmp/c/p"), 0);
+        assert_eq!(pin(g, m, "/tmp/c/q"), 0);
+        g.close(m);
+        let p = g.open("/tmp/c/p", O_PATH);
+        let q = g.open("/tmp/c/q", O_PATH);
+        assert!(p >= 0 && q >= 0);
+        let path = g.cstr("/tmp/c/p");
+        assert_eq!(g.syscall(Sysno::unlinkat, &[AT_FDCWD as u64, path, 0]), 0);
+        let t = g.cstr("/tmp/c");
+        assert_eq!(g.syscall(Sysno::umount2, &[t, 2]), 0, "MNT_DETACH");
+        assert_eq!(
+            ids(g),
+            [2, 3],
+            "the O_PATH descriptors keep the pins' inodes"
+        );
+        g.close(p);
+        assert_eq!(ids(g), [2, 3], "q's inode still holds it");
+        g.close(q);
+        assert_eq!(ids(g), [2], "the last inode gone, the object with it");
         g.exit(0);
     });
 }
