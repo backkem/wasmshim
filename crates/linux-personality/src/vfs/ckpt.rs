@@ -163,6 +163,7 @@ fn save_inode(i: &Inode, w: &mut Writer) -> Result<(), CkptError> {
     save_time(&i.mtime, w);
     save_time(&i.ctime, w);
     i.parent.save(w);
+    i.sb.save(w);
     i.opens.save(w);
     i.seals.save(w);
     i.xattrs.save(w);
@@ -181,6 +182,7 @@ fn load_inode(r: &mut Reader<'_>) -> Result<Inode, CkptError> {
         mtime: load_time(r)?,
         ctime: load_time(r)?,
         parent: Ckpt::load(r)?,
+        sb: Ckpt::load(r)?,
         opens: Ckpt::load(r)?,
         seals: Ckpt::load(r)?,
         xattrs: Ckpt::load(r)?,
@@ -268,6 +270,49 @@ fn reach_the_root(
     Ok(())
 }
 
+/// Checks that the inodes and the mount table agree: every inode is of a superblock there is,
+/// a directory's entries and every inode's parent are of its own superblock, each
+/// superblock's root is a directory of it that is its own parent, and each mount's root is of
+/// the superblock it shows and its mountpoint of its parent's, both directories.
+fn check_superblocks(
+    inodes: &BTreeMap<super::Ino, Inode>,
+    mounts: &super::Mounts,
+) -> Result<(), CkptError> {
+    let bad = |what| Err(CkptError::new(what));
+    let sb_of = |ino| inodes.get(&ino).map(|i: &Inode| i.sb);
+    for i in inodes.values() {
+        if !mounts.sbs.contains_key(&i.sb) || sb_of(i.parent) != Some(i.sb) {
+            return bad("an inode is not of its parent's file system");
+        }
+        if let Node::Dir(entries) = &i.node
+            && entries.values().any(|&e| sb_of(e) != Some(i.sb))
+        {
+            return bad("a directory names an inode of another file system");
+        }
+    }
+    for (&id, sb) in &mounts.sbs {
+        match inodes.get(&sb.root) {
+            Some(r) if r.sb == id && r.is_dir() && r.parent == r.ino => {}
+            _ => return bad("a file system's root is not its own"),
+        }
+    }
+    let is_dir_of = |ino, sb| inodes.get(&ino).is_some_and(|i| i.sb == sb && i.is_dir());
+    for (&id, m) in &mounts.mounts {
+        if !is_dir_of(m.root, m.sb) {
+            return bad("a mount's root is not of its file system");
+        }
+        if let super::mounts::Point::Ino(p) = m.point
+            && m.parent != id
+        {
+            let parent_sb = mounts.mounts.get(&m.parent).map(|pm| pm.sb);
+            if !parent_sb.is_some_and(|s| is_dir_of(p, s)) {
+                return bad("a mountpoint is not of its parent mount's file system");
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Vfs {
     /// Saves every inode and the counters. Fails on what is not checkpointed yet (files with
     /// shared mappings, memfds).
@@ -303,7 +348,7 @@ impl Vfs {
         let next_ino = Ckpt::load(r)?;
         let events = Ckpt::load(r)?;
         let next_cookie = Ckpt::load(r)?;
-        let mounts = super::Mounts::load(r, |ino| inodes.contains_key(&ino))?;
+        let mounts = super::Mounts::load(r, self.mount_max, |ino| inodes.contains_key(&ino))?;
         // Every name and parent must point at an inode.
         let known = |ino| inodes.contains_key(&ino);
         for i in inodes.values() {
@@ -319,12 +364,14 @@ impl Vfs {
             return Err(CkptError::new("no root directory"));
         }
         reach_the_root(&inodes, mounts.sbs.values().map(|sb| sb.root))?;
+        check_superblocks(&inodes, &mounts)?;
         self.inodes = inodes;
         self.written = self.recount_written();
         self.next_ino = next_ino;
         self.events = events;
         self.next_cookie = next_cookie;
         self.mounts = mounts;
+        self.sb_use = self.recount_sb_use();
         self.find_dead_dirs();
         Ok(())
     }
@@ -447,5 +494,53 @@ mod tests {
         v.inode_mut(a).parent = f;
         let bad = saved(&v);
         assert!(Vfs::new().load_saved(&mut Reader::new(&bad)).is_err());
+    }
+
+    /// Inodes and the mount table must agree on which file system each inode is of.
+    #[test]
+    fn inodes_of_another_file_system_are_refused() {
+        use super::super::mounts::{FsKind, SbOpts};
+        use super::super::{Loc, ROOT};
+        let fresh = || {
+            let mut v = Vfs::new();
+            let (sb, top) = v.new_superblock(
+                FsKind::Tmpfs,
+                None,
+                false,
+                SbOpts::None,
+                (0o755, 0, 0),
+                now(),
+            );
+            let d = v.mkdir(top, b"d", 0o755, now()).unwrap();
+            let tmp = v.ino_at(b"/tmp", true).unwrap();
+            let m = v.mounts.attach(Loc::root_fs(tmp), sb, top, 0);
+            (v, sb, top, d, m)
+        };
+        let load = |v: &Vfs| Vfs::new().load_saved(&mut Reader::new(&saved(v)));
+        let (v, sb, top, d, m) = fresh();
+        assert!(load(&v).is_ok());
+        assert!(v.loc_ok(Loc { mnt: m, ino: d }, true));
+        assert!(!v.loc_ok(Loc { mnt: m, ino: ROOT }, true));
+        assert!(!v.loc_ok(Loc::root_fs(d), false));
+        assert!(!v.loc_ok(Loc { mnt: 99, ino: d }, false));
+        // An inode of a file system there is not.
+        let (mut v, ..) = fresh();
+        v.inode_mut(d).sb = 42;
+        assert!(load(&v).is_err());
+        // A directory of the root file system that names an inode of the other.
+        let (mut v, ..) = fresh();
+        v.link_into(ROOT, b"stray", d);
+        assert!(load(&v).is_err());
+        // A file system whose root is a directory of another.
+        let (mut v, ..) = fresh();
+        v.inode_mut(top).sb = super::super::mounts::ROOT_SB;
+        assert!(load(&v).is_err());
+        // A mount of the root file system whose root is the other's.
+        let (mut v, _, top, ..) = fresh();
+        let tmp = v.ino_at(b"/dev", true).unwrap();
+        v.mounts
+            .attach(Loc::root_fs(tmp), super::super::mounts::ROOT_SB, top, 0);
+        assert!(load(&v).is_err());
+        let _ = sb;
     }
 }

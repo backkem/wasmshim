@@ -250,7 +250,7 @@ impl Kernel {
 
     /// `mount(2)`: binderfs, the one file system type that can be mounted.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sys_mount(
+    pub(crate) fn binderfs_mount(
         &mut self,
         tid: Tid,
         _source: u64,

@@ -1,0 +1,449 @@
+//! `mount(2)` and `umount2(2)` on the mount table ([`crate::vfs::mounts`]).
+//!
+//! New mounts of `tmpfs`, `proc`, `sysfs` and `devpts`, remounts (of a superblock, and of one
+//! mount's flags with `MS_BIND`), and unmounts, lazy ones included. Bind and move mounts and
+//! propagation changes are `EINVAL` for now.
+
+use std::collections::BTreeSet;
+
+use wasmshim_linux_abi::Errno;
+use wasmshim_linux_abi::consts::{at, open};
+use wasmshim_linux_abi::structs::Timespec;
+
+use super::SysResult;
+use crate::fd::FileKind;
+use crate::kernel::{Kernel, Tid};
+use crate::uaccess::read_cstr_max;
+use crate::vfs::Loc;
+use crate::vfs::mounts::{FsKind, MntId, ROOT_MNT, SbId, SbOpts, flags};
+
+// mount(2)'s flags.
+const MS_RDONLY: u64 = 1;
+const MS_NOSUID: u64 = 2;
+const MS_NODEV: u64 = 4;
+const MS_NOEXEC: u64 = 8;
+const MS_REMOUNT: u64 = 32;
+const MS_NOSYMFOLLOW: u64 = 256;
+const MS_NOATIME: u64 = 1024;
+const MS_NODIRATIME: u64 = 2048;
+const MS_BIND: u64 = 4096;
+const MS_MOVE: u64 = 8192;
+const MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+const MS_RELATIME: u64 = 1 << 21;
+const MS_STRICTATIME: u64 = 1 << 24;
+/// The magic number old programs put in the high half (mount(2): "ignored").
+const MS_MGC_MSK: u64 = 0xffff_0000;
+const MS_MGC_VAL: u64 = 0xc0ed_0000;
+
+// umount2(2)'s flags.
+const MNT_FORCE: u64 = 1;
+const MNT_DETACH: u64 = 2;
+const MNT_EXPIRE: u64 = 4;
+const UMOUNT_NOFOLLOW: u64 = 8;
+
+/// tmpfs's defaults, as Linux derives them for a machine of `MemTotal` 4 GiB (tmpfs(5): half
+/// of the RAM, and half of its pages as inodes).
+const TMPFS_SIZE: u64 = 2 << 30;
+const TMPFS_INODES: u64 = 524_288;
+/// The RAM `size=<n>%` is a share of.
+const MEM_TOTAL: u64 = 4 << 30;
+
+/// The mount flags (the table's, [`flags`]) that mount(2)'s `flags` ask for.
+fn mount_flags(ms: u64) -> u32 {
+    let mut f = 0;
+    for (m, x) in [
+        (MS_RDONLY, flags::RDONLY),
+        (MS_NOSUID, flags::NOSUID),
+        (MS_NODEV, flags::NODEV),
+        (MS_NOEXEC, flags::NOEXEC),
+        (MS_NOSYMFOLLOW, flags::NOSYMFOLLOW),
+        (MS_NODIRATIME, flags::NODIRATIME),
+    ] {
+        if ms & m != 0 {
+            f |= x;
+        }
+    }
+    f | atime_flags(ms).unwrap_or(flags::RELATIME)
+}
+
+/// The access time mode `flags` names, if any: `relatime` unless `noatime` or `strictatime`.
+fn atime_flags(ms: u64) -> Option<u32> {
+    if ms & MS_NOATIME != 0 {
+        Some(flags::NOATIME)
+    } else if ms & MS_STRICTATIME != 0 {
+        Some(0)
+    } else if ms & MS_RELATIME != 0 {
+        Some(flags::RELATIME)
+    } else {
+        None
+    }
+}
+
+/// A number as mount options give them: decimal, or octal with a leading 0 for a mode.
+fn number(v: &[u8], radix: u32) -> Result<u64, Errno> {
+    let s = std::str::from_utf8(v).map_err(|_| Errno::EINVAL)?;
+    if s.is_empty() || s.starts_with('+') {
+        return Err(Errno::EINVAL);
+    }
+    u64::from_str_radix(s, radix).map_err(|_| Errno::EINVAL)
+}
+
+/// A size with an optional `k`, `m`, `g`, `t`, `p` or `e` suffix (tmpfs(5)).
+fn sized(v: &[u8]) -> Result<u64, Errno> {
+    let (digits, shift) = match v.last() {
+        Some(b'k' | b'K') => (&v[..v.len() - 1], 10),
+        Some(b'm' | b'M') => (&v[..v.len() - 1], 20),
+        Some(b'g' | b'G') => (&v[..v.len() - 1], 30),
+        Some(b't' | b'T') => (&v[..v.len() - 1], 40),
+        Some(b'p' | b'P') => (&v[..v.len() - 1], 50),
+        Some(b'e' | b'E') => (&v[..v.len() - 1], 60),
+        _ => (v, 0),
+    };
+    let n = number(digits, 10)?;
+    n.checked_mul(1 << shift).ok_or(Errno::EINVAL)
+}
+
+/// `key=value` pairs of a mount's data, separated by commas.
+fn options(data: &[u8]) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+    data.split(|&b| b == b',')
+        .filter(|o| !o.is_empty())
+        .map(|o| match o.iter().position(|&b| b == b'=') {
+            Some(i) => (&o[..i], Some(&o[i + 1..])),
+            None => (o, None),
+        })
+}
+
+/// Applies `data` to a superblock's options of its type: `EINVAL` for an option the type does
+/// not take or a value it refuses. `fresh` is a new superblock (`mode`, `uid` and `gid` of
+/// tmpfs's root are taken only then).
+fn parse_options(opts: &mut SbOpts, data: &[u8], fresh: bool) -> Result<(), Errno> {
+    for (key, value) in options(data) {
+        match (opts as &mut SbOpts, key, value) {
+            (SbOpts::Tmpfs { size, .. }, b"size", Some(v)) => {
+                *size = match v.strip_suffix(b"%") {
+                    Some(p) => {
+                        let p = number(p, 10)?;
+                        MEM_TOTAL
+                            .checked_mul(p)
+                            .map(|b| (b / 100).next_multiple_of(4096))
+                            .ok_or(Errno::EINVAL)?
+                    }
+                    None => sized(v)?.next_multiple_of(4096),
+                }
+            }
+            (SbOpts::Tmpfs { nr_inodes, .. }, b"nr_inodes", Some(v)) => *nr_inodes = sized(v)?,
+            (SbOpts::Tmpfs { mode, .. }, b"mode", Some(v)) => {
+                let m = number(v, 8)?;
+                if fresh {
+                    *mode = (m & 0o7777) as u32;
+                }
+            }
+            (SbOpts::Tmpfs { uid, .. }, b"uid", Some(v)) => {
+                let n = u32::try_from(number(v, 10)?).map_err(|_| Errno::EINVAL)?;
+                if fresh {
+                    *uid = n;
+                }
+            }
+            (SbOpts::Tmpfs { gid, .. }, b"gid", Some(v)) => {
+                let n = u32::try_from(number(v, 10)?).map_err(|_| Errno::EINVAL)?;
+                if fresh {
+                    *gid = n;
+                }
+            }
+            (SbOpts::Proc { hidepid, .. }, b"hidepid", Some(v)) => {
+                *hidepid = match v {
+                    b"0" | b"off" => 0,
+                    b"1" | b"noaccess" => 1,
+                    b"2" | b"invisible" => 2,
+                    b"4" | b"ptraceable" => 4,
+                    _ => return Err(Errno::EINVAL),
+                }
+            }
+            (SbOpts::Proc { gid, .. }, b"gid", Some(v)) => {
+                *gid = Some(u32::try_from(number(v, 10)?).map_err(|_| Errno::EINVAL)?);
+            }
+            (SbOpts::Devpts { mode, .. }, b"mode", Some(v)) => {
+                *mode = (number(v, 8)? & 0o777) as u32
+            }
+            (SbOpts::Devpts { ptmxmode, .. }, b"ptmxmode", Some(v)) => {
+                *ptmxmode = (number(v, 8)? & 0o777) as u32;
+            }
+            (SbOpts::Devpts { gid, .. }, b"gid", Some(v)) => {
+                *gid = Some(u32::try_from(number(v, 10)?).map_err(|_| Errno::EINVAL)?);
+            }
+            // Every devpts mount is the one instance here, as `newinstance` would not make it.
+            (SbOpts::Devpts { .. }, b"newinstance", None) => {}
+            _ => return Err(Errno::EINVAL),
+        }
+    }
+    Ok(())
+}
+
+impl Kernel {
+    /// The mounts something refers to: a working directory, or an open file in a
+    /// descriptor table.
+    fn mounts_in_use(&self) -> BTreeSet<MntId> {
+        let mut used = BTreeSet::new();
+        for p in self.procs.values() {
+            used.insert(p.cwd.mnt);
+            for (_, fd) in p.fds.borrow().iter() {
+                if let FileKind::Inode { mnt, .. } = fd.file.borrow().kind {
+                    used.insert(mnt);
+                }
+            }
+        }
+        used
+    }
+
+    /// Whether a file of superblock `sb` is open for writing.
+    fn sb_open_for_writing(&self, sb: SbId) -> bool {
+        self.procs.values().any(|p| {
+            p.fds.borrow().iter().any(|(_, fd)| {
+                let f = fd.file.borrow();
+                matches!(f.kind, FileKind::Inode { mnt, .. }
+                    if self.vfs.mounts.get(mnt).is_some_and(|m| m.sb == sb))
+                    && f.flags & open::O_ACCMODE != open::O_RDONLY
+                    && f.flags & open::O_PATH == 0
+            })
+        })
+    }
+
+    /// Whether mount `mnt` is busy for `umount2`: mounts under it, a working directory or a
+    /// descriptor on it, or an open file of its superblock when no other mount shows that.
+    fn mount_busy(&self, mnt: MntId, used: &BTreeSet<MntId>) -> bool {
+        if self.vfs.mounts.children(mnt).next().is_some() || used.contains(&mnt) {
+            return true;
+        }
+        let Some(sb) = self.vfs.mounts.get(mnt).map(|m| m.sb) else {
+            return false;
+        };
+        let shown_elsewhere = self
+            .vfs
+            .mounts
+            .mounts
+            .iter()
+            .any(|(&id, m)| id != mnt && m.sb == sb);
+        !shown_elsewhere && self.vfs.sb_use(sb).opens > 0
+    }
+
+    /// Forgets the detached mounts nothing uses any more, and frees the superblocks no
+    /// mount shows then (a no-op while there are none).
+    pub(crate) fn reap_mounts(&mut self) {
+        if self.vfs.mounts.detached().next().is_none() {
+            return;
+        }
+        let used = self.mounts_in_use();
+        let idle: Vec<MntId> = self
+            .vfs
+            .mounts
+            .detached()
+            .filter(|&m| !self.mount_busy(m, &used))
+            .collect();
+        for m in idle {
+            if let Some(sb) = self.vfs.mounts.forget(m) {
+                self.vfs.free_superblock(sb);
+            }
+        }
+    }
+
+    /// `mount(2)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sys_mount(
+        &mut self,
+        tid: Tid,
+        source: u64,
+        target: u64,
+        fstype: u64,
+        flags: u64,
+        data: u64,
+        now: Timespec,
+    ) -> SysResult {
+        let flags = if flags & MS_MGC_MSK == MS_MGC_VAL {
+            flags & !MS_MGC_MSK
+        } else {
+            flags
+        };
+        let read = |k: &Self, addr: u64| -> Result<Vec<u8>, Errno> {
+            if addr == 0 {
+                return Ok(Vec::new());
+            }
+            let mm = k.mm(tid);
+            let mm = mm.borrow();
+            read_cstr_max(mm.mem.as_ref(), addr, 4096)
+        };
+        if self.creds(tid).euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        if flags & MS_REMOUNT != 0 {
+            let data = read(self, data)?;
+            return self.remount(tid, target, flags, &data);
+        }
+        if flags & (MS_BIND | MS_MOVE | MS_PROPAGATION) != 0 {
+            // Bind and move mounts and propagation: not yet (one mount namespace, no peers).
+            return Err(Errno::EINVAL);
+        }
+        let ty = read(self, fstype)?;
+        #[cfg(feature = "selinux")]
+        if ty == b"selinuxfs" {
+            let path = self.read_path_arg(tid, target)?;
+            return self.sel_mount(tid, &path);
+        }
+        #[cfg(feature = "binder")]
+        if ty == b"binder" {
+            return self.binderfs_mount(tid, source, target, fstype, flags, data, now);
+        }
+        let _ = source;
+        let kind = FsKind::by_name(&ty).ok_or(Errno::ENODEV)?;
+        let data = read(self, data)?;
+        let at = self
+            .lookup_at(tid, at::AT_FDCWD as i64 as u64, target, 0)?
+            .ok_or(Errno::ENOENT)?;
+        if !self.vfs.inode(at.ino).is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        let attached = self.vfs.mounts.count() - self.vfs.mounts.detached().count();
+        if attached as u64 >= self.vfs.mount_max {
+            return Err(Errno::ENOSPC);
+        }
+        let ro = flags & MS_RDONLY != 0;
+        let mut opts = match kind {
+            FsKind::Tmpfs => SbOpts::Tmpfs {
+                size: TMPFS_SIZE,
+                nr_inodes: TMPFS_INODES,
+                mode: 0o1777,
+                uid: 0,
+                gid: 0,
+            },
+            FsKind::Proc => SbOpts::Proc {
+                hidepid: 0,
+                gid: None,
+            },
+            FsKind::Devpts => SbOpts::Devpts {
+                mode: 0o600,
+                ptmxmode: 0o000,
+                gid: None,
+            },
+            _ => SbOpts::None,
+        };
+        // A shared instance (sysfs, devpts) takes no options from a second mount.
+        let shared = match kind {
+            FsKind::Sysfs | FsKind::Devpts => self
+                .vfs
+                .mounts
+                .sbs
+                .iter()
+                .find(|(_, s)| s.kind == kind)
+                .map(|(&id, s)| (id, s.root)),
+            _ => None,
+        };
+        parse_options(&mut opts, &data, shared.is_none())?;
+        let (sb, root) = match shared {
+            Some(found) => found,
+            None => {
+                let (mode, uid, gid) = match opts {
+                    SbOpts::Tmpfs { mode, uid, gid, .. } => (mode, uid, gid),
+                    _ => (0o755, 0, 0),
+                };
+                let mode = if kind.generated().is_some() {
+                    0o555
+                } else {
+                    mode
+                };
+                self.vfs
+                    .new_superblock(kind, None, ro, opts, (mode, uid, gid), now)
+            }
+        };
+        self.vfs.mounts.attach(at, sb, root, mount_flags(flags));
+        Ok(0)
+    }
+
+    /// `MS_REMOUNT`: the flags of the mount at `target` (with `MS_BIND`), or those of its
+    /// superblock and options of its type, and the mount's flags with them.
+    fn remount(&mut self, tid: Tid, target: u64, ms: u64, data: &[u8]) -> SysResult {
+        let at = self
+            .lookup_at(tid, at::AT_FDCWD as i64 as u64, target, 0)?
+            .ok_or(Errno::ENOENT)?;
+        if !self.vfs.mounts.is_mount_root(at) {
+            return Err(Errno::EINVAL);
+        }
+        let Some(m) = self.vfs.mounts.get(at.mnt).cloned() else {
+            return Err(Errno::EINVAL);
+        };
+        // Unless the call names an access time mode, the mount keeps its own.
+        let atime_mask = flags::NOATIME | flags::RELATIME;
+        let keep = ms & (MS_NOATIME | MS_RELATIME | MS_STRICTATIME) == 0;
+        let mut new = mount_flags(ms) & !atime_mask;
+        new |= if keep {
+            m.flags & atime_mask
+        } else {
+            mount_flags(ms) & atime_mask
+        };
+        if ms & MS_BIND == 0 {
+            let Some(sb) = self.vfs.mounts.sbs.get(&m.sb).cloned() else {
+                return Err(Errno::EINVAL);
+            };
+            let ro = ms & MS_RDONLY != 0;
+            if ro && !sb.ro && self.sb_open_for_writing(m.sb) {
+                return Err(Errno::EBUSY);
+            }
+            let mut opts = sb.opts.clone();
+            parse_options(&mut opts, data, false)?;
+            if let SbOpts::Tmpfs {
+                size, nr_inodes, ..
+            } = opts
+            {
+                let used = self.vfs.sb_use(m.sb);
+                let bytes = self.vfs.sb_bytes(m.sb);
+                if (nr_inodes != 0 && used.inodes > nr_inodes) || (size != 0 && bytes > size) {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            if let Some(s) = self.vfs.mounts.sb_mut(m.sb) {
+                s.ro = ro;
+                s.opts = opts;
+            }
+        }
+        self.vfs.mounts.set_flags(at.mnt, new);
+        Ok(0)
+    }
+
+    /// `umount2(2)`.
+    pub(super) fn sys_umount2(&mut self, tid: Tid, target: u64, flags: u64) -> SysResult {
+        if flags & !(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0
+            || (flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0)
+        {
+            return Err(Errno::EINVAL);
+        }
+        if self.creds(tid).euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        let follow = if flags & UMOUNT_NOFOLLOW != 0 {
+            at::AT_SYMLINK_NOFOLLOW
+        } else {
+            0
+        };
+        let at: Loc = self
+            .lookup_at(tid, at::AT_FDCWD as i64 as u64, target, follow)?
+            .ok_or(Errno::ENOENT)?;
+        if !self.vfs.mounts.is_mount_root(at) {
+            return Err(Errno::EINVAL);
+        }
+        if at.mnt == ROOT_MNT {
+            return Err(Errno::EBUSY);
+        }
+        let used = self.mounts_in_use();
+        if flags & MNT_EXPIRE != 0 {
+            if self.mount_busy(at.mnt, &used) {
+                return Err(Errno::EBUSY);
+            }
+            if self.vfs.mounts.mark_expiring(at.mnt) {
+                return Err(Errno::EAGAIN);
+            }
+        } else if flags & MNT_DETACH == 0 && self.mount_busy(at.mnt, &used) {
+            return Err(Errno::EBUSY);
+        }
+        self.vfs.mounts.detach(at.mnt);
+        self.reap_mounts();
+        Ok(0)
+    }
+}

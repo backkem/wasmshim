@@ -236,7 +236,7 @@ The crate states these as laws:
   - `booleans/` is read-only.
   - `policy_capabilities/` is empty.
   - `checkreqprot` reads 0 and takes no writes.
-  - It is a part of the generated tree, not a file system of its own: `umount` is `ENOSYS`, and
+  - It is a part of the generated tree, not a file system of its own: `umount2` is `EINVAL`, and
     `/proc/self/mounts` does not list it.
 - **The log**:
   - It has `avc` records only, none for a policy load or a change of `enforce`.

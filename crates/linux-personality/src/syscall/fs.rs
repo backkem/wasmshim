@@ -80,6 +80,7 @@ impl Kernel {
         let procs = &self.procs;
         self.vfs
             .reap_dead_dirs(|ino| procs.values().any(|p| p.cwd.ino == ino));
+        self.reap_mounts();
     }
 
     fn umask_of(&self, tid: Tid) -> u32 {
@@ -2310,44 +2311,5 @@ impl Kernel {
             }
         }
         Err(Errno::ELOOP)
-    }
-}
-
-// ---- mount ----
-
-impl Kernel {
-    /// `mount(2)`: the file system types a feature brings (binderfs, selinuxfs); any other is
-    /// `ENOSYS`, as `mount` is without them.
-    #[cfg(any(feature = "binder", feature = "selinux"))]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn sys_mount_any(
-        &mut self,
-        tid: Tid,
-        source: u64,
-        target: u64,
-        fstype: u64,
-        flags: u64,
-        data: u64,
-        now: Timespec,
-    ) -> SysResult {
-        #[cfg(feature = "selinux")]
-        {
-            let ty = {
-                let mm = self.mm(tid);
-                let mm = mm.borrow();
-                crate::uaccess::read_cstr_max(mm.mem.as_ref(), fstype, 4096)?
-            };
-            if ty == b"selinuxfs" {
-                let path = self.read_path_arg(tid, target)?;
-                return self.sel_mount(tid, &path);
-            }
-        }
-        #[cfg(feature = "binder")]
-        return self.sys_mount(tid, source, target, fstype, flags, data, now);
-        #[cfg(not(feature = "binder"))]
-        {
-            let _ = (source, target, fstype, flags, data, now);
-            Err(Errno::ENOSYS)
-        }
     }
 }

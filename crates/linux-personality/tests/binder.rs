@@ -32,7 +32,6 @@ const EBUSY: i64 = -16;
 const EACCES: i64 = -13;
 const EEXIST: i64 = -17;
 const ENOSPC: i64 = -28;
-const ENOSYS: i64 = -38;
 const ENOTDIR: i64 = -20;
 const ESPIPE: i64 = -29;
 const EXDEV: i64 = -18;
@@ -191,9 +190,9 @@ fn txn(
 #[test]
 fn binderfs_mounts_with_its_devices_and_features() {
     run(|g| {
-        // Not binderfs: as without the driver.
+        // A type no file system has: ENODEV.
         assert_eq!(g.mkdir("/mnt", 0o755), 0);
-        assert_eq!(mount(g, "/mnt", "tmpfs", None), ENOSYS);
+        assert_eq!(mount(g, "/mnt", "nosuchfs", None), -19);
         // Options binderfs does not know, and a `max` above its limit.
         assert_eq!(mount(g, "/mnt", "binder", Some("stats=local")), EINVAL);
         assert_eq!(mount(g, "/mnt", "binder", Some("mode=0755")), EINVAL);

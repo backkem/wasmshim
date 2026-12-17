@@ -1042,13 +1042,13 @@ impl Loader<'_> {
                 _ => return Err(CkptError::new("bad stdio stream")),
             }),
             1 => {
-                let mnt = Ckpt::load(r)?;
-                if !self.vfs.mounts.mounts.contains_key(&mnt) {
-                    return Err(CkptError::new("a file of a mount that is not there"));
+                let at: crate::vfs::Loc = Ckpt::load(r)?;
+                if !self.vfs.loc_ok(at, false) {
+                    return Err(CkptError::new("a file not of its mount's file system"));
                 }
                 FileKind::Inode {
-                    mnt,
-                    ino: Ckpt::load(r)?,
+                    mnt: at.mnt,
+                    ino: at.ino,
                     device: Ckpt::load(r)?,
                 }
             }
@@ -1352,9 +1352,9 @@ impl Loader<'_> {
             Ok(Rc::new(RefCell::new(fds)))
         })?;
         let cwd: crate::vfs::Loc = Ckpt::load(r)?;
-        if !self.vfs.mounts.mounts.contains_key(&cwd.mnt) {
+        if !self.vfs.loc_ok(cwd, true) {
             return Err(CkptError::new(
-                "a working directory on a mount that is not there",
+                "a working directory not a directory of its mount's file system",
             ));
         }
         let umask = Ckpt::load(r)?;

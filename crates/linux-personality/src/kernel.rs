@@ -403,11 +403,28 @@ impl Kernel {
     /// A machine with an empty process table.
     pub fn new(cfg: Config, arch: Arch, frontend: Box<dyn Frontend>, mut vfs: Vfs) -> Self {
         // proc and sysfs, mounted where Linux's init mounts them, after the image's files.
-        for (name, kind) in [
-            (&b"proc"[..], crate::vfs::mounts::FsKind::Proc),
-            (b"sys", crate::vfs::mounts::FsKind::Sysfs),
-        ] {
-            vfs.mount_generated(name, kind, crate::procfs::PROC_DEV);
+        {
+            use crate::vfs::mounts::{FsKind, SbOpts, flags};
+            let base = flags::NOSUID | flags::NODEV | flags::NOEXEC | flags::RELATIME;
+            let proc_opts = SbOpts::Proc {
+                hidepid: 0,
+                gid: None,
+            };
+            vfs.mount_generated(
+                b"proc",
+                FsKind::Proc,
+                crate::procfs::PROC_DEV,
+                proc_opts,
+                base,
+            );
+            let sys_flags = base | flags::RDONLY;
+            vfs.mount_generated(
+                b"sys",
+                FsKind::Sysfs,
+                crate::procfs::SYS_DEV,
+                SbOpts::None,
+                sys_flags,
+            );
         }
         vfs.set_limits(crate::vfs::DataLimits {
             file_bytes: cfg.limits.file_bytes,

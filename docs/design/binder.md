@@ -46,7 +46,7 @@ and the areas handed out and back by the kernel.
 [`crates/linux-personality/src/binder.rs`](../../crates/linux-personality/src/binder.rs) is the
 kernel around it:
 
-- `mount(2)` of type `binder` (others are `ENOSYS`, as without the feature) makes an instance in
+- `mount(2)` of type `binder` (the other types are [personality.md](personality.md)'s) makes an instance in
   an empty directory: `binder-control`, the devices `binder`, `hwbinder` and `vndbinder` (Linux's
   default `CONFIG_ANDROID_BINDER_DEVICES`; character devices, mode 0600, one major for all,
   minors from one counter) and `features/` with `oneway_spam_detection` and `extended_error`,
@@ -90,7 +90,8 @@ kernel around it:
 - **Freezing** (`BINDER_FREEZE`, `BINDER_GET_FROZEN_INFO`) is `EINVAL`, as an ioctl Linux does
   not know. Priorities are kept and reported, never applied.
 - **binderfs is a directory of the one tree, not a file system of its own.** Its nodes are
-  made in the directory, which must be empty (`EBUSY` otherwise); `umount` is `ENOSYS`, and
+  made in the directory, which must be empty (`EBUSY` otherwise); `umount2` is `EINVAL`, as for
+  any directory that is not a mount, and
   `/proc/self/mounts` does not list it. Its edges are kept as Linux's mount and inode
   operations keep them: the root cannot be removed, renamed or renamed over (`EBUSY`, a mount
   point); a rename or link across its edge is `EXDEV`; inside it nothing is made (`EPERM`,

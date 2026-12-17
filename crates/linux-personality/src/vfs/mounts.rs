@@ -58,6 +58,10 @@ pub enum FsKind {
     Proc,
     /// `sysfs`, generated from the kernel's state.
     Sysfs,
+    /// `tmpfs`: files in memory.
+    Tmpfs,
+    /// `devpts`: the pseudoterminals' nodes (one instance, whatever mounts it).
+    Devpts,
 }
 
 impl FsKind {
@@ -65,10 +69,32 @@ impl FsKind {
     /// enters one goes on in the generator, as this path and the rest.
     pub fn generated(self) -> Option<&'static [u8]> {
         match self {
-            Self::Rootfs => None,
             Self::Proc => Some(b"/proc"),
             Self::Sysfs => Some(b"/sys"),
+            Self::Rootfs | Self::Tmpfs | Self::Devpts => None,
         }
+    }
+
+    /// The name `mount(2)` takes and `/proc/mounts` shows.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rootfs => "rootfs",
+            Self::Proc => "proc",
+            Self::Sysfs => "sysfs",
+            Self::Tmpfs => "tmpfs",
+            Self::Devpts => "devpts",
+        }
+    }
+
+    /// The type `mount(2)` names, if it is one that can be mounted.
+    pub fn by_name(name: &[u8]) -> Option<Self> {
+        Some(match name {
+            b"proc" => Self::Proc,
+            b"sysfs" => Self::Sysfs,
+            b"tmpfs" => Self::Tmpfs,
+            b"devpts" => Self::Devpts,
+            _ => return None,
+        })
     }
 
     fn code(self) -> u8 {
@@ -76,6 +102,8 @@ impl FsKind {
             Self::Rootfs => 0,
             Self::Proc => 1,
             Self::Sysfs => 2,
+            Self::Tmpfs => 3,
+            Self::Devpts => 4,
         }
     }
 
@@ -84,6 +112,8 @@ impl FsKind {
             0 => Self::Rootfs,
             1 => Self::Proc,
             2 => Self::Sysfs,
+            3 => Self::Tmpfs,
+            4 => Self::Devpts,
             _ => return None,
         })
     }
@@ -99,14 +129,18 @@ struct Ids {
 impl Ids {
     /// The free ids of a map whose keys are the ids in use (from 1).
     fn of<V>(used: &BTreeMap<u32, V>) -> Self {
-        let next = used.keys().next_back().map_or(1, |&k| k.saturating_add(1));
+        Self::of_keys(used.keys().copied())
+    }
+
+    /// The free ids from 1 among `used`, given in rising order.
+    fn of_keys(used: impl Iterator<Item = u32>) -> Self {
         let mut free = BTreeSet::new();
         let mut want = 1;
-        for &k in used.keys() {
+        for k in used {
             free.extend(want..k);
-            want = k.saturating_add(1);
+            want = k.saturating_add(1).max(want);
         }
-        Self { free, next }
+        Self { free, next: want }
     }
 
     fn take(&mut self) -> u32 {
@@ -120,17 +154,50 @@ impl Ids {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Marks `id` as in use.
+    fn mark(&mut self, id: u32) {
+        if id >= self.next {
+            self.free.extend(self.next..id);
+            self.next = id.saturating_add(1);
+        } else {
+            self.free.remove(&id);
+        }
+    }
+
     fn give_back(&mut self, id: u32) {
         if id.checked_add(1) == Some(self.next) {
             self.next = id;
             while self.next > 1 && self.free.remove(&(self.next - 1)) {
                 self.next -= 1;
             }
-        } else {
+        } else if id < self.next {
             self.free.insert(id);
         }
     }
+}
+
+/// A superblock's options, as `mount(2)`'s data gave them and `/proc/mounts` shows them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SbOpts {
+    /// None of its own.
+    None,
+    /// tmpfs(5): the most bytes and inodes it holds, its root's mode, owner and group.
+    Tmpfs {
+        size: u64,
+        nr_inodes: u64,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    },
+    /// proc(5): `hidepid` (0 to 2, or 4 for `ptraceable`) and `gid`.
+    Proc { hidepid: u8, gid: Option<u32> },
+    /// devpts: the mode and group of new pseudoterminals, and the mode of `ptmx`.
+    Devpts {
+        mode: u32,
+        ptmxmode: u32,
+        gid: Option<u32>,
+    },
 }
 
 /// A file system instance.
@@ -142,19 +209,59 @@ pub struct Superblock {
     pub dev: u64,
     /// Its root directory.
     pub root: Ino,
+    /// Read-only (`SB_RDONLY`): no mount of it may change it.
+    pub ro: bool,
+    /// Its options.
+    pub opts: SbOpts,
+}
+
+/// Mount flags, as statfs(2)'s `f_flags` has them.
+pub mod flags {
+    /// `ST_RDONLY`.
+    pub const RDONLY: u32 = 1;
+    /// `ST_NOSUID`.
+    pub const NOSUID: u32 = 2;
+    /// `ST_NODEV`.
+    pub const NODEV: u32 = 4;
+    /// `ST_NOEXEC`.
+    pub const NOEXEC: u32 = 8;
+    /// `ST_NOATIME`.
+    pub const NOATIME: u32 = 1024;
+    /// `ST_NODIRATIME`.
+    pub const NODIRATIME: u32 = 2048;
+    /// `ST_RELATIME`.
+    pub const RELATIME: u32 = 4096;
+    /// `ST_NOSYMFOLLOW`.
+    pub const NOSYMFOLLOW: u32 = 8192;
+    /// All of them.
+    pub const ALL: u32 =
+        RDONLY | NOSUID | NODEV | NOEXEC | NOATIME | NODIRATIME | RELATIME | NOSYMFOLLOW;
+}
+
+/// Where a mount is attached.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Point {
+    /// An inode, as seen through the parent mount.
+    Ino(Ino),
+    /// A directory of a generated file system (the parent mount's), by its generator's key
+    /// (`/proc/sys/fs/binfmt_misc`).
+    Key(Vec<u8>),
 }
 
 /// One mount: a superblock (from `root` down) attached at a mountpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mount {
-    /// The mount it is attached under (the root mount is its own parent).
+    /// The mount it is attached under. The root mount and a detached mount
+    /// (`umount2(MNT_DETACH)` while something still uses it) are their own parent.
     pub parent: MntId,
-    /// The mountpoint, an inode as seen through `parent` (the root mount's is its root).
-    pub point: Ino,
+    /// The mountpoint, as seen through `parent` (the root mount's is its root).
+    pub point: Point,
     /// The superblock it shows.
     pub sb: SbId,
     /// The directory of the superblock it shows (its root, but for a bind mount).
     pub root: Ino,
+    /// Its flags ([`flags`]; `RDONLY` here is the mount's, the superblock has its own).
+    pub flags: u32,
 }
 
 /// The mount table.
@@ -162,10 +269,17 @@ pub struct Mount {
 pub struct Mounts {
     pub(crate) sbs: BTreeMap<SbId, Superblock>,
     pub(crate) mounts: BTreeMap<MntId, Mount>,
-    /// The mount on top of each mountpoint, by (parent mount, inode).
-    pub(crate) over: BTreeMap<(MntId, Ino), MntId>,
+    /// The mount on top of each mountpoint, by (parent mount, point).
+    over: BTreeMap<(MntId, Ino), MntId>,
+    over_key: BTreeMap<(MntId, Vec<u8>), MntId>,
+    /// The mounts attached under each mount.
+    children: BTreeMap<MntId, BTreeSet<MntId>>,
     sb_ids: Ids,
     mnt_ids: Ids,
+    /// Minor numbers of anonymous devices (`st_dev` 0:n) for new superblocks.
+    devs: Ids,
+    /// Mounts `umount2(MNT_EXPIRE)` marked (not saved: a restored machine marks again).
+    expiring: BTreeSet<MntId>,
 }
 
 impl Default for Mounts {
@@ -174,35 +288,102 @@ impl Default for Mounts {
     }
 }
 
+/// The root superblock.
+fn root_sb() -> Superblock {
+    Superblock {
+        kind: FsKind::Rootfs,
+        dev: super::DEV,
+        root: ROOT,
+        ro: false,
+        opts: SbOpts::None,
+    }
+}
+
 impl Mounts {
     /// The table of a machine that mounted nothing: the root superblock on `/`.
     pub fn new() -> Self {
         let mut sbs = BTreeMap::new();
-        sbs.insert(
-            ROOT_SB,
-            Superblock {
-                kind: FsKind::Rootfs,
-                dev: super::DEV,
-                root: ROOT,
-            },
-        );
+        sbs.insert(ROOT_SB, root_sb());
         let mut mounts = BTreeMap::new();
         mounts.insert(
             ROOT_MNT,
             Mount {
                 parent: ROOT_MNT,
-                point: ROOT,
+                point: Point::Ino(ROOT),
                 sb: ROOT_SB,
                 root: ROOT,
+                flags: 0,
             },
         );
-        Self {
+        Self::indexed(sbs, mounts)
+    }
+
+    /// A table with its indexes built from its superblocks and mounts.
+    fn indexed(sbs: BTreeMap<SbId, Superblock>, mounts: BTreeMap<MntId, Mount>) -> Self {
+        let devs: BTreeSet<u32> = sbs
+            .values()
+            .filter_map(|sb| u32::try_from(sb.dev).ok())
+            .collect();
+        let mut t = Self {
             sb_ids: Ids::of(&sbs),
             mnt_ids: Ids::of(&mounts),
+            devs: Ids::of_keys(devs.into_iter().filter(|&d| d > 0)),
             sbs,
             mounts,
             over: BTreeMap::new(),
+            over_key: BTreeMap::new(),
+            children: BTreeMap::new(),
+            expiring: BTreeSet::new(),
+        };
+        let attached: Vec<(MntId, MntId, Point)> = t
+            .mounts
+            .iter()
+            .filter(|(id, m)| m.parent != **id)
+            .map(|(&id, m)| (id, m.parent, m.point.clone()))
+            .collect();
+        for (id, parent, point) in attached {
+            t.index(id, parent, point);
         }
+        t
+    }
+
+    fn index(&mut self, id: MntId, parent: MntId, point: Point) {
+        match point {
+            Point::Ino(ino) => self.over.insert((parent, ino), id),
+            Point::Key(key) => self.over_key.insert((parent, key), id),
+        };
+        self.children.entry(parent).or_default().insert(id);
+    }
+
+    /// How many mounts there are, the root's and detached ones included.
+    pub fn count(&self) -> usize {
+        self.mounts.len()
+    }
+
+    /// A mount.
+    pub fn get(&self, mnt: MntId) -> Option<&Mount> {
+        self.mounts.get(&mnt)
+    }
+
+    /// The superblock a mount shows.
+    pub fn sb_of(&self, mnt: MntId) -> Option<&Superblock> {
+        self.sbs.get(&self.mounts.get(&mnt)?.sb)
+    }
+
+    /// Whether `mnt` is attached in the tree (the root mount, or one whose parents lead to it).
+    pub fn attached(&self, mut mnt: MntId) -> bool {
+        loop {
+            match self.mounts.get(&mnt) {
+                Some(_) if mnt == ROOT_MNT => return true,
+                Some(m) if m.parent != mnt => mnt = m.parent,
+                _ => return false,
+            }
+        }
+    }
+
+    /// The mounts attached directly under `mnt`.
+    pub fn children(&self, mnt: MntId) -> impl Iterator<Item = MntId> + '_ {
+        self.children.get(&mnt).into_iter().flatten().copied()
     }
 
     /// `at` as a walk enters it: the root of the mount on top of it, if it is a mountpoint
@@ -222,29 +403,60 @@ impl Mounts {
         at
     }
 
+    /// The mount on top of directory `key` of generated mount `mnt`, entered as
+    /// [`Mounts::enter`] enters one: `None` if nothing is mounted there.
+    pub fn enter_key(&self, mnt: MntId, key: &[u8]) -> Option<Loc> {
+        if self.over_key.is_empty() {
+            return None;
+        }
+        let &m = self.over_key.get(&(mnt, key.to_vec()))?;
+        let mount = self.mounts.get(&m)?;
+        Some(self.enter(Loc {
+            mnt: m,
+            ino: mount.root,
+        }))
+    }
+
+    /// Whether some mount is attached in a generated directory of mount `mnt`.
+    pub fn has_key_points(&self) -> bool {
+        !self.over_key.is_empty()
+    }
+
     /// Where `..` of a mount's root leads before the parent directory is taken: the
-    /// mountpoint it is attached at, through every mount it sits on. The root mount's root
-    /// stays where it is.
+    /// mountpoint it is attached at, through every mount it sits on. The root mount's root,
+    /// and a detached mount's, stay where they are, and so does the root of a mount attached
+    /// in a generated directory ([`Mounts::key_point`] says where that is).
     pub fn leave(&self, mut at: Loc) -> Loc {
         while at.mnt != ROOT_MNT {
             match self.mounts.get(&at.mnt) {
-                Some(m) if m.root == at.ino => {
-                    at = Loc {
-                        mnt: m.parent,
-                        ino: m.point,
-                    }
-                }
+                Some(m) if m.root == at.ino && m.parent != at.mnt => match m.point {
+                    Point::Ino(ino) => at = Loc { mnt: m.parent, ino },
+                    Point::Key(_) => break,
+                },
                 _ => break,
             }
         }
         at
     }
 
+    /// If `at` is the root of a mount attached in a generated directory: that mount's parent
+    /// and the directory's key.
+    pub fn key_point(&self, at: Loc) -> Option<(MntId, &[u8])> {
+        match self.mounts.get(&at.mnt)? {
+            Mount {
+                parent,
+                point: Point::Key(key),
+                root,
+                ..
+            } if *root == at.ino && *parent != at.mnt => Some((*parent, key)),
+            _ => None,
+        }
+    }
+
     /// The generator's path of mount `mnt`'s file system, if it is a generated one
     /// ([`FsKind::generated`]).
     pub fn generated(&self, mnt: MntId) -> Option<&'static [u8]> {
-        let m = self.mounts.get(&mnt)?;
-        self.sbs.get(&m.sb)?.kind.generated()
+        self.sb_of(mnt)?.kind.generated()
     }
 
     /// Whether `at` is the root of its mount.
@@ -252,29 +464,178 @@ impl Mounts {
         self.mounts.get(&at.mnt).is_some_and(|m| m.root == at.ino)
     }
 
+    /// Whether inode `ino` is a mountpoint through any mount: what `rmdir`, `unlink` and
+    /// `rename` refuse with `EBUSY`.
+    pub fn is_mountpoint_inode(&self, ino: Ino) -> bool {
+        !self.over.is_empty() && self.over.keys().any(|&(_, i)| i == ino)
+    }
+
+    /// Whether the mount `mnt` or its superblock is read-only.
+    pub fn read_only(&self, mnt: MntId) -> bool {
+        match self.mounts.get(&mnt) {
+            Some(m) => m.flags & flags::RDONLY != 0 || self.sbs.get(&m.sb).is_some_and(|s| s.ro),
+            None => false,
+        }
+    }
+
     /// Adds a superblock; its id is the lowest free one.
     pub(crate) fn add_superblock(&mut self, sb: Superblock) -> SbId {
+        if let Ok(d) = u32::try_from(sb.dev)
+            && d > 0
+        {
+            self.devs.mark(d);
+        }
         let id = self.sb_ids.take();
         self.sbs.insert(id, sb);
         id
     }
 
+    /// A device number for a new superblock: an anonymous one (major 0), the lowest free.
+    pub(crate) fn new_dev(&mut self) -> u64 {
+        u64::from(self.devs.take())
+    }
+
+    /// Drops superblock `sb`, which no mount shows any more.
+    pub(crate) fn drop_superblock(&mut self, sb: SbId) -> Option<Superblock> {
+        let s = self.sbs.remove(&sb)?;
+        self.sb_ids.give_back(sb);
+        if let Ok(d) = u32::try_from(s.dev)
+            && d > 0
+            && !self.sbs.values().any(|o| o.dev == s.dev)
+        {
+            self.devs.give_back(d);
+        }
+        Some(s)
+    }
+
+    /// Whether some mount shows superblock `sb`.
+    pub fn sb_in_use(&self, sb: SbId) -> bool {
+        self.mounts.values().any(|m| m.sb == sb)
+    }
+
     /// Attaches superblock `sb` (from its directory `root` down) on top of what is at `at`,
     /// the mount on top of `at` first if there is one; the new mount's id is the lowest free one.
-    pub(crate) fn attach(&mut self, at: Loc, sb: SbId, root: Ino) -> MntId {
+    pub(crate) fn attach(&mut self, at: Loc, sb: SbId, root: Ino, flags: u32) -> MntId {
         let at = self.enter(at);
+        self.attach_at(at.mnt, Point::Ino(at.ino), sb, root, flags)
+    }
+
+    /// [`Mounts::attach`] in directory `key` of generated mount `mnt`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn attach_key(
+        &mut self,
+        mnt: MntId,
+        key: &[u8],
+        sb: SbId,
+        root: Ino,
+        flags: u32,
+    ) -> MntId {
+        match self.enter_key(mnt, key) {
+            Some(top) => self.attach_at(top.mnt, Point::Ino(top.ino), sb, root, flags),
+            None => self.attach_at(mnt, Point::Key(key.to_vec()), sb, root, flags),
+        }
+    }
+
+    fn attach_at(&mut self, parent: MntId, point: Point, sb: SbId, root: Ino, flags: u32) -> MntId {
         let id = self.mnt_ids.take();
         self.mounts.insert(
             id,
             Mount {
-                parent: at.mnt,
-                point: at.ino,
+                parent,
+                point: point.clone(),
                 sb,
                 root,
+                flags,
             },
         );
-        self.over.insert((at.mnt, at.ino), id);
+        self.index(id, parent, point);
         id
+    }
+
+    /// Sets mount `mnt`'s flags.
+    pub(crate) fn set_flags(&mut self, mnt: MntId, flags: u32) {
+        if let Some(m) = self.mounts.get_mut(&mnt) {
+            m.flags = flags;
+        }
+    }
+
+    /// The superblock `sb`, to change its options.
+    pub(crate) fn sb_mut(&mut self, sb: SbId) -> Option<&mut Superblock> {
+        self.sbs.get_mut(&sb)
+    }
+
+    /// Takes mount `mnt` out of the tree, and with it every mount under it: each becomes its
+    /// own parent, kept while something uses it ([`Mounts::forget`]). Returns them.
+    pub(crate) fn detach(&mut self, mnt: MntId) -> Vec<MntId> {
+        let mut todo = vec![mnt];
+        let mut out = Vec::new();
+        while let Some(id) = todo.pop() {
+            todo.extend(self.children(id).collect::<Vec<_>>());
+            let Some(m) = self.mounts.get(&id) else {
+                continue;
+            };
+            if m.parent == id {
+                continue;
+            }
+            let (parent, point) = (m.parent, m.point.clone());
+            match point {
+                Point::Ino(ino) => self.over.remove(&(parent, ino)),
+                Point::Key(key) => self.over_key.remove(&(parent, key)),
+            };
+            if let Some(c) = self.children.get_mut(&parent) {
+                c.remove(&id);
+                if c.is_empty() {
+                    self.children.remove(&parent);
+                }
+            }
+            if let Some(m) = self.mounts.get_mut(&id) {
+                m.parent = id;
+                m.point = Point::Ino(m.root);
+            }
+            out.push(id);
+        }
+        out
+    }
+
+    /// Marks mount `mnt` as expiring for `umount2(MNT_EXPIRE)`: `true` if it was not yet.
+    pub(crate) fn mark_expiring(&mut self, mnt: MntId) -> bool {
+        self.expiring.insert(mnt)
+    }
+
+    /// Forgets detached mount `mnt`, which nothing uses any more; returns its superblock if
+    /// no other mount shows it.
+    pub(crate) fn forget(&mut self, mnt: MntId) -> Option<SbId> {
+        let m = self.mounts.get(&mnt)?;
+        if m.parent != mnt || mnt == ROOT_MNT {
+            return None;
+        }
+        let sb = m.sb;
+        self.mounts.remove(&mnt);
+        self.expiring.remove(&mnt);
+        self.mnt_ids.give_back(mnt);
+        (!self.sb_in_use(sb)).then_some(sb)
+    }
+
+    /// The detached mounts.
+    pub fn detached(&self) -> impl Iterator<Item = MntId> + '_ {
+        self.mounts
+            .iter()
+            .filter(|(id, m)| m.parent == **id && **id != ROOT_MNT)
+            .map(|(&id, _)| id)
+    }
+
+    /// The mounts attached in generated directories of mount `mnt` whose key starts with
+    /// `prefix` and a slash, or is `prefix`.
+    pub fn key_points_under(&self, mnt: MntId, prefix: &[u8]) -> Vec<MntId> {
+        self.over_key
+            .range((mnt, prefix.to_vec())..)
+            .take_while(|((m, k), _)| {
+                *m == mnt
+                    && k.strip_prefix(prefix)
+                        .is_some_and(|r| r.is_empty() || r.starts_with(b"/"))
+            })
+            .map(|(_, &id)| id)
+            .collect()
     }
 }
 
@@ -293,6 +654,81 @@ impl Ckpt for Loc {
 
 /// The most mounts a checkpoint may hold: more than any table a guest can make.
 const MAX_SAVED_MOUNTS: u64 = 1 << 20;
+/// The longest key of a mountpoint in a generated directory a checkpoint may hold.
+pub(crate) const MAX_KEY: usize = 4096;
+
+impl SbOpts {
+    fn save(&self, w: &mut Writer) {
+        match *self {
+            Self::None => 0u8.save(w),
+            Self::Tmpfs {
+                size,
+                nr_inodes,
+                mode,
+                uid,
+                gid,
+            } => {
+                1u8.save(w);
+                size.save(w);
+                nr_inodes.save(w);
+                mode.save(w);
+                uid.save(w);
+                gid.save(w);
+            }
+            Self::Proc { hidepid, gid } => {
+                2u8.save(w);
+                hidepid.save(w);
+                gid.save(w);
+            }
+            Self::Devpts {
+                mode,
+                ptmxmode,
+                gid,
+            } => {
+                3u8.save(w);
+                mode.save(w);
+                ptmxmode.save(w);
+                gid.save(w);
+            }
+        }
+    }
+
+    fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
+        Ok(match u8::load(r)? {
+            0 => Self::None,
+            1 => Self::Tmpfs {
+                size: Ckpt::load(r)?,
+                nr_inodes: Ckpt::load(r)?,
+                mode: Ckpt::load(r)?,
+                uid: Ckpt::load(r)?,
+                gid: Ckpt::load(r)?,
+            },
+            2 => Self::Proc {
+                hidepid: Ckpt::load(r)?,
+                gid: Ckpt::load(r)?,
+            },
+            3 => Self::Devpts {
+                mode: Ckpt::load(r)?,
+                ptmxmode: Ckpt::load(r)?,
+                gid: Ckpt::load(r)?,
+            },
+            _ => return Err(CkptError::new("bad superblock options")),
+        })
+    }
+}
+
+/// Whether `key` is a generator's key as a walk leaves it: absolute, no empty, `.` or `..`
+/// component, no trailing slash, at most [`MAX_KEY`] bytes, and under `prefix`.
+pub(crate) fn key_is_normal(key: &[u8], prefix: &[u8]) -> bool {
+    key.len() <= MAX_KEY
+        && key
+            .strip_prefix(prefix)
+            .is_some_and(|r| r.is_empty() || r.starts_with(b"/"))
+        && key.starts_with(b"/")
+        && key[1..]
+            .split(|&b| b == b'/')
+            .all(|c| !c.is_empty() && c != b"." && c != b"..")
+}
 
 impl Mounts {
     /// Saves the superblocks and the mounts; which mount is on which mountpoint follows from
@@ -304,27 +740,43 @@ impl Mounts {
             sb.kind.code().save(w);
             sb.dev.save(w);
             sb.root.save(w);
+            sb.ro.save(w);
+            sb.opts.save(w);
         }
         (self.mounts.len() as u64).save(w);
         for (id, m) in &self.mounts {
             id.save(w);
             m.parent.save(w);
-            m.point.save(w);
+            match &m.point {
+                Point::Ino(ino) => {
+                    0u8.save(w);
+                    ino.save(w);
+                }
+                Point::Key(key) => {
+                    1u8.save(w);
+                    key.save(w);
+                }
+            }
             m.sb.save(w);
             m.root.save(w);
+            m.flags.save(w);
         }
     }
 
     /// Loads a saved table, as untrusted bytes: every mount's superblock and parent exist,
-    /// every chain of parents ends at the root mount, no two mounts sit on one mountpoint, and
-    /// `exists` knows every inode the table names.
+    /// every chain of parents ends at the root mount or at a detached mount, no two mounts sit
+    /// on one mountpoint, a mountpoint in a generated directory has a normal key in a generated
+    /// mount, there are at most `max_mounts` mounts, and `exists` knows every inode the table
+    /// names. That an inode is of the right superblock is the caller's to check.
     pub(crate) fn load(
         r: &mut Reader<'_>,
+        max_mounts: u64,
         exists: impl Fn(Ino) -> bool,
     ) -> Result<Self, CkptError> {
         let bad = |what| Err(CkptError::new(what));
+        let max = MAX_SAVED_MOUNTS.min(max_mounts);
         let n = u64::load(r)?;
-        if n > MAX_SAVED_MOUNTS {
+        if n > max {
             return bad("too many superblocks");
         }
         let mut sbs = BTreeMap::new();
@@ -337,27 +789,52 @@ impl Mounts {
                 kind,
                 dev: Ckpt::load(r)?,
                 root: Ckpt::load(r)?,
+                ro: Ckpt::load(r)?,
+                opts: SbOpts::load(r)?,
             };
-            if !exists(sb.root) || sbs.insert(id, sb).is_some() {
+            if id == 0 || !exists(sb.root) || sbs.insert(id, sb).is_some() {
                 return bad("bad superblock");
             }
         }
         let n = u64::load(r)?;
-        if n > MAX_SAVED_MOUNTS {
+        if n > max {
             return bad("too many mounts");
         }
         let mut mounts = BTreeMap::new();
         for _ in 0..n {
             let id = MntId::load(r)?;
+            let parent = Ckpt::load(r)?;
+            let point = match u8::load(r)? {
+                0 => Point::Ino(Ckpt::load(r)?),
+                1 => {
+                    let len = u64::load(r)?;
+                    if len > MAX_KEY as u64 {
+                        return bad("a mountpoint's key is too long");
+                    }
+                    let mut key = Vec::with_capacity(len as usize);
+                    for _ in 0..len {
+                        key.push(u8::load(r)?);
+                    }
+                    Point::Key(key)
+                }
+                _ => return bad("bad mountpoint"),
+            };
             let m = Mount {
-                parent: Ckpt::load(r)?,
-                point: Ckpt::load(r)?,
+                parent,
+                point,
                 sb: Ckpt::load(r)?,
                 root: Ckpt::load(r)?,
+                flags: Ckpt::load(r)?,
             };
-            if !sbs.contains_key(&m.sb)
-                || !exists(m.point)
+            let point_ok = match &m.point {
+                Point::Ino(ino) => exists(*ino),
+                Point::Key(_) => true,
+            };
+            if id == 0
+                || !sbs.contains_key(&m.sb)
+                || !point_ok
                 || !exists(m.root)
+                || m.flags & !flags::ALL != 0
                 || mounts.insert(id, m).is_some()
             {
                 return bad("bad mount");
@@ -365,45 +842,55 @@ impl Mounts {
         }
         match (mounts.get(&ROOT_MNT), sbs.get(&ROOT_SB)) {
             (Some(m), Some(sb))
-                if m.parent == ROOT_MNT && m.sb == ROOT_SB && m.root == ROOT && sb.root == ROOT => {
-            }
+                if m.parent == ROOT_MNT
+                    && m.sb == ROOT_SB
+                    && m.root == ROOT
+                    && m.point == Point::Ino(ROOT)
+                    && *sb == root_sb() => {}
             _ => return bad("no root mount"),
         }
-        // Every chain of parents ends at the root mount. Each mount is walked from once: a
-        // chain stops at a mount already known to reach the root, so the whole check is
-        // linear in the mounts; a chain that comes back to a mount of its own walk is a cycle.
-        let mut reach = BTreeSet::from([ROOT_MNT]);
+        // Every chain of parents ends at the root mount or a detached one. Each mount is
+        // walked from once: a chain stops at a mount already known to end well, so the whole
+        // check is linear in the mounts; a chain longer than the table is a cycle.
+        let mut ends: BTreeSet<MntId> = mounts
+            .iter()
+            .filter(|(id, m)| m.parent == **id)
+            .map(|(&id, _)| id)
+            .collect();
         for &id in mounts.keys() {
             let mut chain = Vec::new();
             let mut p = id;
-            while !reach.contains(&p) {
+            while !ends.contains(&p) {
                 if chain.len() > mounts.len() {
-                    return bad("a mount does not lead to the root mount");
+                    return bad("a mount's parents go round");
                 }
                 chain.push(p);
                 p = match mounts.get(&p) {
                     Some(m) => m.parent,
-                    None => return bad("a mount does not lead to the root mount"),
+                    None => return bad("a mount's parent is not there"),
                 };
             }
-            reach.extend(chain);
+            ends.extend(chain);
         }
-        let mut over = BTreeMap::new();
+        let mut points = BTreeSet::new();
         for (&id, m) in &mounts {
-            if id == ROOT_MNT {
+            if m.parent == id {
                 continue;
             }
-            if over.insert((m.parent, m.point), id).is_some() {
+            if let Point::Key(key) = &m.point {
+                let prefix = mounts
+                    .get(&m.parent)
+                    .and_then(|p| sbs.get(&p.sb))
+                    .and_then(|s| s.kind.generated());
+                if !prefix.is_some_and(|p| key_is_normal(key, p)) {
+                    return bad("a mountpoint's key is not one of a generated mount");
+                }
+            }
+            if !points.insert((m.parent, m.point.clone())) {
                 return bad("two mounts on one mountpoint");
             }
         }
-        Ok(Self {
-            sb_ids: Ids::of(&sbs),
-            mnt_ids: Ids::of(&mounts),
-            sbs,
-            mounts,
-            over,
-        })
+        Ok(Self::indexed(sbs, mounts))
     }
 }
 
@@ -416,6 +903,8 @@ mod tests {
             kind: FsKind::Rootfs,
             dev: 0x99,
             root,
+            ro: false,
+            opts: SbOpts::None,
         }
     }
 
@@ -426,7 +915,7 @@ mod tests {
     }
 
     fn load(bytes: &[u8], known: &[Ino]) -> Result<Mounts, CkptError> {
-        Mounts::load(&mut Reader::new(bytes), |i| known.contains(&i))
+        Mounts::load(&mut Reader::new(bytes), u64::MAX, |i| known.contains(&i))
     }
 
     #[test]
@@ -434,10 +923,10 @@ mod tests {
         let mut m = Mounts::new();
         let point = Loc::root_fs(5);
         let lower = m.add_superblock(tmp_sb(100));
-        let a = m.attach(point, lower, 100);
+        let a = m.attach(point, lower, 100, 0);
         // A second mount on the same place goes on top of the first.
         let upper = m.add_superblock(tmp_sb(200));
-        let b = m.attach(point, upper, 200);
+        let b = m.attach(point, upper, 200, 0);
         assert_eq!((a, b), (2, 3));
         assert_eq!(m.enter(point), Loc { mnt: b, ino: 200 });
         assert_eq!(m.leave(Loc { mnt: b, ino: 200 }), point);
@@ -453,8 +942,8 @@ mod tests {
     fn a_table_round_trips() {
         let mut m = Mounts::new();
         let sb = m.add_superblock(tmp_sb(100));
-        let a = m.attach(Loc::root_fs(5), sb, 100);
-        m.attach(Loc { mnt: a, ino: 101 }, sb, 100);
+        let a = m.attach(Loc::root_fs(5), sb, 100, 0);
+        m.attach(Loc { mnt: a, ino: 101 }, sb, 100, 0);
         let bytes = saved(&m);
         assert_eq!(load(&bytes, &[ROOT, 5, 100, 101]), Ok(m));
         assert_eq!(
@@ -468,7 +957,7 @@ mod tests {
         let fine = || {
             let mut m = Mounts::new();
             let sb = m.add_superblock(tmp_sb(100));
-            m.attach(Loc::root_fs(5), sb, 100);
+            m.attach(Loc::root_fs(5), sb, 100, 0);
             m
         };
         let known = [ROOT, 5, 100];
@@ -484,8 +973,46 @@ mod tests {
         m.mounts.get_mut(&2).unwrap().parent = 9;
         assert!(load(&saved(&m), &known).is_err());
         let mut m = fine();
-        m.mounts.get_mut(&2).unwrap().parent = 2;
+        let mut other = m.mounts[&2].clone();
+        other.parent = 2;
+        m.mounts.insert(3, other);
+        m.mounts.get_mut(&2).unwrap().parent = 3;
         assert!(load(&saved(&m), &known).is_err());
+        // A detached mount is its own parent.
+        let mut m = fine();
+        m.detach(2);
+        assert_eq!(load(&saved(&m), &known), Ok(m.clone()));
+        // A mountpoint in a generated directory: only in a generated mount, by a normal key.
+        let gen_table = |key: &[u8], kind| {
+            let mut m = fine();
+            let sb = m.add_superblock(Superblock {
+                kind,
+                ..tmp_sb(100)
+            });
+            let p = m.attach(Loc::root_fs(ROOT), sb, 100, 0);
+            m.attach_key(p, key, 1, ROOT, 0);
+            saved(&m)
+        };
+        assert!(load(&gen_table(b"/proc/sys/fs", FsKind::Proc), &known).is_ok());
+        assert!(load(&gen_table(b"/proc", FsKind::Proc), &known).is_ok());
+        for key in [
+            &b"/proc/sys/../fs"[..],
+            b"/proc/./sys",
+            b"/proc//sys",
+            b"/proc/sys/",
+            b"/procfs",
+            b"/sys/fs",
+            b"proc",
+        ] {
+            assert!(load(&gen_table(key, FsKind::Proc), &known).is_err());
+        }
+        assert!(load(&gen_table(b"/proc/sys", FsKind::Tmpfs), &known).is_err());
+        let long = [&b"/proc/"[..], &[b'a'; MAX_KEY]].concat();
+        assert!(load(&gen_table(&long, FsKind::Proc), &known).is_err());
+        // A mount-max below the table's count.
+        assert!(
+            Mounts::load(&mut Reader::new(&saved(&fine())), 1, |i| known.contains(&i)).is_err()
+        );
         // Two mounts on one mountpoint.
         let mut m = fine();
         let again = m.mounts[&2].clone();
@@ -537,20 +1064,18 @@ mod tests {
     #[test]
     fn a_long_chain_of_mounts_loads_quickly() {
         let mut m = Mounts::new();
-        let sb = m.add_superblock(Superblock {
-            kind: FsKind::Rootfs,
-            dev: 0x99,
-            root: 100,
-        });
+        let sb = m.add_superblock(tmp_sb(100));
         let mut at = Loc::root_fs(5);
         for _ in 0..200_000 {
-            let id = m.attach(at, sb, 100);
+            let id = m.attach(at, sb, 100, 0);
             at = Loc { mnt: id, ino: 5 };
         }
         let mut w = Writer::new();
         m.save(&mut w);
         let bytes = w.into_bytes();
-        let loaded = Mounts::load(&mut Reader::new(&bytes), |i| [ROOT, 5, 100].contains(&i));
+        let loaded = Mounts::load(&mut Reader::new(&bytes), u64::MAX, |i| {
+            [ROOT, 5, 100].contains(&i)
+        });
         assert_eq!(loaded, Ok(m));
     }
 }

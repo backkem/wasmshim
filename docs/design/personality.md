@@ -51,6 +51,29 @@ table holds the image's file system on `/`, proc on `/proc` and sysfs on `/sys`,
 where Linux's init mounts them (the directories made, mode 0555, where the image has none);
 `/proc/mounts` lists these three.
 
+`mount(2)` ([`syscall/mount.rs`](../../crates/linux-personality/src/syscall/mount.rs)) mounts
+`tmpfs`, `proc`, `sysfs` and `devpts` on a directory, as root (`EPERM` otherwise; a type there
+is none of is `ENODEV`); every inode belongs to one superblock, whose device number `stat`
+reports. A tmpfs takes tmpfs(5)'s `size` (with a suffix or a share of `MemTotal`), `nr_inodes`,
+`mode`, `uid` and `gid`, its defaults those Linux derives for this machine's 4 GiB (2 GiB,
+524288 inodes, 01777); proc takes `hidepid` and `gid`; devpts `mode`, `ptmxmode` and `gid`. An
+option a type does not take is `EINVAL`. Every proc mount is a superblock of its own; sysfs and
+devpts have one each, which a second mount shows again. The flags `MS_RDONLY`, `MS_NOSUID`,
+`MS_NODEV`, `MS_NOEXEC`, `MS_NOSYMFOLLOW`, `MS_NODIRATIME` and the access time modes are kept
+per mount (`relatime` unless another is named). `MS_REMOUNT` changes a superblock's options and
+read-only state (`EBUSY` while one of its files is open for writing; a tmpfs's `size` or
+`nr_inodes` below what it holds is `EINVAL`) and the mount's flags, or with `MS_BIND` the mount's
+flags alone; its target must be a mount's root (`EINVAL`). `MS_BIND`, `MS_MOVE` and the
+propagation flags are `EINVAL` for now. `umount2(2)` takes a mount's root (`EINVAL` otherwise;
+`/` is `EBUSY`): busy (`EBUSY`) while a mount is under it, a working directory or a descriptor is
+on it, or a file of its superblock is open and no other mount shows it; `MNT_DETACH` takes it
+out of the tree at once and keeps it while it is used, then frees it and, when no mount shows
+its superblock, the superblock's files; `MNT_EXPIRE` marks it the first time (`EAGAIN`) and
+unmounts it the second if it is not busy, the mark kept until then (Linux clears it when the
+mount is used; here nothing clears it, and a restore does); `MNT_FORCE` is an ordinary unmount
+(no type here has a forced one). `MNT_EXPIRE` with `MNT_FORCE` or `MNT_DETACH` is `EINVAL`. A
+file mapped from a mount does not keep it busy.
+
 The tree always has `/dev` (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`,
 `ptmx`, `kmsg`, `pts/`, `shm/`, and `stdin`/`stdout`/`stderr`/`fd` links into `/proc/self`) and
 `/tmp`. `/dev/hidraw<n>` and `/dev/fb<n>` appear when the embedder attaches input devices or

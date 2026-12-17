@@ -35,6 +35,8 @@ pub(crate) enum ProcNode {
 
 /// `st_dev` of procfs.
 pub(crate) const PROC_DEV: u64 = 0x16;
+/// `st_dev` of sysfs.
+pub(crate) const SYS_DEV: u64 = 0x15;
 
 /// Where a path under `/proc` leads ([`Kernel::proc_walk`]).
 #[derive(Clone, Debug, PartialEq, Eq)]

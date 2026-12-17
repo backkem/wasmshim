@@ -62,6 +62,8 @@ impl Default for DataLimits {
 }
 /// `st_dev` for every file (one filesystem).
 const DEV: u64 = 0x2a;
+/// `/proc/sys/fs/mount-max` at boot, as Linux has it.
+pub const DEFAULT_MOUNT_MAX: u64 = 100_000;
 
 /// Character devices the VFS implements itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +163,8 @@ pub struct Inode {
     pub atime: Timespec,
     pub mtime: Timespec,
     pub ctime: Timespec,
+    /// The superblock it belongs to.
+    pub sb: mounts::SbId,
     /// The containing directory (for `..`); the root is its own parent.
     pub parent: Ino,
     /// Open file descriptions referring to this inode (it outlives its last name while open).
@@ -187,6 +191,15 @@ pub struct DirEntry {
     pub dtype: u8,
 }
 
+/// What a superblock holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SbUse {
+    /// Its inodes.
+    pub inodes: u64,
+    /// Open file descriptions of its inodes.
+    pub opens: u64,
+}
+
 /// The filesystem.
 pub struct Vfs {
     inodes: BTreeMap<Ino, Inode>,
@@ -211,6 +224,10 @@ pub struct Vfs {
     written: u64,
     /// The mount table: which file system instances are attached where.
     pub(crate) mounts: Mounts,
+    /// What each superblock holds ([`SbUse`]), kept as inodes come and go and open.
+    sb_use: BTreeMap<mounts::SbId, SbUse>,
+    /// The most mounts there may be (`/proc/sys/fs/mount-max`).
+    pub(crate) mount_max: u64,
 }
 
 impl Default for Vfs {
@@ -252,6 +269,8 @@ impl Vfs {
             limits: DataLimits::default(),
             written: 0,
             mounts: Mounts::new(),
+            mount_max: DEFAULT_MOUNT_MAX,
+            sb_use: BTreeMap::new(),
         };
         let epoch = Timespec::default();
         let root = vfs.alloc(
@@ -303,6 +322,8 @@ impl Vfs {
     fn alloc(&mut self, mode: u32, parent: Ino, node: Node, now: Timespec) -> Ino {
         let ino = self.next_ino;
         self.next_ino += 1;
+        let sb = self.inodes.get(&parent).map_or(mounts::ROOT_SB, |p| p.sb);
+        self.sb_use.entry(sb).or_default().inodes += 1;
         let nlink = if matches!(node, Node::Dir(_)) { 2 } else { 1 };
         let rdev = (0, 0);
         self.inodes.insert(
@@ -318,6 +339,7 @@ impl Vfs {
                 mtime: now,
                 ctime: now,
                 parent,
+                sb,
                 opens: 0,
                 seals: None,
                 xattrs: BTreeMap::new(),
@@ -370,16 +392,72 @@ impl Vfs {
         }
     }
 
+    /// Whether `at` is a place a walk could stand: its mount is there and its inode is of
+    /// that mount's file system (a directory if `dir`). What `path_of` and `..` rely on, for
+    /// the places a checkpoint holds.
+    pub(crate) fn loc_ok(&self, at: Loc, dir: bool) -> bool {
+        let Some(m) = self.mounts.get(at.mnt) else {
+            return false;
+        };
+        self.inodes
+            .get(&at.ino)
+            .is_some_and(|i| i.sb == m.sb && (!dir || i.is_dir()))
+    }
+
     /// The inode at absolute `path`, through the root mount (for tests).
     #[cfg(test)]
     pub(crate) fn ino_at(&self, path: &[u8], follow: bool) -> Result<Ino, Errno> {
         self.resolve(ROOT_LOC, path, follow).map(|at| at.ino)
     }
 
+    /// A new superblock of `kind`: its root a directory of its own (`mode`, owned by `uid` and
+    /// `gid`) that nothing names, its device an anonymous one unless `dev` is given.
+    pub(crate) fn new_superblock(
+        &mut self,
+        kind: mounts::FsKind,
+        dev: Option<u64>,
+        ro: bool,
+        opts: mounts::SbOpts,
+        (mode, uid, gid): (u32, u32, u32),
+        now: Timespec,
+    ) -> (mounts::SbId, Ino) {
+        let root = self.alloc(
+            mode::S_IFDIR | (mode & 0o7777),
+            ROOT,
+            Node::Dir(BTreeMap::new()),
+            now,
+        );
+        let dev = dev.unwrap_or_else(|| self.mounts.new_dev());
+        let sb = self.mounts.add_superblock(mounts::Superblock {
+            kind,
+            dev,
+            root,
+            ro,
+            opts,
+        });
+        let i = self.inode_mut(root);
+        i.parent = root;
+        i.sb = sb;
+        i.uid = uid;
+        i.gid = gid;
+        if let Some(u) = self.sb_use.get_mut(&mounts::ROOT_SB) {
+            u.inodes = u.inodes.saturating_sub(1);
+        }
+        self.sb_use.entry(sb).or_default().inodes += 1;
+        (sb, root)
+    }
+
     /// Mounts a generated file system of `kind` on `/<name>` at boot, making the directory
     /// (mode 0555) where the image has none. Its root is a directory of its own that nothing
     /// names: a walk never stands anywhere else in it ([`Vfs::resolve_escape`]).
-    pub(crate) fn mount_generated(&mut self, name: &[u8], kind: mounts::FsKind, dev: u64) {
+    pub(crate) fn mount_generated(
+        &mut self,
+        name: &[u8],
+        kind: mounts::FsKind,
+        dev: u64,
+        opts: mounts::SbOpts,
+        flags: u32,
+    ) {
         let epoch = Timespec::default();
         let point = match self.lookup(ROOT, name) {
             Ok(ino) if self.inode(ino).is_dir() => ino,
@@ -389,17 +467,8 @@ impl Vfs {
                 Err(_) => return,
             },
         };
-        let root = self.alloc(
-            mode::S_IFDIR | 0o555,
-            ROOT,
-            Node::Dir(BTreeMap::new()),
-            epoch,
-        );
-        self.inode_mut(root).parent = root;
-        let sb = self
-            .mounts
-            .add_superblock(mounts::Superblock { kind, dev, root });
-        self.mounts.attach(Loc::root_fs(point), sb, root);
+        let (sb, root) = self.new_superblock(kind, Some(dev), false, opts, (0o555, 0, 0), epoch);
+        self.mounts.attach(Loc::root_fs(point), sb, root, flags);
     }
 
     /// Whether `/<name>` shows a generated file system of path `/<name>` (`proc`, `sys`)
@@ -1025,12 +1094,18 @@ impl Vfs {
     pub fn retain(&mut self, ino: Ino) {
         if let Some(i) = self.inodes.get_mut(&ino) {
             i.opens += 1;
+            self.sb_use.entry(i.sb).or_default().opens += 1;
         }
     }
 
     /// Drops one open file description; frees the inode if it has no names left either.
     pub fn release(&mut self, ino: Ino) {
         if let Some(i) = self.inodes.get_mut(&ino) {
+            if i.opens > 0
+                && let Some(u) = self.sb_use.get_mut(&i.sb)
+            {
+                u.opens = u.opens.saturating_sub(1);
+            }
             i.opens = i.opens.saturating_sub(1);
             if i.opens == 0 && i.nlink == 0 && !i.is_dir() {
                 self.forget(ino);
@@ -1346,13 +1421,64 @@ impl Vfs {
 
     /// Removes inode `ino` for good.
     fn forget(&mut self, ino: Ino) {
-        if let Some(Inode {
-            node: Node::File(FileData::Mem(v)),
-            ..
-        }) = self.inodes.remove(&ino)
-        {
+        let Some(i) = self.inodes.remove(&ino) else {
+            return;
+        };
+        if let Some(u) = self.sb_use.get_mut(&i.sb) {
+            u.inodes = u.inodes.saturating_sub(1);
+            u.opens = u.opens.saturating_sub(u64::from(i.opens));
+        }
+        if let Node::File(FileData::Mem(v)) = &i.node {
             self.written -= v.len() as u64;
         }
+    }
+
+    /// What each superblock holds, counted from the inodes (after a restore).
+    fn recount_sb_use(&self) -> BTreeMap<mounts::SbId, SbUse> {
+        let mut out: BTreeMap<mounts::SbId, SbUse> = BTreeMap::new();
+        for i in self.inodes.values() {
+            let u = out.entry(i.sb).or_default();
+            u.inodes += 1;
+            u.opens += u64::from(i.opens);
+        }
+        out
+    }
+
+    /// Bytes of written files superblock `sb` holds in memory.
+    pub(crate) fn sb_bytes(&self, sb: mounts::SbId) -> u64 {
+        self.inodes
+            .values()
+            .filter(|i| i.sb == sb)
+            .map(|i| match &i.node {
+                Node::File(FileData::Mem(v)) => v.len() as u64,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// What superblock `sb` holds.
+    pub(crate) fn sb_use(&self, sb: mounts::SbId) -> SbUse {
+        self.sb_use.get(&sb).copied().unwrap_or_default()
+    }
+
+    /// Frees superblock `sb`, which no mount shows and no open file description refers to:
+    /// every inode of it, and its entry in the table.
+    pub(crate) fn free_superblock(&mut self, sb: mounts::SbId) {
+        if sb == mounts::ROOT_SB {
+            return;
+        }
+        let gone: Vec<Ino> = self
+            .inodes
+            .values()
+            .filter(|i| i.sb == sb)
+            .map(|i| i.ino)
+            .collect();
+        for ino in gone {
+            self.dead_dirs.remove(&ino);
+            self.forget(ino);
+        }
+        self.sb_use.remove(&sb);
+        self.mounts.drop_superblock(sb);
     }
 
     /// Copies an image file into memory so it can be modified.
@@ -1502,7 +1628,7 @@ impl Vfs {
         let i = self.inode(ino);
         let size = self.size(ino);
         Stat {
-            dev: DEV,
+            dev: self.mounts.sbs.get(&i.sb).map_or(DEV, |s| s.dev),
             ino,
             mode: i.mode,
             nlink: i.nlink,
@@ -1722,29 +1848,25 @@ mod tests {
     fn a_walk_crosses_mounts_both_ways() {
         let mut vfs = image();
         let now = Timespec::default();
-        // A directory of the root file system stands in for another file system's root.
-        let other = vfs.mkdir(ROOT, b"other", 0o755, now).unwrap();
+        let (sb, other) = vfs.new_superblock(
+            mounts::FsKind::Tmpfs,
+            None,
+            false,
+            mounts::SbOpts::None,
+            (0o755, 0, 0),
+            now,
+        );
         let inner = vfs.mkdir(other, b"inner", 0o755, now).unwrap();
+        assert_eq!(vfs.inode(inner).sb, sb);
         let tmp = vfs.ino_at(b"/tmp", true).unwrap();
-        let sb = vfs.mounts.add_superblock(mounts::Superblock {
-            kind: mounts::FsKind::Rootfs,
-            dev: 0x99,
-            root: other,
-        });
-        let m = vfs.mounts.attach(Loc::root_fs(tmp), sb, other);
+        let m = vfs.mounts.attach(Loc::root_fs(tmp), sb, other, 0);
         let on = |ino| Loc { mnt: m, ino };
         assert_eq!(vfs.resolve(ROOT_LOC, b"/tmp", true), Ok(on(other)));
         assert_eq!(vfs.resolve(ROOT_LOC, b"/tmp/inner", true), Ok(on(inner)));
         assert_eq!(vfs.resolve(on(inner), b"../..", true), Ok(ROOT_LOC));
         assert_eq!(vfs.resolve(on(other), b"../tmp", true), Ok(on(other)));
-        // The same inodes through the root mount are other places.
-        assert_eq!(
-            vfs.resolve(ROOT_LOC, b"/other/inner", true),
-            Ok(Loc::root_fs(inner))
-        );
         assert_eq!(vfs.path_of(on(inner)), b"/tmp/inner");
         assert_eq!(vfs.path_of(on(other)), b"/tmp");
-        assert_eq!(vfs.path_of(Loc::root_fs(inner)), b"/other/inner");
         assert_eq!(vfs.realpath(on(other), b"inner").unwrap(), b"/tmp/inner");
         assert_eq!(
             vfs.resolve_parent(ROOT_LOC, b"/tmp/inner/x"),
