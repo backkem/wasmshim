@@ -115,7 +115,8 @@ records of 16 bytes with jump targets and map references resolved. Its size is w
 `jited_prog_len` reports. **The translation is not machine code, and nothing runs it yet.**
 
 - `net.core.bpf_jit_enable` reads 1 and refuses 0 (`EINVAL`), as a kernel that always
-  translates does.
+  translates does (Linux 6.12 built otherwise takes 0). Nothing runs a program either way, and
+  a 0 would have to make `jited_prog_len` 0.
 - `jited_prog_insns` and `xlated_prog_insns` give their lengths and no bytes: Linux's answer to
   a caller that may not see raw kernel addresses. Linux 6.12 gives root the bytes of both at
   `kernel.kptr_restrict` 0 and 1, and the instructions (`xlated`) at 2 as well.
@@ -218,8 +219,10 @@ not a fresh machine's.
   verified.
 - The held map types' elements, and `mmap` of a ring buffer or an mmapable array.
 - One possible CPU: a per-CPU value has one slot.
-- A pin's mode is kept and not enforced, as no file's is here: an ordinary user's `OBJ_GET` of a
-  pin of mode 0644 without `BPF_F_RDONLY` is given a descriptor, where Linux says `EACCES`.
+- A pin's owner and mode are kept and not enforced: no file's are in this kernel
+  ([personality.md](personality.md#files-and-the-vfs)), and a pin is a file. So an ordinary
+  user's `OBJ_GET` of a pin of mode 0644 without `BPF_F_RDONLY` is given a descriptor, where
+  Linux says `EACCES`; once modes are enforced, pins are with them.
 - A hash is walked in the order of its keys' bytes.
 - `/proc/<pid>/fdinfo` does not exist.
 - `BPF_F_PATH_FD`, `fd_array` and the index forms of a map reference, `syscall` programs, BPF
