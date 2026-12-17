@@ -56,6 +56,16 @@ jobs:
           cargo xtask build --selinux
           cargo xtask build --binder --selinux
         shell: bash
+      # The DRM display is off by default too: alone, and with the two above.
+      - name: The personality and the node with a DRM display
+        run: |
+          cargo clippy -p wasmshim-linux --features drm --all-targets -- -D warnings
+          cargo clippy -p wasmshim-linux --features binder,selinux,drm --all-targets -- -D warnings
+          cargo clippy -p wasmshim-linux-node --features drm --all-targets -- -D warnings
+          cargo test -p wasmshim-linux --features drm
+          cargo test -p wasmshim-linux-node --features drm --lib
+          cargo xtask build --binder --selinux --drm
+        shell: bash
       - name: Docs
         run: cargo doc --no-deps --workspace
         env:
