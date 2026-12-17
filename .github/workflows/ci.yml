@@ -74,6 +74,16 @@ jobs:
           cargo test -p wasmshim-linux --features ext4
           cargo xtask build --binder --selinux --drm --ext4
         shell: bash
+      # bpf(2) is off by default too: alone, and with all the others.
+      - name: The personality and the node with bpf(2)
+        run: |
+          cargo clippy -p wasmshim-linux --features bpf --all-targets -- -D warnings
+          cargo clippy -p wasmshim-linux --features binder,selinux,drm,ext4,bpf --all-targets -- -D warnings
+          cargo clippy -p wasmshim-linux-node --features bpf --all-targets -- -D warnings
+          cargo test -p wasmshim-linux --features bpf
+          cargo test -p wasmshim-linux --features selinux,bpf
+          cargo xtask build --binder --selinux --drm --ext4 --bpf
+        shell: bash
       - name: Docs
         run: cargo doc --no-deps --workspace
         env:
