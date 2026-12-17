@@ -1576,6 +1576,7 @@ dependencies = [
  "wasmshim-linux-drm",
  "wasmshim-linux-elf",
  "wasmshim-linux-ext4",
+ "wasmshim-linux-propagation",
  "wasmshim-linux-seccomp",
  "wasmshim-linux-selinux",
  "wasmshim-snapshot",
@@ -1650,6 +1651,10 @@ dependencies = [
  "wasmshim-linux-abi",
  "wit-bindgen 0.61.1",
 ]
+
+[[package]]
+name = "wasmshim-linux-propagation"
+version = "0.0.0"
 
 [[package]]
 name = "wasmshim-linux-seccomp"

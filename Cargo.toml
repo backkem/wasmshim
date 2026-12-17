@@ -32,6 +32,7 @@ wasmshim-linux-capability = { path = "crates/linux-capability" }
 wasmshim-linux-seccomp = { path = "crates/linux-seccomp" }
 wasmshim-linux-cgroup = { path = "crates/linux-cgroup" }
 wasmshim-linux-drm = { path = "crates/linux-drm" }
+wasmshim-linux-propagation = { path = "crates/linux-propagation" }
 wasmshim-aarch64-translate = { path = "crates/cpu-aarch64-translate" }
 wasmshim-translate = { path = "crates/translate-kit" }
 wasmshim-cpu-remote = { path = "crates/guest-cpu-remote" }

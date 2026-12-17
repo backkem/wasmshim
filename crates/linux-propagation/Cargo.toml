@@ -1,0 +1,11 @@
+[package]
+name = "wasmshim-linux-propagation"
+version = "0.0.0"
+description = "Mount propagation: peer groups, slaves and unbindable mounts, the changes mount(2) makes to them, and which mounts an event at one mount reaches."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

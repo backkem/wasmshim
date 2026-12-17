@@ -17,6 +17,7 @@ wasmshim-linux-elf.workspace = true
 wasmshim-linux-capability.workspace = true
 wasmshim-linux-seccomp.workspace = true
 wasmshim-linux-cgroup.workspace = true
+wasmshim-linux-propagation.workspace = true
 thiserror.workspace = true
 wasmshim-linux-binder = { workspace = true, optional = true }
 wasmshim-linux-selinux = { workspace = true, optional = true }
