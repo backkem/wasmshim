@@ -195,6 +195,7 @@ impl Kernel {
             | prctl::PR_CAP_AMBIENT
             | prctl::PR_GET_NO_NEW_PRIVS
             | prctl::PR_SET_NO_NEW_PRIVS => self.prctl_caps(tid, option, args),
+            prctl::PR_GET_SECCOMP | prctl::PR_SET_SECCOMP => self.prctl_seccomp(tid, option, args),
             _ => Err(Errno::EINVAL),
         }
     }

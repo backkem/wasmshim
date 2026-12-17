@@ -385,6 +385,7 @@ impl Kernel {
             // retired-instruction quanta, so policies and priorities are accepted and ignored.
             Sysno::capget => self.sys_capget(tid, a[0], a[1]),
             Sysno::capset => self.sys_capset(tid, a[0], a[1]),
+            Sysno::seccomp => self.sys_seccomp(tid, a[0], a[1], a[2]),
             Sysno::sched_getscheduler => Ok(0),
             Sysno::sched_getparam => {
                 crate::uaccess::write_u32(self.mm(tid).borrow_mut().mem.as_mut(), a[1], 0)

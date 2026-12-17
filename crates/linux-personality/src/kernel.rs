@@ -254,6 +254,8 @@ pub(crate) struct LinuxThread {
     pub caps: crate::caps::Caps,
     /// `PR_SET_NO_NEW_PRIVS`: set once, kept by `clone`, `fork` and `execve`.
     pub no_new_privs: bool,
+    /// The thread's seccomp mode and filters: its creator's, kept by `execve`.
+    pub seccomp: crate::seccomp::Seccomp,
 }
 
 impl LinuxThread {
@@ -271,6 +273,7 @@ impl LinuxThread {
             name: Vec::new(),
             caps: crate::caps::Caps::INIT,
             no_new_privs: false,
+            seccomp: crate::seccomp::Seccomp::Off,
         }
     }
 }
@@ -403,6 +406,8 @@ pub struct Kernel {
     /// `/proc/sys/kernel/random/boot_id`: a version 4 UUID drawn from the host's entropy at
     /// its first read, the same for the life of the machine (and kept by a checkpoint).
     pub(crate) boot_id: Option<[u8; 16]>,
+    /// Some thread has ever been put under seccomp: until then a system call asks no filter.
+    pub(crate) seccomp_on: bool,
     /// The kernel's log, which `/dev/kmsg` reads and writes.
     pub(crate) kmsg: crate::kmsg::Kmsg,
     /// Linux's binder driver and the binderfs instances mounted.
@@ -483,6 +488,7 @@ impl Kernel {
             observer: wasmshim_kernel::observe::Observer::default(),
             programs: crate::symbols::Programs::default(),
             boot_id: None,
+            seccomp_on: false,
             kmsg: crate::kmsg::Kmsg::default(),
             #[cfg(feature = "binder")]
             binder: crate::binder::Binders::default(),
@@ -843,7 +849,14 @@ impl wasmshim_kernel::Personality for Machine<'_> {
     }
 
     fn syscall(&mut self, tid: Tid, frame: SyscallFrame, host: &mut dyn Host) -> Flow {
-        self.0.as_thread(tid, |k| k.dispatch(tid, frame, host))
+        self.0.as_thread(tid, |k| {
+            if k.seccomp_on
+                && let Some(flow) = k.seccomp_entry(tid, &frame, host)
+            {
+                return flow;
+            }
+            k.dispatch(tid, frame, host)
+        })
     }
 
     fn fault(&mut self, tid: Tid, fault: Fault, host: &mut dyn Host) {

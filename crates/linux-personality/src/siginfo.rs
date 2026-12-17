@@ -113,6 +113,20 @@ impl SigInfo {
         Self::new(signo, code).put64(16, addr)
     }
 
+    /// `SIGSYS` from a seccomp filter's `SECCOMP_RET_TRAP`: `si_errno` the filter's data, the
+    /// call's address (after it), number and arch.
+    pub fn seccomp(nr: i32, data: u16, addr: u64) -> Self {
+        let mut info = Self::new(
+            sig::SIGSYS,
+            wasmshim_linux_abi::consts::seccomp::SYS_SECCOMP,
+        )
+        .put64(16, addr)
+        .put32(24, nr as u32)
+        .put32(28, wasmshim_linux_abi::consts::seccomp::AUDIT_ARCH_AARCH64);
+        info.raw[4..8].copy_from_slice(&i32::from(data).to_le_bytes());
+        info
+    }
+
     /// `SIGCHLD` for a child that changed state.
     pub fn child(pid: u32, uid: u32, code: i32, status: i32) -> Self {
         Self::new(sig::SIGCHLD, code)

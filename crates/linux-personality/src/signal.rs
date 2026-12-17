@@ -308,6 +308,22 @@ impl Kernel {
         }
     }
 
+    /// A signal the thread cannot refuse (Linux's `force_sig_info`): one it blocks or ignores
+    /// takes its default action, which for the signals forced here ends the process.
+    pub(crate) fn force_signal(&mut self, tid: Tid, info: SigInfo, host: &mut dyn Host) {
+        let Some(t) = self.core.tasks.get(&tid) else {
+            return;
+        };
+        let (pid, s) = (t.pid, info.signo());
+        let blocked = t.sigmask & bit(s) != 0;
+        if blocked || !matches!(self.action(pid, s), Action::Handle(_)) {
+            host.diag(&format!("[{pid}] killed by {}", sig::name(s)));
+            self.exit_process(pid, ExitStatus::Signal(s));
+            return;
+        }
+        let _ = self.queue_to_thread(tid, info);
+    }
+
     /// A synchronous fault: deliver its signal to a handler, or kill the process.
     pub(crate) fn fault_signal(&mut self, tid: Tid, fault: Fault, host: &mut dyn Host) {
         let Some(pid) = self.core.tasks.get(&tid).map(|t| t.pid) else {

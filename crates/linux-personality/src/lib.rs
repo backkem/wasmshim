@@ -37,6 +37,7 @@ pub mod net;
 mod objects;
 mod pipe;
 mod procfs;
+mod seccomp;
 #[cfg(feature = "selinux")]
 mod selinux;
 mod shm;

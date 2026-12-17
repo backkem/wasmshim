@@ -129,6 +129,7 @@ impl Ckpt for LinuxThread {
             name: Ckpt::load(r)?,
             caps: crate::caps::load_caps(r)?,
             no_new_privs: Ckpt::load(r)?,
+            seccomp: Default::default(),
         })
     }
 }
@@ -1565,6 +1566,12 @@ impl Kernel {
             (c.id, c.nr, c.ring_len).save(&mut w);
             c.done.save(&mut w);
         }
+        // Each thread's seccomp mode and filters, written below.
+        let seccomp = {
+            let mut sw = Writer::new();
+            self.save_seccomp(&mut sw);
+            sw.into_bytes()
+        };
         let orphans = self.orphan_objects(&files);
         let mut s = Saver {
             objs: Objects::default(),
@@ -1733,6 +1740,7 @@ impl Kernel {
                 (*id, *sid).save(&mut w);
             }
         }
+        w.bytes(&seccomp);
         // The provider's own record, required once a provider socket was saved.
         let provider = match s.net.map(|n| n.checkpoint_provider()) {
             Some(Ok(b)) => Some(b),
@@ -2260,6 +2268,13 @@ impl Kernel {
         let names = std::mem::take(&mut l.names);
         let fifos = std::mem::take(&mut l.fifos);
         drop(l);
+        {
+            let mut sr = Reader::new(r.bytes()?);
+            k.load_seccomp(&mut sr)?;
+            if !sr.done() {
+                return Err(CkptError::new("trailing bytes after the seccomp filters"));
+            }
+        }
         let provider = Ckpt::load(r)?;
         if !r.done() {
             return Err(CkptError::new("trailing bytes after the checkpoint"));
@@ -2290,7 +2305,7 @@ impl Kernel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeSet, VecDeque};
 
     use wasmshim_cpu::{A64Context, Event, PagedMemory, Perms};
@@ -2401,6 +2416,18 @@ mod tests {
     /// Two processes sharing a descriptor table (as after `clone(CLONE_FILES)`), a pipe with
     /// bytes in it, an eventfd and an epoll set over both, pending signals, an address space
     /// with written anonymous pages and a private file mapping.
+    pub(crate) fn machine_for_tests() -> Kernel {
+        machine()
+    }
+
+    pub(crate) fn saved_for_tests(k: &mut Kernel) -> Vec<u8> {
+        saved(k)
+    }
+
+    pub(crate) fn restored_for_tests(bytes: &[u8]) -> Result<Kernel, CkptError> {
+        restored(bytes)
+    }
+
     fn machine() -> Kernel {
         let mut k = Kernel::new(Config::default(), Arch::Aarch64, Box::new(Front), vfs());
         let fds = Rc::new(RefCell::new(FdTable::new()));

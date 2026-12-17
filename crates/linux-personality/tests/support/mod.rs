@@ -652,9 +652,15 @@ impl GuestCpu for ScriptedCpu {
             // A signal handler "runs": note the signal and return from it.
             self.signals.push(self.ctx.x[0] as u32);
             // Its `siginfo_t` (x1) and `ucontext_t` (x2), as an `SA_SIGINFO` handler reads them.
-            if [11, 7].contains(&self.ctx.x[0]) {
+            // For `SIGSYS` the second word is `si_syscall` and `si_arch`, not the fault address.
+            if [11, 7, 31].contains(&self.ctx.x[0]) {
                 let si_addr = mem.read_u64(self.ctx.x[1] + 16).unwrap_or(u64::MAX);
-                let fault_address = mem.read_u64(self.ctx.x[2] + 176).unwrap_or(u64::MAX);
+                let second = if self.ctx.x[0] == 31 {
+                    self.ctx.x[1] + 24
+                } else {
+                    self.ctx.x[2] + 176
+                };
+                let fault_address = mem.read_u64(second).unwrap_or(u64::MAX);
                 let si_code = mem.read_u32(self.ctx.x[1] + 8).unwrap_or(u32::MAX) as i32;
                 self.faults.push((si_addr, fault_address, si_code));
             }
@@ -891,7 +897,8 @@ impl Guest {
     }
 
     /// `si_addr` and `uc_mcontext.fault_address` of each `SIGSEGV` and `SIGBUS` handled (by
-    /// [`HANDLER`], with `SA_SIGINFO`) since the last call.
+    /// [`HANDLER`], with `SA_SIGINFO`) since the last call; for `SIGSYS`, `si_call_addr` and the
+    /// word of `si_syscall` and `si_arch`.
     pub fn fault_addresses(&mut self) -> Vec<(u64, u64)> {
         std::mem::take(&mut self.faults)
             .into_iter()
