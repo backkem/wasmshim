@@ -173,9 +173,9 @@ fn build_node_with(root: &Path, aot: Option<&Path>, features: &[&str]) -> Result
 const BUILD_USAGE: &str =
     "usage: cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm]]";
 
-/// The flavour of node `--profiler`, `--binder`, `--selinux` and `--drm` ask for, each at most once and in
-/// any order: its directory under `target/` (the names in that order, joined by `-`) and its
-/// features. `None` for anything else, or for none of them.
+/// The flavour of node `--profiler`, `--binder`, `--selinux` and `--drm` ask for, each at most
+/// once and in any order: its directory under `target/` (the names in that order, joined by
+/// `-`) and its features. `None` for anything else, or for none of them.
 fn node_flavour(flags: &[String]) -> Option<(String, Vec<&'static str>)> {
     const FLAVOURS: [(&str, &str); 4] = [
         ("profiler", "profile-out"),

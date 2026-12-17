@@ -1,7 +1,7 @@
-//! `AF_NETLINK` sockets, `NETLINK_ROUTE` and `NETLINK_KOBJECT_UEVENT`. Route sockets: enough of rtnetlink for programs to list the
-//! node's network interfaces and addresses (glibc's `getifaddrs`, so libuv's
-//! `uv_interface_addresses`, Node's `os.networkInterfaces()`, Python's `socket.if_nameindex`,
-//! `ip link`/`ip addr`).
+//! `AF_NETLINK` sockets, `NETLINK_ROUTE` and `NETLINK_KOBJECT_UEVENT`. Route sockets: enough
+//! of rtnetlink for programs to list the node's network interfaces and addresses (glibc's
+//! `getifaddrs`, so libuv's `uv_interface_addresses`, Node's `os.networkInterfaces()`,
+//! Python's `socket.if_nameindex`, `ip link`/`ip addr`).
 //!
 //! A request is a sequence of `nlmsghdr` messages written with `sendto`/`sendmsg`/`write`;
 //! answers are queued as datagrams and read back with `recvmsg`/`recvfrom`/`read`. Implemented:

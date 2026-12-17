@@ -938,9 +938,9 @@ impl Saver<'_> {
         })
     }
 
-    /// A shared memory object: an anonymous one (`MAP_SHARED | MAP_ANONYMOUS`, a
-    /// fixed size) or a device's buffer by identity, with its pages that are not zero. A file's page cache, a memfd
-    /// or a `/dev/shm` file (no fixed size) is refused.
+    /// A shared memory object: an anonymous one (`MAP_SHARED | MAP_ANONYMOUS`, a fixed size) or
+    /// a device's buffer by identity, with its pages that are not zero. A file's page cache, a
+    /// memfd or a `/dev/shm` file (no fixed size) is refused.
     fn mem_object(&mut self, w: &mut Writer, obj: &crate::shm::MemRef) -> Result<(), CkptError> {
         self.rc(w, obj, |s, w| match obj.size {
             // A file's page cache or a memfd: saved with the filesystem, named by id.

@@ -239,8 +239,7 @@ one alike. A checkpoint keeps the display ([checkpoints.md](checkpoints.md)).
   the property assignments of one commit, a heap allocation of at most 4 GiB (`ENOMEM`).
 
 Its numbers and layouts are from drm(7), drm-kms(7), drm-memory(7), libdrm's headers (MIT) and
-what the composer and allocator of an Android image asked of it when run here. The order of its
-errors and the cases its crate lists as "from knowledge of Linux, unchecked against it" were not
+what the programs run on it asked of it. The order of its errors and the cases its crate lists as "from knowledge of Linux, unchecked against it" were not
 compared with a kernel.
 
 ## Processes and threads
