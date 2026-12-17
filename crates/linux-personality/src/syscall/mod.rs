@@ -1,4 +1,4 @@
-//! Syscall dispatch. Handl            Sysno::reboot => self.sys_reboot(tid, a[0], a[1], a[2], a[3], host),rs live in topic modules and return `Result<u64, Errno>`; the few
+//! Syscall dispatch. Handlers live in topic modules and return `Result<u64, Errno>`; the few
 //! that change control flow (exit, sleep, execve) return a [`Flow`] directly.
 
 mod aio;
