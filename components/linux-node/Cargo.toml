@@ -62,6 +62,10 @@ profile-out = ["dep:wasip2"]
 # whose programs `mount -t binder` and talk through `/dev/binderfs/binder`. `cargo xtask build
 # --binder`.
 binder = ["wasmshim-linux/binder"]
+# SELinux in the personality (`wasmshim-linux`'s `selinux`): selinuxfs, the policy a program
+# loads through it, the contexts of processes and files and the checks Linux makes on them (and,
+# with `binder`, on binder). `cargo xtask build --selinux`, `--binder --selinux`.
+selinux = ["wasmshim-linux/selinux"]
 
 [dependencies]
 wasmshim-cpu.workspace = true

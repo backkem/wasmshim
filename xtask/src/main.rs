@@ -1,28 +1,30 @@
 //! `cargo xtask` for this workspace (run from its root).
 //!
 //! ```text
-//! cargo xtask build [--profiler | --jit | --jit-model | --binder | --profiler --binder]
+//! cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux]]
 //!                              build the plain node (components/linux-node, wasm32-wasip2,
-//!                              release) and `wasm-tools validate` it; --profiler builds the
-//!                              profiling node (feature `profile-out`) into target/profiler/,
-//!                              --jit the node with the run-time tier (feature `jit`) into
-//!                              target/jit/ and prints what the tier adds, plain and gzipped,
-//!                              --jit-model the tier that counts its work and runs nothing it
-//!                              translates (feature `jit-model`) into target/jit-model/,
-//!                              --binder the node with Linux's binder driver (feature
-//!                              `binder`) into target/binder/, --profiler --binder the profiling
-//!                              node with it into target/profiler-binder/
+//!                              release) and `wasm-tools validate` it; --jit the node with the
+//!                              run-time tier (feature `jit`) into target/jit/ and prints what
+//!                              the tier adds, plain and gzipped, --jit-model the tier that
+//!                              counts its work and runs nothing it translates (feature
+//!                              `jit-model`) into target/jit-model/; --profiler the profiling
+//!                              node (feature `profile-out`), --binder with Linux's binder
+//!                              driver (feature `binder`), --selinux with SELinux (feature
+//!                              `selinux`), in any combination and order, into
+//!                              target/<profiler-binder-selinux>/, the names given in that order
+//!                              (target/binder/, target/profiler-selinux/, ...)
 //! cargo xtask image <recipe>   fetch, verify and assemble images/<recipe>.tar from
 //!                              images/<recipe>.toml into target/images/ (downloads cached in
 //!                              .cache/artifacts)
-//! cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder]
-//! cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] [--binder]
+//! cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] [--selinux]
+//! cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] [--binder] [--selinux]
 //!                              translate the code of the image's programs (all of them, or the
 //!                              files at PATH), or the hot code of profile files (the N hottest
 //!                              pages), ahead of time and build a node with the translations
 //!                              linked in: target/aot/<recipe>/ for the sweep,
 //!                              target/aot/<recipe>-profile/ for profiles, or DIR (see `aot.rs`);
-//!                              --binder: the node with Linux's binder driver
+//!                              --binder, --selinux: the node with Linux's binder driver, with
+//!                              SELinux (as `build`'s)
 //! cargo xtask census [--opts LIST] (--profile FILE... [--max-pages N] | --pages DIR)
 //!                              what the Wasm bytes of a translation are made of: bytes per guest
 //!                              instruction, function sizes, bytes by what they do, for profile
@@ -166,22 +168,46 @@ fn build_node_with(root: &Path, aot: Option<&Path>, features: &[&str]) -> Result
     Ok(node)
 }
 
+/// The usage of `cargo xtask build`.
+const BUILD_USAGE: &str =
+    "usage: cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux]]";
+
+/// The flavour of node `--profiler`, `--binder` and `--selinux` ask for, each at most once and in
+/// any order: its directory under `target/` (the names in that order, joined by `-`) and its
+/// features. `None` for anything else, or for none of them.
+fn node_flavour(flags: &[String]) -> Option<(String, Vec<&'static str>)> {
+    const FLAVOURS: [(&str, &str); 3] = [
+        ("profiler", "profile-out"),
+        ("binder", "binder"),
+        ("selinux", "selinux"),
+    ];
+    let mut given = [false; 3];
+    for f in flags {
+        let i = FLAVOURS
+            .iter()
+            .position(|(n, _)| f.strip_prefix("--") == Some(*n))?;
+        if std::mem::replace(&mut given[i], true) {
+            return None;
+        }
+    }
+    let chosen: Vec<_> = FLAVOURS
+        .iter()
+        .zip(given)
+        .filter(|(_, g)| *g)
+        .map(|(f, _)| *f)
+        .collect();
+    if chosen.is_empty() {
+        return None;
+    }
+    let name = chosen.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("-");
+    Some((name, chosen.iter().map(|(_, f)| *f).collect()))
+}
+
 fn build(args: &[String]) -> Result<()> {
     let root = root();
     match args {
         [] => {
             let node = build_node(&root, None)?;
-            println!("xtask build: {} (valid)", node.display());
-        }
-        // The profiling node writes its profile to a file (`--profile-out`), which takes
-        // `wasi:filesystem`: a build of its own, so the plain node's imports stay as they are.
-        [flag] if flag == "--profiler" => {
-            let dir = root.join("target/profiler");
-            std::fs::create_dir_all(&dir)?;
-            let node = dir.join("wasmshim_linux_node.wasm");
-            std::fs::copy(build_node_with(&root, None, &["profile-out"])?, &node)?;
-            // The default build output stays the plain node.
-            build_node(&root, None)?;
             println!("xtask build: {} (valid)", node.display());
         }
         // The node with the run-time tier (`jit`: the translator inside it, and the
@@ -212,31 +238,19 @@ fn build(args: &[String]) -> Result<()> {
             build_node(&root, None)?;
             println!("xtask build: {} (valid)", node.display());
         }
-        // The node with Linux's binder driver and binderfs (`binder`): a build of its own, so the
-        // plain node stays as it is.
-        [flag] if flag == "--binder" => {
-            let dir = root.join("target/binder");
+        // The profiling node (it writes its profile to a file, `--profile-out`, which takes
+        // `wasi:filesystem`), Linux's binder driver, SELinux: each a build of its own, so the
+        // plain node, which stays the default build output, is as it was.
+        flags => {
+            let (name, features) =
+                node_flavour(flags).ok_or_else(|| anyhow::anyhow!(BUILD_USAGE))?;
+            let dir = root.join("target").join(name);
             std::fs::create_dir_all(&dir)?;
             let node = dir.join("wasmshim_linux_node.wasm");
-            std::fs::copy(build_node_with(&root, None, &["binder"])?, &node)?;
+            std::fs::copy(build_node_with(&root, None, &features)?, &node)?;
             build_node(&root, None)?;
             println!("xtask build: {} (valid)", node.display());
         }
-        // The profiling node with the binder driver: profiles of programs that use binder.
-        [a, b] if a == "--profiler" && b == "--binder" => {
-            let dir = root.join("target/profiler-binder");
-            std::fs::create_dir_all(&dir)?;
-            let node = dir.join("wasmshim_linux_node.wasm");
-            std::fs::copy(
-                build_node_with(&root, None, &["profile-out", "binder"])?,
-                &node,
-            )?;
-            build_node(&root, None)?;
-            println!("xtask build: {} (valid)", node.display());
-        }
-        _ => bail!(
-            "usage: cargo xtask build [--profiler | --jit | --jit-model | --binder | --profiler --binder]"
-        ),
     }
     Ok(())
 }
@@ -356,9 +370,10 @@ fn main() -> ExitCode {
         Some("check-deps") => check_deps(&args[1..]),
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
-            "usage: cargo xtask build [--profiler | --jit | --jit-model | --binder | --profiler --binder] | \
+            "usage: cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux]] | \
              cargo xtask image <recipe> | \
-             cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] [--binder] | \
+             cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] [--binder] \
+             [--selinux] | \
              cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build] | \
              cargo xtask bench [--check] [--no-build] [--first N] [--later N] \
              [--node NAME=PATH]... [WORKLOAD...] | cargo xtask check-deps | \
@@ -372,6 +387,46 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("xtask: {e:#}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::node_flavour;
+
+    fn flavour(flags: &[&str]) -> Option<(String, Vec<&'static str>)> {
+        node_flavour(&flags.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    /// A node's flavour is named in one order whatever the order of its flags, and the names
+    /// the builds had before are kept.
+    #[test]
+    fn a_flavour_is_its_flags_in_one_order() {
+        assert_eq!(
+            flavour(&["--profiler"]).unwrap(),
+            ("profiler".into(), vec!["profile-out"])
+        );
+        assert_eq!(
+            flavour(&["--binder"]).unwrap(),
+            ("binder".into(), vec!["binder"])
+        );
+        assert_eq!(
+            flavour(&["--binder", "--profiler"]).unwrap(),
+            ("profiler-binder".into(), vec!["profile-out", "binder"])
+        );
+        assert_eq!(
+            flavour(&["--selinux", "--binder"]).unwrap(),
+            ("binder-selinux".into(), vec!["binder", "selinux"])
+        );
+        assert_eq!(flavour(&["--selinux"]).unwrap().0, "selinux");
+        for bad in [
+            &[][..],
+            &["--binder", "--binder"],
+            &["--jit"],
+            &["--selinux", "binder"],
+        ] {
+            assert_eq!(flavour(bad), None, "{bad:?}");
         }
     }
 }

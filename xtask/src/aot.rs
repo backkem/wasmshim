@@ -38,8 +38,8 @@ use wasmshim_linux_elf::{Elf, PT_LOAD};
 use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entries};
 
 /// The usage of `cargo xtask aot`.
-pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] | \
-     cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] [--binder]";
+pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] [--selinux] | \
+     cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] [--binder] [--selinux]";
 
 /// Where the pages to translate come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,7 +61,7 @@ pub struct Request {
     /// `--out DIR`; otherwise [`Request::dir`]'s default.
     pub out: Option<PathBuf>,
     /// Features of the node to build (`jit`: with the run-time tier; `binder`: with Linux's
-    /// binder driver).
+    /// binder driver; `selinux`: with SELinux).
     pub features: Vec<String>,
 }
 
@@ -79,8 +79,9 @@ impl Request {
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--profile" => profiles = true,
-                // The node with Linux's binder driver (`cargo xtask build --binder`'s).
+                // The node with Linux's binder driver, with SELinux (as `cargo xtask build`'s).
                 "--binder" => features.push("binder".to_owned()),
+                "--selinux" => features.push("selinux".to_owned()),
                 "--max-pages" => {
                     let n = it.next().context("--max-pages needs a number")?;
                     let n: usize = n.parse().with_context(|| format!("--max-pages {n}"))?;
@@ -536,6 +537,10 @@ mod tests {
         assert_eq!(
             features(&["toybox", "--profile", "p", "--binder"]),
             ["binder"]
+        );
+        assert_eq!(
+            features(&["toybox", "--selinux", "--binder"]),
+            ["selinux", "binder"]
         );
         assert_eq!(
             parse(&["toybox", "--binder", "--profile", "p"]).unwrap().1,

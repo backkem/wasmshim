@@ -46,6 +46,16 @@ jobs:
           cargo test -p wasmshim-linux --features binder
           cargo xtask build --binder
         shell: bash
+      # SELinux is off by default too: alone, and with binder, whose hooks it then answers.
+      - name: The personality and the node with SELinux, alone and with binder
+        run: |
+          cargo clippy -p wasmshim-linux --features selinux --all-targets -- -D warnings
+          cargo clippy -p wasmshim-linux --features binder,selinux --all-targets -- -D warnings
+          cargo test -p wasmshim-linux --features selinux
+          cargo test -p wasmshim-linux --features binder,selinux
+          cargo xtask build --selinux
+          cargo xtask build --binder --selinux
+        shell: bash
       - name: Docs
         run: cargo doc --no-deps --workspace
         env:
