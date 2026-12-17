@@ -66,6 +66,10 @@ binder = ["wasmshim-linux/binder"]
 # loads through it, the contexts of processes and files and the checks Linux makes on them (and,
 # with `binder`, on binder). `cargo xtask build --selinux`, `--binder --selinux`.
 selinux = ["wasmshim-linux/selinux"]
+# A DRM/KMS display in the personality (`wasmshim-linux`'s `drm`): `--drm WxH[@HZ]` attaches one
+# at boot, and `--display-out PATH` keeps its latest picture in a file (which imports
+# `wasi:filesystem@0.2.9`, as `profile-out` does). `cargo xtask build --drm`.
+drm = ["wasmshim-linux/drm", "dep:wasip2"]
 
 [dependencies]
 wasmshim-cpu.workspace = true

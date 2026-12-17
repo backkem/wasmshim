@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! wasmshim-run [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel]
-//!           [--sample US [--sample-out FILE]] [--profile-out FILE] NODE.wasm [NODE ARGS...]
+//!           [--sample US [--sample-out FILE]] [--profile-out FILE] [--display-out DIR]
+//!           NODE.wasm [NODE ARGS...]
 //! ```
 //!
 //! * **Virtual time:** `wasi:clocks` (p2 and p3) read a virtual clock that starts at 0 (wall
@@ -30,6 +31,10 @@
 //!   host's file system), and the option `--profile-out` naming a file in it; after the run
 //!   the file moves to `FILE`. A run that leaves no file is a failure (exit 125). The guest
 //!   sees none of it: its file system is the image.
+//! * **The display's picture:** `--display-out DIR` (a node built with `drm`, run with `--drm`)
+//!   preopens `DIR` (made if missing) as [`DISPLAY_DIR`] and gives the node `--display-out`
+//!   naming `display.ppm` in it: the node keeps the display's latest picture there as it
+//!   changes, a binary PPM.
 //!
 //! A timing line goes to stderr when the run ends:
 //! `wasmshim-run: load=… (cache hit|compiled) instantiate=… run=… virtual=…ns exit=…`.
@@ -401,6 +406,8 @@ struct Args {
     sample_out: Option<PathBuf>,
     /// Keep the node's profile here (`--profile-out`).
     profile_out: Option<PathBuf>,
+    /// Where the node keeps its display's picture (`--display-out`).
+    display_out: Option<PathBuf>,
     node: PathBuf,
     rest: Vec<String>,
 }
@@ -416,6 +423,7 @@ fn parse() -> Result<Args> {
         sample: None,
         sample_out: None,
         profile_out: None,
+        display_out: None,
         node: PathBuf::new(),
         rest: Vec::new(),
     };
@@ -445,6 +453,13 @@ fn parse() -> Result<Args> {
                         .into(),
                 )
             }
+            "--display-out" => {
+                a.display_out = Some(
+                    it.next()
+                        .ok_or_else(|| format_err!("--display-out needs a directory"))?
+                        .into(),
+                )
+            }
             "--sample-out" => {
                 a.sample_out = Some(
                     it.next()
@@ -470,7 +485,8 @@ fn parse() -> Result<Args> {
     if a.node.as_os_str().is_empty() {
         bail!(
             "usage: wasmshim-run [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel] \
-             [--sample US [--sample-out FILE]] [--profile-out FILE] NODE.wasm [ARGS...]"
+             [--sample US [--sample-out FILE]] [--profile-out FILE] [--display-out DIR] \
+             NODE.wasm [ARGS...]"
         );
     }
     Ok(a)
@@ -521,6 +537,17 @@ fn real_main() -> Result<u8> {
             .args(&[
                 "--profile-out",
                 format!("{PROFILE_DIR}/{PROFILE_NAME}").as_str(),
+            ]);
+    }
+    if let Some(dir) = &a.display_out {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format_err!("--display-out {}: {e}", dir.display()))?;
+        // As for the profile: the node's opens and positional writes on this thread.
+        b.allow_blocking_current_thread(true);
+        b.preopened_dir(dir, DISPLAY_DIR, wasmtime_wasi::FsPerms::ReadWrite)?
+            .args(&[
+                "--display-out",
+                format!("{DISPLAY_DIR}/display.ppm").as_str(),
             ]);
     }
     b.args(&a.rest)
@@ -611,6 +638,8 @@ fn real_main() -> Result<u8> {
 
 // ---- profiles ----
 
+/// Where the node sees the directory of its display's picture (`--display-out`).
+const DISPLAY_DIR: &str = "/display-out";
 /// Where the node sees its profile directory (`--profile-out`).
 const PROFILE_DIR: &str = "/profile-out";
 /// The profile's name in it.

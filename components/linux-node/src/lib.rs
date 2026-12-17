@@ -74,6 +74,13 @@ pub struct Options {
     /// interpreter, whole (`wasmshim_aarch64_engine::dispatch::interpreted_profile`). Only a
     /// build with the `profile-out` feature accepts it.
     pub profile_out: Option<String>,
+    /// `--drm WxH[@HZ]`: a DRM/KMS display of that mode is attached at boot (`/dev/dri/card0`;
+    /// 60 Hz unless given). The node takes its frames and keeps its latest picture. Only a build
+    /// with the `drm` feature accepts it.
+    pub drm: Option<(u32, u32, u32)>,
+    /// `--display-out PATH`: with `--drm`, the display's latest picture is written there (a WASI
+    /// path, in a directory the host preopened) as a binary PPM whenever it changes.
+    pub display_out: Option<String>,
     /// `--console`: stdio is a terminal of this size (columns, rows).
     pub console: Option<(u16, u16)>,
     /// `--console-hints`: the console signals a waiting reader in band.
@@ -212,6 +219,21 @@ pub fn parse_size(s: &str) -> Result<(u16, u16), String> {
     Ok((num(c)?, num(r)?))
 }
 
+/// Parses `--drm`'s `WxH[@HZ]`: width and height from 1 to 8192, a refresh rate from 1 to 240
+/// Hz (60 by default).
+pub fn parse_mode(s: &str) -> Result<(u32, u32, u32), String> {
+    let bad = || format!("--drm: expected WxH or WxH@HZ, got {s}");
+    let (size, hz) = s.split_once('@').unwrap_or((s, "60"));
+    let (w, h) = size.split_once('x').ok_or_else(bad)?;
+    let num = |v: &str, max: u32| {
+        v.parse::<u32>()
+            .ok()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(bad)
+    };
+    Ok((num(w, 8192)?, num(h, 8192)?, num(hz, 240)?))
+}
+
 /// Parses `args` (without the component's own `argv[0]`).
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let d = Config::default();
@@ -239,6 +261,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         jit_policy: wasmshim_aarch64_engine::jit::Policy::default(),
         jit_log: false,
         profile_out: None,
+        drm: None,
+        display_out: None,
         console: None,
         console_hints: false,
         console_loglevel: 0,
@@ -311,6 +335,13 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 }
                 o.profile_out = Some(value("--profile-out")?);
             }
+            "--drm" => {
+                if !cfg!(feature = "drm") {
+                    return Err("--drm: this node is built without the `drm` feature".into());
+                }
+                o.drm = Some(parse_mode(&value("--drm")?)?);
+            }
+            "--display-out" => o.display_out = Some(value("--display-out")?),
             "--dns-stub" => {
                 if !cfg!(feature = "net") {
                     return Err("--dns-stub: this node is built without the `net` feature".into());
@@ -375,6 +406,9 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--profile-out needs --engine profile, or the two-tier engine (which writes the pages it interpreted)"
                 .into(),
         );
+    }
+    if o.display_out.is_some() && o.drm.is_none() {
+        return Err("--display-out needs --drm".into());
     }
     if o.console_rate.is_some() && o.console.is_none() {
         return Err("--console-rate needs --console".into());
@@ -1241,6 +1275,12 @@ mod tests {
         assert_eq!(o.argv, ["--weird"]);
         assert!(o.env.iter().any(|e| e.starts_with("PATH=")));
         assert!(parse_args(&s(&["--bogus", "x"])).is_err());
+        assert_eq!(parse_mode("720x1280"), Ok((720, 1280, 60)));
+        assert_eq!(parse_mode("64x32@30"), Ok((64, 32, 30)));
+        for bad in ["0x1", "8193x1", "1x1@0", "1x", "x1", "720"] {
+            assert!(parse_mode(bad).is_err(), "{bad}");
+        }
+        assert!(parse_args(&s(&["--display-out", "/d/p", "/init"])).is_err());
         assert!(parse_args(&s(&[])).is_err());
         assert_eq!(parse_args(&s(&["/init"])).unwrap().console_loglevel, 0);
         let o = parse_args(&s(&["--console-loglevel", "8", "/init"])).unwrap();

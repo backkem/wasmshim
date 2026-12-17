@@ -390,11 +390,18 @@ async fn yield_checked(until: Option<u64>, now: u64, clock: &mut crate::ClockKin
 /// thread and moves virtual time whenever the node waits cannot tell that wait from a deadlock.
 #[cfg(all(feature = "profile-out", target_family = "wasm"))]
 fn write_profile(path: &str) -> Result<(), String> {
-    use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
     let bytes = crate::profile()
         .or_else(wasmshim_aarch64_engine::dispatch::interpreted_profile)
         .unwrap_or_default()
         .encode();
+    write_file(path, &bytes)
+}
+
+/// Writes `bytes` as the whole of file `path`, in a directory the host preopened: through
+/// `wasi:filesystem@0.2` positional writes, for the reason [`write_profile`] gives.
+#[cfg(all(any(feature = "profile-out", feature = "drm"), target_family = "wasm"))]
+fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+    use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
     let (dir, file) = wasip2::filesystem::preopens::get_directories()
         .into_iter()
         .find_map(|(dir, name)| {
@@ -420,6 +427,97 @@ fn write_profile(path: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `--drm`: the display the node attached, its frames taken after each run and its latest picture
+/// kept (and written out with `--display-out`). Frames of other displays are dropped: a node
+/// with `--drm` has no embedder taking them.
+#[cfg(feature = "drm")]
+struct Screen {
+    index: u32,
+    width: usize,
+    pixels: Vec<u8>,
+    height: usize,
+    frames: u64,
+    out: Option<String>,
+}
+
+#[cfg(feature = "drm")]
+impl Screen {
+    /// Attaches the display of `--drm` to `kernel`.
+    fn attach(
+        kernel: &mut Kernel,
+        (width, height, hz): (u32, u32, u32),
+        out: Option<String>,
+        now: u64,
+    ) -> Result<Self, String> {
+        let mode = wasmshim_linux::devices::FbMode {
+            width,
+            height,
+            refresh_num: hz,
+            refresh_den: 1,
+        };
+        let index = kernel
+            .attach_drm(mode, now)
+            .map_err(|e| format!("--drm: {e:?}"))?;
+        let (width, height) = (width as usize, height as usize);
+        Ok(Self {
+            index,
+            width,
+            height,
+            pixels: vec![0; width * height * 4],
+            frames: 0,
+            out,
+        })
+    }
+
+    /// Takes the frames the last run made; with `stats`, a line for each.
+    fn take(&mut self, kernel: &mut Kernel, host: &mut dyn Host, stats: bool) {
+        let frames = kernel.take_frames();
+        let mut changed = false;
+        for f in frames.iter().filter(|f| f.index == self.index) {
+            let row = self.width * 4;
+            let at = f.y as usize * row;
+            let Some(dst) = self.pixels.get_mut(at..at + f.pixels.len()) else {
+                continue;
+            };
+            dst.copy_from_slice(&f.pixels);
+            self.frames += 1;
+            changed = true;
+            if stats {
+                host.diag(&format!(
+                    "display {}: vblank {} at {} ns, rows {}..{}",
+                    f.index,
+                    f.vblank,
+                    f.at,
+                    f.y,
+                    f.y + f.height
+                ));
+            }
+        }
+        if changed
+            && let Some(path) = &self.out
+            && let Err(e) = write_file(path, &self.ppm())
+        {
+            host.diag(&format!("--display-out {path}: {e}"));
+        }
+    }
+
+    /// The picture as a binary PPM (`P6`): XRGB8888 (B, G, R, X in memory) to R, G, B.
+    fn ppm(&self) -> Vec<u8> {
+        let mut out = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
+        out.reserve(self.width * self.height * 3);
+        for px in self.pixels.as_chunks::<4>().0 {
+            out.extend([px[2], px[1], px[0]]);
+        }
+        out
+    }
+}
+
+/// [`write_file`] off wasm (the node's native tests): the host's file system.
+#[cfg(all(feature = "drm", not(target_family = "wasm")))]
+fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
 /// The plain node's `wasi:cli/run`.
@@ -564,6 +662,16 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     });
     // Devices, before the first program starts.
     let hid_open = ext.start_devices(&kernel, &shared)?;
+    #[cfg(feature = "drm")]
+    let mut screen = match opts.drm {
+        Some(mode) => Some(Screen::attach(
+            &mut kernel.borrow_mut(),
+            mode,
+            opts.display_out.clone(),
+            host.monotonic_ns(),
+        )?),
+        None => None,
+    };
     // A node built paused does not boot; a restore replaces its machine, and the loop below
     // runs the restored machine.
     if ext.paused() {
@@ -638,6 +746,10 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         let ran = kernel.borrow_mut().run(&mut host);
         clock.observe(before, device_now());
         ext.after_run(&mut kernel.borrow_mut());
+        #[cfg(feature = "drm")]
+        if let Some(s) = screen.as_mut() {
+            s.take(&mut kernel.borrow_mut(), &mut host, opts.stats);
+        }
         // `--stats-every MS`: a timeline of the guest's work on the host's clock.
         if let Some(every) = opts.stats_every {
             let now = monotonic_clock::now();
@@ -759,6 +871,10 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             traffic.get().0,
             traffic.get().1
         ));
+        #[cfg(feature = "drm")]
+        if let Some(s) = &screen {
+            host.diag(&format!("display {}: frames={}", s.index, s.frames));
+        }
         // The node's waits, by why (host clock: real under stock wasmtime).
         host.diag(&format!(
             "waits: yield={}/{}ms deadline={}/{}ms input={}/{}ms",
