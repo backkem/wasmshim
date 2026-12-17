@@ -50,6 +50,12 @@ jobs:
           npm ci
           npx playwright-core install --with-deps chromium-headless-shell
 
+      - name: Keep the downloads (checked by SHA-256 at every use)
+        uses: actions/cache@v4
+        with:
+          path: .cache/artifacts
+          key: artifacts-${{ hashFiles('images/toybox.toml') }}
+
       # The image, the plain and profiling nodes, wasmshim-run, the page's node (translated from a
       # profile of the page's examples and checked against the interpreter), the page, then the
       # page's test in headless Chromium (every run compared with wasmshim-run on the same node).

@@ -39,50 +39,26 @@ jobs:
         run: cargo xtask check-deps
       - name: Build and validate the node
         run: cargo xtask build
-      # Binder is off by default, so nothing above compiles or tests it.
-      - name: The personality and the node with binder
+      # binder, SELinux, the DRM display, ext4 and bpf(2) are off by default, so nothing above
+      # compiles or tests them. One pass with all of them on tests each and how they meet; a
+      # fault of one combination alone is looked for before a merge, not here.
+      - name: The personality and the node with every optional part
         run: |
-          cargo clippy -p wasmshim-linux --features binder --all-targets -- -D warnings
-          cargo test -p wasmshim-linux --features binder
-          cargo xtask build --binder
-        shell: bash
-      # SELinux is off by default too: alone, and with binder, whose hooks it then answers.
-      - name: The personality and the node with SELinux, alone and with binder
-        run: |
-          cargo clippy -p wasmshim-linux --features selinux --all-targets -- -D warnings
-          cargo clippy -p wasmshim-linux --features binder,selinux --all-targets -- -D warnings
-          cargo test -p wasmshim-linux --features selinux
-          cargo test -p wasmshim-linux --features binder,selinux
-          cargo xtask build --selinux
-          cargo xtask build --binder --selinux
-        shell: bash
-      # The DRM display is off by default too: alone, and with the two above.
-      - name: The personality and the node with a DRM display
-        run: |
-          cargo clippy -p wasmshim-linux --features drm --all-targets -- -D warnings
-          cargo clippy -p wasmshim-linux --features binder,selinux,drm --all-targets -- -D warnings
-          cargo clippy -p wasmshim-linux-node --features drm --all-targets -- -D warnings
-          cargo test -p wasmshim-linux --features drm
-          cargo test -p wasmshim-linux-node --features drm --lib
-          cargo xtask build --binder --selinux --drm
-        shell: bash
-      # ext4 from loop devices is off by default too: alone, and with all the others.
-      - name: The personality and the node with ext4
-        run: |
-          cargo clippy -p wasmshim-linux --features ext4 --all-targets -- -D warnings
-          cargo clippy -p wasmshim-linux --features binder,selinux,drm,ext4 --all-targets -- -D warnings
-          cargo test -p wasmshim-linux --features ext4
-          cargo xtask build --binder --selinux --drm --ext4
-        shell: bash
-      # bpf(2) is off by default too: alone, and with all the others.
-      - name: The personality and the node with bpf(2)
-        run: |
-          cargo clippy -p wasmshim-linux --features bpf --all-targets -- -D warnings
-          cargo clippy -p wasmshim-linux --features binder,selinux,drm,ext4,bpf --all-targets -- -D warnings
-          cargo clippy -p wasmshim-linux-node --features bpf --all-targets -- -D warnings
-          cargo test -p wasmshim-linux --features bpf
-          cargo test -p wasmshim-linux --features selinux,bpf
+          cargo clippy -p wasmshim-linux --features "$PARTS" --all-targets -- -D warnings
+          cargo clippy -p wasmshim-linux-node --features "$PARTS" --all-targets -- -D warnings
+          cargo test -p wasmshim-linux --features "$PARTS"
+          cargo test -p wasmshim-linux-node --features "$PARTS" --lib
           cargo xtask build --binder --selinux --drm --ext4 --bpf
+        shell: bash
+        env:
+          PARTS: binder,selinux,drm,ext4,bpf
+      # Each alone must still compile. Seconds each, and the same on every system.
+      - name: Each optional part alone compiles
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          for part in binder selinux drm ext4 bpf; do
+            cargo clippy -p wasmshim-linux --features "$part" --all-targets -- -D warnings
+          done
         shell: bash
       - name: Docs
         run: cargo doc --no-deps --workspace
@@ -99,6 +75,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: cargo-bins/cargo-binstall@v1.27.0
       - run: cargo binstall --no-confirm --locked wasm-tools@1.261.0
+      - name: Keep the downloads (checked by SHA-256 at every use)
+        uses: actions/cache@v4
+        with:
+          path: .cache/artifacts
+          key: artifacts-${{ hashFiles('images/toybox.toml') }}
       - run: cargo xtask image toybox
       - run: cargo xtask build
       - name: toybox says hello
