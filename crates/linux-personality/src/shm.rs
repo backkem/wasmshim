@@ -20,6 +20,8 @@ pub struct MemObject {
     /// For anonymous and SysV objects, the bytes it holds: mapped pages past it raise `SIGBUS`
     /// (a shared anonymous mapping grown by `mremap`). Files have a length instead.
     pub size: Option<u64>,
+    /// A device's buffer, whose mappings `mremap` may not grow (Linux's `VM_DONTEXPAND`).
+    pub dont_expand: bool,
 }
 
 /// A shared handle to a memory object.

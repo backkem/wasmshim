@@ -1424,6 +1424,7 @@ impl Loader<'_> {
                     id,
                     pages,
                     size: None,
+                    dont_expand: false,
                 }));
             }
             let size = u64::load(r)?;
@@ -1432,6 +1433,7 @@ impl Loader<'_> {
                 id,
                 pages,
                 size: Some(size),
+                dont_expand: false,
             }))
         })
     }
@@ -1986,6 +1988,7 @@ impl Kernel {
                     id,
                     pages,
                     size: None,
+                    dont_expand: false,
                 }),
             );
         }

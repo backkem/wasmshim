@@ -123,6 +123,22 @@ impl Kernel {
             id: self.new_object_id(),
             pages,
             size,
+            dont_expand: false,
+        }))
+    }
+
+    /// A new zeroed buffer of a device of `size` bytes: its mappings cannot grow.
+    #[cfg(feature = "drm")]
+    pub(crate) fn new_buffer_object(&mut self, size: u64) -> Result<MemRef, Errno> {
+        let pages = self
+            .frontend
+            .new_shared_memory(None)
+            .map_err(|_| Errno::EIO)?;
+        Ok(Rc::new(MemObject {
+            id: self.new_object_id(),
+            pages,
+            size: Some(size),
+            dont_expand: true,
         }))
     }
 
@@ -546,6 +562,12 @@ impl Kernel {
             }
         }
         let first = mm.vma_at(old).cloned().ok_or(Errno::EFAULT)?;
+        // A device buffer's mapping cannot grow (`vma_to_resize`: `VM_DONTEXPAND`).
+        if new_len > old_len
+            && matches!(&first.kind, VmaKind::Shared { obj, .. } if obj.dont_expand)
+        {
+            return Err(Errno::EFAULT);
+        }
         if fixed && new_addr < MMAP_MIN {
             // As `mmap`'s MAP_FIXED below the lowest address a mapping may take.
             return Err(Errno::EPERM);

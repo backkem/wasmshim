@@ -605,3 +605,31 @@ fn an_out_fence_signals_at_its_vblank() {
 
 /// `O_RDONLY` for the heap (spelled out: the constant is 0).
 const O_RDONLY_FLAG: u64 = 0;
+
+/// A mapping of a device buffer does not grow (`mremap`, Linux's `VM_DONTEXPAND`: `EFAULT`),
+/// through the card or a dma-buf.
+#[test]
+fn a_buffers_mapping_does_not_grow() {
+    let out = machine().run(|g| {
+        let fd = g.open("/dev/dri/card0", O_RDWR);
+        let (h, _, len) = dumb(g, fd);
+        let p = map_dumb(g, fd, h, 4096);
+        let r = g.syscall(Sysno::mremap, &[p, 4096, 8192, 1, 0]);
+        assert_eq!(r, -14);
+        let (r, at) = drm(
+            g,
+            fd,
+            nr::PRIME_HANDLE_TO_FD,
+            size::PRIME_HANDLE,
+            &le32(&[h, O_RDWR as u32]),
+        );
+        assert_eq!(r, 0);
+        let dmabuf = i64::from(g.i32_at(at + 8));
+        assert_eq!(len, 4096);
+        let q = g.mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dmabuf, 0) as u64;
+        assert_eq!(g.syscall(Sysno::mremap, &[q, 4096, 8192, 1, 0]), -14);
+        assert_eq!(g.syscall(Sysno::mremap, &[q, 4096, 4096, 0, 0]), q as i64);
+        g.exit(0);
+    });
+    assert_eq!(out.status, wasmshim_linux::ExitStatus::Code(0));
+}

@@ -35,7 +35,7 @@ use crate::kernel::{Kernel, LinuxKey, Tid, WaitKey};
 use crate::objects::{EPOLLIN, EPOLLRDNORM};
 use crate::shm::MemRef;
 use crate::syscall::SysResult;
-use crate::uaccess::{read_bytes, untagged_addr, write_bytes};
+use crate::uaccess::{read_bytes, write_bytes};
 use crate::vfs::{Device, Ino};
 
 /// DRM's major number (`DRM_MAJOR`).
@@ -72,7 +72,7 @@ impl Env for DEnv<'_> {
     fn read(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), Fault> {
         let mm = self.k.mm(self.tid);
         let mut mm = mm.borrow_mut();
-        let got = read_bytes(mm.mem.as_mut(), untagged_addr(addr), buf.len()).map_err(|_| Fault)?;
+        let got = read_bytes(mm.mem.as_mut(), addr, buf.len()).map_err(|_| Fault)?;
         buf.copy_from_slice(&got);
         Ok(())
     }
@@ -80,11 +80,11 @@ impl Env for DEnv<'_> {
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), Fault> {
         let mm = self.k.mm(self.tid);
         let mut mm = mm.borrow_mut();
-        write_bytes(mm.mem.as_mut(), untagged_addr(addr), data).map_err(|_| Fault)
+        write_bytes(mm.mem.as_mut(), addr, data).map_err(|_| Fault)
     }
 
     fn new_buffer(&mut self, size: u64) -> Result<BufId, Errno> {
-        let mem = self.k.new_mem_object(None, Some(size))?;
+        let mem = self.k.new_buffer_object(size)?;
         let id = mem.id;
         self.bufs.insert(id, mem);
         Ok(id)
@@ -566,7 +566,7 @@ impl Kernel {
         if len > HEAP_MAX {
             return Err(Errno::ENOMEM);
         }
-        let mem = self.new_mem_object(None, Some(len))?;
+        let mem = self.new_buffer_object(len)?;
         let fd = self.install_dmabuf(tid, mem, u64::from(fd_flags))?;
         data[8..12].copy_from_slice(&(fd as u32).to_le_bytes());
         let mm = self.mm(tid);
