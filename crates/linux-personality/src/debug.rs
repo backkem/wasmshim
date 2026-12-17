@@ -285,7 +285,9 @@ impl Kernel {
         let kind = match &f.kind {
             FileKind::Stdio(_) => DescriptorKind::Stdio,
             FileKind::Inode { .. } => DescriptorKind::File,
-            FileKind::Pipe { write, .. } => DescriptorKind::Pipe { write: *write },
+            FileKind::Pipe { end, .. } => DescriptorKind::Pipe {
+                write: end.writes(),
+            },
             FileKind::Proc { .. } | FileKind::ProcDir { .. } => DescriptorKind::Procfs,
             FileKind::EventFd(_) => DescriptorKind::EventFd,
             FileKind::TimerFd(_) => DescriptorKind::TimerFd,

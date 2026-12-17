@@ -171,9 +171,10 @@ impl Kernel {
             return;
         };
         self.core.retired_dead += t.own_retired();
-        #[cfg(feature = "binder")]
         if let ThreadState::Blocked(Blocker::Restart { key, .. }) = t.state {
+            #[cfg(feature = "binder")]
             self.binder_wait_ended(key, tid);
+            self.fifo_wait_ended(key, tid);
         }
         if let Some(p) = self.procs.get_mut(&t.pid) {
             p.threads.remove(&tid);

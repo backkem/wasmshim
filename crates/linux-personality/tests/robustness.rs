@@ -364,15 +364,15 @@ fn o_creat_follows_a_chain_of_dangling_symlinks() {
 
 #[test]
 fn mknodat_checks_the_file_type() {
-    // mknod(2): EINVAL for a type that is no file type; EPERM for device nodes here (none can
-    // be served); type 0 is a regular file.
+    // mknod(2): EINVAL for a type that is no file type; a device node by root (a socket is
+    // EPERM here); type 0 is a regular file.
     run(|g| {
         let mk = |g: &mut Guest, path: &str, mode: u32| {
             let p = g.cstr(path);
             g.syscall(Sysno::mknodat, &[AT_FDCWD as u64, p, u64::from(mode), 0])
         };
         assert_eq!(mk(g, "/tmp/bad", S_IFMT | 0o644), -EINVAL);
-        assert_eq!(mk(g, "/tmp/dev", S_IFCHR | 0o644), -EPERM);
+        assert_eq!(mk(g, "/tmp/dev", S_IFCHR | 0o644), 0);
         assert_eq!(mk(g, "/tmp/plain", 0o644), 0);
         assert_eq!(g.stat("/tmp/plain").1.kind(), S_IFREG);
         assert_eq!(

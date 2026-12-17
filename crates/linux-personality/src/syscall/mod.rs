@@ -253,7 +253,7 @@ impl Kernel {
                 self.sys_mount(tid, a[0], a[1], a[2], a[3], a[4], now)
             }
             Sysno::umount2 => self.sys_umount2(tid, a[0], a[1]),
-            Sysno::mknodat => self.sys_mknodat(tid, a[0], a[1], a[2], host),
+            Sysno::mknodat => self.sys_mknodat(tid, a[0], a[1], a[2], a[3], host),
             Sysno::unlinkat => self.sys_unlinkat(tid, a[0], a[1], a[2], host),
             Sysno::renameat => self.sys_renameat2(tid, a[0], a[1], a[2], a[3], 0, host),
             Sysno::renameat2 => self.sys_renameat2(tid, a[0], a[1], a[2], a[3], a[4], host),

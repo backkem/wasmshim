@@ -595,8 +595,8 @@ impl Tty {
     /// The device number (`st_rdev` encoding).
     pub fn rdev(&self) -> u64 {
         match self.kind {
-            TtyKind::Pty(n) => (136 << 8) | (u64::from(n) & 0xff) | ((u64::from(n) & !0xff) << 12),
-            TtyKind::Console => (5 << 8) | 1,
+            TtyKind::Pty(n) => crate::vfs::encode_dev((136, n)),
+            TtyKind::Console => crate::vfs::encode_dev((5, 1)),
         }
     }
 }

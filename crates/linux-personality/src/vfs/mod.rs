@@ -100,6 +100,17 @@ pub enum Device {
     BinderControl(u32),
 }
 
+/// A device number as `stat` gives it, Linux's 32-bit `dev_t` (the minor number's low 8 bits,
+/// 12 bits of the major number, the minor number's next 12), which `mknod` takes too.
+pub(crate) fn encode_dev((major, minor): (u32, u32)) -> u64 {
+    u64::from(minor & 0xff) | (u64::from(major & 0xfff) << 8) | (u64::from(minor & !0xff) << 12)
+}
+
+/// The device number [`encode_dev`] gives.
+pub(crate) fn decode_dev(dev: u32) -> (u32, u32) {
+    ((dev >> 8) & 0xfff, (dev & 0xff) | ((dev >> 12) & 0xf_ff00))
+}
+
 impl Device {
     fn rdev(self) -> (u32, u32) {
         match self {
@@ -847,12 +858,15 @@ impl Vfs {
         Ok(ino)
     }
 
-    /// `mknod` of a FIFO: a node like a FIFO from the image (opening it is not supported).
-    pub(crate) fn mkfifo(
+    /// `mknod` of a FIFO or a device (`ty` its type, `rdev` its number): a node like those of
+    /// the image.
+    pub(crate) fn mknod(
         &mut self,
         dir: Ino,
         name: &[u8],
+        ty: u32,
         perm: u32,
+        rdev: (u32, u32),
         now: Timespec,
     ) -> Result<Ino, Errno> {
         self.dir_mut(dir)?;
@@ -861,7 +875,8 @@ impl Vfs {
             return Err(Errno::EEXIST);
         }
         self.room_for_inode(dir)?;
-        let ino = self.alloc(mode::S_IFIFO | (perm & 0o7777), dir, Node::Special, now);
+        let ino = self.alloc(ty | (perm & 0o7777), dir, Node::Special, now);
+        self.inode_mut(ino).rdev = rdev;
         self.link_into(dir, name, ino);
         self.touch(dir, now);
         self.note_child(dir, name, ino, fsmask::IN_CREATE, 0);
@@ -1710,7 +1725,7 @@ impl Vfs {
             nlink: i.nlink,
             uid: i.uid,
             gid: i.gid,
-            rdev: u64::from(i.rdev.0) << 8 | u64::from(i.rdev.1),
+            rdev: encode_dev(i.rdev),
             size: size as i64,
             blksize: 4096,
             blocks: size.div_ceil(512) as i64,

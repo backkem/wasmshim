@@ -1,4 +1,5 @@
-//! Pipes: a bounded byte queue with reader and writer counts.
+//! Pipes: a bounded byte queue with reader and writer counts, made by `pipe2` or by opening a
+//! named FIFO (fifo(7)).
 //!
 //! Blocking follows the restart model: a reader of an empty pipe (or a writer of a full one)
 //! waits on `WaitKey::Object(id)` and re-runs its syscall when the pipe changes.
@@ -6,16 +7,17 @@
 //! count instead of blocking mid-way (libc and busybox loop on short writes).
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::{open, signal};
 
 use crate::fd::{FileKind, open_file};
-use crate::kernel::{Kernel, Tid, WaitKey};
+use crate::kernel::{Kernel, LinuxKey, Tid, WaitKey};
 use crate::syscall::SysResult;
 use crate::uaccess::write_bytes;
+use crate::vfs::{Ino, Loc};
 
 /// A new pipe's capacity (Linux default: 16 pages).
 pub(crate) const PIPE_CAPACITY: usize = 65536;
@@ -41,6 +43,39 @@ pub(crate) struct Pipe {
 
 pub(crate) type PipeRef = Rc<RefCell<Pipe>>;
 
+/// Which ends of a pipe a description holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum End {
+    /// The read end.
+    Read,
+    /// The write end.
+    Write,
+    /// Both: a FIFO opened for reading and writing (`O_RDWR`).
+    Both,
+}
+
+impl End {
+    /// Whether it reads.
+    pub(crate) fn reads(self) -> bool {
+        self != Self::Write
+    }
+
+    /// Whether it writes.
+    pub(crate) fn writes(self) -> bool {
+        self != Self::Read
+    }
+}
+
+/// A named FIFO's pipe while one of its ends is open, or an opener waits for its partner.
+#[derive(Debug)]
+pub(crate) struct Fifo {
+    pub pipe: PipeRef,
+    /// The threads whose open waits for the other end, counted in the pipe's ends already: the
+    /// end each opens, and whether its partner came meanwhile (fifo(7): the open then returns,
+    /// the partner gone or not, as Linux's counters of opens make it).
+    pub waiting: BTreeMap<Tid, (End, bool)>,
+}
+
 impl Kernel {
     /// `pipe2(fds, flags)`.
     pub(crate) fn sys_pipe2(&mut self, tid: Tid, fds_ptr: u64, flags: u64) -> SysResult {
@@ -61,13 +96,18 @@ impl Kernel {
         let r = open_file(
             FileKind::Pipe {
                 pipe: pipe.clone(),
-                write: false,
+                end: End::Read,
+                fifo: None,
             },
             open::O_RDONLY | nb,
             b"pipe:",
         );
         let w = open_file(
-            FileKind::Pipe { pipe, write: true },
+            FileKind::Pipe {
+                pipe,
+                end: End::Write,
+                fifo: None,
+            },
             open::O_WRONLY | nb,
             b"pipe:",
         );
@@ -188,18 +228,202 @@ impl Kernel {
         Ok(n)
     }
 
-    /// The last description of one end closed.
-    pub(crate) fn pipe_end_closed(&mut self, pipe: &PipeRef, write: bool) {
+    /// A description of `end` closed (of FIFO `fifo`, if it was opened by name).
+    pub(crate) fn pipe_end_closed(&mut self, pipe: &PipeRef, end: End, fifo: Option<Loc>) {
         let id = {
             let mut p = pipe.borrow_mut();
-            if write {
+            if end.writes() {
                 p.writers = p.writers.saturating_sub(1);
-            } else {
+            }
+            if end.reads() {
                 p.readers = p.readers.saturating_sub(1);
             }
             p.generation += 1;
             p.id
         };
         self.wake(WaitKey::Object(id), usize::MAX, u32::MAX);
+        if let Some(at) = fifo {
+            self.fifo_forget_if_unused(at.ino);
+        }
     }
+    /// Opens FIFO `at` (fifo(7)): for reading, writing, or both (`O_RDWR`, which never waits).
+    /// An open for reading waits for a writer, and one for writing for a reader; with
+    /// `O_NONBLOCK` the first returns at once and the second is `ENXIO` with no reader. As in
+    /// Linux, an opener counts as its end from the moment it asks, so a reader that opens while
+    /// a writer's open waits reads no end of file; an open returns once its partner came, even
+    /// if that one has gone again. One pipe stands behind the FIFO while an end is open or an
+    /// opener waits; its bytes go with the last end.
+    pub(crate) fn fifo_open(&mut self, tid: Tid, at: Loc, flags: u64) -> Result<FileKind, Errno> {
+        let end = match flags & open::O_ACCMODE {
+            open::O_RDONLY => End::Read,
+            open::O_WRONLY => End::Write,
+            _ => End::Both,
+        };
+        let nonblock = flags & open::O_NONBLOCK != 0;
+        if !self.fifos.contains_key(&at.ino) {
+            let id = self.new_object_id();
+            let pipe = Rc::new(RefCell::new(Pipe {
+                id,
+                generation: 0,
+                buf: VecDeque::new(),
+                readers: 0,
+                writers: 0,
+                capacity: PIPE_CAPACITY,
+            }));
+            self.fifos.insert(
+                at.ino,
+                Fifo {
+                    pipe,
+                    waiting: BTreeMap::new(),
+                },
+            );
+        }
+        // This thread back from its wait on this FIFO: counted already.
+        let resumed = match self.fifo_resuming {
+            Some(r) if r.tid == tid && r.ino == at.ino && r.end == end => {
+                self.fifo_resuming = None;
+                Some(r.met)
+            }
+            _ => None,
+        };
+        let Some(f) = self.fifos.get_mut(&at.ino) else {
+            return Err(Errno::ENXIO);
+        };
+        let (readers, writers) = {
+            let p = f.pipe.borrow();
+            (p.readers, p.writers)
+        };
+        let met = resumed == Some(true);
+        let partner = match end {
+            End::Both => true,
+            End::Read => met || writers > 0,
+            End::Write => met || readers > 0,
+        };
+        if !partner && nonblock && end == End::Write {
+            self.fifo_forget_if_unused(at.ino);
+            return Err(Errno::ENXIO);
+        }
+        if resumed.is_none() {
+            let mut p = f.pipe.borrow_mut();
+            if end.reads() {
+                p.readers += 1;
+            }
+            if end.writes() {
+                p.writers += 1;
+            }
+            p.generation += 1;
+            drop(p);
+            // The openers waiting for this end have met it.
+            for (waiter, met) in f.waiting.values_mut() {
+                if (waiter.writes() && end.reads()) || (waiter.reads() && end.writes()) {
+                    *met = true;
+                }
+            }
+            self.fifo_changed(at.ino);
+        }
+        let key = WaitKey::Personal(LinuxKey::Fifo(at.ino));
+        if !partner && !nonblock {
+            if let Some(f) = self.fifos.get_mut(&at.ino) {
+                f.waiting.insert(tid, (end, false));
+            }
+            return Err(self.wait_for(key, None, None));
+        }
+        let Some(f) = self.fifos.get(&at.ino) else {
+            return Err(Errno::ENXIO);
+        };
+        Ok(FileKind::Pipe {
+            pipe: f.pipe.clone(),
+            end,
+            fifo: Some(at),
+        })
+    }
+
+    /// An open by `tid` begins: if it comes back from a wait on a FIFO, its place there is
+    /// held for [`Kernel::fifo_open`] while the path is looked up again.
+    pub(crate) fn fifo_open_begins(&mut self, tid: Tid) {
+        self.fifo_resuming = None;
+        if self.fifos.is_empty() {
+            return;
+        }
+        let found = self
+            .fifos
+            .iter_mut()
+            .find_map(|(&ino, f)| f.waiting.remove(&tid).map(|(end, met)| (ino, end, met)));
+        if let Some((ino, end, met)) = found {
+            self.fifo_resuming = Some(Resuming { tid, ino, end, met });
+        }
+    }
+
+    /// The open begun by [`Kernel::fifo_open_begins`] returned: a place it held and did not take
+    /// back (its path now names something else, or it failed) is given up.
+    pub(crate) fn fifo_open_ends(&mut self) {
+        if let Some(r) = self.fifo_resuming.take() {
+            self.fifo_uncount(r.ino, r.end);
+        }
+    }
+
+    /// `tid`'s wait on `key` ended without its call coming back (a signal, its exit): an open
+    /// of a FIFO it waited in no longer counts (Linux uncounts it as the wait ends).
+    pub(crate) fn fifo_wait_ended(&mut self, key: WaitKey, tid: Tid) {
+        let WaitKey::Personal(LinuxKey::Fifo(ino)) = key else {
+            return;
+        };
+        let Some(end) = self
+            .fifos
+            .get_mut(&ino)
+            .and_then(|f| f.waiting.remove(&tid))
+            .map(|(end, _)| end)
+        else {
+            return;
+        };
+        self.fifo_uncount(ino, end);
+    }
+
+    /// One opener of `end` of FIFO `ino` gone before its open returned.
+    fn fifo_uncount(&mut self, ino: Ino, end: End) {
+        let Some(f) = self.fifos.get(&ino) else {
+            return;
+        };
+        {
+            let mut p = f.pipe.borrow_mut();
+            if end.reads() {
+                p.readers = p.readers.saturating_sub(1);
+            }
+            if end.writes() {
+                p.writers = p.writers.saturating_sub(1);
+            }
+            p.generation += 1;
+        }
+        self.fifo_changed(ino);
+        self.fifo_forget_if_unused(ino);
+    }
+
+    /// Wakes what waits on FIFO `ino`: its openers, and its pipe's readers, writers and pollers.
+    fn fifo_changed(&mut self, ino: Ino) {
+        if let Some(f) = self.fifos.get(&ino) {
+            let id = f.pipe.borrow().id;
+            self.wake(WaitKey::Object(id), usize::MAX, u32::MAX);
+        }
+        self.wake(WaitKey::Personal(LinuxKey::Fifo(ino)), usize::MAX, u32::MAX);
+    }
+
+    /// Lets FIFO `ino`'s pipe go once no end of it is open and no opener waits.
+    fn fifo_forget_if_unused(&mut self, ino: Ino) {
+        let unused = self.fifos.get(&ino).is_some_and(|f| {
+            let p = f.pipe.borrow();
+            p.readers == 0 && p.writers == 0 && f.waiting.is_empty()
+        });
+        if unused {
+            self.fifos.remove(&ino);
+        }
+    }
+}
+
+/// An open coming back from its wait on a FIFO, while it looks its path up again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Resuming {
+    tid: Tid,
+    ino: Ino,
+    end: End,
+    met: bool,
 }

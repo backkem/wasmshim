@@ -67,7 +67,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `readlinkat` | |
 | `faccessat`, `faccessat2` | The caller is root; only the execute bit is checked. |
 | `mkdirat` | |
-| `mknodat` | Regular files and FIFOs (a FIFO cannot be opened yet: `ENXIO`); device and socket nodes are `EPERM`. |
+| `mknodat` | Regular files and FIFOs; character and block devices by root (`EPERM` otherwise), opened as their number's driver (`ENXIO` for a number none has, and a block device); socket nodes are `EPERM`. |
 | `unlinkat` | |
 | `renameat` | |
 | `renameat2` | `RENAME_NOREPLACE` only; `RENAME_EXCHANGE` and `RENAME_WHITEOUT` are `EINVAL`. |

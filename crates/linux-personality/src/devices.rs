@@ -300,6 +300,32 @@ impl Kernel {
         self.mm(tid)
     }
 
+    /// The device a character device number names, if a driver here has it (Linux's
+    /// `chrdev_open`): the memory devices, the terminals, a pseudoterminal, an attached
+    /// framebuffer or HID device, and with the `binder` feature a binderfs device.
+    pub(crate) fn char_device(&self, (major, minor): (u32, u32)) -> Option<Device> {
+        Some(match (major, minor) {
+            (1, 3) => Device::Null,
+            (1, 5) => Device::Zero,
+            (1, 7) => Device::Full,
+            (1, 8 | 9) => Device::Random,
+            (1, 11) => Device::Kmsg,
+            (5, 0) => Device::Tty,
+            (5, 1) => Device::Console,
+            (5, 2) => Device::Ptmx,
+            (136, n) if self.ptys.contains_key(&n) => Device::Pts(n),
+            (29, n) if (n as usize) < self.fbs.len() => Device::Fb(n),
+            (241, n) if (n as usize) < self.hid.len() => Device::HidRaw(n),
+            #[cfg(feature = "binder")]
+            (crate::binder::MAJOR, n) if self.binder.instances.contains_key(&n) => {
+                Device::BinderControl(n)
+            }
+            #[cfg(feature = "binder")]
+            (crate::binder::MAJOR, n) => Device::Binder(n),
+            _ => return None,
+        })
+    }
+
     // ---- hidraw ----
 
     /// Plugs a HID device in as `/dev/hidraw<n>` (`n` counts from 0 in attach order).

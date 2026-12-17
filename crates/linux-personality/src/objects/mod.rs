@@ -62,25 +62,24 @@ impl Kernel {
     pub(crate) fn poll_events_nested(&self, file: &FileRef, now: u64, depth: u32) -> (u32, u64) {
         let f = file.borrow();
         match &f.kind {
-            FileKind::Pipe { pipe, write: false } => {
+            FileKind::Pipe { pipe, end, .. } => {
                 let p = pipe.borrow();
                 let mut ev = 0;
-                if !p.buf.is_empty() {
-                    ev |= EPOLLIN | EPOLLRDNORM;
+                if end.reads() {
+                    if !p.buf.is_empty() {
+                        ev |= EPOLLIN | EPOLLRDNORM;
+                    }
+                    if p.writers == 0 {
+                        ev |= EPOLLHUP;
+                    }
                 }
-                if p.writers == 0 {
-                    ev |= EPOLLHUP;
-                }
-                (ev, p.generation)
-            }
-            FileKind::Pipe { pipe, write: true } => {
-                let p = pipe.borrow();
-                let mut ev = 0;
-                if p.buf.len() < p.capacity {
-                    ev |= EPOLLOUT | EPOLLWRNORM;
-                }
-                if p.readers == 0 {
-                    ev |= EPOLLERR;
+                if end.writes() {
+                    if p.buf.len() < p.capacity {
+                        ev |= EPOLLOUT | EPOLLWRNORM;
+                    }
+                    if p.readers == 0 {
+                        ev |= EPOLLERR;
+                    }
                 }
                 (ev, p.generation)
             }

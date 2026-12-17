@@ -14,7 +14,7 @@ use crate::exec::ExecStart;
 use crate::fd::{FileKind, FileRef};
 use crate::host::Host;
 use crate::kernel::{Kernel, Tid, WaitKey};
-use crate::pipe::PipeRef;
+use crate::pipe::{End, PipeRef};
 use crate::uaccess::{MAX_IO, read_bytes, read_cstr_max, write_bytes};
 use crate::vfs::{Ino, Node, Restrict};
 use crate::walk::{Found, GenLoc, MagicLink, OpenWalk, Rules};
@@ -71,9 +71,9 @@ impl XattrTarget {
 }
 
 /// What a pipe-side argument of `splice`/`tee` is.
-fn pipe_of(file: &FileRef) -> Option<(PipeRef, bool)> {
+fn pipe_of(file: &FileRef) -> Option<(PipeRef, End)> {
     match &file.borrow().kind {
-        FileKind::Pipe { pipe, write } => Some((pipe.clone(), *write)),
+        FileKind::Pipe { pipe, end, .. } => Some((pipe.clone(), *end)),
         _ => None,
     }
 }
@@ -623,7 +623,14 @@ impl Kernel {
         }
         let fin = self.file(tid, fd_in)?;
         let fout = self.file(tid, fd_out)?;
-        let (Some((src, false)), Some((dst, true))) = (pipe_of(&fin), pipe_of(&fout)) else {
+        let (Some((src, ein)), Some((dst, eout))) = (pipe_of(&fin), pipe_of(&fout)) else {
+            return Err(if readable(&fin.borrow()) && writable(&fout.borrow()) {
+                Errno::EINVAL
+            } else {
+                Errno::EBADF
+            });
+        };
+        if !ein.reads() || !eout.writes() {
             return Err(if readable(&fin.borrow()) && writable(&fout.borrow()) {
                 Errno::EINVAL
             } else {
@@ -663,9 +670,11 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let file = self.file(tid, fd)?;
-        let Some((pipe, write)) = pipe_of(&file) else {
+        let Some((pipe, end)) = pipe_of(&file) else {
             return Err(Errno::EBADF);
         };
+        // vmsplice(2) moves into a pipe it may write, else out of it.
+        let write = end.writes();
         let nonblock =
             flags & SPLICE_F_NONBLOCK != 0 || file.borrow().flags & open::O_NONBLOCK != 0;
         let iovs = self.iovecs(tid, iov, cnt)?;

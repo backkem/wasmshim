@@ -265,7 +265,9 @@ impl Kernel {
                     }
                 }
             }
-            FileKind::Proc { mnt, ref data, ctl } => {
+            FileKind::Proc {
+                mnt, ref data, ctl, ..
+            } => {
                 let st = crate::procfs::ProcNode::File(data.to_vec()).stat(&file.borrow().path);
                 Stat {
                     dev: self.gen_dev(mnt),
@@ -286,6 +288,8 @@ impl Kernel {
                 ..crate::procfs::ProcNode::Dir(Vec::new()).stat(path)
             },
             FileKind::Inode { ino, .. } => self.vfs.stat(ino),
+            // A named FIFO is its inode.
+            FileKind::Pipe { fifo: Some(at), .. } => self.vfs.stat(at.ino),
             FileKind::Pipe { ref pipe, .. } => Stat {
                 dev: 0xd,
                 ino: pipe.borrow().id,
@@ -413,7 +417,7 @@ impl Kernel {
                 drop(f);
                 self.tty_read(&tty, master, buf, nonblock, host.monotonic_ns())
             }
-            FileKind::Pipe { pipe, write: false } => {
+            FileKind::Pipe { pipe, end, .. } if end.reads() => {
                 if at_offset.is_some() {
                     return Err(Errno::ESPIPE);
                 }
@@ -421,7 +425,7 @@ impl Kernel {
                 drop(f);
                 self.pipe_read(&pipe, buf, nonblock)
             }
-            FileKind::Pipe { write: true, .. } => Err(Errno::EBADF),
+            FileKind::Pipe { .. } => Err(Errno::EBADF),
             FileKind::HidRaw(h) => {
                 let nonblock = f.flags & open::O_NONBLOCK != 0;
                 drop(f);
@@ -588,7 +592,7 @@ impl Kernel {
                 Ok(data.len())
             }
             FileKind::Stdio(Stdio::In) => Err(Errno::EBADF),
-            FileKind::Pipe { pipe, write: true } => {
+            FileKind::Pipe { pipe, end, .. } if end.writes() => {
                 if at_offset.is_some() {
                     return Err(Errno::ESPIPE);
                 }
@@ -596,7 +600,7 @@ impl Kernel {
                 drop(f);
                 self.pipe_write(tid, &pipe, data, nonblock)
             }
-            FileKind::Pipe { write: false, .. } => Err(Errno::EBADF),
+            FileKind::Pipe { .. } => Err(Errno::EBADF),
             // Output reports (keyboard LEDs) have nowhere to go: accepted and dropped.
             FileKind::HidRaw(_) => Ok(data.len()),
             FileKind::Inode {
@@ -961,6 +965,29 @@ impl Kernel {
         host: &mut dyn Host,
         depth: u32,
     ) -> SysResult {
+        // An open that waited on a FIFO looks its path up again; its place there is held
+        // meanwhile, and given up if it is not taken back.
+        if depth == 0 {
+            self.fifo_open_begins(tid);
+            let r = self.open_walked_once(tid, how, path, flags, perm, host, depth);
+            self.fifo_open_ends();
+            return r;
+        }
+        self.open_walked_once(tid, how, path, flags, perm, host, depth)
+    }
+
+    /// [`Kernel::open_walked`]'s work.
+    #[allow(clippy::too_many_arguments)]
+    fn open_walked_once(
+        &mut self,
+        tid: Tid,
+        how: OpenWalk,
+        path: Vec<u8>,
+        flags: u64,
+        perm: u64,
+        host: &mut dyn Host,
+        depth: u32,
+    ) -> SysResult {
         let creating = flags & open::O_CREAT != 0;
         // open(2): with O_CREAT|O_EXCL a trailing symlink is never followed, so any name there
         // is EEXIST; with O_CREAT alone a dangling one's target is created.
@@ -1036,12 +1063,21 @@ impl Kernel {
         let ino = at.ino;
         let inode = self.vfs.inode(ino);
         let is_dir = inode.is_dir();
-        let device = match inode.node {
-            Node::Device(d) => Some(d),
-            Node::Symlink(_) if flags & open::O_PATH == 0 => return Err(Errno::ELOOP),
-            Node::Special | Node::Socket if flags & open::O_PATH == 0 => return Err(Errno::ENXIO),
+        // A node `mknod` or the image made: a device by its number, or a FIFO (opened below).
+        let special = match inode.node {
+            Node::Special if flags & open::O_PATH == 0 => {
+                Some((inode.mode & mode::S_IFMT, inode.rdev))
+            }
             _ => None,
         };
+        let mut device = match inode.node {
+            Node::Device(d) => Some(d),
+            Node::Symlink(_) if flags & open::O_PATH == 0 => return Err(Errno::ELOOP),
+            Node::Socket if flags & open::O_PATH == 0 => return Err(Errno::ENXIO),
+            _ => None,
+        };
+        let device_node = device.is_some()
+            || special.is_some_and(|(ty, _)| ty == mode::S_IFCHR || ty == mode::S_IFBLK);
         if flags & open::O_DIRECTORY != 0 && !is_dir {
             return Err(Errno::ENOTDIR);
         }
@@ -1053,7 +1089,7 @@ impl Kernel {
         }
         if flags & open::O_PATH == 0 {
             // mount(2), MS_NODEV: the devices of such a mount are not opened (`EACCES`).
-            if device.is_some()
+            if device_node
                 && self
                     .vfs
                     .mounts
@@ -1061,14 +1097,26 @@ impl Kernel {
             {
                 return Err(Errno::EACCES);
             }
-            // open(2): EROFS for write access to a file of a read-only file system; a device
-            // is opened for writing all the same.
+            // open(2): EROFS for write access to a file of a read-only file system; a device or
+            // a FIFO is opened for writing all the same.
             if device.is_none()
+                && special.is_none()
                 && (acc != open::O_RDONLY || flags & open::O_TRUNC != 0)
                 && self.vfs.mounts.read_only(at.mnt)
             {
                 return Err(Errno::EROFS);
             }
+        }
+        // A character device is its driver's by number (ENXIO for a number none has); no
+        // block device has one here yet.
+        let mut fifo = false;
+        match special {
+            Some((mode::S_IFCHR, rdev)) => {
+                device = Some(self.char_device(rdev).ok_or(Errno::ENXIO)?);
+            }
+            Some((mode::S_IFIFO, _)) => fifo = true,
+            Some(_) => return Err(Errno::ENXIO),
+            None => {}
         }
         // A file this call created is empty already (Linux skips the truncate, and its event).
         if flags & open::O_TRUNC != 0
@@ -1087,6 +1135,7 @@ impl Kernel {
             }
         };
         let kind = match device {
+            _ if fifo => Some(self.fifo_open(tid, at, flags)?),
             Some(Device::HidRaw(n)) if flags & open::O_PATH == 0 => Some(self.hidraw_open(n, ino)?),
             #[cfg(feature = "binder")]
             Some(Device::Binder(n)) if flags & open::O_PATH == 0 => {
@@ -1734,32 +1783,41 @@ impl Kernel {
         dirfd: u64,
         path: u64,
         kind: u64,
+        dev: u64,
         host: &mut dyn Host,
     ) -> SysResult {
-        // mknod(2): a regular file (type 0 too) or a FIFO, which needs no privilege; device
-        // nodes and sockets are not made here (EPERM); any other type is EINVAL.
+        // mknod(2): a regular file (type 0 too) or a FIFO, which needs no privilege, or a
+        // character or block device, by root; a socket is not made here (EPERM); any other
+        // type is EINVAL.
         let ty = (kind as u32) & mode::S_IFMT;
         match ty {
-            0 | mode::S_IFREG | mode::S_IFIFO => {}
-            mode::S_IFCHR | mode::S_IFBLK | mode::S_IFSOCK => return Err(Errno::EPERM),
+            0 | mode::S_IFREG | mode::S_IFIFO | mode::S_IFCHR | mode::S_IFBLK => {}
+            mode::S_IFSOCK => return Err(Errno::EPERM),
             _ => return Err(Errno::EINVAL),
         }
         let (parent, name) = self.parent_at(tid, dirfd, path, Change::Mknod)?;
+        let device = ty == mode::S_IFCHR || ty == mode::S_IFBLK;
+        if device && self.creds(tid).euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        let rdev = crate::vfs::decode_dev(dev as u32);
         let dir = parent.ino;
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
         let perm = (kind as u32) & !self.umask_of(tid) & 0o7777;
         let now = Timespec::from_nanos(host.realtime_ns());
         #[cfg(feature = "selinux")]
-        let class = if ty == mode::S_IFIFO {
-            SelClass::FifoFile
-        } else {
-            SelClass::File
+        let class = match ty {
+            mode::S_IFIFO => SelClass::FifoFile,
+            mode::S_IFCHR => SelClass::ChrFile,
+            mode::S_IFBLK => SelClass::BlkFile,
+            _ => SelClass::File,
         };
         #[cfg(feature = "selinux")]
         let label = self.sel_new_label(tid, dir, &name, class)?;
-        let _ino = if ty == mode::S_IFIFO {
-            self.vfs.mkfifo(dir, &name, perm, now)?
+        let _ino = if ty == mode::S_IFIFO || device {
+            let rdev = if device { rdev } else { (0, 0) };
+            self.vfs.mknod(dir, &name, ty, perm, rdev, now)?
         } else {
             self.vfs.create(dir, &name, perm, now)?
         };
@@ -2354,7 +2412,14 @@ impl Kernel {
             }
             FileKind::Inotify(i) => self.inotify_closed(&i),
             FileKind::Tty { tty, master, ino } => self.tty_closed(&tty, master, ino),
-            FileKind::Pipe { pipe, write } => self.pipe_end_closed(&pipe, write),
+            FileKind::Pipe { pipe, end, fifo } => {
+                self.pipe_end_closed(&pipe, end, fifo);
+                if let Some(at) = fifo {
+                    self.unhold_mount(file);
+                    self.vfs.release(at.ino);
+                    self.reap_dirs();
+                }
+            }
             FileKind::Unix(s) => self.unix_closed(&s),
             FileKind::Inet(s) => self.inet_closed(&s),
             FileKind::Userfaultfd(u) => self.userfaultfd_closed(&u),
@@ -2526,12 +2591,16 @@ impl Kernel {
         match kind {
             FileKind::Inode { ino, .. } => self.vfs.retain(*ino),
             FileKind::Tty { tty, master, ino } => self.tty_reopened(tty, *master, *ino),
-            FileKind::Pipe { pipe, write } => {
+            FileKind::Pipe { pipe, end, fifo } => {
                 let mut p = pipe.borrow_mut();
-                if *write {
+                if end.writes() {
                     p.writers += 1;
-                } else {
+                }
+                if end.reads() {
                     p.readers += 1;
+                }
+                if let Some(at) = fifo {
+                    self.vfs.retain(at.ino);
                 }
             }
             _ => {}

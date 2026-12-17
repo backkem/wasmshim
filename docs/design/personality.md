@@ -122,8 +122,27 @@ such a mapping is not refused, where Linux refuses it (`EACCES`): a mapping here
 whether it may become executable. `nodev`:
 a device on such a mount is not opened (`EACCES`). `nosuid`: no program here gains an owner by
 its set-user-ID bit, so it changes nothing but, with the `selinux` feature, a change of domain
-at `exec` ([selinux.md](selinux.md#exec)). A FIFO is made (`mknod`, `mkfifo`) but not opened
-(`ENXIO`): no pipe stands behind a name yet.
+at `exec` ([selinux.md](selinux.md#exec)).
+
+Root makes device nodes (`mknod` of a character or block device; `EPERM` for others, and for
+a socket, which only `bind` makes). A character device opens its number's driver, whatever its
+name and wherever it is: the memory devices (1:3 `null`, 1:5 `zero`, 1:7 `full`, 1:8 and 1:9
+`random`, 1:11 `kmsg`), the terminals (5:0, 5:1 the console, 5:2 `ptmx`, 136:n a
+pseudoterminal's other side), and attached framebuffers (29:n) and HID devices (241:n); with
+the `binder` feature, binderfs's numbers (its `binder-control`, and its devices). A number no
+driver has, and any block device, is made and not opened (`ENXIO`; `O_PATH` takes it), as in
+Linux with no driver loaded; on a `nodev` mount any device node is `EACCES` first. `stat`
+gives the number as Linux's `dev_t` (minor numbers past 255 included).
+
+A FIFO (`mknod`, `mkfifo`, or one of the image) is a pipe between the opens of its name
+(fifo(7)): an open for reading waits for a writer and one for writing for a reader, `O_RDWR`
+holds both ends and never waits, `O_NONBLOCK` makes a reader not wait and a writer with no
+reader `ENXIO`. As in Linux an opener counts as its end from the moment it asks, so a reader
+that opens while a writer's open waits reads no end of file, and an open returns once its
+partner came, even if that one went again. A wait cut short by a signal no longer counts
+(`EINTR`, or with `SA_RESTART` the open runs again). The description is the FIFO's (`fstat`,
+`/proc/<pid>/fd`, its SELinux label) and keeps its mount busy, never for writing. The pipe goes
+with its last end: bytes left in it are gone.
 
 **Checked against Linux.** One program makes the calls of this section and of the next one on
 generated directories, and prints each answer; it was run on Linux 6.12 (arm64, as root in a
@@ -139,9 +158,7 @@ and in a writable sysfs; a mount detached from inside it. They differ, and stay 
 - a tmpfs on a directory of a process (`/proc/self/task`): Linux takes it; here it is `EINVAL`
   (below);
 - bind and move mounts, propagation and `unshare(CLONE_NEWNS)`: not yet (`EINVAL`, `ENOSYS`);
-- `mprotect` adding `PROT_EXEC` on a `noexec` mount, and opening a FIFO (above);
-- device nodes (`mknod` of a character device is `EPERM` here), and `poll` or `epoll` on
-  `/proc/self/mounts`, which Linux wakes at a change: not yet;
+- `mprotect` adding `PROT_EXEC` on a `noexec` mount (above);
 - what follows from the machine and its setup, not from the calls: memory and so a tmpfs's
   default size, the flags of the `/proc` and `/sys` mounted at boot (`/sys` read-only here),
   mounts Linux counts that a process in a `chroot` does not see, and `/sys/fs/cgroup`, where

@@ -204,6 +204,8 @@ impl Kernel {
         match f.kind {
             FileKind::Inode { mnt, .. } => Some((mnt, write)),
             FileKind::Proc { mnt, .. } | FileKind::ProcDir { mnt, .. } => Some((mnt, false)),
+            // A named FIFO opened for writing writes nothing of its file system.
+            FileKind::Pipe { fifo: Some(at), .. } => Some((at.mnt, false)),
             _ => None,
         }
     }

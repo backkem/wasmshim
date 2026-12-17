@@ -253,9 +253,10 @@ impl Kernel {
             }
             Blocker::Personal(Park::Vfork { .. }) => return,
         }
-        #[cfg(feature = "binder")]
         if let Blocker::Restart { key, .. } = b {
+            #[cfg(feature = "binder")]
             self.binder_wait_ended(key, tid);
+            self.fifo_wait_ended(key, tid);
         }
         self.make_runnable(tid);
     }

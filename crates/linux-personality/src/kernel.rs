@@ -206,6 +206,9 @@ pub(crate) enum LinuxKey {
     /// A signal became pending (blocked) for this process or one of its threads
     /// (`rt_sigtimedwait`, `signalfd`).
     Signals(Pid),
+    /// The other end of a named FIFO came, or an opener of it went (an open waiting for its
+    /// partner, fifo(7)).
+    Fifo(crate::vfs::Ino),
 }
 
 /// Linux's own parking reasons: woken only explicitly, never by a deadline.
@@ -362,6 +365,10 @@ pub struct Kernel {
     pub(crate) locks: crate::locks::LockTable,
     /// AIO contexts by (address-space id, ring address).
     pub(crate) aio: BTreeMap<(u64, u64), crate::syscall::AioCtx>,
+    /// Named FIFOs' pipes by inode, while an end is open or an opener waits (fifo(7)).
+    pub(crate) fifos: BTreeMap<crate::vfs::Ino, crate::pipe::Fifo>,
+    /// An open back from its wait on a FIFO, while it runs ([`Kernel::fifo_open_begins`]).
+    pub(crate) fifo_resuming: Option<crate::pipe::Resuming>,
     /// Pseudo-terminals by pts number, alive while either side is open.
     pub(crate) ptys: BTreeMap<u32, crate::objects::tty::TtyRef>,
     /// The console terminal, when the embedder attached one ([`Kernel::attach_console`]).
@@ -454,6 +461,8 @@ impl Kernel {
             aio: BTreeMap::new(),
             inotify_watches: BTreeMap::new(),
             locks: crate::locks::LockTable::default(),
+            fifos: BTreeMap::new(),
+            fifo_resuming: None,
             ptys: BTreeMap::new(),
             console: None,
             hid: Vec::new(),

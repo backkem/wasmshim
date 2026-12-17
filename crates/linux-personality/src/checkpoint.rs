@@ -43,7 +43,7 @@ use crate::objects::epoll::{Epoll, Interest};
 use crate::objects::eventfd::EventFd;
 use crate::objects::signalfd::SignalFd;
 use crate::objects::timerfd::TimerFd;
-use crate::pipe::Pipe;
+use crate::pipe::{End, Pipe};
 use crate::syscall::{Creds, ITimer};
 use crate::vfs::Vfs;
 
@@ -73,12 +73,14 @@ impl Ckpt for LinuxKey {
         match self {
             Self::Children(p) => (0u8, *p).save(w),
             Self::Signals(p) => (1u8, *p).save(w),
+            Self::Fifo(ino) => (2u8, *ino).save(w),
         }
     }
     fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
-        match <(u8, Pid)>::load(r)? {
-            (0, p) => Ok(Self::Children(p)),
-            (1, p) => Ok(Self::Signals(p)),
+        match u8::load(r)? {
+            0 => Ok(Self::Children(Pid::load(r)?)),
+            1 => Ok(Self::Signals(Pid::load(r)?)),
+            2 => Ok(Self::Fifo(Ckpt::load(r)?)),
             _ => Err(CkptError::new("bad wait key")),
         }
     }
@@ -619,9 +621,22 @@ impl Saver<'_> {
                 ino.save(w);
                 device.save(w);
             }
-            FileKind::Pipe { pipe, write } => {
+            FileKind::Pipe { pipe, end, fifo } => {
                 2u8.save(w);
-                write.save(w);
+                // The end as a pipe's always was (0 read, 1 write); a named FIFO's (2 for both)
+                // adds 0x10, and its place follows.
+                let code: u8 = match end {
+                    End::Read => 0,
+                    End::Write => 1,
+                    End::Both => 2,
+                };
+                match fifo {
+                    Some(at) => {
+                        (code | 0x10).save(w);
+                        at.save(w);
+                    }
+                    None => code.save(w),
+                }
                 self.rc(w, pipe, |_, w| {
                     let p = pipe.borrow();
                     p.id.save(w);
@@ -973,6 +988,8 @@ struct Loader<'k> {
     pages: BTreeMap<u64, Vec<(u64, &'k [u8])>>,
     /// Provider sockets loaded so far, with their provider records.
     inet: Vec<(crate::net::NetRef, Vec<u8>)>,
+    /// Named FIFOs' pipes, by the descriptions that hold them.
+    fifos: Vec<(crate::vfs::Ino, crate::pipe::PipeRef, End)>,
     /// Bound socket names to register again.
     names: Vec<(
         crate::objects::unix::UnixName,
@@ -1061,7 +1078,25 @@ impl Loader<'_> {
                 }
             }
             2 => {
-                let write = bool::load(r)?;
+                let code = u8::load(r)?;
+                let end = match (code, code & 0x0f) {
+                    (0x00 | 0x10, 0) => End::Read,
+                    (0x01 | 0x11, 1) => End::Write,
+                    (0x12, 2) => End::Both,
+                    _ => return Err(CkptError::new("bad pipe end")),
+                };
+                let fifo = if code & 0x10 != 0 {
+                    let at: crate::vfs::Loc = Ckpt::load(r)?;
+                    let is_fifo = self.vfs.loc_ok(at, false)
+                        && matches!(self.vfs.inode(at.ino).node, crate::vfs::Node::Special)
+                        && self.vfs.inode(at.ino).mode & 0o170_000 == 0o010_000;
+                    if !is_fifo {
+                        return Err(CkptError::new("a FIFO's description not of a FIFO"));
+                    }
+                    Some(at)
+                } else {
+                    None
+                };
                 let pipe = self.rc(r, |_, r| {
                     Ok(Rc::new(RefCell::new(Pipe {
                         id: Ckpt::load(r)?,
@@ -1073,7 +1108,10 @@ impl Loader<'_> {
                             .map_err(|_| CkptError::new("a pipe's capacity"))?,
                     })))
                 })?;
-                FileKind::Pipe { pipe, write }
+                if let Some(at) = fifo {
+                    self.fifos.push((at.ino, pipe.clone(), end));
+                }
+                FileKind::Pipe { pipe, end, fifo }
             }
             3 => {
                 let mnt = Ckpt::load(r)?;
@@ -1941,6 +1979,7 @@ impl Kernel {
             spaces: 0,
             pages,
             inet: Vec::new(),
+            fifos: Vec::new(),
             names: Vec::new(),
             depth: 0,
         };
@@ -2198,6 +2237,7 @@ impl Kernel {
         }
         let inet = std::mem::take(&mut l.inet);
         let names = std::mem::take(&mut l.names);
+        let fifos = std::mem::take(&mut l.fifos);
         drop(l);
         let provider = Ckpt::load(r)?;
         if !r.done() {
@@ -2206,6 +2246,24 @@ impl Kernel {
         k.procs = procs;
         k.net_restored = (provider, inet);
         k.unix_names = names.into_iter().collect();
+        // A FIFO's ends are its descriptions': openers that waited are not kept, and count
+        // again as their opens run again.
+        k.fifos = BTreeMap::new();
+        for (_, pipe, _) in &fifos {
+            let mut p = pipe.borrow_mut();
+            (p.readers, p.writers) = (0, 0);
+        }
+        for (ino, pipe, end) in fifos {
+            {
+                let mut p = pipe.borrow_mut();
+                p.readers += u32::from(end.reads());
+                p.writers += u32::from(end.writes());
+            }
+            let waiting = BTreeMap::new();
+            k.fifos
+                .entry(ino)
+                .or_insert(crate::pipe::Fifo { pipe, waiting });
+        }
         Ok(())
     }
 }
@@ -2336,12 +2394,21 @@ mod tests {
         let r = open_file(
             FileKind::Pipe {
                 pipe: pipe.clone(),
-                write: false,
+                end: End::Read,
+                fifo: None,
             },
             0,
             b"pipe:[1]",
         );
-        let wr = open_file(FileKind::Pipe { pipe, write: true }, 1, b"pipe:[1]");
+        let wr = open_file(
+            FileKind::Pipe {
+                pipe,
+                end: End::Write,
+                fifo: None,
+            },
+            1,
+            b"pipe:[1]",
+        );
         let ev = open_file(
             FileKind::EventFd(Rc::new(RefCell::new(EventFd {
                 id: k.new_object_id(),
@@ -2642,6 +2709,7 @@ mod tests {
             spaces: 0,
             pages: BTreeMap::new(),
             inet: Vec::new(),
+            fifos: Vec::new(),
             names: Vec::new(),
             depth: 0,
         };
@@ -2682,6 +2750,7 @@ mod tests {
                 spaces: 0,
                 pages: BTreeMap::new(),
                 inet: Vec::new(),
+                fifos: Vec::new(),
                 names: Vec::new(),
                 depth: 0,
             };
@@ -3012,6 +3081,87 @@ mod tests {
             .read(0xc1001, &mut buf)
             .unwrap();
         assert_eq!(&buf, b"orphan");
+    }
+
+    /// A named FIFO's description comes back as the FIFO's, its pipe the FIFO's again, its
+    /// ends counted from its descriptions (an opener that waited is not kept: it counts again
+    /// when its open runs again). A FIFO description of a node that is no FIFO is refused.
+    #[test]
+    fn a_fifo_description_round_trips_with_its_fifo() {
+        use crate::pipe::{End, Fifo};
+        use crate::vfs::{Loc, ROOT_LOC};
+        use wasmshim_linux_abi::consts::mode;
+        let mut k = machine();
+        let now = wasmshim_linux_abi::structs::Timespec::default();
+        let ino = k
+            .vfs
+            .mknod(ROOT_LOC.ino, b"fifo", mode::S_IFIFO, 0o600, (0, 0), now)
+            .unwrap();
+        let at = Loc { ino, ..ROOT_LOC };
+        k.vfs.retain(ino);
+        let pipe = Rc::new(RefCell::new(Pipe {
+            id: k.new_object_id(),
+            generation: 3,
+            buf: VecDeque::from(b"kept".to_vec()),
+            // Both ends of the description, and a reader whose open waits.
+            readers: 2,
+            writers: 1,
+            capacity: 65536,
+        }));
+        k.fifos.insert(
+            ino,
+            Fifo {
+                pipe: pipe.clone(),
+                waiting: BTreeMap::from([(9, (End::Read, false))]),
+            },
+        );
+        let f = open_file(
+            FileKind::Pipe {
+                pipe,
+                end: End::Both,
+                fifo: Some(at),
+            },
+            2,
+            b"/fifo",
+        );
+        let pid = *k.procs.keys().next().unwrap();
+        k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert_at(20, f, false)
+            .unwrap();
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        // The waiting reader is dropped once; then a save is restored as it was.
+        let again = saved(&mut r);
+        assert_ne!(again, bytes);
+        assert_eq!(saved(&mut restored(&again).unwrap()), again);
+        let f = r.procs[&pid].fds.borrow().get(20).unwrap();
+        let FileKind::Pipe { pipe, end, fifo } = f.borrow().kind.clone() else {
+            panic!("fd 20 is the FIFO's");
+        };
+        assert_eq!((end, fifo), (End::Both, Some(at)));
+        let table = &r.fifos[&ino];
+        assert!(
+            Rc::ptr_eq(&table.pipe, &pipe),
+            "the FIFO's pipe is the description's"
+        );
+        assert!(table.waiting.is_empty());
+        let p = pipe.borrow();
+        assert_eq!((p.readers, p.writers), (1, 1));
+        assert_eq!(p.buf, VecDeque::from(b"kept".to_vec()));
+        drop(p);
+
+        // The same description over a regular file is refused.
+        let lib = r.vfs.ino_at(b"/lib/libx.so", true).unwrap();
+        if let FileKind::Pipe { fifo, .. } = &mut f.borrow_mut().kind {
+            *fifo = Some(Loc {
+                ino: lib,
+                ..ROOT_LOC
+            });
+        }
+        let bad = saved(&mut r);
+        assert!(restored(&bad).is_err(), "a FIFO description of a file");
     }
 
     /// A shared anonymous object mapped by two processes is saved once, with its

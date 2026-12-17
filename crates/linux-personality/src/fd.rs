@@ -32,8 +32,13 @@ pub enum FileKind {
         ino: Ino,
         device: Option<Device>,
     },
-    /// One end of a pipe.
-    Pipe { pipe: PipeRef, write: bool },
+    /// One end of a pipe, or both ends of a named FIFO opened for reading and writing; `fifo`
+    /// is the FIFO it was opened by.
+    Pipe {
+        pipe: PipeRef,
+        end: crate::pipe::End,
+        fifo: Option<crate::vfs::Loc>,
+    },
     /// A generated file (proc, sysfs): contents generated at open, and for a setting, which.
     Proc {
         /// The mount it was opened through.

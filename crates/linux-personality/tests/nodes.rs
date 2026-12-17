@@ -1,0 +1,206 @@
+//! Device nodes and named FIFOs: `mknod` of a character or block device by root, opened as its
+//! number's driver (`ENXIO` for a number none has, `EACCES` on a `nodev` mount), and FIFOs
+//! (fifo(7)) that join a reader and a writer.
+
+mod support;
+
+use support::*;
+use wasmshim_linux_abi::Sysno;
+use wasmshim_linux_abi::consts::mode::{S_IFBLK, S_IFCHR, S_IFIFO};
+use wasmshim_linux_abi::consts::open::*;
+
+fn mknod(g: &mut Guest, path: &str, mode: u32, major: u64, minor: u64) -> i64 {
+    let p = g.cstr(path);
+    // mknod(2)'s 32-bit dev_t: the minor number's low 8 bits, 12 bits of the major, then
+    // the minor number's next 12.
+    let dev = (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12);
+    g.syscall(Sysno::mknodat, &[-100i64 as u64, p, u64::from(mode), dev])
+}
+
+fn mount(g: &mut Guest, target: &str, flags: u64) -> i64 {
+    let (s, t, ty) = (g.cstr("x"), g.cstr(target), g.cstr("tmpfs"));
+    g.syscall(Sysno::mount, &[s, t, ty, flags, 0])
+}
+
+/// A device node opens its number's driver: `/dev/null`'s and `/dev/zero`'s numbers work
+/// under any name; a number no driver has opens `ENXIO` (only `O_PATH` takes it), as does a
+/// block device; on a `nodev` mount a device is `EACCES` (mount(2)); only root makes one.
+#[test]
+fn a_device_node_opens_its_numbers_driver() {
+    const MS_NODEV: u64 = 4;
+    run(|g| {
+        assert_eq!(mknod(g, "/data/null", S_IFCHR | 0o666, 1, 3), 0);
+        let (r, st) = g.stat("/data/null");
+        assert_eq!((r, st.kind(), st.rdev), (0, S_IFCHR, 0x103));
+        let fd = g.open("/data/null", O_RDWR);
+        assert!(fd >= 0, "{fd}");
+        assert_eq!(g.write_all(fd, b"gone"), 4);
+        assert_eq!(g.read_vec(fd, 16), b"");
+        g.close(fd);
+        assert_eq!(mknod(g, "/data/zero", S_IFCHR | 0o666, 1, 5), 0);
+        let fd = g.open("/data/zero", O_RDONLY);
+        assert_eq!(g.read_vec(fd, 4), [0; 4]);
+        g.close(fd);
+        // A number none has, and a minor number past 255.
+        assert_eq!(mknod(g, "/data/unknown", S_IFCHR | 0o666, 250, 300), 0);
+        assert_eq!(g.stat("/data/unknown").1.rdev & 0xfff00, 250 << 8);
+        assert_eq!(g.open("/data/unknown", O_RDONLY), -ENXIO);
+        let fd = g.open("/data/unknown", O_PATH);
+        assert!(fd >= 0, "{fd}");
+        g.close(fd);
+        assert_eq!(mknod(g, "/data/loop0", S_IFBLK | 0o660, 7, 0), 0);
+        assert_eq!(g.stat("/data/loop0").1.kind(), S_IFBLK);
+        assert_eq!(g.open("/data/loop0", O_RDONLY), -ENXIO);
+        // nodev: made, not opened.
+        assert_eq!(g.mkdir("/data/d", 0o755), 0);
+        assert_eq!(mount(g, "/data/d", MS_NODEV), 0);
+        assert_eq!(mknod(g, "/data/d/null", S_IFCHR | 0o666, 1, 3), 0);
+        assert_eq!(g.open("/data/d/null", O_RDWR), -EACCES);
+        assert_eq!(mknod(g, "/data/d/unknown", S_IFCHR | 0o666, 250, 7), 0);
+        assert_eq!(g.open("/data/d/unknown", O_RDWR), -EACCES);
+        let fd = g.open("/data/d/null", O_PATH);
+        assert!(fd >= 0, "{fd}");
+        g.close(fd);
+        // Only root makes a device; anyone a FIFO.
+        assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+        assert_eq!(mknod(g, "/tmp/null", S_IFCHR | 0o666, 1, 3), -EPERM);
+        assert_eq!(mknod(g, "/tmp/fifo", S_IFIFO | 0o666, 0, 0), 0);
+        g.exit(0);
+    });
+}
+
+/// A FIFO opened for reading and one opened for writing are the two ends of one pipe; the
+/// description is the FIFO's (`fstat`, `/proc/self/fd`); `O_RDWR` holds both ends; a writer
+/// that does not wait is `ENXIO` with no reader (fifo(7)).
+#[test]
+fn a_fifo_is_a_pipe_between_its_openers() {
+    run(|g| {
+        assert_eq!(mknod(g, "/data/f", S_IFIFO | 0o600, 0, 0), 0);
+        assert_eq!(g.open("/data/f", O_WRONLY | O_NONBLOCK), -ENXIO);
+        let r = g.open("/data/f", O_RDONLY | O_NONBLOCK);
+        assert!(r >= 0, "{r}");
+        let w = g.open("/data/f", O_WRONLY | O_NONBLOCK);
+        assert!(w >= 0, "{w}");
+        assert_eq!(g.write_all(w, b"through"), 7);
+        assert_eq!(g.read_vec(r, 16), b"through");
+        let st = g.stat("/data/f").1;
+        let (res, fst) = g.fstat(r);
+        assert_eq!((res, fst.ino, fst.kind()), (0, st.ino, S_IFIFO));
+        assert_eq!(g.readlink(&format!("/proc/self/fd/{r}")).1, b"/data/f");
+        g.close(w);
+        // The writer gone: end of file.
+        assert_eq!(g.read_vec(r, 16), b"");
+        g.close(r);
+        // Both ends in one description; its bytes go when it closes.
+        let rw = g.open("/data/f", O_RDWR);
+        assert!(rw >= 0, "{rw}");
+        assert_eq!(g.write_all(rw, b"self"), 4);
+        assert_eq!(g.read_vec(rw, 16), b"self");
+        assert_eq!(g.write_all(rw, b"left"), 4);
+        g.close(rw);
+        let r = g.open("/data/f", O_RDONLY | O_NONBLOCK);
+        assert_eq!(g.read_vec(r, 16), b"");
+        g.close(r);
+        g.exit(0);
+    });
+}
+
+/// Opens that wait meet: a reader waits for a writer and a writer for a reader, whichever
+/// comes first, in two processes.
+#[test]
+fn a_reader_and_a_writer_wait_for_each_other() {
+    run(|g| {
+        assert_eq!(mknod(g, "/data/f", S_IFIFO | 0o600, 0, 0), 0);
+        // The child writes first: its open waits for the parent's.
+        let child = g.fork(|c| {
+            let w = c.open("/data/f", O_WRONLY);
+            assert!(w >= 0, "{w}");
+            assert_eq!(c.write_all(w, b"from the child"), 14);
+        });
+        assert!(child > 0);
+        let r = g.open("/data/f", O_RDONLY);
+        assert!(r >= 0, "{r}");
+        let mut got = Vec::new();
+        loop {
+            let part = g.read_vec(r, 64);
+            if part.is_empty() {
+                break;
+            }
+            got.extend(part);
+        }
+        assert_eq!(got, b"from the child");
+        assert_eq!(g.wait4(child, 0).0, child);
+        g.close(r);
+        // The parent reads first this time; the child's open comes later.
+        let child = g.fork(|c| {
+            let r = c.open("/data/f", O_RDONLY);
+            assert!(r >= 0, "{r}");
+            assert_eq!(c.read_vec(r, 64), b"to the child");
+        });
+        let w = g.open("/data/f", O_WRONLY);
+        assert!(w >= 0, "{w}");
+        assert_eq!(g.write_all(w, b"to the child"), 12);
+        assert_eq!(g.wait4(child, 0).0, child);
+        g.close(w);
+        g.exit(0);
+    });
+}
+
+/// A FIFO open through a mount keeps it busy; one open for writing does not hold back a
+/// remount read-only, as it writes nothing of the file system.
+#[test]
+fn a_fifo_open_keeps_its_mount() {
+    const MS_REMOUNT: u64 = 32;
+    const MS_RDONLY: u64 = 1;
+    run(|g| {
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(mount(g, "/data/m", 0), 0);
+        assert_eq!(mknod(g, "/data/m/f", S_IFIFO | 0o600, 0, 0), 0);
+        let rw = g.open("/data/m/f", O_RDWR);
+        assert!(rw >= 0, "{rw}");
+        assert_eq!(mount(g, "/data/m", MS_REMOUNT | MS_RDONLY), 0);
+        let t = g.cstr("/data/m");
+        assert_eq!(g.syscall(Sysno::umount2, &[t, 0]), -EBUSY);
+        g.close(rw);
+        assert_eq!(g.syscall(Sysno::umount2, &[t, 0]), 0);
+        g.exit(0);
+    });
+}
+
+/// An open that waits and is cut short by a handled signal counts no more: a reader that
+/// comes after reads end of file (signal(7): `EINTR` without `SA_RESTART`). With
+/// `SA_RESTART` the open runs again after the handler and meets its partner.
+#[test]
+fn a_signal_ends_a_waiting_open() {
+    use wasmshim_linux_abi::consts::signal::{SA_RESTART, SIGUSR1};
+    run(|g| {
+        assert_eq!(mknod(g, "/data/f", S_IFIFO | 0o600, 0, 0), 0);
+        assert_eq!(g.handle(SIGUSR1, 0), 0);
+        let child = g.fork(|c| {
+            c.nanosleep(1_000_000);
+            assert_eq!(c.syscall(Sysno::kill, &[1, u64::from(SIGUSR1)]), 0);
+            c.nanosleep(1_000_000);
+            let r = c.open("/data/f", O_RDONLY | O_NONBLOCK);
+            assert!(r >= 0, "{r}");
+            let buf = c.alloc(8);
+            assert_eq!(c.read(r, buf, 8), 0, "no writer counts");
+        });
+        assert_eq!(g.open("/data/f", O_WRONLY), -EINTR);
+        assert_eq!(g.wait4(child, 0).0, child);
+
+        assert_eq!(g.handle(SIGUSR1, SA_RESTART), 0);
+        let child = g.fork(|c| {
+            c.nanosleep(1_000_000);
+            assert_eq!(c.syscall(Sysno::kill, &[1, u64::from(SIGUSR1)]), 0);
+            c.nanosleep(1_000_000);
+            let r = c.open("/data/f", O_RDONLY);
+            assert!(r >= 0, "{r}");
+            assert_eq!(c.read_vec(r, 16), b"restarted");
+        });
+        let w = g.open("/data/f", O_WRONLY);
+        assert!(w >= 0, "{w}");
+        assert_eq!(g.write_all(w, b"restarted"), 9);
+        assert_eq!(g.wait4(child, 0).0, child);
+        g.exit(0);
+    });
+}

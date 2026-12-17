@@ -1245,6 +1245,7 @@ pub struct Stat {
     pub nlink: u32,
     pub uid: u32,
     pub gid: u32,
+    pub rdev: u64,
     pub size: i64,
 }
 
@@ -1259,6 +1260,7 @@ impl Stat {
             nlink: u32_at(20),
             uid: u32_at(24),
             gid: u32_at(28),
+            rdev: u64_at(32),
             size: u64_at(48) as i64,
         }
     }
@@ -1329,4 +1331,5 @@ errnos!(
     ENOEXEC,
     ENOPROTOOPT,
     EOPNOTSUPP,
+    ENXIO,
 );

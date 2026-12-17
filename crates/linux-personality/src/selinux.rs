@@ -1171,6 +1171,12 @@ impl Kernel {
                 (self.sel_inode_sid(ino), class, self.sel_file_fields(ino))
             }
             // pipefs labels a pipe with its maker's context (`fs_use_task`): its sender's here.
+            // A named FIFO is its inode.
+            FileKind::Pipe { fifo: Some(at), .. } => (
+                self.sel_inode_sid(at.ino),
+                Class::FifoFile,
+                self.sel_file_fields(at.ino),
+            ),
             FileKind::Pipe { .. } => (fsid, Class::FifoFile, String::new()),
             // `/proc`, `/sys` and selinuxfs: `genfscon`, or the process a `/proc/<pid>` is.
             FileKind::Proc { .. } | FileKind::Selinux(_) => (

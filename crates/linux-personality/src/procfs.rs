@@ -582,6 +582,7 @@ impl Kernel {
                 let file = p.fds.borrow().get(fd).map_err(|_| Errno::ENOENT)?;
                 let f = file.borrow();
                 Ok(ProcNode::Link(match &f.kind {
+                    FileKind::Pipe { fifo: Some(_), .. } => f.path.clone(),
                     FileKind::Pipe { pipe, .. } => {
                         format!("pipe:[{}]", pipe.borrow().id).into_bytes()
                     }
