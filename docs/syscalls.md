@@ -169,8 +169,8 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `clock_nanosleep` | Sleeping on a CPU-time clock is `EOPNOTSUPP`. An absolute realtime deadline is converted to the monotonic clock once. |
 | `times` | Only `tms_utime`, counted for the whole machine. |
 | `getitimer`, `setitimer` | `ITIMER_REAL` fires; `ITIMER_VIRTUAL` and `ITIMER_PROF` are stored but never fire. |
-| `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete` | CPU-time timers are checked between slices, so they fire within one quantum. |
-| `timerfd_create`, `timerfd_settime`, `timerfd_gettime` | |
+| `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete` | CPU-time timers are checked between slices, so they fire within one quantum. The alarm clocks (`CLOCK_REALTIME_ALARM`, `CLOCK_BOOTTIME_ALARM`) need `CAP_WAKE_ALARM` (`EPERM`) and run as their plain clocks: this machine never suspends, so an alarm has nothing to wake. |
+| `timerfd_create`, `timerfd_settime`, `timerfd_gettime` | The alarm clocks as for `timer_create`. `TFD_TIMER_CANCEL_ON_SET` is taken and never fires: nothing can set the wall clock (`clock_settime`, `settimeofday`). |
 
 ## Sockets
 

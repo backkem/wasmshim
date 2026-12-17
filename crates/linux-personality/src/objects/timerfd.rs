@@ -2,11 +2,17 @@
 //!
 //! Expirations are computed lazily from the current time (no timer events exist): a blocked
 //! reader waits with a deadline at the next expiry and re-runs its `read` then.
+//!
+//! The alarm clocks (`CLOCK_REALTIME_ALARM`, `CLOCK_BOOTTIME_ALARM`) are their plain clocks: this
+//! machine never suspends, so an alarm has nothing to wake. `TFD_TIMER_CANCEL_ON_SET` is taken
+//! and never fires: nothing here can set the wall clock (`clock_settime` and `settimeofday` are
+//! refused).
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use wasmshim_linux_abi::Errno;
+use wasmshim_linux_abi::consts::capability::CAP_WAKE_ALARM;
 use wasmshim_linux_abi::consts::{clock, open};
 use wasmshim_linux_abi::structs::Timespec;
 
@@ -18,6 +24,7 @@ use crate::syscall::SysResult;
 use crate::uaccess::{read_array, write_bytes};
 
 const TFD_TIMER_ABSTIME: u64 = 1;
+const TFD_TIMER_CANCEL_ON_SET: u64 = 2;
 
 /// One timerfd. Times are monotonic nanoseconds.
 #[derive(Debug)]
@@ -72,15 +79,22 @@ impl TimerFd {
 }
 
 impl Kernel {
-    /// `timerfd_create(clockid, flags)`.
+    /// `timerfd_create(clockid, flags)`. An alarm clock needs `CAP_WAKE_ALARM` (`EPERM`).
     pub(crate) fn sys_timerfd_create(&mut self, tid: Tid, clockid: u64, flags: u64) -> SysResult {
         let realtime = match clockid {
-            clock::CLOCK_REALTIME => true,
-            clock::CLOCK_MONOTONIC | clock::CLOCK_BOOTTIME => false,
+            clock::CLOCK_REALTIME | clock::CLOCK_REALTIME_ALARM => true,
+            clock::CLOCK_MONOTONIC | clock::CLOCK_BOOTTIME | clock::CLOCK_BOOTTIME_ALARM => false,
             _ => return Err(Errno::EINVAL),
         };
         if flags & !(open::O_NONBLOCK | open::O_CLOEXEC) != 0 {
             return Err(Errno::EINVAL);
+        }
+        if matches!(
+            clockid,
+            clock::CLOCK_REALTIME_ALARM | clock::CLOCK_BOOTTIME_ALARM
+        ) && !self.capable(tid, CAP_WAKE_ALARM)
+        {
+            return Err(Errno::EPERM);
         }
         let id = self.new_object_id();
         let t = Rc::new(RefCell::new(TimerFd {
@@ -117,7 +131,7 @@ impl Kernel {
         out
     }
 
-    /// `timerfd_settime(fd, flags, new, old)`.
+    /// `timerfd_settime(fd, flags, new, old)`. `TFD_TIMER_CANCEL_ON_SET` is taken (see the module).
     pub(crate) fn sys_timerfd_settime(
         &mut self,
         tid: Tid,
@@ -127,6 +141,9 @@ impl Kernel {
         old: u64,
         host: &mut dyn Host,
     ) -> SysResult {
+        if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
+            return Err(Errno::EINVAL);
+        }
         let t = self.timerfd(tid, fd)?;
         let raw: [u8; 32] = read_array(self.mm(tid).borrow_mut().mem.as_mut(), new)?;
         let interval = Timespec::from_bytes(raw[..16].try_into().unwrap_or(&[0; 16]))

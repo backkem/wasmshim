@@ -3250,6 +3250,43 @@ pub(crate) mod tests {
         assert!(matches!(kind, FileKind::MntNs { ns: n } if n == ns));
     }
 
+    /// Armed timerfds on the alarm clocks round-trip: their clock's kind, next expiry, interval
+    /// and counts.
+    #[test]
+    fn armed_alarm_timerfds_round_trip() {
+        use wasmshim_linux_abi::consts::clock::{CLOCK_BOOTTIME_ALARM, CLOCK_REALTIME_ALARM};
+        let mut k = machine();
+        let pid = *k.procs.keys().next().unwrap();
+        let mut fds = Vec::new();
+        for (clock, next) in [(CLOCK_REALTIME_ALARM, 7_000), (CLOCK_BOOTTIME_ALARM, 9_000)] {
+            let fd = k
+                .sys_timerfd_create(pid, clock, 0)
+                .expect("an alarm timerfd") as i32;
+            let f = k.procs[&pid].fds.borrow().get(fd).unwrap();
+            let FileKind::TimerFd(t) = &f.borrow().kind else {
+                panic!("not a timerfd")
+            };
+            let mut t = t.borrow_mut();
+            (t.next, t.interval, t.ticks, t.total) = (Some(next), 500, 2, 3);
+            fds.push((fd, t.realtime, next));
+        }
+        let bytes = saved(&mut k);
+        let r = restored(&bytes).expect("restore");
+        for (fd, realtime, next) in fds {
+            let f = r.procs[&pid].fds.borrow().get(fd).unwrap();
+            let FileKind::TimerFd(t) = &f.borrow().kind else {
+                panic!("not a timerfd")
+            };
+            let t = t.borrow();
+            assert_eq!(
+                (t.realtime, t.next, t.interval, t.ticks, t.total),
+                (realtime, Some(next), 500, 2, 3)
+            );
+        }
+        let mut r = r;
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+    }
+
     /// A netlink socket, an inotify instance with a watch (and the kernel's
     /// watcher table) and file locks by a process and by a description round-trip.
     #[test]

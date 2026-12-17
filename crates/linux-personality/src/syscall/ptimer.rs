@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use wasmshim_kernel::checkpoint::{Ckpt, CkptError, Reader, Writer};
 
 use wasmshim_linux_abi::Errno;
+use wasmshim_linux_abi::consts::capability::CAP_WAKE_ALARM;
 use wasmshim_linux_abi::consts::{clock, signal};
 use wasmshim_linux_abi::structs::Timespec;
 
@@ -203,6 +204,9 @@ impl Kernel {
             | clock::CLOCK_MONOTONIC
             | clock::CLOCK_BOOTTIME
             | clock::CLOCK_TAI => TimerClock::Wall,
+            // The alarm clocks run as their plain clocks: this machine never suspends, so an alarm
+            // has nothing to wake. They need `CAP_WAKE_ALARM`, asked last (below).
+            clock::CLOCK_REALTIME_ALARM | clock::CLOCK_BOOTTIME_ALARM => TimerClock::Wall,
             clock::CLOCK_PROCESS_CPUTIME_ID => TimerClock::Cpu(None),
             clock::CLOCK_THREAD_CPUTIME_ID => TimerClock::Cpu(Some(tid)),
             _ => return Err(Errno::EINVAL),
@@ -234,6 +238,14 @@ impl Kernel {
         if timers.timers.len() >= MAX_TIMERS {
             return Err(Errno::EAGAIN);
         }
+        if matches!(
+            clk,
+            clock::CLOCK_REALTIME_ALARM | clock::CLOCK_BOOTTIME_ALARM
+        ) && !self.capable(tid, CAP_WAKE_ALARM)
+        {
+            return Err(Errno::EPERM);
+        }
+        let timers = self.timers_of(tid)?;
         let mut id = timers.next_id;
         while timers.timers.contains_key(&id) {
             id = id.checked_add(1).unwrap_or(0);
@@ -243,7 +255,10 @@ impl Kernel {
             id,
             PosixTimer {
                 clock,
-                realtime: matches!(clk, clock::CLOCK_REALTIME | clock::CLOCK_TAI),
+                realtime: matches!(
+                    clk,
+                    clock::CLOCK_REALTIME | clock::CLOCK_REALTIME_ALARM | clock::CLOCK_TAI
+                ),
                 notify,
                 // Without a `sigevent`, `si_value` is the timer id.
                 value: if explicit_value { value } else { id as u64 },
