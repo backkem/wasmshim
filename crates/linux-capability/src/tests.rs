@@ -230,10 +230,16 @@ fn file_capabilities_are_read_by_revision() {
     for n in 0..good.len() {
         assert!(file_caps(&good[..n]).is_err(), "every prefix is refused");
     }
-    assert!(writable_file_caps(&words(0x0200_0000, &[0; 4])));
-    assert!(writable_file_caps(&good));
-    assert!(!writable_file_caps(&words(0x0100_0000, &[0; 2])));
-    assert!(!writable_file_caps(&good[..20]));
+    let stored = |v: &[u8]| writable_file_caps(v).map(|s| s.as_bytes().to_vec());
+    let v2 = words(0x0200_0001, &[1, 2, 3, 4]);
+    assert_eq!(stored(&v2), Some(v2.clone()));
+    let other = words(0x0300_0001, &[1, 2, 3, 4, 1000]);
+    assert_eq!(stored(&other), Some(other.clone()), "another root's is kept");
+    // Root id 0 is this namespace's own root: stored as revision 2.
+    assert_eq!(stored(&words(0x0300_0001, &[1, 2, 3, 4, 0])), Some(v2));
+    assert_eq!(stored(&words(0x0100_0000, &[0; 2])), None);
+    assert_eq!(stored(&other[..20]), None);
+    assert_eq!(stored(&[]), None);
     // A malformed attribute fails the exec.
     let file = ExecFile {
         caps: Some(&[1, 2, 3]),

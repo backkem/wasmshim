@@ -380,11 +380,41 @@ pub fn file_caps(v: &[u8]) -> Result<Option<FileCaps>, Errno> {
     }))
 }
 
-/// Whether `setxattr` takes `v` as a `security.capability` value: revision 2 or 3, of its
-/// size. Revision 1 is read but never written.
-pub fn writable_file_caps(v: &[u8]) -> bool {
-    let rev = le32(v, 0) & VFS_CAP_REVISION_MASK;
-    (rev == VFS_CAP_REVISION_2 && v.len() == 20) || (rev == VFS_CAP_REVISION_3 && v.len() == 24)
+/// What `setxattr` stores for `v` as a `security.capability` value, or `None` for a value it
+/// refuses: only revisions 2 and 3, each of its size, are written (revision 1 is read but never
+/// written). A revision 3 value whose root id is 0 names this user namespace's own root, the only
+/// one there is, and is stored as revision 2, as Linux stores it.
+pub fn writable_file_caps(v: &[u8]) -> Option<FileCapsValue> {
+    let magic = le32(v, 0);
+    let rev = magic & VFS_CAP_REVISION_MASK;
+    let mut bytes = [0; 24];
+    let len = match (rev, v.len()) {
+        (VFS_CAP_REVISION_2, 20) => 20,
+        (VFS_CAP_REVISION_3, 24) if le32(v, 5) == 0 => {
+            let flags = magic & !VFS_CAP_REVISION_MASK;
+            bytes[..4].copy_from_slice(&(VFS_CAP_REVISION_2 | flags).to_le_bytes());
+            bytes[4..20].copy_from_slice(v.get(4..20)?);
+            return Some(FileCapsValue { bytes, len: 20 });
+        }
+        (VFS_CAP_REVISION_3, 24) => 24,
+        _ => return None,
+    };
+    bytes[..len].copy_from_slice(v.get(..len)?);
+    Some(FileCapsValue { bytes, len })
+}
+
+/// A `security.capability` value as `setxattr` stores it ([`writable_file_caps`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileCapsValue {
+    bytes: [u8; 24],
+    len: usize,
+}
+
+impl FileCapsValue {
+    /// The value's bytes: 20 for revision 2, 24 for revision 3.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.get(..self.len).unwrap_or(&self.bytes)
+    }
 }
 
 /// A process's user and group ids as `execve` reads and changes them.

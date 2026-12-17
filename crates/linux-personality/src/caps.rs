@@ -255,35 +255,40 @@ impl Kernel {
     /// Who may set or remove an attribute of the `security.` namespace: `security.capability`
     /// takes only a value of revision 2 or 3 (`EINVAL`) and needs `CAP_SETFCAP`; the others
     /// need `CAP_SYS_ADMIN`, but SELinux's label, which SELinux decides on when the feature is
-    /// built. `value` is `None` for a removal.
+    /// built. `value` is `None` for a removal. `Some` is the value to store in the place of the
+    /// one given: a revision 3 `security.capability` for root id 0 is stored as revision 2. An
+    /// empty value is passed on as given, as Linux converts only a value with bytes.
     pub(crate) fn security_xattr_write(
         &mut self,
         tid: Tid,
         name: &[u8],
         value: Option<&[u8]>,
-    ) -> Result<(), Errno> {
+    ) -> Result<Option<Vec<u8>>, Errno> {
         if !name.starts_with(b"security.") {
-            return Ok(());
+            return Ok(None);
         }
         if name == XATTR_NAME_CAPS {
-            let malformed = value.is_some_and(|v| {
-                !v.is_empty() && !wasmshim_linux_capability::writable_file_caps(v)
-            });
-            if malformed {
-                return Err(Errno::EINVAL);
-            }
+            let stored = match value {
+                Some(v) if !v.is_empty() => Some(
+                    wasmshim_linux_capability::writable_file_caps(v)
+                        .ok_or(Errno::EINVAL)?
+                        .as_bytes()
+                        .to_vec(),
+                ),
+                _ => None,
+            };
             if !self.capable(tid, CAP_SETFCAP) {
                 return Err(Errno::EPERM);
             }
-            return Ok(());
+            return Ok(stored);
         }
         if cfg!(feature = "selinux") && name == b"security.selinux" {
-            return Ok(());
+            return Ok(None);
         }
         if !self.capable(tid, CAP_SYS_ADMIN) {
             return Err(Errno::EPERM);
         }
-        Ok(())
+        Ok(None)
     }
 }
 

@@ -207,7 +207,9 @@ impl Kernel {
             _ => return Err(special_xattr(&name, true)),
         };
         self.xattr_check(tid, ino, &name, true)?;
-        self.security_xattr_write(tid, &name, Some(&data))?;
+        let data = self
+            .security_xattr_write(tid, &name, Some(&data))?
+            .unwrap_or(data);
         #[cfg(feature = "selinux")]
         let data = if name == crate::selinux::XATTR_NAME {
             self.sel_setxattr(tid, ino, &data, host)?.unwrap_or(data)

@@ -691,6 +691,15 @@ fn file_capabilities_at_exec() {
                 g.exit(0);
             });
         });
+        // One for this namespace's root (root id 0) is stored as revision 2.
+        let mut v30 = vfs_caps(true, boot, 0);
+        v30[3] = 3;
+        v30.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(setxattr(g, PROGRAM, "security.capability", &v30), 0);
+        let (p, n) = (g.cstr(PROGRAM), g.cstr("security.capability"));
+        let out = g.alloc(64);
+        assert_eq!(g.syscall(Sysno::getxattr, &[p, n, out, 64]), 20);
+        assert_eq!(g.bytes(out, 20), vfs_caps(true, boot, 0));
         // A malformed one is refused, and so is revision 1, which is read but not written.
         assert_eq!(
             setxattr(g, PROGRAM, "security.capability", &[1, 2, 3]),
