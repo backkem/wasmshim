@@ -67,9 +67,11 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// file's process, and after each local socket's reset its label and its peer's. 17: before an
 /// open generated file's bytes its key, which a read from its start makes again. 18: after the
 /// settings the uevents' sequence number and the loop devices' `nr_requests`, after a uevent
-/// socket's queue its `SO_PASSCRED`, receive buffer and unreported drop. One version for every
-/// build.
-pub const SNAPSHOT_VERSION: u64 = 18;
+/// socket's queue its `SO_PASSCRED`, receive buffer and unreported drop. 19: the feature bit 3
+/// (bpf(2)) and its section after the DRM display's, a description of a bpf(2) object, a pin in
+/// a bpf file system, a bpf file system's mount option `mode`, and bpf(2)'s settings under
+/// `/proc/sys` as an open file's. One version for every build.
+pub const SNAPSHOT_VERSION: u64 = 19;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -78,6 +80,9 @@ const BODY_SELINUX: u64 = 2;
 /// The body holds the DRM display's section (a build with the feature `drm` writes it once a
 /// display is attached).
 const BODY_DRM: u64 = 4;
+/// The body holds bpf(2)'s section (a build with the feature `bpf` writes it once its objects or
+/// settings are not those of a fresh machine).
+const BODY_BPF: u64 = 8;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
@@ -643,8 +648,6 @@ impl Saver<'_> {
 
     fn kind(&mut self, w: &mut Writer, k: &FileKind) -> Result<(), CkptError> {
         match k {
-            #[cfg(feature = "bpf")]
-            FileKind::Bpf { .. } => return Err(CkptError::new("a bpf(2) object's descriptor")),
             FileKind::Stdio(s) => {
                 0u8.save(w);
                 (*s as u8).save(w);
@@ -816,6 +819,11 @@ impl Saver<'_> {
             FileKind::DmaBuf(mem) => {
                 20u8.save(w);
                 self.mem_object(w, mem)?;
+            }
+            #[cfg(feature = "bpf")]
+            FileKind::Bpf { obj } => {
+                23u8.save(w);
+                obj.0.save(w);
             }
             #[cfg(feature = "drm")]
             FileKind::SyncFile { at } => {
@@ -1090,6 +1098,10 @@ struct Loader<'k> {
         crate::objects::unix::UnixName,
         std::rc::Weak<RefCell<crate::objects::unix::UnixSocket>>,
     )>,
+    /// The bpf(2) objects of the descriptions loaded, one for each description: each holds its
+    /// object once (none in a build without the feature `bpf`).
+    #[cfg_attr(not(feature = "bpf"), allow(dead_code))]
+    bpf_files: Vec<u32>,
     /// How many object definitions enclose the one being read.
     depth: u32,
 }
@@ -1417,6 +1429,14 @@ impl Loader<'_> {
             }
             #[cfg(feature = "drm")]
             21 => FileKind::SyncFile { at: Ckpt::load(r)? },
+            #[cfg(feature = "bpf")]
+            23 => {
+                let raw: u32 = Ckpt::load(r)?;
+                self.bpf_files.push(raw);
+                FileKind::Bpf {
+                    obj: wasmshim_linux_bpf::ObjId(raw),
+                }
+            }
             _ => return Err(CkptError::new("bad file kind")),
         })
     }
@@ -1674,6 +1694,16 @@ impl Kernel {
         // The DRM display is held once it is attached.
         #[cfg(feature = "drm")]
         let held = held | if self.drm.is_some() { BODY_DRM } else { 0 };
+        // bpf(2)'s objects and settings, once they are not a fresh machine's.
+        #[cfg(feature = "bpf")]
+        let bpf = self.bpf.encode();
+        #[cfg(feature = "bpf")]
+        let held = held
+            | if bpf != crate::bpf::new_bpf().encode() {
+                BODY_BPF
+            } else {
+                0
+            };
         held.save(&mut w);
         self.boot_id.save(&mut w);
         self.sysctl.save(&mut w);
@@ -1933,6 +1963,13 @@ impl Kernel {
             }
             w.bytes(&d.shown);
         }
+        // bpf(2) (with the feature, as the word says): its objects and settings. What holds
+        // them is saved where it is: each description of one (its file kind) and each pin (its
+        // inode).
+        #[cfg(feature = "bpf")]
+        if held & BODY_BPF != 0 {
+            w.bytes(&bpf);
+        }
         w.bytes(&seccomp);
         w.bytes(&cgroups);
         w.bytes(&roots);
@@ -2016,10 +2053,6 @@ impl Kernel {
                 add(what);
             }
         }
-        #[cfg(feature = "bpf")]
-        if !self.bpf.is_empty() {
-            add("bpf(2) objects");
-        }
         let mut seen = std::collections::BTreeSet::new();
         for p in self.procs.values() {
             if !seen.insert(Rc::as_ptr(&p.fds) as usize) {
@@ -2064,10 +2097,6 @@ impl Kernel {
             (!self.mqueues.is_empty(), "POSIX message queues"),
             (!self.loops.at_rest(), "loop devices in use"),
         ];
-        #[cfg(feature = "bpf")]
-        if !self.bpf.is_empty() {
-            return Err(unsupported("bpf(2) objects"));
-        }
         match checks.iter().find(|(bad, _)| *bad) {
             Some((_, what)) => Err(unsupported(what)),
             None => Ok(()),
@@ -2099,7 +2128,7 @@ impl Kernel {
         let r = &mut Reader::new(&snap.body);
         read_header(r)?;
         let held = u64::load(r)?;
-        if held & !(BODY_BINDER | BODY_SELINUX | BODY_DRM) != 0 {
+        if held & !(BODY_BINDER | BODY_SELINUX | BODY_DRM | BODY_BPF) != 0 {
             return Err(CkptError(format!(
                 "a checkpoint holding features this build does not know ({held:#x})"
             )));
@@ -2120,6 +2149,12 @@ impl Kernel {
             return Err(CkptError::new(
                 "a checkpoint holding a DRM display, which this build does not have (the feature \
                  `drm`)",
+            ));
+        }
+        if held & BODY_BPF != 0 && !cfg!(feature = "bpf") {
+            return Err(CkptError::new(
+                "a checkpoint holding bpf(2)'s objects, which this build does not have (the \
+                 feature `bpf`)",
             ));
         }
         k.boot_id = Ckpt::load(r)?;
@@ -2237,6 +2272,7 @@ impl Kernel {
             inet: Vec::new(),
             fifos: Vec::new(),
             names: Vec::new(),
+            bpf_files: Vec::new(),
             depth: 0,
         };
         let n = u64::load(r)?;
@@ -2540,6 +2576,24 @@ impl Kernel {
                 bufs,
                 shown,
             });
+        }
+        // bpf(2): its objects as untrusted bytes, then each description and pin loaded holds its
+        // object once; one that names an object there is not fails the load. A body without the
+        // section leaves a fresh machine's, which no description or pin can name.
+        #[cfg(feature = "bpf")]
+        {
+            if held & BODY_BPF != 0 {
+                k.bpf = wasmshim_linux_bpf::Bpf::decode(r.bytes()?, crate::bpf::limits())
+                    .map_err(|e| CkptError(format!("bpf(2)'s objects: {}", e.0)))?;
+            }
+            for raw in l.bpf_files.iter().copied().chain(l.vfs.pins()) {
+                let obj = wasmshim_linux_bpf::ObjId(raw);
+                if k.bpf.kind_of(obj).is_none() {
+                    return Err(CkptError::new("a bpf(2) descriptor or pin of no object"));
+                }
+                k.bpf.hold(obj);
+            }
+            k.bpf.settle();
         }
         if !l.pages.is_empty() {
             return Err(CkptError::new(
@@ -2896,7 +2950,7 @@ pub(crate) mod tests {
         assert_eq!(restored(&plain).unwrap().boot_id, None);
         k.boot_id = Some([7; 16]);
         assert_eq!(restored(&saved(&mut k)).unwrap().boot_id, Some([7; 16]));
-        let e = restored(&with_held(&plain, 8)).err().unwrap();
+        let e = restored(&with_held(&plain, 16)).err().unwrap();
         assert!(
             e.to_string().contains("features this build does not know"),
             "{e}"
@@ -2912,6 +2966,10 @@ pub(crate) mod tests {
         if !cfg!(feature = "drm") {
             let e = restored(&with_held(&plain, BODY_DRM)).err().unwrap();
             assert!(e.to_string().contains("holding a DRM display"), "{e}");
+        }
+        if !cfg!(feature = "bpf") {
+            let e = restored(&with_held(&plain, BODY_BPF)).err().unwrap();
+            assert!(e.to_string().contains("holding bpf(2)"), "{e}");
         }
     }
 
@@ -3079,6 +3137,7 @@ pub(crate) mod tests {
             inet: Vec::new(),
             fifos: Vec::new(),
             names: Vec::new(),
+            bpf_files: Vec::new(),
             depth: 0,
         };
         let e = l.file(&mut Reader::new(&bytes)).expect_err("refused");
@@ -3120,6 +3179,7 @@ pub(crate) mod tests {
                 inet: Vec::new(),
                 fifos: Vec::new(),
                 names: Vec::new(),
+                bpf_files: Vec::new(),
                 depth: 0,
             };
             // The body ends after the key, so even a good one fails, later.
@@ -4167,5 +4227,95 @@ pub(crate) mod tests {
             outcomes[0], outcomes[1],
             "the same frame, event and machine after"
         );
+    }
+
+    /// bpf(2)'s objects are kept by a checkpoint: a map with its element, held by a descriptor
+    /// and a pin, is there after a restore, read through the descriptor, and saved as the same
+    /// bytes. A pin of no object fails the load.
+    #[cfg(feature = "bpf")]
+    #[test]
+    fn bpf_objects_round_trip_with_their_descriptors_and_pins() {
+        struct Clock;
+        impl crate::host::Host for Clock {
+            fn monotonic_ns(&mut self) -> u64 {
+                5
+            }
+            fn realtime_ns(&mut self) -> u64 {
+                5
+            }
+            fn random(&mut self, buf: &mut [u8]) {
+                buf.fill(0);
+            }
+            fn stdout(&mut self, _: &[u8]) {}
+            fn stderr(&mut self, _: &[u8]) {}
+            fn stdin(&mut self, _: &mut [u8]) -> usize {
+                0
+            }
+            fn diag(&mut self, _: &str) {}
+        }
+        const ATTR: u64 = 0x10000;
+        const KEY: u64 = 0x10100;
+        const VALUE: u64 = 0x10200;
+        fn put(k: &Kernel, at: u64, data: &[u8]) {
+            k.procs[&1].mm.borrow_mut().mem.write(at, data).unwrap();
+        }
+        fn bpf(k: &mut Kernel, cmd: u64, attr: &[u8]) -> Result<u64, wasmshim_linux_abi::Errno> {
+            put(k, ATTR, attr);
+            k.sys_bpf(1, cmd, ATTR, attr.len() as u64, &mut Clock)
+        }
+        fn elem(fd: u64) -> Vec<u8> {
+            let mut a = vec![0u8; 32];
+            a[0..4].copy_from_slice(&(fd as u32).to_le_bytes());
+            a[8..16].copy_from_slice(&KEY.to_le_bytes());
+            a[16..24].copy_from_slice(&VALUE.to_le_bytes());
+            a
+        }
+
+        let mut k = machine();
+        let fresh = Snapshot::decode(&saved(&mut k)).unwrap().body;
+        assert_eq!(held_and_rest(&fresh).0 & BODY_BPF, 0, "a fresh machine's");
+        let mut a = vec![0u8; 72];
+        for (at, v) in [(0, 2u32), (4, 4), (8, 8), (12, 4)] {
+            a[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let fd = bpf(&mut k, 0, &a).unwrap();
+        put(&k, KEY, &1u32.to_le_bytes());
+        put(&k, VALUE, &42u64.to_le_bytes());
+        assert_eq!(bpf(&mut k, 2, &elem(fd)), Ok(0));
+        let FileKind::Bpf { obj } = k.procs[&1]
+            .fds
+            .borrow()
+            .get(fd as i32)
+            .unwrap()
+            .borrow()
+            .kind
+        else {
+            panic!("not a bpf object")
+        };
+        let now = wasmshim_linux_abi::structs::Timespec::from_nanos(5);
+        k.vfs
+            .mkpin(crate::vfs::ROOT, b"pin", 0o600, obj.0, now)
+            .unwrap();
+        k.bpf.hold(obj);
+        let bytes = saved(&mut k);
+        let body = Snapshot::decode(&bytes).unwrap().body;
+        assert_eq!(held_and_rest(&body).0 & BODY_BPF, BODY_BPF);
+
+        let mut back = restored(&bytes).unwrap();
+        assert_eq!(back.bpf.refs_of(obj), Some(2), "the descriptor and the pin");
+        put(&back, VALUE, &[0; 8]);
+        assert_eq!(bpf(&mut back, 1, &elem(fd)), Ok(0));
+        let mut v = [0u8; 8];
+        back.procs[&1].mm.borrow().mem.read(VALUE, &mut v).unwrap();
+        assert_eq!(u64::from_le_bytes(v), 42);
+        put(&back, VALUE, &42u64.to_le_bytes());
+        assert_eq!(saved(&mut back), bytes);
+
+        // A pin of an object there is not.
+        k.vfs
+            .mkpin(crate::vfs::ROOT, b"stray", 0o600, 999, now)
+            .unwrap();
+        let e = restored(&saved(&mut k)).err().unwrap();
+        assert!(e.to_string().contains("of no object"), "{e}");
     }
 }

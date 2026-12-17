@@ -32,10 +32,15 @@ const CAP_BPF: u32 = 39;
 /// The bytes the objects may declare in all.
 const BPF_BYTES: u64 = 256 << 20;
 
+/// What the objects may hold.
+pub(crate) fn limits() -> wasmshim_linux_bpf::Limits {
+    wasmshim_linux_bpf::Limits { bytes: BPF_BYTES }
+}
+
 /// A fresh machine's objects: none.
 pub(crate) fn new_bpf() -> Bpf {
     // One possible CPU, as sysfs says.
-    Bpf::new(wasmshim_linux_bpf::Limits { bytes: BPF_BYTES }, 1)
+    Bpf::new(limits(), 1)
 }
 
 /// What a command reads and writes of its caller.

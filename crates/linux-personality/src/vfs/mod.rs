@@ -940,6 +940,15 @@ impl Vfs {
         std::mem::take(&mut self.dropped_pins)
     }
 
+    /// The objects of the pins there are, one for each pin.
+    #[cfg(feature = "bpf")]
+    pub(crate) fn pins(&self) -> impl Iterator<Item = u32> + '_ {
+        self.inodes.values().filter_map(|i| match i.node {
+            Node::Bpf(o) => Some(o),
+            _ => None,
+        })
+    }
+
     /// `mknod` of a FIFO or a device (`ty` its type, `rdev` its number): a node like those of
     /// the image.
     pub(crate) fn mknod(
