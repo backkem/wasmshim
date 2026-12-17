@@ -25,8 +25,8 @@ cargo run --release -p wasmshim-run -- --image target/images/alpine-busybox.tar 
 A number that is not in the asm-generic table at all prints as `syscall_<n>`. With threads,
 the label is `[pid:tid]`.
 
-These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`, `bpf`,
-`cachestat`, `clock_adjtime`, `clone3` (explicitly; C libraries fall back to `clone`),
+These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`, `bpf` (but
+with the `bpf` feature, [design/bpf.md](design/bpf.md)), `cachestat`, `clock_adjtime`, `clone3` (explicitly; C libraries fall back to `clone`),
 `delete_module`, `fanotify_init`, `fanotify_mark`, `finit_module`, `fsconfig`,
 `fsmount`, `fsopen`, `fspick`, `futex_requeue`, `futex_wait`, `futex_waitv`, `futex_wake`,
 `get_mempolicy`, `get_robust_list`, `init_module`, `io_uring_enter`, `io_uring_register`,
@@ -48,7 +48,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 |---|---|
 | `openat` | `O_TMPFILE` is `EOPNOTSUPP`. Paths under `/proc` and `/sys` are generated, not read from the VFS; a path through one of `/proc`'s magic links (`/proc/self/fd/<n>/name`) goes on in the file the link stands for, in this call and every other that takes a path ([personality.md](design/personality.md#proc-and-sys)). |
 | `openat2` | Its `RESOLVE_*` rules hold for the whole walk, in `/proc` and `/sys` as in the VFS ([personality.md](design/personality.md#proc-and-sys)). |
-| `mount`, `umount2` | `tmpfs`, `proc`, `sysfs`, `devpts`, `cgroup2` ([design/cgroup.md](design/cgroup.md)), and with their features binderfs ([design/binder.md](design/binder.md)), selinuxfs ([design/selinux.md](design/selinux.md)) and `ext4`, read-only from a loop device; `MS_BIND` of a directory, with `MS_REC` the mounts under it (a bind of any other file is `EINVAL`); `MS_MOVE`; `MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE` and `MS_UNBINDABLE`, mounts, binds, moves and unmounts propagated between peers and to slaves, in the caller's mount namespace ([personality.md](design/personality.md#files-and-the-vfs), [design/mount-namespaces.md](design/mount-namespaces.md)). |
+| `mount`, `umount2` | `tmpfs`, `proc`, `sysfs`, `devpts`, `cgroup2` ([design/cgroup.md](design/cgroup.md)), and with their features binderfs ([design/binder.md](design/binder.md)), selinuxfs ([design/selinux.md](design/selinux.md)), the bpf file system ([design/bpf.md](design/bpf.md)) and `ext4`, read-only from a loop device; `MS_BIND` of a directory, with `MS_REC` the mounts under it (a bind of any other file is `EINVAL`); `MS_MOVE`; `MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE` and `MS_UNBINDABLE`, mounts, binds, moves and unmounts propagated between peers and to slaves, in the caller's mount namespace ([personality.md](design/personality.md#files-and-the-vfs), [design/mount-namespaces.md](design/mount-namespaces.md)). |
 | `close` | |
 | `close_range` | `CLOSE_RANGE_CLOEXEC` honoured; other flags ignored. |
 | `read`, `write`, `readv`, `writev` | |
@@ -62,7 +62,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `pipe2` | A blocking write larger than `PIPE_BUF` (4096) returns a short count instead of blocking. |
 | `getdents64` | |
 | `newfstatat`, `fstat`, `statx` | |
-| `statfs`, `fstatfs` | The file system the path is on: its type's magic number, a tmpfs's size and use, the mount's flags; fixed tmpfs-like values for the image's file system ([personality.md](design/personality.md#files-and-the-vfs)). With the `selinux` feature, `SELINUX_MAGIC` under a mounted `/sys/fs/selinux` ([design/selinux.md](design/selinux.md)). |
+| `statfs`, `fstatfs` | The file system the path is on: its type's magic number, a tmpfs's size and use, the mount's flags; fixed tmpfs-like values for the image's file system ([personality.md](design/personality.md#files-and-the-vfs)). With the `selinux` feature, `SELINUX_MAGIC` under a mounted `/sys/fs/selinux` ([design/selinux.md](design/selinux.md)). With the `bpf` feature, `BPF_FS_MAGIC` in a mount of `bpf`. |
 | `readlinkat` | |
 | `faccessat`, `faccessat2` | The caller is root; only the execute bit is checked. |
 | `mkdirat` | |
@@ -186,7 +186,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `recvfrom` | |
 | `recvmsg`, `recvmmsg` | |
 | `shutdown`, `getsockopt` | |
-| `setsockopt` | `SO_RCVTIMEO`/`SO_SNDTIMEO` honoured, integer options remembered for `getsockopt`. A level the socket has no options at is refused (`EOPNOTSUPP` on `AF_UNIX`, `ENOPROTOOPT` otherwise); at the other levels every option is accepted, on local sockets without effect (multicast joins included). On a uevent socket `SO_RCVBUF`, `SO_RCVBUFFORCE` (`CAP_NET_ADMIN`) and `SO_PASSCRED` are kept and acted on ([personality.md](design/personality.md#devices-in-sys-and-their-uevents)). |
+| `setsockopt` | `SO_RCVTIMEO`/`SO_SNDTIMEO` honoured, integer options remembered for `getsockopt`. A level the socket has no options at is refused (`EOPNOTSUPP` on `AF_UNIX`, `ENOPROTOOPT` otherwise); at the other levels every option is accepted, on local sockets without effect (multicast joins included). On a uevent socket `SO_RCVBUF`, `SO_RCVBUFFORCE` (`CAP_NET_ADMIN`) and `SO_PASSCRED` are kept and acted on ([personality.md](design/personality.md#devices-in-sys-and-their-uevents)). With the `bpf` feature, `SO_ATTACH_BPF` and `SO_ATTACH_REUSEPORT_EBPF` on a socket of any family are refused (`EOPNOTSUPP` for a socket filter program, `EINVAL` for another, [design/bpf.md](design/bpf.md#attaching)). |
 
 ## Polling and event objects
 
@@ -217,3 +217,4 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `getrandom` | From the host's (seeded) entropy; never blocks; at most 16 MiB per call. |
 | `uname` | `sysname` `Linux`; node name, release and version from the configuration; machine `aarch64`. |
 | `sysinfo` | Uptime from the monotonic clock; fixed 4 GiB total and 3 GiB free memory. |
+| `bpf` | With the `bpf` feature: maps, BTF and programs made, loaded, pinned in a mount of `bpf` and got again; every attach refused, and no program runs ([design/bpf.md](design/bpf.md)). Without it `ENOSYS`. |

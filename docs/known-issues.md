@@ -39,6 +39,9 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   `ESPIPE`.
 - **`setsockopt` with a length above four bytes** for an integer option is accepted and not
   stored; **`getsockopt(SO_ERROR)`** clears the error before it checks the length.
+- **`SO_ATTACH_FILTER`** (a classic BPF filter on a socket) is accepted and ignored: the socket
+  gets every packet the filter would have dropped. With the `bpf` feature, `SO_ATTACH_BPF` is
+  refused instead ([design/bpf.md](design/bpf.md#attaching)).
 - **`kill(-1)` and `kill(-pgid)` do not count zombies**, so they can return `ESRCH` where Linux
   returns success.
 - **Netlink:** a malformed message is answered with an error where Linux drops it, and the

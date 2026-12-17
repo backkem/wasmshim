@@ -171,6 +171,17 @@ A node that asks for its sender's context (`FLAT_BINDER_FLAG_TXN_SECURITY_CTX`) 
 sender's, with its NUL. With `binder` alone the hooks allow and every sender's context is
 `kernel`, as before.
 
+### bpf
+
+With `bpf` as well, the class `bpf` ([bpf.md](bpf.md#who-may)):
+
+- `bpf:map_create` and `bpf:prog_load`, of the caller against itself;
+- `bpf:map_read` and `bpf:map_write` as asked for a map, `bpf:prog_run` for a program, whenever a
+  descriptor of one is made for a process or passed to one through binder (in place of the
+  file's checks), against the object's label: the SID of the process that made it.
+
+A refusal is `EACCES`. A policy without the class decides as its `handle_unknown` says.
+
 ### The log
 
 A decision the policy audits is written to the kernel's log (`/dev/kmsg`, `dmesg`) as Linux's

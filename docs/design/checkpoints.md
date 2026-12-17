@@ -22,7 +22,7 @@ snapshot::Snapshot            container: kind, version, meta, body, content-addr
 
 **The container** ([`wasmshim-snapshot`](../../crates/snapshot/src/lib.rs)) is one deterministic CBOR map
 ([`wasmshim-cbor`](../../crates/det-cbor/src/lib.rs)): `format`, `kind` (`"linux"`), `version` (the
-body's version, 15 for Linux, with or without a feature), `meta` (text keys, scalar values: what the state is valid for),
+body's version, 19 for Linux, with or without a feature), `meta` (text keys, scalar values: what the state is valid for),
 `body`, `pages` (`[key, digest]` pairs in increasing key order) and `chunks` (digest to bytes).
 A chunk is named by the SHA-256 of its bytes, so equal pages are stored once.
 `Snapshot::id` is the SHA-256 of the manifest (everything but the chunks): the same whether the
@@ -84,6 +84,11 @@ sync files and uevent sockets are descriptor kinds and a device's buffer a memor
 tag of their own, which a body without them never holds, so the version stays. A thread in a
 blocking commit waits as any thread waits (it returns 0 at the vblank, the commit made); one in
 `WAIT_VBLANK` runs its call again, the device's note of the call kept with its state.
+With the `bpf` feature (bit 3, body version 19) it holds bpf(2)'s section after the display's,
+once its objects or settings are not a fresh machine's: the objects as `wasmshim-linux-bpf`
+encodes them, read back as untrusted and every program checked and translated again; a
+description of an object is a descriptor kind of its own and a pin a node of the file system, and
+each holds its object once on restore ([bpf.md](bpf.md#checkpoints)).
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 
@@ -96,7 +101,8 @@ mapped shared and memfds (including ones unlinked while mapped); SysV shared mem
 contexts; file locks; netlink sockets (route and uevent); binder devices with everything the driver
 holds (with the `binder` feature); SELinux's policy, contexts, selinuxfs and its open files (with
 the `selinux` feature); the DRM display with its device's state, buffers, dma-bufs and sync files
-(with the `drm` feature); HID devices and framebuffers with their pending frames; local sockets
+(with the `drm` feature); bpf(2)'s maps, programs, BTF, descriptors and pins (with the `bpf`
+feature); HID devices and framebuffers with their pending frames; local sockets
 (`AF_UNIX`, and loopback `AF_INET`/`AF_INET6`) unconnected, listening or connected, with queued
 bytes, datagrams and unaccepted connections; and provider sockets that are idle or listening with
 nothing queued, together with the provider's own record (`Network::checkpoint`,
