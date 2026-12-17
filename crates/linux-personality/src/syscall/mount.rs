@@ -267,6 +267,10 @@ impl Kernel {
     fn mount_target(&self, tid: Tid, target: u64) -> Result<Target, Errno> {
         let path = self.read_path_arg(tid, target)?;
         let place = self.find_at(tid, at::AT_FDCWD as u64, &path, true)?;
+        // A mount out of the tree takes no mount (EINVAL).
+        if !self.vfs.mounts.attached(place.mnt()) {
+            return Err(Errno::EINVAL);
+        }
         if let Some(at) = self.loc_of(&place) {
             if !self.vfs.inode(at.ino).is_dir() {
                 return Err(Errno::ENOTDIR);
@@ -295,12 +299,12 @@ impl Kernel {
     }
 
     /// The mount root `target` names, for a remount or an unmount: `EINVAL` for a place that
-    /// is no mount's root.
+    /// is no mount's root, or the root of a mount out of the tree (detached).
     fn mount_root_at(&self, tid: Tid, target: u64, follow: bool) -> Result<Loc, Errno> {
         let path = self.read_path_arg(tid, target)?;
         let place = self.find_at(tid, at::AT_FDCWD as u64, &path, follow)?;
         let at = self.loc_of(&place).ok_or(Errno::EINVAL)?;
-        if !self.vfs.mounts.is_mount_root(at) {
+        if !self.vfs.mounts.is_mount_root(at) || !self.vfs.mounts.attached(at.mnt) {
             return Err(Errno::EINVAL);
         }
         Ok(at)
@@ -424,9 +428,6 @@ impl Kernel {
     /// superblock and options of its type, and the mount's flags with them.
     fn remount(&mut self, tid: Tid, target: u64, ms: u64, data: &[u8]) -> SysResult {
         let at = self.mount_root_at(tid, target, true)?;
-        if !self.vfs.mounts.is_mount_root(at) {
-            return Err(Errno::EINVAL);
-        }
         let Some(m) = self.vfs.mounts.get(at.mnt).cloned() else {
             return Err(Errno::EINVAL);
         };
@@ -486,9 +487,6 @@ impl Kernel {
             return Err(Errno::EPERM);
         }
         let at = self.mount_root_at(tid, target, flags & UMOUNT_NOFOLLOW == 0)?;
-        if !self.vfs.mounts.is_mount_root(at) {
-            return Err(Errno::EINVAL);
-        }
         if at.mnt == ROOT_MNT {
             return Err(Errno::EBUSY);
         }

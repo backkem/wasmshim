@@ -953,3 +953,22 @@ fn a_nosymfollow_mount_follows_no_link() {
         g.exit(0);
     });
 }
+
+/// A mount unmounted lazily from inside is out of the tree: it is no longer unmounted, and
+/// nothing is mounted in it (`EINVAL`).
+#[test]
+fn a_detached_mount_takes_no_mount() {
+    run(|g| {
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, ""), 0);
+        assert_eq!(g.mkdir("/data/m/sub", 0o755), 0);
+        let p = g.cstr("/data/m");
+        assert_eq!(g.syscall(Sysno::chdir, &[p]), 0);
+        assert_eq!(umount(g, "/data/m", MNT_DETACH), 0);
+        assert_eq!(umount(g, ".", 0), -EINVAL);
+        assert_eq!(mount(g, "x", ".", "tmpfs", 0, ""), -EINVAL);
+        assert_eq!(mount(g, "x", "sub", "tmpfs", 0, ""), -EINVAL);
+        assert_eq!(mount(g, "x", ".", "tmpfs", MS_REMOUNT, ""), -EINVAL);
+        g.exit(0);
+    });
+}

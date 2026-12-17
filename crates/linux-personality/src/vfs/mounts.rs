@@ -912,15 +912,15 @@ impl Mounts {
                     && *sb == root_sb() => {}
             _ => return bad("no root mount"),
         }
-        // Every chain of parents ends at the root mount or a detached one. Each mount is
-        // walked from once: a chain stops at a mount already known to end well, so the whole
-        // check is linear in the mounts; a chain longer than the table is a cycle.
-        let mut ends: BTreeSet<MntId> = mounts
-            .iter()
-            .filter(|(id, m)| m.parent == **id)
-            .map(|(&id, _)| id)
-            .collect();
-        for &id in mounts.keys() {
+        // A detached mount is its own parent, and nothing is mounted in it; every other
+        // chain of parents ends at the root mount. Each mount is walked from once: a chain
+        // stops at a mount already known to end well, so the whole check is linear in the
+        // mounts; a chain longer than the table is a cycle.
+        let mut ends: BTreeSet<MntId> = BTreeSet::from([ROOT_MNT]);
+        for (&id, m) in &mounts {
+            if m.parent == id {
+                continue;
+            }
             let mut chain = Vec::new();
             let mut p = id;
             while !ends.contains(&p) {
@@ -929,6 +929,7 @@ impl Mounts {
                 }
                 chain.push(p);
                 p = match mounts.get(&p) {
+                    Some(m) if m.parent == p => return bad("a mount under a detached mount"),
                     Some(m) => m.parent,
                     None => return bad("a mount's parent is not there"),
                 };
@@ -1202,6 +1203,15 @@ mod tests {
         let mut m = fine();
         m.detach(2);
         assert_eq!(load(&saved(&m), &known), Ok(m.clone()));
+        // Nothing is mounted in a detached mount.
+        let mut child = m.mounts[&2].clone();
+        child.parent = 2;
+        child.point = Point::Ino(100);
+        m.mounts.insert(3, child);
+        assert_eq!(
+            load(&saved(&m), &known),
+            Err(CkptError::new("a mount under a detached mount"))
+        );
         // A mountpoint in a generated directory: only in a generated mount, by a normal key.
         let gen_table = |key: &[u8], kind| {
             let mut m = fine();
