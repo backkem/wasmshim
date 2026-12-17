@@ -821,7 +821,7 @@ fn a_nosuid_mount_holds_back_a_transition() {
         assert_eq!(remount(g, MS_NOSUID), 0);
         g.execve("/bin/prog", &["prog"], move |g| {
             // The policy's transition to init fell back: the program runs as the kernel.
-            assert_eq!(read_all(g, "/proc/self/attr/current"), b"u:r:kernel:s0 ");
+            assert_eq!(read_all(g, "/proc/self/attr/current"), b"u:r:kernel:s0\0");
             // Asked for, the same domain is refused.
             assert_eq!(put(g, "/proc/self/attr/exec", b"u:r:init:s0"), 11);
             assert_eq!(g.execve("/bin/prog", &["prog"], |g| g.exit(9)), EACCES);
@@ -838,7 +838,7 @@ fn a_nosuid_mount_holds_back_a_transition() {
             s.rules.push((1, 2, class, 1, 0b10));
             load_policy(g, &write(&s));
             g.execve("/bin/prog", &["prog"], |g| {
-                assert_eq!(read_all(g, "/proc/self/attr/current"), b"u:r:init:s0 ");
+                assert_eq!(read_all(g, "/proc/self/attr/current"), b"u:r:init:s0\0");
                 g.exit(0);
             });
             unreachable!();
