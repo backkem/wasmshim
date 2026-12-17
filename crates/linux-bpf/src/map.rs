@@ -346,10 +346,13 @@ impl Map {
         } else {
             1
         };
-        let n = n
-            .checked_next_multiple_of(lists)
-            .unwrap_or(n - n % lists)
-            .max(lists);
+        let n = if lists > 1 {
+            n.checked_next_multiple_of(lists)
+                .unwrap_or(n - n % lists)
+                .max(lists)
+        } else {
+            n
+        };
         Ok(Self {
             ty,
             key_size: k,

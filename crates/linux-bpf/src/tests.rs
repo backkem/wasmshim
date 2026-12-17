@@ -711,6 +711,8 @@ fn storage_maps_need_their_types() {
     );
     let bad = a.u32(56, 2);
     assert_eq!(w.call(cmd::MAP_CREATE, &bad.0), Err(Errno::EINVAL));
+    // Made with no entries, it keeps none, and reads back from a checkpoint.
+    w.checkpoint();
 }
 
 #[test]
