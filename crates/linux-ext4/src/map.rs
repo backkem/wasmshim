@@ -48,11 +48,23 @@ impl Map {
         Ok(Self { runs })
     }
 
-    /// Where logical block `logical` lies, if it is written.
-    pub(crate) fn find(&self, logical: u64) -> Option<u64> {
+    /// Where logical block `logical` lies (`Some`), or that it is a hole (`None`), and how
+    /// many blocks from it on are alike: contiguous on the image, or a hole.
+    pub(crate) fn find(&self, logical: u64) -> (Option<u64>, u64) {
         let i = self.runs.partition_point(|r| r.logical <= logical);
-        let r = self.runs.get(i.checked_sub(1)?)?;
-        (logical - r.logical < r.len).then(|| r.physical + (logical - r.logical))
+        if let Some(r) = i.checked_sub(1).and_then(|i| self.runs.get(i))
+            && logical - r.logical < r.len
+        {
+            let into = logical - r.logical;
+            return (Some(r.physical + into), r.len - into);
+        }
+        let next = self.runs.get(i).map_or(u64::MAX, |r| r.logical);
+        (None, next - logical)
+    }
+
+    /// How many runs it holds.
+    pub(crate) fn runs(&self) -> usize {
+        self.runs.len()
     }
 }
 

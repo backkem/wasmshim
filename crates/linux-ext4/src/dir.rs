@@ -3,6 +3,7 @@
 //! read as the plain directory it also is.
 
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 
 use crate::feature::{INCOMPAT_FILETYPE, INCOMPAT_LARGEDIR};
 use crate::{Error, Ext4, Inode, Source, u16_at, u32_at};
@@ -14,8 +15,12 @@ pub struct DirEntry {
     pub ino: u32,
 }
 
-/// Directory `inode`'s entries but `.` and `..`.
-pub(crate) fn read<S: Source>(fs: &Ext4<S>, inode: &Inode) -> Result<Vec<DirEntry>, Error> {
+/// Hands `visit` directory `inode`'s entries but `.` and `..`, until it breaks.
+pub(crate) fn visit<S: Source, T>(
+    fs: &Ext4<S>,
+    inode: &Inode,
+    mut visit: impl FnMut(&[u8], u32) -> ControlFlow<T>,
+) -> Result<Option<T>, Error> {
     let bs = fs.sb.block_size;
     // Without large directories the size's high half was ext2's `i_dir_acl`.
     let size = if fs.sb.incompat & INCOMPAT_LARGEDIR != 0 {
@@ -23,24 +28,32 @@ pub(crate) fn read<S: Source>(fs: &Ext4<S>, inode: &Inode) -> Result<Vec<DirEntr
     } else {
         inode.size & 0xffff_ffff
     };
-    if size % u64::from(bs) != 0 {
+    // A directory has no holes: it cannot have more blocks than the image.
+    if size % u64::from(bs) != 0 || size / u64::from(bs) > fs.sb.blocks {
         return Err(Error::Corrupt("a directory's size"));
     }
     let typed = fs.sb.incompat & INCOMPAT_FILETYPE != 0;
     let map = fs.map(inode)?;
-    let mut out = Vec::new();
     for logical in 0..size / u64::from(bs) {
         let physical = map
             .find(logical)
+            .0
             .ok_or(Error::Corrupt("a hole in a directory"))?;
         let block = fs.block(physical)?;
-        entries(&block, typed, fs.sb.inodes, &mut out)?;
+        if let ControlFlow::Break(t) = entries(&block, typed, fs.sb.inodes, &mut visit)? {
+            return Ok(Some(t));
+        }
     }
-    Ok(out)
+    Ok(None)
 }
 
-/// One block's entries, appended to `out`.
-fn entries(block: &[u8], typed: bool, inodes: u32, out: &mut Vec<DirEntry>) -> Result<(), Error> {
+/// One block's entries, handed to `visit` until it breaks.
+fn entries<T>(
+    block: &[u8],
+    typed: bool,
+    inodes: u32,
+    visit: &mut impl FnMut(&[u8], u32) -> ControlFlow<T>,
+) -> Result<ControlFlow<T>, Error> {
     let bad = |what| Error::Corrupt(what);
     let mut at = 0;
     while at + 8 <= block.len() {
@@ -68,14 +81,14 @@ fn entries(block: &[u8], typed: bool, inodes: u32, out: &mut Vec<DirEntry>) -> R
                 return Err(bad("a directory entry's inode"));
             }
             let name = &block[at + 8..at + 8 + name_len];
-            if name != b"." && name != b".." {
-                out.push(DirEntry {
-                    name: name.to_vec(),
-                    ino,
-                });
+            if name != b"."
+                && name != b".."
+                && let ControlFlow::Break(t) = visit(name, ino)
+            {
+                return Ok(ControlFlow::Break(t));
             }
         }
         at += rec_len;
     }
-    Ok(())
+    Ok(ControlFlow::Continue(()))
 }

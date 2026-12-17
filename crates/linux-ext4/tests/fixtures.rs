@@ -328,3 +328,62 @@ fn damaged_images_give_errors_in_bounded_reads() {
         assert!(listed > 0 && refused > 0, "{name}");
     }
 }
+
+/// Where inode `ino` of group 0 lies in an image with 32-byte descriptors.
+fn inode_at(bytes: &[u8], ino: usize) -> usize {
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let bs = 1024 << word(1024 + 0x18);
+    let inode_size = u16::from_le_bytes([bytes[1024 + 0x58], bytes[1024 + 0x59]]) as usize;
+    let descs = (word(1024 + 0x14) + 1) * bs;
+    word(descs + 8) * bs + (ino - 1) * inode_size
+}
+
+/// A directory whose extents map many logical blocks onto one: refused when its size is beyond
+/// the image's blocks, read in bounded reads when it is not.
+#[test]
+fn a_directory_of_one_block_repeated() {
+    let mut bytes = image("plain1k");
+    let fs = open(bytes.clone()).unwrap();
+    let d = fs.lookup(ROOT, b"d").unwrap() as usize;
+    let names = fs.read_dir(d as u32).unwrap();
+    drop(fs);
+    let at = inode_at(&bytes, d);
+    let root = at + 0x28;
+    // The directory's one extent: its block.
+    let block = u32::from_le_bytes(bytes[root + 20..root + 24].try_into().unwrap());
+    // A root of depth 1 with one index to a leaf in a free block, of 84 extents of one block
+    // each, all at `block`.
+    let leaf = 2000usize;
+    let mut node = vec![0u8; 1024];
+    node[..8].copy_from_slice(&[0x0a, 0xf3, 84, 0, 84, 0, 0, 0]);
+    for i in 0..84 {
+        let e = 12 + i * 12;
+        node[e..e + 4].copy_from_slice(&(i as u32).to_le_bytes());
+        node[e + 4..e + 6].copy_from_slice(&1u16.to_le_bytes());
+        node[e + 8..e + 12].copy_from_slice(&block.to_le_bytes());
+    }
+    bytes[leaf * 1024..(leaf + 1) * 1024].copy_from_slice(&node);
+    let mut index = [0u8; 60];
+    index[..8].copy_from_slice(&[0x0a, 0xf3, 1, 0, 4, 0, 1, 0]);
+    index[16..20].copy_from_slice(&(leaf as u32).to_le_bytes());
+    bytes[root..root + 60].copy_from_slice(&index);
+    let size =
+        |bytes: &mut Vec<u8>, n: u32| bytes[at + 4..at + 8].copy_from_slice(&n.to_le_bytes());
+    size(&mut bytes, 84 * 1024);
+    let fs = open(bytes.clone()).unwrap();
+    let before = fs.source().reads.get();
+    let got = fs.read_dir(d as u32).unwrap();
+    assert_eq!(got.len(), 84 * names.len());
+    assert!(fs.source().reads.get() - before < 100);
+    // 4 GiB less a block: more blocks than the image has.
+    size(&mut bytes, u32::MAX - 1023);
+    let fs = open(bytes).unwrap();
+    assert_eq!(
+        fs.read_dir(d as u32),
+        Err(Error::Corrupt("a directory's size"))
+    );
+    assert_eq!(
+        fs.lookup(d as u32, b"blob"),
+        Err(Error::Corrupt("a directory's size"))
+    );
+}

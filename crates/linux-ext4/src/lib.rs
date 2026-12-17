@@ -40,6 +40,7 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::ops::ControlFlow;
 
 pub use dir::DirEntry;
 
@@ -184,8 +185,8 @@ const EXTENTS_FL: u32 = 0x8_0000;
 const MAX_DEPTH: u16 = 5;
 /// The longest path, and so the longest link target, Linux takes (`PATH_MAX`, with its NUL).
 const PATH_MAX: u64 = 4096;
-/// How many files' block lists are kept between reads.
-const MAPS_KEPT: usize = 64;
+/// How many runs of files' block lists are kept between reads, in all.
+const RUNS_KEPT: usize = 1 << 16;
 
 /// Little-endian fields of a slice the caller sized: `None` past its end.
 pub(crate) fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -358,10 +359,14 @@ impl<S: Source> Ext4<S> {
         self.sb.block_size
     }
 
-    /// Reads `buf.len()` bytes at `offset` of block `block` (`offset + len` within the block).
+    /// Reads `buf.len()` bytes at `offset` of block `block`, on into the blocks after it.
     fn read_block(&self, block: u64, offset: u32, buf: &mut [u8]) -> Result<(), Error> {
         let end = u64::from(offset) + buf.len() as u64;
-        if block >= self.sb.blocks || end > u64::from(self.sb.block_size) {
+        let blocks = end.div_ceil(u64::from(self.sb.block_size)).max(1);
+        if block
+            .checked_add(blocks)
+            .is_none_or(|last| last > self.sb.blocks)
+        {
             return Err(Error::Corrupt("a block past the end"));
         }
         let at = block * u64::from(self.sb.block_size) + u64::from(offset);
@@ -401,22 +406,43 @@ impl<S: Source> Ext4<S> {
         parse_inode(ino, &raw, self.sb.incompat & feature::INCOMPAT_64BIT != 0)
     }
 
-    /// The names in directory `ino`, in the order they are kept, without `.` and `..`.
-    pub fn read_dir(&self, ino: u32) -> Result<Vec<DirEntry>, Error> {
+    /// Hands `visit` each name in directory `ino` with its inode, in the order they are kept,
+    /// without `.` and `..`, until it breaks: what it broke with, if it did.
+    pub fn visit_dir<T>(
+        &self,
+        ino: u32,
+        visit: impl FnMut(&[u8], u32) -> ControlFlow<T>,
+    ) -> Result<Option<T>, Error> {
         let inode = self.inode(ino)?;
         if inode.kind != Kind::Directory {
             return Err(Error::NotADirectory);
         }
-        dir::read(self, &inode)
+        dir::visit(self, &inode, visit)
+    }
+
+    /// The names in directory `ino`, as [`Ext4::visit_dir`] gives them.
+    pub fn read_dir(&self, ino: u32) -> Result<Vec<DirEntry>, Error> {
+        let mut out = Vec::new();
+        self.visit_dir(ino, |name, ino| {
+            out.push(DirEntry {
+                name: name.to_vec(),
+                ino,
+            });
+            ControlFlow::<()>::Continue(())
+        })?;
+        Ok(out)
     }
 
     /// The inode `name` names in directory `dir`.
     pub fn lookup(&self, dir: u32, name: &[u8]) -> Result<u32, Error> {
-        self.read_dir(dir)?
-            .into_iter()
-            .find(|e| e.name == name)
-            .map(|e| e.ino)
-            .ok_or(Error::NotFound)
+        self.visit_dir(dir, |n, ino| {
+            if n == name {
+                ControlFlow::Break(ino)
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?
+        .ok_or(Error::NotFound)
     }
 
     /// A symbolic link's target.
@@ -461,14 +487,16 @@ impl<S: Source> Ext4<S> {
         let map = self.map(inode)?;
         let bs = u64::from(self.sb.block_size);
         let mut done = 0;
+        // One read of the source for each run, or each hole, the range meets.
         while done < n {
             let pos = offset + done as u64;
-            let logical = pos / bs;
-            let within = (pos % bs) as u32;
-            let take = ((bs - u64::from(within)) as usize).min(n - done);
+            let within = pos % bs;
+            let (physical, blocks) = map.find(pos / bs);
+            let span = blocks.saturating_mul(bs).saturating_sub(within);
+            let take = usize::try_from(span).unwrap_or(usize::MAX).min(n - done);
             let out = &mut buf[done..done + take];
-            match map.find(logical) {
-                Some(physical) => self.read_block(physical, within, out)?,
+            match physical {
+                Some(physical) => self.read_block(physical, within as u32, out)?,
                 None => out.fill(0),
             }
             done += take;
@@ -482,11 +510,15 @@ impl<S: Source> Ext4<S> {
             return Ok(m.clone());
         }
         let m = Rc::new(map::Map::of(self, inode)?);
-        let mut maps = self.maps.borrow_mut();
-        if maps.len() >= MAPS_KEPT {
-            maps.clear();
+        // What is kept is bounded by its runs, whatever the files share.
+        if m.runs() <= RUNS_KEPT {
+            let mut maps = self.maps.borrow_mut();
+            let kept: usize = maps.values().map(|m| m.runs()).sum();
+            if kept + m.runs() > RUNS_KEPT {
+                maps.clear();
+            }
+            maps.insert(inode.ino, m.clone());
         }
-        maps.insert(inode.ino, m.clone());
         Ok(m)
     }
 

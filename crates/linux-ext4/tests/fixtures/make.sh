@@ -44,8 +44,7 @@ make() { # name, size, then mke2fs's options
     "$w/$n.img" > "$out/$n.blocks"
   echo "$n: $(wc -c < "$out/$n.blocks") bytes kept, $(wc -l < "$out/$n.list") inodes listed"
 }
-# 4 KiB blocks, metadata checksums, 64-bit descriptors, flexible groups, no journal (as
-# Android's read-only images).
+# 4 KiB blocks, metadata checksums, 64-bit descriptors, flexible groups, no journal.
 make csum4k 2M -t ext4 -b 4096 -I 256 -N 64 -O ^has_journal
 # 1 KiB blocks, 128-byte inodes (no room for attributes in the inode), no checksums.
 make plain1k 2M -t ext4 -b 1024 -I 128 -N 64 -O ^has_journal,^metadata_csum,^64bit,^flex_bg
