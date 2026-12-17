@@ -178,15 +178,15 @@ with the `bpf` feature, [design/bpf.md](design/bpf.md)), `cachestat`, `clock_adj
 |---|---|
 | `socket` | `AF_UNIX` (stream, datagram, seqpacket); `AF_INET`/`AF_INET6` (stream, datagram, ICMP echo datagram); `AF_NETLINK` (`NETLINK_ROUTE`; `NETLINK_KOBJECT_UEVENT`, which hears the uevents of the devices in `/sys` ([personality.md](design/personality.md#devices-in-sys-and-their-uevents)); `NETLINK_XFRM`, an empty database ([personality.md](design/personality.md#sockets))). `SOCK_RAW` is `EPERM`; other families `EAFNOSUPPORT`. Non-loopback traffic needs a network provider, else `ENETUNREACH`. |
 | `socketpair` | `AF_UNIX` only (`EOPNOTSUPP` otherwise). |
-| `bind`, `connect`, `accept`, `accept4` | A `connect` to a port of this host the provider serves (`Network::serves`; the node's DNS stub) goes to the provider. |
+| `bind`, `connect`, `accept`, `accept4` | A `connect` to a port of this host the provider serves (`Network::serves`; the node's DNS stub) goes to the provider. An `AF_UNIX` `bind` of the family alone, and a `connect` of a socket that asks for credentials and has no name, give it an abstract name of five hex digits ([personality.md](design/personality.md#sockets)). |
 | `listen` | `EOPNOTSUPP` on datagram sockets. |
 | `getsockname`, `getpeername` | |
 | `sendto`, `sendmmsg` | A datagram to a port of this host nobody bound is lost, as on Linux, unless the provider serves it (`Network::serves`): then it goes to the provider. |
-| `sendmsg` | Ancillary data: `SCM_RIGHTS` on `AF_UNIX`; anything else is `EOPNOTSUPP`. |
+| `sendmsg` | Ancillary data: `SCM_RIGHTS` and `SCM_CREDENTIALS` on `AF_UNIX` (a claim checked as Linux checks it: `EPERM`, `ESRCH`, `EINVAL`); anything else is `EOPNOTSUPP`. |
 | `recvfrom` | |
-| `recvmsg`, `recvmmsg` | |
+| `recvmsg`, `recvmmsg` | Control messages written as Linux's `put_cmsg` writes them: one that does not fit is cut short and `MSG_CTRUNC` said. Credentials before descriptions. |
 | `shutdown`, `getsockopt` | |
-| `setsockopt` | `SO_RCVTIMEO`/`SO_SNDTIMEO` honoured, integer options remembered for `getsockopt`. A level the socket has no options at is refused (`EOPNOTSUPP` on `AF_UNIX`, `ENOPROTOOPT` otherwise); at the other levels every option is accepted, on local sockets without effect (multicast joins included). On a uevent socket `SO_RCVBUF`, `SO_RCVBUFFORCE` (`CAP_NET_ADMIN`) and `SO_PASSCRED` are kept and acted on ([personality.md](design/personality.md#devices-in-sys-and-their-uevents)). With the `bpf` feature, `SO_ATTACH_BPF` and `SO_ATTACH_REUSEPORT_EBPF` on a socket of any family are refused (`EOPNOTSUPP` for a socket filter program, `EINVAL` for another, [design/bpf.md](design/bpf.md#attaching)). |
+| `setsockopt` | `SO_RCVTIMEO`/`SO_SNDTIMEO` honoured, integer options remembered for `getsockopt`. A level the socket has no options at is refused (`EOPNOTSUPP` on `AF_UNIX`, `ENOPROTOOPT` otherwise); at the other levels every option is accepted, on local sockets without effect (multicast joins included). On a uevent socket `SO_RCVBUF`, `SO_RCVBUFFORCE` (`CAP_NET_ADMIN`) and `SO_PASSCRED` are kept and acted on ([personality.md](design/personality.md#devices-in-sys-and-their-uevents)); on an `AF_UNIX` socket `SO_PASSCRED` is acted on ([personality.md](design/personality.md#sockets)), on an IP socket it is `EOPNOTSUPP`. With the `bpf` feature, `SO_ATTACH_BPF` and `SO_ATTACH_REUSEPORT_EBPF` on a socket of any family are refused (`EOPNOTSUPP` for a socket filter program, `EINVAL` for another, [design/bpf.md](design/bpf.md#attaching)). |
 
 ## Polling and event objects
 

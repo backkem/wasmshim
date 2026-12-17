@@ -24,7 +24,9 @@ use crate::fd::{FileKind, FileRef, open_file};
 use crate::host::Host;
 use crate::kernel::{Kernel, Tid, WaitKey};
 use crate::net::{NetOption, NetRef, NetSocket, NetState, Proto};
-use crate::objects::unix::{SockName, SockType, UnixName, UnixRef, UnixSocket, UnixState, touch};
+use crate::objects::unix::{
+    Scm, SockName, SockType, Ucred, UnixMsg, UnixName, UnixRef, UnixSocket, UnixState, touch,
+};
 use crate::uaccess::{read_array, read_bytes, write_bytes, write_u32};
 use crate::vfs::Node;
 
@@ -75,6 +77,66 @@ fn received(n: usize, full: usize, flags: u64) -> u64 {
 fn cmsg_align(n: usize) -> usize {
     (n + 7) & !7
 }
+
+/// What `recvmsg` writes to a message's control buffer: control messages one after the other,
+/// each as Linux's `put_cmsg` writes it, so one that does not fit is cut short (its header and
+/// what fits of its data, `cmsg_len` the room it had) or left out (no room for a header), and
+/// `MSG_CTRUNC` is said.
+struct ControlOut {
+    /// The buffer's address (0: none).
+    control: u64,
+    /// Its length.
+    cap: usize,
+    /// What goes there.
+    out: Vec<u8>,
+    /// Something did not fit.
+    ctrunc: bool,
+}
+
+impl ControlOut {
+    fn new(h: &[u8; MSGHDR_SIZE]) -> Self {
+        let get = |at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap_or_default());
+        let control = get(32);
+        Self {
+            control,
+            cap: if control == 0 {
+                0
+            } else {
+                crate::uaccess::host_len(get(40))
+            },
+            out: Vec::new(),
+            ctrunc: false,
+        }
+    }
+
+    /// The bytes left.
+    fn room(&self) -> usize {
+        self.cap.saturating_sub(self.out.len())
+    }
+
+    /// Puts one control message.
+    fn put(&mut self, level: u32, ty: u32, data: &[u8]) {
+        let room = self.room();
+        if room < CMSG_HDR {
+            self.ctrunc = true;
+            return;
+        }
+        let whole = CMSG_HDR + data.len();
+        let len = if whole > room {
+            self.ctrunc = true;
+            room
+        } else {
+            whole
+        };
+        let start = self.out.len();
+        self.out.extend_from_slice(&(len as u64).to_le_bytes());
+        self.out.extend_from_slice(&level.to_le_bytes());
+        self.out.extend_from_slice(&ty.to_le_bytes());
+        self.out.extend_from_slice(&data[..len - CMSG_HDR]);
+        // The aligned space used, but never more than the buffer holds.
+        self.out.resize(start + cmsg_align(whole).min(room), 0);
+    }
+}
 const SO_TYPE: u64 = 3;
 const SO_ERROR: u64 = 4;
 const SO_SNDBUF: u64 = 7;
@@ -85,6 +147,7 @@ const SO_RCVTIMEO: u64 = 20;
 const SO_SNDTIMEO: u64 = 21;
 const SO_RCVTIMEO_NEW: u64 = 66;
 const SO_SNDTIMEO_NEW: u64 = 67;
+const SO_PASSCRED: u64 = 16;
 const SO_PEERCRED: u64 = 17;
 /// `SO_PEERSEC` (socket(7); the value from knowledge, unchecked).
 const SO_PEERSEC: u64 = 31;
@@ -604,6 +667,45 @@ impl Kernel {
         Err(Errno::EADDRINUSE)
     }
 
+    /// Gives an AF_UNIX socket with no name an abstract one of its own, a NUL and five hex
+    /// digits (Linux's autobind, Linux 6.18 seen): the first such name that is free, where Linux
+    /// starts from a random one. None free: `ENOSPC` (from knowledge, unchecked).
+    fn unix_autobind(&mut self, s: &UnixRef) -> Result<(), Errno> {
+        if s.borrow().name.is_some() {
+            return Ok(());
+        }
+        for n in 0..=0xf_ffffu32 {
+            let mut path = vec![0u8];
+            path.extend_from_slice(format!("{n:05x}").as_bytes());
+            let key = UnixName::Abstract(path.clone());
+            if self
+                .unix_names
+                .get(&key)
+                .is_some_and(|w| w.strong_count() > 0)
+            {
+                continue;
+            }
+            {
+                let mut b = s.borrow_mut();
+                b.name = Some(SockName::Unix(path));
+                b.reg = Some(key.clone());
+            }
+            self.unix_names.insert(key, Rc::downgrade(s));
+            return Ok(());
+        }
+        Err(Errno::ENOSPC)
+    }
+
+    /// [`Kernel::unix_autobind`] for a socket that asks for credentials (`SO_PASSCRED`), as its
+    /// `connect` and its datagrams' sends do: its receiver can then answer.
+    fn unix_autobind_for_creds(&mut self, s: &UnixRef) -> Result<(), Errno> {
+        if s.borrow().passcred {
+            self.unix_autobind(s)
+        } else {
+            Ok(())
+        }
+    }
+
     fn loopback(family: u16) -> IpAddr {
         if family == AF_INET6 {
             IpAddr::V6(Ipv6Addr::LOCALHOST)
@@ -701,6 +803,13 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let family = s.borrow().family;
+        // An AF_UNIX address that is only its family asks for a name of the kernel's choosing.
+        if family == AF_UNIX && len == 2 {
+            let raw = read_array::<2>(self.mm(tid).borrow_mut().mem.as_mut(), addr)?;
+            if u16::from_le_bytes(raw) == AF_UNIX {
+                return self.unix_autobind(&s).map(|()| 0);
+            }
+        }
         let name = self.read_addr(tid, addr, len, family)?;
         let (name, key) = match name {
             SockName::Unix(p) if p.first() == Some(&0) => {
@@ -864,6 +973,9 @@ impl Kernel {
         if s.borrow().icmp {
             return self.connect_icmp(&s, name).map(|()| 0);
         }
+        if family == AF_UNIX {
+            self.unix_autobind_for_creds(&s)?;
+        }
         if let SockName::Inet(a) = &name
             && !self.this_host(a.ip())
         {
@@ -919,11 +1031,15 @@ impl Kernel {
         // The server side of the connection, waiting in the listener's queue. Its local name
         // is the address the client actually reached.
         let id = self.new_object_id();
-        let (owner, tfamily, tname, tsid) = {
+        let (owner, tfamily, tname, tsid, tpasscred) = {
             let t = target.borrow();
-            (t.owner, t.family, t.name.clone(), t.sid)
+            (t.owner, t.family, t.name.clone(), t.sid, t.passcred)
         };
         let server = Rc::new(RefCell::new(UnixSocket::new(id, tfamily, ty, owner)));
+        // The server's end asks for credentials as its listener does now, at the connection,
+        // whatever the listener asks later (Linux 6.18 seen): what the client sends before the
+        // `accept` carries them.
+        server.borrow_mut().passcred = tpasscred;
         // The server's end has the listener's label; each end's peer label is the other's.
         {
             let (mut sv, mut cl) = (server.borrow_mut(), s.borrow_mut());
@@ -1118,16 +1234,16 @@ impl Kernel {
         data: &[u8],
         flags: u64,
         dest: Option<SockName>,
-        fds: Vec<FileRef>,
+        scm: Scm,
     ) -> SysResult {
         let (sock, nb) = self.any_sock(tid, fd)?;
         let nonblock = nb || flags & MSG_DONTWAIT != 0;
         let result = match sock {
             Sock::Net(ns) => {
-                self.release_files(fds);
+                self.release_files(scm.fds);
                 self.inet_send(&ns, data, nonblock)
             }
-            Sock::Local(s) => self.local_send(tid, &s, data, nonblock, dest, fds),
+            Sock::Local(s) => self.local_send(tid, &s, data, nonblock, dest, scm),
         };
         match result {
             Err(Errno::EPIPE) => {
@@ -1141,7 +1257,7 @@ impl Kernel {
     }
 
     /// Sends on an in-kernel socket (a UDP datagram for another host goes to its network half).
-    /// `write` and its kin come here too, with no destination and no descriptions.
+    /// `write` and its kin come here too, with no destination and nothing beside the bytes.
     pub(super) fn local_send(
         &mut self,
         tid: Tid,
@@ -1149,17 +1265,17 @@ impl Kernel {
         data: &[u8],
         nonblock: bool,
         dest: Option<SockName>,
-        fds: Vec<FileRef>,
+        scm: Scm,
     ) -> Result<usize, Errno> {
         // Unless delivered in-kernel, descriptions in flight go nowhere.
         match self.local_route(tid, s, data, nonblock, dest) {
-            Ok(Route::Socket(to)) => self.unix_send_with(s, data, to, nonblock, fds),
+            Ok(Route::Socket(to)) => self.unix_send_with(tid, s, data, to, nonblock, scm),
             Ok(Route::Done(n)) => {
-                self.release_files(fds);
+                self.release_files(scm.fds);
                 Ok(n)
             }
             Err(e) => {
-                self.release_files(fds);
+                self.release_files(scm.fds);
                 Err(e)
             }
         }
@@ -1180,6 +1296,11 @@ impl Kernel {
         };
         if icmp {
             return self.icmp_send(s, data, dest, nonblock).map(Route::Done);
+        }
+        // A local datagram or seqpacket sent by a socket that asks for credentials and has no
+        // name gets one, so that its receiver can answer (Linux 6.18 seen).
+        if family == AF_UNIX && ty != SockType::Stream {
+            self.unix_autobind_for_creds(s)?;
         }
         let to = match dest {
             Some(SockName::Inet(a)) if ty == SockType::Dgram && !self.this_host(a.ip()) => {
@@ -1319,7 +1440,7 @@ impl Kernel {
         } else {
             Some(self.read_addr(tid, dest, destlen, family)?)
         };
-        self.sock_send(tid, fd, &data, flags, dest, Vec::new())
+        self.sock_send(tid, fd, &data, flags, dest, Scm::default())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1334,10 +1455,10 @@ impl Kernel {
         srclen: u64,
     ) -> SysResult {
         let mut data = vec![0u8; crate::uaccess::io_len(len)];
-        let mut fds = Vec::new();
-        let r = self.sock_recv(tid, fd, &mut data, flags, &mut fds);
+        let mut scm = Scm::default();
+        let r = self.sock_recv(tid, fd, &mut data, flags, &mut scm);
         // No control buffer: descriptions in flight are discarded, as on Linux.
-        self.release_files(fds);
+        self.release_files(scm.fds);
         let (n, from, full, family) = r?;
         write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &data[..n])?;
         if src != 0 {
@@ -1372,7 +1493,7 @@ impl Kernel {
         fd: u64,
         buf: &mut [u8],
         flags: u64,
-        fds: &mut Vec<FileRef>,
+        scm: &mut Scm,
     ) -> Result<(usize, Option<SockName>, usize, u16), Errno> {
         if let Some((n, nb)) = self.netlink_of(tid, fd)? {
             let nonblock = nb || flags & MSG_DONTWAIT != 0;
@@ -1391,7 +1512,7 @@ impl Kernel {
             }
             Sock::Local(s) => {
                 let family = s.borrow().family;
-                let (n, from, full) = self.unix_recv_with(&s, buf, peek, nonblock, fds)?;
+                let (n, from, full) = self.unix_recv_with(&s, buf, peek, nonblock, scm)?;
                 let from = from.or_else(|| {
                     s.borrow()
                         .peer
@@ -1447,10 +1568,10 @@ impl Kernel {
                 crate::uaccess::io_len(v.len).min(room),
             )?);
         }
-        let fds = if get(40) == 0 {
-            Vec::new()
+        let scm = if get(40) == 0 {
+            Scm::default()
         } else if netlink.is_none() && family == AF_UNIX {
-            self.scm_rights_in(tid, get(32), get(40))?
+            self.scm_in(tid, get(32), get(40))?
         } else {
             // Ancillary data on other families (IP_PKTINFO, ...) is not supported.
             return Err(Errno::EOPNOTSUPP);
@@ -1466,18 +1587,18 @@ impl Kernel {
             match self.read_addr(tid, name, namelen, family) {
                 Ok(a) => Some(a),
                 Err(e) => {
-                    self.release_files(fds);
+                    self.release_files(scm.fds);
                     return Err(e);
                 }
             }
         };
-        self.sock_send(tid, fd, &data, flags, dest, fds)
+        self.sock_send(tid, fd, &data, flags, dest, scm)
     }
 
-    /// The descriptions a `sendmsg` passes (`SCM_RIGHTS`), from its control buffer. Credentials
-    /// (`SCM_CREDENTIALS`) are accepted and ignored: the receiver learns the sender's through
-    /// `SO_PEERCRED` anyway.
-    fn scm_rights_in(&mut self, tid: Tid, control: u64, len: u64) -> Result<Vec<FileRef>, Errno> {
+    /// What a `sendmsg` on a local socket passes beside its bytes, from its control buffer: the
+    /// descriptions (`SCM_RIGHTS`) and the credentials it claims (`SCM_CREDENTIALS`; of several,
+    /// the last).
+    fn scm_in(&mut self, tid: Tid, control: u64, len: u64) -> Result<Scm, Errno> {
         if len > 64 * 1024 {
             return Err(Errno::ENOBUFS);
         }
@@ -1486,7 +1607,7 @@ impl Kernel {
             control,
             len as usize,
         )?;
-        let mut fds = Vec::new();
+        let mut scm = Scm::default();
         let mut at = 0;
         let mut bad = None;
         while at + CMSG_HDR <= buf.len() {
@@ -1505,13 +1626,13 @@ impl Kernel {
             match (level, ty) {
                 (SOL_SOCKET, SCM_RIGHTS) => {
                     for raw in buf[at + CMSG_HDR..end].as_chunks::<4>().0 {
-                        if fds.len() >= SCM_MAX_FD {
+                        if scm.fds.len() >= SCM_MAX_FD {
                             bad = Some(Errno::EINVAL);
                             break;
                         }
                         let fd = i32::from_le_bytes(*raw);
                         match self.fds(tid).borrow().get(fd) {
-                            Ok(f) => fds.push(f),
+                            Ok(f) => scm.fds.push(f),
                             Err(e) => {
                                 bad = Some(e);
                                 break;
@@ -1519,7 +1640,21 @@ impl Kernel {
                         }
                     }
                 }
-                (SOL_SOCKET, SCM_CREDENTIALS) => {}
+                (SOL_SOCKET, SCM_CREDENTIALS) => match buf[at + CMSG_HDR..end] {
+                    [p0, p1, p2, p3, u0, u1, u2, u3, g0, g1, g2, g3] => {
+                        let claim = Ucred {
+                            pid: u32::from_le_bytes([p0, p1, p2, p3]),
+                            uid: u32::from_le_bytes([u0, u1, u2, u3]),
+                            gid: u32::from_le_bytes([g0, g1, g2, g3]),
+                        };
+                        match self.may_claim(tid, claim) {
+                            Ok(()) => scm.creds = Some(claim),
+                            Err(e) => bad = Some(e),
+                        }
+                    }
+                    // Exactly one `struct ucred` (Linux 6.18 seen).
+                    _ => bad = Some(Errno::EINVAL),
+                },
                 _ => bad = Some(Errno::EINVAL),
             }
             if bad.is_some() {
@@ -1529,32 +1664,52 @@ impl Kernel {
         }
         match bad {
             Some(e) => {
-                self.release_files(fds);
+                self.release_files(scm.fds);
                 Err(e)
             }
-            None => Ok(fds),
+            None => Ok(scm),
         }
     }
 
+    /// Whether thread `tid` may send credentials `claim` (Linux 6.18 seen): its own process,
+    /// or any with `CAP_SYS_ADMIN`; one of its real, effective and saved user ids, or any with
+    /// `CAP_SETUID`; likewise its group ids and `CAP_SETGID`. Otherwise `EPERM`; a process that
+    /// does not exist, `ESRCH`. An id of -1 is no id: `EINVAL`, before anything else.
+    fn may_claim(&mut self, tid: Tid, claim: Ucred) -> Result<(), Errno> {
+        use wasmshim_linux_abi::consts::capability::{CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
+        if claim.uid == u32::MAX || claim.gid == u32::MAX {
+            return Err(Errno::EINVAL);
+        }
+        let own = self.pid_of(tid);
+        let c = self.creds(tid);
+        let (uid_own, gid_own) = (
+            [c.ruid, c.euid, c.suid].contains(&claim.uid),
+            [c.rgid, c.egid, c.sgid].contains(&claim.gid),
+        );
+        // The capabilities are asked only where they are needed, as Linux asks them.
+        let allowed = (claim.pid == own || self.capable(tid, CAP_SYS_ADMIN))
+            && (uid_own || self.capable(tid, CAP_SETUID))
+            && (gid_own || self.capable(tid, CAP_SETGID));
+        if !allowed {
+            return Err(Errno::EPERM);
+        }
+        if !self.procs.contains_key(&claim.pid) {
+            return Err(Errno::ESRCH);
+        }
+        Ok(())
+    }
+
     /// Delivers received descriptions (`SCM_RIGHTS`) into the receiver's descriptor table and
-    /// writes their control message to `msg`'s control buffer, setting `msg_controllen` to the
-    /// space used. Returns `MSG_CTRUNC` if some did not fit (those are closed, as on Linux).
-    fn scm_rights_out(
-        &mut self,
-        tid: Tid,
-        msg: u64,
-        h: &[u8; MSGHDR_SIZE],
-        mut fds: Vec<FileRef>,
-        flags: u64,
-    ) -> Result<u32, Errno> {
-        let get = |at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap_or_default());
-        let (control, cap) = (get(32), get(40) as usize);
-        let room = if control == 0 {
-            0
-        } else {
-            cap.saturating_sub(CMSG_HDR) / 4
-        };
-        let truncated = fds.len() > room;
+    /// puts their control message after what `ctl` holds, as many as fit (Linux's
+    /// `scm_detach_fds`): those that do not are closed, and `ctl` says it was cut short.
+    fn rights_out(&mut self, tid: Tid, ctl: &mut ControlOut, mut fds: Vec<FileRef>, flags: u64) {
+        if fds.is_empty() {
+            return;
+        }
+        let room = ctl.room().saturating_sub(CMSG_HDR) / 4;
+        if fds.len() > room {
+            ctl.ctrunc = true;
+        }
         let dropped = fds.split_off(fds.len().min(room));
         self.release_files(dropped);
         let cloexec = flags & MSG_CMSG_CLOEXEC != 0;
@@ -1566,114 +1721,41 @@ impl Kernel {
                 Err(_) => self.release_file(&f),
             }
         }
-        let mut out = Vec::new();
         if !installed.is_empty() {
-            let clen = CMSG_HDR + 4 * installed.len();
-            out.extend_from_slice(&(clen as u64).to_le_bytes());
-            out.extend_from_slice(&(SOL_SOCKET as u32).to_le_bytes());
-            out.extend_from_slice(&SCM_RIGHTS.to_le_bytes());
-            for fd in &installed {
-                out.extend_from_slice(&fd.to_le_bytes());
-            }
-            // The aligned space used, but never more than the buffer holds.
-            out.resize(cmsg_align(clen).min(cap), 0);
+            let data: Vec<u8> = installed.iter().flat_map(|fd| fd.to_le_bytes()).collect();
+            ctl.put(SOL_SOCKET as u32, SCM_RIGHTS, &data);
         }
-        let mm = self.mm(tid);
-        let mut m = mm.borrow_mut();
-        if !out.is_empty() {
-            write_bytes(m.mem.as_mut(), control, &out)?;
-        }
-        crate::uaccess::write_u64(m.mem.as_mut(), msg + 40, out.len() as u64)?;
-        Ok(if truncated { MSG_CTRUNC } else { 0 })
     }
 
-    /// `SO_PASSCRED` on a netlink socket: what it receives comes from the kernel, so an
-    /// `SCM_CREDENTIALS` control message of pid, user and group 0 goes to `msg`'s control buffer,
-    /// which held nothing else. Returns `MSG_CTRUNC` if it did not fit.
-    fn kernel_creds_out(
-        &mut self,
-        tid: Tid,
-        nl: &super::netlink::NetlinkRef,
-        msg: u64,
-        h: &[u8; MSGHDR_SIZE],
-    ) -> Result<u32, Errno> {
-        if !nl.borrow().passcred {
-            return Ok(0);
-        }
-        let get = |at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap_or_default());
-        let (control, cap) = (get(32), get(40) as usize);
-        let clen = CMSG_HDR + 12;
-        if control == 0 || cap < clen {
-            return Ok(MSG_CTRUNC);
-        }
-        let mut out = Vec::with_capacity(cmsg_align(clen));
-        out.extend_from_slice(&(clen as u64).to_le_bytes());
-        out.extend_from_slice(&(SOL_SOCKET as u32).to_le_bytes());
-        out.extend_from_slice(&SCM_CREDENTIALS.to_le_bytes());
-        out.extend_from_slice(&[0; 12]);
-        out.resize(cmsg_align(clen).min(cap), 0);
-        let mm = self.mm(tid);
-        let mut m = mm.borrow_mut();
-        write_bytes(m.mem.as_mut(), control, &out)?;
-        crate::uaccess::write_u64(m.mem.as_mut(), msg + 40, out.len() as u64)?;
-        Ok(0)
-    }
-
-    /// `IP_RECVTTL` / `IPV6_RECVHOPLIMIT`: after a datagram whose
-    /// TTL / hop limit is known, an `IP_TTL` / `IPV6_HOPLIMIT` control message (an `int`) goes to
-    /// `msg`'s control buffer, which held nothing else (only AF_UNIX sockets pass descriptions).
-    /// Returns `MSG_CTRUNC` if it did not fit.
-    fn hop_limit_out(
-        &mut self,
-        tid: Tid,
-        fd: u64,
-        msg: u64,
-        h: &[u8; MSGHDR_SIZE],
-    ) -> Result<u32, Errno> {
+    /// `IP_RECVTTL` / `IPV6_RECVHOPLIMIT`: after a datagram whose TTL / hop limit is known, the
+    /// `IP_TTL` / `IPV6_HOPLIMIT` control message (an `int`) the socket asked for, as (level,
+    /// type, value).
+    fn hop_limit(&self, tid: Tid, fd: u64) -> Option<(u32, u32, i32)> {
         /// `IP_RECVTTL` and the `IP_TTL` control message; `IPV6_RECVHOPLIMIT`, `IPV6_HOPLIMIT`.
         const IP_RECVTTL: u64 = 12;
         const IPV6_RECVHOPLIMIT: u64 = 51;
         const IPV6_HOPLIMIT: u32 = 52;
         const IPV6_2292HOPLIMIT: u32 = 8;
         let Ok((Sock::Local(s), _)) = self.any_sock(tid, fd) else {
-            return Ok(0);
+            return None;
         };
-        let (level, ty, hops) = {
-            let b = s.borrow();
-            let Some(hops) = b.last_hops else {
-                return Ok(0);
-            };
-            let asked = |level, opt| b.opts.get(&(level, opt)).is_some_and(|&v| v != 0);
-            match b.family {
-                AF_INET if asked(IPPROTO_IP, IP_RECVTTL) => (IPPROTO_IP, IP_TTL as u32, hops),
-                AF_INET6 if asked(IPPROTO_IPV6, IPV6_RECVHOPLIMIT) => {
-                    (IPPROTO_IPV6, IPV6_HOPLIMIT, hops)
-                }
-                // RFC 2292's older API, which busybox `ping -6` uses: the control message has
-                // the option's own number.
-                AF_INET6 if asked(IPPROTO_IPV6, u64::from(IPV6_2292HOPLIMIT)) => {
-                    (IPPROTO_IPV6, IPV6_2292HOPLIMIT, hops)
-                }
-                _ => return Ok(0),
+        let b = s.borrow();
+        let hops = i32::from(b.last_hops?);
+        let asked = |level, opt| b.opts.get(&(level, opt)).is_some_and(|&v| v != 0);
+        match b.family {
+            AF_INET if asked(IPPROTO_IP, IP_RECVTTL) => {
+                Some((IPPROTO_IP as u32, IP_TTL as u32, hops))
             }
-        };
-        let get = |at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap_or_default());
-        let (control, cap) = (get(32), get(40) as usize);
-        let clen = CMSG_HDR + 4;
-        if control == 0 || cap < clen {
-            return Ok(MSG_CTRUNC);
+            AF_INET6 if asked(IPPROTO_IPV6, IPV6_RECVHOPLIMIT) => {
+                Some((IPPROTO_IPV6 as u32, IPV6_HOPLIMIT, hops))
+            }
+            // RFC 2292's older API, which busybox `ping -6` uses: the control message has the
+            // option's own number.
+            AF_INET6 if asked(IPPROTO_IPV6, u64::from(IPV6_2292HOPLIMIT)) => {
+                Some((IPPROTO_IPV6 as u32, IPV6_2292HOPLIMIT, hops))
+            }
+            _ => None,
         }
-        let mut out = Vec::with_capacity(cmsg_align(clen));
-        out.extend_from_slice(&(clen as u64).to_le_bytes());
-        out.extend_from_slice(&(level as u32).to_le_bytes());
-        out.extend_from_slice(&ty.to_le_bytes());
-        out.extend_from_slice(&i32::from(hops).to_le_bytes());
-        out.resize(cmsg_align(clen).min(cap), 0);
-        let mm = self.mm(tid);
-        let mut m = mm.borrow_mut();
-        write_bytes(m.mem.as_mut(), control, &out)?;
-        crate::uaccess::write_u64(m.mem.as_mut(), msg + 40, out.len() as u64)?;
-        Ok(0)
     }
 
     pub(crate) fn sys_recvmsg(&mut self, tid: Tid, fd: u64, msg: u64, flags: u64) -> SysResult {
@@ -1682,15 +1764,33 @@ impl Kernel {
         // The guest's lengths may add up past 2^64: the sum saturates (it is capped anyway).
         let total = iovs.iter().fold(0u64, |t, v| t.saturating_add(v.len));
         let mut data = vec![0u8; crate::uaccess::io_len(total)];
-        let mut fds = Vec::new();
-        let (n, from, full, family) = self.sock_recv(tid, fd, &mut data, flags, &mut fds)?;
+        let mut scm = Scm::default();
+        let (n, from, full, family) = self.sock_recv(tid, fd, &mut data, flags, &mut scm)?;
         let trunc = full > n;
-        let mut ctrunc = self.scm_rights_out(tid, msg, &h, fds, flags)?;
-        ctrunc |= self.hop_limit_out(tid, fd, msg, &h)?;
         let netlink = self.netlink_of(tid, fd)?.map(|(nl, _)| nl);
-        if let Some(nl) = &netlink {
-            ctrunc |= self.kernel_creds_out(tid, nl, msg, &h)?;
+        // The credentials first, then the descriptions, whatever order they were sent in
+        // (Linux 6.18 seen). A netlink socket's messages come from the kernel.
+        let mut ctl = ControlOut::new(&h);
+        let creds = match &netlink {
+            Some(nl) => nl.borrow().passcred.then_some(Ucred::KERNEL),
+            None => scm.creds,
+        };
+        if let Some(c) = creds {
+            ctl.put(SOL_SOCKET as u32, SCM_CREDENTIALS, &c.to_bytes());
         }
+        self.rights_out(tid, &mut ctl, scm.fds, flags);
+        if let Some((level, ty, hops)) = self.hop_limit(tid, fd) {
+            ctl.put(level, ty, &hops.to_le_bytes());
+        }
+        {
+            let mm = self.mm(tid);
+            let mut m = mm.borrow_mut();
+            if !ctl.out.is_empty() {
+                write_bytes(m.mem.as_mut(), ctl.control, &ctl.out)?;
+            }
+            crate::uaccess::write_u64(m.mem.as_mut(), msg + 40, ctl.out.len() as u64)?;
+        }
+        let ctrunc = if ctl.ctrunc { MSG_CTRUNC } else { 0 };
         let mut off = 0;
         for v in &iovs {
             if off >= n {
@@ -1820,6 +1920,7 @@ impl Kernel {
                         drop(b);
                         return self.put_peersec(tid, val, len, &context);
                     }
+                    (SOL_SOCKET, SO_PASSCRED) if b.family == AF_UNIX => int(u32::from(b.passcred)),
                     (SOL_SOCKET, SO_PEERCRED) => {
                         // struct ucred { pid, uid, gid }
                         let pid = b.peer.upgrade().map_or(0, |p| p.borrow().owner);
@@ -1975,6 +2076,10 @@ impl Kernel {
             _ => return Err(Errno::ENOPROTOOPT),
         }
         sockopt_int_len(level, opt, len)?;
+        // Credentials pass on local sockets only (Linux 6.18 seen).
+        if (level, opt) == (SOL_SOCKET, SO_PASSCRED) && !unix {
+            return Err(Errno::EOPNOTSUPP);
+        }
         let int = match len {
             // The IP level reads a single byte when that is all there is.
             1..=3 if level == IPPROTO_IP => {
@@ -2031,10 +2136,12 @@ impl Kernel {
             Sock::Net(n) => Some(n.clone()),
             Sock::Local(s) => {
                 let mut b = s.borrow_mut();
-                if let Some(v) = remembered {
+                let passcred = b.family == AF_UNIX && (level, opt) == (SOL_SOCKET, SO_PASSCRED);
+                if let Some(v) = remembered.filter(|_| !passcred) {
                     b.opts.insert((level, opt), v);
                 }
                 match (level, opt) {
+                    _ if passcred => b.passcred = int != 0,
                     (IPPROTO_IPV6, IPV6_V6ONLY) => b.v6only = int != 0,
                     (IPPROTO_TCP, TCP_NODELAY) => b.nodelay = int != 0,
                     _ => {}
@@ -2245,9 +2352,12 @@ impl Kernel {
                 // A full receive queue drops the reply, as Linux does.
                 return Ok(data.len());
             }
-            b.msgs
-                .push_back((reply, Some(SockName::Inet(SocketAddr::new(from, 0)))));
-            b.msg_fds.push_back(Vec::new());
+            b.msgs.push_back(UnixMsg {
+                data: reply,
+                from: Some(SockName::Inet(SocketAddr::new(from, 0))),
+                fds: Vec::new(),
+                creds: None,
+            });
         }
         touch(self, s);
         Ok(data.len())

@@ -22,8 +22,9 @@ snapshot::Snapshot            container: kind, version, meta, body, content-addr
 
 **The container** ([`wasmshim-snapshot`](../../crates/snapshot/src/lib.rs)) is one deterministic CBOR map
 ([`wasmshim-cbor`](../../crates/det-cbor/src/lib.rs)): `format`, `kind` (`"linux"`), `version` (the
-body's version, 19 for Linux, with or without a feature), `meta` (text keys, scalar values: what the state is valid for),
-`body`, `pages` (`[key, digest]` pairs in increasing key order) and `chunks` (digest to bytes).
+body's version, 21 for Linux, with or without a feature), `meta` (text keys, scalar values: what
+the state is valid for), `body`, `pages` (`[key, digest]` pairs in increasing key order) and
+`chunks` (digest to bytes).
 A chunk is named by the SHA-256 of its bytes, so equal pages are stored once.
 `Snapshot::id` is the SHA-256 of the manifest (everything but the chunks): the same whether the
 chunks travel inline (`encode`), are deflated (`encode_deflated`, same identity) or live in a
@@ -99,6 +100,10 @@ may name. The console's level is the embedder's and is not kept.
 A netlink socket of a protocol other than route is one descriptor kind that names its protocol
 and holds its port, groups and queue: a uevent socket, and, in a body of version 20 or later, an XFRM
 socket (a kind a body without one never holds, so it raised no version).
+Version 21 keeps a local socket's `SO_PASSCRED` after its labels, the credentials its queued
+stream bytes carry (runs of positions, each of one sender's) after those bytes, and the
+credentials each queued message carries after its sender; queued messages are saved whatever
+they carry, as long as no description is in flight with one.
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 
@@ -114,9 +119,9 @@ the `selinux` feature); the DRM display with its device's state, buffers, dma-bu
 (with the `drm` feature); bpf(2)'s maps, programs, BTF, descriptors and pins (with the `bpf`
 feature); HID devices and framebuffers with their pending frames; local sockets
 (`AF_UNIX`, and loopback `AF_INET`/`AF_INET6`) unconnected, listening or connected, with queued
-bytes, datagrams and unaccepted connections; and provider sockets that are idle or listening with
-nothing queued, together with the provider's own record (`Network::checkpoint`,
-`checkpoint_provider`).
+bytes and datagrams (with the credentials they carry) and unaccepted connections; and provider
+sockets that are idle or listening with nothing queued, together with the provider's own record
+(`Network::checkpoint`, `checkpoint_provider`).
 
 ## What blocks a checkpoint
 

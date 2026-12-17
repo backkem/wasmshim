@@ -44,6 +44,9 @@ compares the two can tell ([cpu.md](design/cpu.md)).
 - **`SO_ATTACH_FILTER`** (a classic BPF filter on a socket) is accepted and ignored: the socket
   gets every packet the filter would have dropped. With the `bpf` feature, `SO_ATTACH_BPF` is
   refused instead ([design/bpf.md](design/bpf.md#attaching)).
+- **`SO_PEERCRED`** gives the process that made the peer socket and user and group 0; Linux
+  gives the peer's process and its effective ids as of the connection (`socketpair`, `connect`,
+  `listen`).
 - **`kill(-1)` and `kill(-pgid)` do not count zombies**, so they can return `ESRCH` where Linux
   returns success.
 - **Netlink:** a malformed message is answered with an error where Linux drops it, and the

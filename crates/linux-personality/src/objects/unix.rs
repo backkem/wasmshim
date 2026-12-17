@@ -13,7 +13,7 @@ use wasmshim_linux_abi::Errno;
 
 use super::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM};
 use crate::fd::FileRef;
-use crate::kernel::{Kernel, Pid};
+use crate::kernel::{Kernel, Pid, Tid};
 
 /// The address family of local sockets.
 const AF_UNIX: u16 = 1;
@@ -69,15 +69,21 @@ pub(crate) struct UnixSocket {
     pub peer_name: Option<SockName>,
     /// Stream data.
     pub rx: VecDeque<u8>,
-    /// Datagrams and seqpackets, with the sender's address.
-    pub msgs: VecDeque<(Vec<u8>, Option<SockName>)>,
+    /// Datagrams and seqpackets.
+    pub msgs: VecDeque<UnixMsg>,
     /// Descriptions in flight (`SCM_RIGHTS`) on the stream, with the absolute stream positions
     /// `[start, end)` of the write that carried them (counted by `rx_read`).
     pub rx_fds: VecDeque<(u64, u64, Vec<FileRef>)>,
     /// Stream bytes consumed so far (the position of the first byte in `rx`).
     pub rx_read: u64,
-    /// Descriptions in flight with each message of `msgs` (same order; empty for none).
-    pub msg_fds: VecDeque<Vec<FileRef>>,
+    /// The credentials stream bytes carry (`SCM_CREDENTIALS`): runs `[start, end)` of absolute
+    /// stream positions (counted by `rx_read`), in order, each of one sender's credentials, the
+    /// runs of one sender that follow each other joined. Bytes in no run carry none; a queue of
+    /// bytes that carry none keeps no run.
+    pub rx_creds: VecDeque<(u64, u64, Ucred)>,
+    /// `SO_PASSCRED` (AF_UNIX only): what it receives comes with its sender's credentials, and
+    /// what it sends carries its own.
+    pub passcred: bool,
     /// No more data will arrive (peer closed or shut down its writing, or we shut reading).
     pub read_shut: bool,
     /// We shut down writing.
@@ -116,6 +122,64 @@ pub(crate) struct UnixSocket {
     pub reset_pending: bool,
 }
 
+/// The ids that stand for one that has no mapping (`overflowuid`, `overflowgid`).
+const OVERFLOW_ID: u32 = 65534;
+
+/// The credentials a message carries (`struct ucred`): its sender's process, user and group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ucred {
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl Ucred {
+    /// What a message from the kernel carries (a netlink socket's).
+    pub(crate) const KERNEL: Self = Self {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+
+    /// What a local message sent with none is read with: no process, and the ids that stand for
+    /// one that has no mapping (Linux 6.18 seen).
+    pub(crate) const NONE: Self = Self {
+        pid: 0,
+        uid: OVERFLOW_ID,
+        gid: OVERFLOW_ID,
+    };
+
+    /// `struct ucred`'s bytes.
+    pub(crate) fn to_bytes(self) -> [u8; 12] {
+        let mut b = [0; 12];
+        b[..4].copy_from_slice(&self.pid.to_le_bytes());
+        b[4..8].copy_from_slice(&self.uid.to_le_bytes());
+        b[8..].copy_from_slice(&self.gid.to_le_bytes());
+        b
+    }
+}
+
+/// What a message carries beside its bytes: descriptions (`SCM_RIGHTS`) and credentials
+/// (`SCM_CREDENTIALS`). Sent, the credentials are those the sender claims; received, those
+/// the receiver is told (only when it asked, `SO_PASSCRED`).
+#[derive(Debug, Default)]
+pub(crate) struct Scm {
+    pub fds: Vec<FileRef>,
+    pub creds: Option<Ucred>,
+}
+
+/// A datagram or seqpacket waiting for its receiver.
+#[derive(Debug)]
+pub(crate) struct UnixMsg {
+    pub data: Vec<u8>,
+    /// The sender's address.
+    pub from: Option<SockName>,
+    /// Descriptions in flight with it.
+    pub fds: Vec<FileRef>,
+    /// The credentials it carries, if any.
+    pub creds: Option<Ucred>,
+}
+
 impl UnixSocket {
     pub(crate) fn new(id: u64, family: u16, ty: SockType, owner: Pid) -> Self {
         Self {
@@ -131,7 +195,8 @@ impl UnixSocket {
             msgs: VecDeque::new(),
             rx_fds: VecDeque::new(),
             rx_read: 0,
-            msg_fds: VecDeque::new(),
+            rx_creds: VecDeque::new(),
+            passcred: false,
             read_shut: false,
             write_shut: false,
             peer_gone: false,
@@ -158,7 +223,7 @@ impl UnixSocket {
     }
 
     pub(crate) fn queued(&self) -> usize {
-        self.rx.len() + self.msgs.iter().map(|(m, _)| m.len()).sum::<usize>()
+        self.rx.len() + self.msgs.iter().map(|m| m.data.len()).sum::<usize>()
     }
 
     pub(crate) fn has_data(&self) -> bool {
@@ -171,10 +236,21 @@ impl UnixSocket {
             return self.rx.len();
         }
         match self.msgs.front() {
-            Some((m, _)) => m.len(),
+            Some(m) => m.data.len(),
             None => self.net.as_ref().map_or(0, |n| {
                 n.borrow().dgrams_in.front().map_or(0, |(d, ..)| d.len())
             }),
+        }
+    }
+
+    /// The credentials the stream byte at absolute position `at` carries, and where they
+    /// change: the end of its run, or the start of the next run if it is in none (`None`: not
+    /// before the end of what is queued).
+    fn stream_creds(&self, at: u64) -> (Ucred, Option<u64>) {
+        match self.rx_creds.iter().find(|&&(_, end, _)| end > at) {
+            Some(&(start, end, c)) if start <= at => (c, Some(end)),
+            Some(&(start, ..)) => (Ucred::NONE, Some(start)),
+            None => (Ucred::NONE, None),
         }
     }
 
@@ -277,35 +353,44 @@ impl Kernel {
         b.borrow_mut().state = UnixState::Connected;
     }
 
-    /// Sends on a socket: stream bytes or one message, passing descriptions (`SCM_RIGHTS`): they
-    /// arrive with the first byte (stream) or with the message. On failure they are released.
-    /// `to` is an explicit destination for unconnected datagram sockets.
+    /// Thread `tid` sends on a socket: stream bytes or one message, passing descriptions
+    /// (`SCM_RIGHTS`): they arrive with the first byte (stream) or with the message. On failure
+    /// they are released. `to` is an explicit destination for unconnected datagram sockets.
+    ///
+    /// What is sent carries the credentials `scm` claims (checked by the caller), or else the
+    /// sender's own when the sender or its receiver asked for them (`SO_PASSCRED`, an AF_UNIX
+    /// socket's): its process and its real user and group (Linux 6.18 seen). Otherwise it
+    /// carries none, and costs nothing more.
     pub(crate) fn unix_send_with(
         &mut self,
+        tid: Tid,
         s: &UnixRef,
         data: &[u8],
         to: Option<UnixRef>,
         nonblock: bool,
-        fds: Vec<FileRef>,
+        scm: Scm,
     ) -> Result<usize, Errno> {
-        let mut fds = Some(fds);
-        let r = self.unix_send_inner(s, data, to, nonblock, &mut fds);
+        let mut fds = Some(scm.fds);
+        let r = self.unix_send_inner(tid, s, data, to, nonblock, &mut fds, scm.creds);
         // Not queued (an error, or no byte on a stream): the references go away here.
         self.release_files(fds.unwrap_or_default());
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn unix_send_inner(
         &mut self,
+        tid: Tid,
         s: &UnixRef,
         data: &[u8],
         to: Option<UnixRef>,
         nonblock: bool,
         fds: &mut Option<Vec<FileRef>>,
+        claimed: Option<Ucred>,
     ) -> Result<usize, Errno> {
-        let (ty, write_shut, name) = {
+        let (ty, write_shut, name, asked) = {
             let b = s.borrow();
-            (b.ty, b.write_shut, b.name.clone())
+            (b.ty, b.write_shut, b.name.clone(), b.passcred)
         };
         if write_shut {
             return Err(Errno::EPIPE);
@@ -360,6 +445,11 @@ impl Kernel {
                 }
             },
         };
+        let creds = match claimed {
+            Some(c) => Some(c),
+            None if asked || target.borrow().passcred => Some(self.own_ucred(tid)),
+            None => None,
+        };
         let n = {
             let mut t = target.borrow_mut();
             if t.read_shut && ty == SockType::Stream {
@@ -391,11 +481,25 @@ impl Kernel {
                     let at = t.rx_read + t.rx.len() as u64;
                     t.rx_fds.push_back((at, at + n as u64, f));
                 }
+                if n > 0
+                    && let Some(c) = creds
+                {
+                    let at = t.rx_read + t.rx.len() as u64;
+                    let end = at + n as u64;
+                    match t.rx_creds.back_mut() {
+                        Some(last) if last.1 == at && last.2 == c => last.1 = end,
+                        _ => t.rx_creds.push_back((at, end, c)),
+                    }
+                }
                 t.rx.extend(&data[..n]);
                 n
             } else {
-                t.msgs.push_back((data.to_vec(), name));
-                t.msg_fds.push_back(fds.take().unwrap_or_default());
+                t.msgs.push_back(UnixMsg {
+                    data: data.to_vec(),
+                    from: name,
+                    fds: fds.take().unwrap_or_default(),
+                    creds,
+                });
                 data.len()
             }
         };
@@ -412,24 +516,27 @@ impl Kernel {
         peek: bool,
         nonblock: bool,
     ) -> Result<(usize, Option<SockName>, usize), Errno> {
-        let mut fds = Vec::new();
-        let r = self.unix_recv_with(s, buf, peek, nonblock, &mut fds);
+        let mut scm = Scm::default();
+        let r = self.unix_recv_with(s, buf, peek, nonblock, &mut scm);
         // A plain read discards descriptions in flight, as on Linux.
-        self.release_files(fds);
+        self.release_files(scm.fds);
         r
     }
 
-    /// [`Kernel::unix_recv`] that also takes the descriptions in flight with what it reads
-    /// (`SCM_RIGHTS`) into `fds`. As on Linux, a stream read that reaches a write carrying
-    /// descriptions takes them and stops at that write's end, so each set arrives with exactly
-    /// one read. A peek takes none.
+    /// [`Kernel::unix_recv`] that also takes what comes with what it reads into `scm`: the
+    /// descriptions in flight (`SCM_RIGHTS`) and, when the socket asked for them
+    /// (`SO_PASSCRED`), the credentials (`SCM_CREDENTIALS`; [`Ucred::NONE`] for a message sent
+    /// with none). As on Linux, a stream read that reaches a write carrying descriptions takes
+    /// them and stops at that write's end, so each set arrives with exactly one read; and while
+    /// the socket asks for credentials, a stream read stops where they change, so each read has
+    /// one sender's (Linux 6.18 seen). A peek takes no descriptions; it is told credentials.
     pub(crate) fn unix_recv_with(
         &mut self,
         s: &UnixRef,
         buf: &mut [u8],
         peek: bool,
         nonblock: bool,
-        fds: &mut Vec<FileRef>,
+        scm: &mut Scm,
     ) -> Result<(usize, Option<SockName>, usize), Errno> {
         let result = {
             let mut b = s.borrow_mut();
@@ -459,9 +566,16 @@ impl Kernel {
                 // at the end of that write.
                 let head = b.rx_read;
                 let mark = b.rx_fds.front().map(|&(start, end, _)| (start, end));
-                let limit = mark.map_or(b.rx.len(), |(_, end)| {
+                let mut limit = mark.map_or(b.rx.len(), |(_, end)| {
                     (end.saturating_sub(head) as usize).min(b.rx.len())
                 });
+                if b.passcred {
+                    let (creds, until) = b.stream_creds(head);
+                    scm.creds = Some(creds);
+                    if let Some(until) = until {
+                        limit = limit.min(until.saturating_sub(head) as usize);
+                    }
+                }
                 let n = buf.len().min(limit);
                 for (dst, src) in buf.iter_mut().zip(b.rx.iter().take(n)) {
                     *dst = *src;
@@ -470,21 +584,26 @@ impl Kernel {
                     if mark.is_some_and(|(start, _)| start < head + n as u64)
                         && let Some((_, _, f)) = b.rx_fds.pop_front()
                     {
-                        fds.extend(f);
+                        scm.fds.extend(f);
                     }
                     b.rx.drain(..n);
                     b.rx_read += n as u64;
+                    let read = b.rx_read;
+                    while b.rx_creds.front().is_some_and(|&(_, end, _)| end <= read) {
+                        b.rx_creds.pop_front();
+                    }
                 }
                 (n, None, n)
             } else {
                 let local = if peek {
-                    b.msgs.front().cloned()
+                    b.msgs
+                        .front()
+                        .map(|m| (m.data.clone(), m.from.clone(), m.creds))
                 } else {
-                    let m = b.msgs.pop_front();
-                    if m.is_some() {
-                        fds.extend(b.msg_fds.pop_front().unwrap_or_default());
-                    }
-                    m
+                    b.msgs.pop_front().map(|m| {
+                        scm.fds.extend(m.fds);
+                        (m.data, m.from, m.creds)
+                    })
                 };
                 // This host's ICMP echo replies (answered in the kernel) left with TTL 64.
                 let local_hops = (local.is_some() && b.icmp).then_some(64);
@@ -499,10 +618,16 @@ impl Kernel {
                     }?;
                     Some((data, Some(SockName::Inet(from)), hops))
                 };
-                let (msg, from, hops) = match local {
-                    Some((msg, from)) => (msg, from, local_hops),
-                    None => remote().unwrap_or_default(),
+                let (msg, from, hops, creds) = match local {
+                    Some((msg, from, creds)) => (msg, from, local_hops, creds),
+                    None => {
+                        let (msg, from, hops) = remote().unwrap_or_default();
+                        (msg, from, hops, None)
+                    }
                 };
+                if b.passcred {
+                    scm.creds = Some(creds.unwrap_or(Ucred::NONE));
+                }
                 b.last_hops = hops;
                 let n = buf.len().min(msg.len());
                 buf[..n].copy_from_slice(&msg[..n]);
@@ -515,6 +640,17 @@ impl Kernel {
         Ok(result)
     }
 
+    /// Thread `tid`'s credentials as a message carries them: its process, and its real user and
+    /// group.
+    pub(crate) fn own_ucred(&self, tid: Tid) -> Ucred {
+        let c = self.creds(tid);
+        Ucred {
+            pid: self.pid_of(tid),
+            uid: c.ruid,
+            gid: c.rgid,
+        }
+    }
+
     /// The last description of a socket closed.
     pub(crate) fn unix_closed(&mut self, s: &UnixRef) {
         // Descriptions still in flight to this socket are closed with it.
@@ -523,7 +659,7 @@ impl Kernel {
             let stream = std::mem::take(&mut b.rx_fds)
                 .into_iter()
                 .flat_map(|(_, _, f)| f);
-            let msgs = std::mem::take(&mut b.msg_fds).into_iter().flatten();
+            let msgs = std::mem::take(&mut b.msgs).into_iter().flat_map(|m| m.fds);
             stream.chain(msgs).collect()
         };
         self.release_files(in_flight);

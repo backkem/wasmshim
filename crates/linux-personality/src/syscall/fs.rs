@@ -673,7 +673,7 @@ impl Kernel {
                 // As `send` with no flags (`send(2)`: "the only difference ... is the presence of
                 // flags"): a datagram socket connected to another host, or to a port the network
                 // provider serves, sends to that default peer through its network half.
-                match self.local_send(tid, &s, data, nonblock, None, Vec::new()) {
+                match self.local_send(tid, &s, data, nonblock, None, Default::default()) {
                     Err(Errno::EPIPE) => {
                         let _ =
                             self.send_to_thread(tid, wasmshim_linux_abi::consts::signal::SIGPIPE);

@@ -72,9 +72,11 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// a bpf file system, a bpf file system's mount option `mode`, and bpf(2)'s settings under
 /// `/proc/sys` as an open file's. 20: `kernel.dmesg_restrict` after the other two settings, after
 /// the kernel's log the position its readers by `/proc/kmsg` and `syslog(2)` share and the oldest
-/// record whole-log reads give, and `dmesg_restrict` and `/proc/kmsg` as an open file's. One
-/// version for every build.
-pub const SNAPSHOT_VERSION: u64 = 20;
+/// record whole-log reads give, and `dmesg_restrict` and `/proc/kmsg` as an open file's. 21:
+/// after a local socket's labels its `SO_PASSCRED`, after its queued stream bytes the
+/// credentials they carry, and after each queued message's sender the credentials it carries.
+/// One version for every build.
+pub const SNAPSHOT_VERSION: u64 = 21;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -533,6 +535,15 @@ fn origin_source(
         .transpose()
 }
 
+/// Credentials a local message carries, as saved: (process, user, group).
+fn ucred(c: crate::objects::unix::Ucred) -> (u32, u32, u32) {
+    (c.pid, c.uid, c.gid)
+}
+
+fn load_ucred((pid, uid, gid): (u32, u32, u32)) -> crate::objects::unix::Ucred {
+    crate::objects::unix::Ucred { pid, uid, gid }
+}
+
 fn save_sock_name(n: &Option<crate::objects::unix::SockName>, w: &mut Writer) {
     use crate::objects::unix::SockName;
     match n {
@@ -930,7 +941,7 @@ impl Saver<'_> {
                     (2, 0)
                 }
             };
-            if !b.rx_fds.is_empty() || !b.msg_fds.is_empty() {
+            if !b.rx_fds.is_empty() || b.msgs.iter().any(|m| !m.fds.is_empty()) {
                 return Err(unsupported("a local socket with descriptions in flight"));
             }
             let state = (state.0 | if queued { QUEUED } else { 0 }, state.1);
@@ -945,6 +956,7 @@ impl Saver<'_> {
             b.opts.save(w);
             (b.reset, b.reset_pending).save(w);
             (b.sid, b.peer_sid).save(w);
+            b.passcred.save(w);
             match &b.net {
                 Some(n) => {
                     true.save(w);
@@ -955,10 +967,15 @@ impl Saver<'_> {
             if queued {
                 let (a, z) = b.rx.as_slices();
                 w.bytes(&[a, z].concat());
+                (b.rx_creds.len() as u64).save(w);
+                for &(start, end, c) in &b.rx_creds {
+                    (start, end, ucred(c)).save(w);
+                }
                 (b.msgs.len() as u64).save(w);
-                for (data, from) in &b.msgs {
-                    w.bytes(data);
-                    save_sock_name(from, w);
+                for m in &b.msgs {
+                    w.bytes(&m.data);
+                    save_sock_name(&m.from, w);
+                    m.creds.map(ucred).save(w);
                 }
                 let queue: Vec<crate::objects::unix::UnixRef> = match &b.state {
                     UnixState::Listening { queue, .. } => queue.iter().cloned().collect(),
@@ -1489,7 +1506,7 @@ impl Loader<'_> {
         &mut self,
         r: &mut Reader<'_>,
     ) -> Result<crate::objects::unix::UnixRef, CkptError> {
-        use crate::objects::unix::{SockType, UnixSocket, UnixState};
+        use crate::objects::unix::{SockType, UnixMsg, UnixSocket, UnixState};
         self.rc(r, |s, r| {
             let (id, ty, family): (u64, u32, u16) = Ckpt::load(r)?;
             let ty = match ty {
@@ -1508,6 +1525,7 @@ impl Loader<'_> {
             let opts = Ckpt::load(r)?;
             let (reset, reset_pending) = Ckpt::load(r)?;
             let (sid, peer_sid) = Ckpt::load(r)?;
+            let passcred = bool::load(r)?;
             let net = if bool::load(r)? {
                 Some(s.net_socket(r)?)
             } else {
@@ -1517,9 +1535,27 @@ impl Loader<'_> {
             let mut queue = std::collections::VecDeque::new();
             if state & QUEUED != 0 {
                 u.rx = r.bytes()?.iter().copied().collect();
+                // Runs in order, apart, inside what is queued.
+                let mut at: u64 = rx_read;
+                let queued_end = rx_read.saturating_add(u.rx.len() as u64);
+                for _ in 0..u64::load(r)? {
+                    let (start, end, c): (u64, u64, (u32, u32, u32)) = Ckpt::load(r)?;
+                    if start < at || end <= start || end > queued_end {
+                        return Err(CkptError::new("bad credentials of a local stream"));
+                    }
+                    at = end;
+                    u.rx_creds.push_back((start, end, load_ucred(c)));
+                }
                 for _ in 0..u64::load(r)? {
                     let data = r.bytes()?.to_vec();
-                    u.msgs.push_back((data, load_sock_name(r)?));
+                    let from = load_sock_name(r)?;
+                    let creds = Option::<(u32, u32, u32)>::load(r)?.map(load_ucred);
+                    u.msgs.push_back(UnixMsg {
+                        data,
+                        from,
+                        fds: Vec::new(),
+                        creds,
+                    });
                 }
                 for _ in 0..u64::load(r)? {
                     queue.push_back(s.unix_socket(r)?);
@@ -1544,6 +1580,7 @@ impl Loader<'_> {
             u.opts = opts;
             (u.reset, u.reset_pending) = (reset, reset_pending);
             (u.sid, u.peer_sid) = (sid, peer_sid);
+            u.passcred = passcred;
             u.net = net;
             let u = Rc::new(RefCell::new(u));
             if let Some(key) = reg {
@@ -2084,7 +2121,7 @@ impl Kernel {
                         let u = u.borrow();
                         // Queued bytes, datagrams and connections are saved;
                         // descriptions in flight are not.
-                        if !u.rx_fds.is_empty() || !u.msg_fds.is_empty() {
+                        if !u.rx_fds.is_empty() || u.msgs.iter().any(|m| !m.fds.is_empty()) {
                             add("a local socket with descriptions in flight");
                         }
                         if let Some(why) = u.net.as_ref().and_then(|n| n.borrow().not_quiescent()) {
@@ -3523,6 +3560,66 @@ pub(crate) mod tests {
         };
         let n = n.borrow();
         assert_eq!((n.protocol, n.port, n.queue.len()), (NETLINK_XFRM, 78, 1));
+    }
+
+    /// Local sockets keep whether they ask for credentials and the credentials their queued
+    /// messages and stream bytes carry, a message that carries none among them.
+    #[test]
+    fn local_sockets_keep_their_credentials() {
+        use crate::objects::unix::{SockType, Ucred, UnixMsg, UnixSocket};
+        let mut k = machine();
+        let pid = *k.procs.keys().next().unwrap();
+        let c = Ucred {
+            pid,
+            uid: 1000,
+            gid: 3000,
+        };
+        let mut d = UnixSocket::new(k.new_object_id(), 1, SockType::Dgram, pid);
+        d.passcred = true;
+        for creds in [Some(c), None] {
+            d.msgs.push_back(UnixMsg {
+                data: b"m".to_vec(),
+                from: None,
+                fds: Vec::new(),
+                creds,
+            });
+        }
+        let mut s = UnixSocket::new(k.new_object_id(), 1, SockType::Stream, pid);
+        s.rx_read = 5;
+        s.rx.extend(b"abcdef");
+        s.rx_creds.push_back((5, 7, c));
+        s.rx_creds.push_back((9, 11, Ucred::NONE));
+        for (fd, sock) in [(20, d), (21, s)] {
+            let f = open_file(
+                FileKind::Unix(Rc::new(RefCell::new(sock))),
+                2,
+                b"socket:[unix]",
+            );
+            k.procs[&pid]
+                .fds
+                .borrow_mut()
+                .insert_at(fd, f, false)
+                .unwrap();
+        }
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let fds = r.procs[&pid].fds.borrow();
+        let unix = |fd| match &fds.get(fd).unwrap().borrow().kind {
+            FileKind::Unix(u) => u.clone(),
+            _ => panic!("not a local socket"),
+        };
+        let (d, s) = (unix(20), unix(21));
+        let d = d.borrow();
+        assert!(d.passcred);
+        let creds: Vec<_> = d.msgs.iter().map(|m| m.creds).collect();
+        assert_eq!(creds, [Some(c), None]);
+        let s = s.borrow();
+        assert!(!s.passcred);
+        assert_eq!(
+            s.rx_creds,
+            VecDeque::from([(5, 7, c), (9, 11, Ucred::NONE)])
+        );
     }
 
     /// Display and input devices round-trip: a HID device with an open

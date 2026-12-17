@@ -412,6 +412,22 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
 - **Local:** `AF_UNIX` (stream, datagram, seqpacket, path and abstract names, `SCM_RIGHTS`) and
   `AF_INET`/`AF_INET6` to "this host" (127.0.0.0/8, `::1`, the unspecified addresses) live
   entirely in the kernel, with deterministic ephemeral ports from 49152.
+- **Credentials:** an `AF_UNIX` socket that asks (`SO_PASSCRED`) receives each message with its
+  sender's credentials (`SCM_CREDENTIALS`): its process and its real user and group, or what the
+  sender claimed. Linux 6.18 is the judge of each rule here. What a message carries is decided
+  when it is sent: the sender's own if either end asked then, a claim if one was made, else none,
+  which a receiver that asks later reads as process 0 and the overflow ids 65534. A sender may
+  claim its own process, or any that exists with `CAP_SYS_ADMIN`; one of its real, effective and
+  saved user ids, or any with `CAP_SETUID`; the same for groups with `CAP_SETGID`; anything else
+  is `EPERM`, a process that does not exist `ESRCH`, an id of -1 `EINVAL`. The credentials come
+  first in the control buffer, before descriptions, and are told to a peek too. While a stream's
+  receiver asks, a read stops where the credentials change; while it does not, bytes run
+  together. A socket that asks and has no name gets an abstract one, a NUL and five hex digits,
+  when it connects or sends a datagram, as a `bind` of the family alone gives any socket; Linux
+  picks the digits at random, here the first free ones are taken. An accepted socket asks as its
+  listener did when the client connected. A sender that nobody asked pays one test of two flags.
+  `SO_PASSCRED` on an IP socket is `EOPNOTSUPP`. `SO_PEERCRED` still gives the peer's process
+  only, its ids as 0 ([known-issues.md](../known-issues.md)).
 - **Network:** everything else goes to a [`Network`](../../crates/linux-personality/src/net.rs)
   provider the embedder attaches (`Kernel::set_network`); without one it is `ENETUNREACH`. The
   kernel owns each socket's buffers in a shared `NetSocket` and never blocks on the provider:
