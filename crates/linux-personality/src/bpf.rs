@@ -7,8 +7,8 @@
 //! go when its last name goes ([`crate::vfs::Vfs::take_dropped_pins`]). Each mount of `bpf` is
 //! an instance of its own, as Linux's are.
 //!
-//! No program runs here: a program is checked and translated at load, and every attach is
-//! refused (`wasmshim_linux_bpf::attach`).
+//! A program is checked and translated at load. Programs attached to a cgroup run at the hooks of
+//! the module `bpf_hooks`; what may be attached is `wasmshim_linux_bpf::attach`'s to say.
 
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::{capability, open};
@@ -83,6 +83,11 @@ impl Env for CallEnv<'_> {
             }
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    fn cgroup(&mut self, fd: u32) -> Result<Vec<u64>, Errno> {
+        let g = self.k.bpf_group_of_fd(self.tid, fd)?;
+        Ok(self.k.bpf_chain(g))
     }
 
     fn caller(&self) -> Caller {

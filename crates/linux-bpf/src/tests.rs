@@ -32,6 +32,8 @@ struct Mem {
     now: u64,
     /// Where the next buffer goes.
     top: u64,
+    /// Descriptors of cgroups: their chains, the group first.
+    groups: BTreeMap<u32, Vec<u64>>,
 }
 
 impl Mem {
@@ -81,6 +83,9 @@ impl Env for Mem {
     fn object(&mut self, fd: u32) -> Result<Handle, Errno> {
         self.fds.get(&fd).copied().ok_or(Errno::EBADF)
     }
+    fn cgroup(&mut self, fd: u32) -> Result<Vec<u64>, Errno> {
+        self.groups.get(&fd).cloned().ok_or(Errno::EBADF)
+    }
     fn caller(&self) -> Caller {
         self.who
     }
@@ -121,6 +126,7 @@ impl World {
                 who: root(),
                 now: 1000,
                 top: BASE + 4096,
+                groups: BTreeMap::new(),
             },
             pins: BTreeMap::new(),
         }
@@ -286,13 +292,19 @@ impl World {
     /// Every object's references are its descriptors, pins and the objects that hold it;
     /// the bytes charged are the sum of the objects'; every id names its object.
     /// The objects, their references and charges, and what is charged in all.
-    fn objects(&self) -> (Vec<(ObjId, u32, u32, u64)>, u64) {
+    /// Every object's handle, id, references and charge; the bytes charged; the attachments.
+    #[allow(clippy::type_complexity)]
+    fn objects(&self) -> (Vec<(ObjId, u32, u32, u64)>, u64, String) {
         let all = self
             .bpf
             .objs
             .iter()
             .map(|(h, o)| (*h, o.id, o.refs, o.charge));
-        (all.collect(), self.bpf.used)
+        (
+            all.collect(),
+            self.bpf.used,
+            format!("{:?}", self.bpf.cgroups),
+        )
     }
 
     fn check(&self) {
@@ -306,6 +318,11 @@ impl World {
         for o in self.bpf.objs.values() {
             for h in o.body.holds() {
                 *want.entry(h).or_default() += 1;
+            }
+        }
+        for l in self.bpf.cgroups.values() {
+            for a in &l.progs {
+                *want.entry(a.prog).or_default() += 1;
             }
         }
         for (h, o) in &self.bpf.objs {
@@ -946,16 +963,20 @@ fn who_may_ask() {
 }
 
 #[test]
-fn nothing_is_attached_anywhere() {
-    assert!(attach::ATTACHABLE.is_empty());
+fn points_that_are_not_here_take_nothing() {
     let mut w = World::new();
+    w.m.groups.insert(99, vec![4, 0]);
     let raw = w.load(17, &ret0()).unwrap();
     let name = w.m.put(b"sched_switch\0");
     let a = Attr8::new(16).u64(0, name).u32(8, raw);
     assert_eq!(w.call(cmd::RAW_TRACEPOINT_OPEN, &a.0), Err(Errno::ENOENT));
     let skb = w.load(8, &ret0()).unwrap();
-    let a = Attr8::new(28).u32(0, 99).u32(4, skb).u32(8, 0);
+    // A socket program of a hook not here (post-bind).
+    let post = w.load(9, &ret0()).unwrap();
+    let a = Attr8::new(28).u32(0, 99).u32(4, post).u32(8, 12);
     assert_eq!(w.call(cmd::PROG_ATTACH, &a.0), Err(Errno::EOPNOTSUPP));
+    let a = Attr8::new(28).u32(0, 99).u32(4, skb).u32(8, 34);
+    assert_eq!(w.call(cmd::PROG_ATTACH, &a.0), Err(Errno::EINVAL));
     let a = Attr8::new(28).u32(0, 99).u32(4, skb).u32(8, 2);
     assert_eq!(w.call(cmd::PROG_ATTACH, &a.0), Err(Errno::EINVAL));
     let a = Attr8::new(28).u32(0, skb).u32(4, 99).u32(8, 1);

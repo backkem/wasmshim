@@ -1,6 +1,7 @@
 //! bpf(2)'s objects, without I/O: maps and their elements, BTF, and programs checked and
-//! translated at load; their ids and references; who may ask for what; and the one list of
-//! attach points a program may be attached to here.
+//! translated at load; their ids and references; who may ask for what; the one list of attach
+//! points a program may be attached to here; and the programs attached to cgroups, run where a
+//! call asks.
 //!
 //! A Linux personality keeps one [`Bpf`] and hands it each `bpf(2)` call
 //! ([`Bpf::command`]) with an [`Env`]: the caller's memory, its descriptors and credentials, and
@@ -33,11 +34,14 @@
 //!   Linux hands none to a caller that may not see raw kernel addresses.
 //! * Running a cgroup socket, address or option program on its context ([`Bpf::run`]): the
 //!   modules `vm`, `helpers` and `ctx`. With no verifier before it, every access is checked as
-//!   it is made; a fault or [`MAX_STEPS`] ends the run. No hook calls it yet: no program is
-//!   ever attached.
-//! * Attaching: every way of attaching a program asks [`attach::admit`], whose list of attach
-//!   points that exist here is empty. So every attach is refused: `ENOENT` for a point that
-//!   does not exist here, `EOPNOTSUPP` for a hook that exists and would run the program.
+//!   it is made; a fault or [`MAX_STEPS`] ends the run.
+//! * Attaching: every way of attaching a program asks [`attach::admit`]. A cgroup's hooks of
+//!   socket creation, `getsockopt` and `setsockopt` take programs that run, and its hooks of
+//!   packets and segments programs that never run; every other attach is refused (`ENOENT` for
+//!   a point that does not exist here, `EOPNOTSUPP` for a hook that would run the program).
+//!   `BPF_PROG_ATTACH`, `BPF_PROG_DETACH` and `BPF_PROG_QUERY` keep the programs of each group
+//!   by the uapi header's rules of the attach flags, and [`Bpf::run_hook`] runs those of a
+//!   group at a hook, a fault refusing the call (the module `cgroup`).
 //! * `kernel.unprivileged_bpf_disabled`, `net.core.bpf_jit_enable`,
 //!   `net.core.bpf_jit_kallsyms`, and the capabilities each command needs.
 //! * Bytes for a checkpoint ([`Bpf::encode`]), read back as untrusted ([`Bpf::decode`]).
@@ -53,6 +57,7 @@ extern crate alloc;
 pub mod attach;
 mod attr;
 mod btf;
+mod cgroup;
 mod ckpt;
 pub mod ctx;
 mod helpers;
@@ -74,6 +79,9 @@ use alloc::vec::Vec;
 
 use wasmshim_linux_abi::Errno;
 
+pub use cgroup::{
+    F_ALLOW_MULTI, F_ALLOW_OVERRIDE, F_QUERY_EFFECTIVE, F_REPLACE, Hooked, MAX_PROGS,
+};
 pub use ckpt::DecodeError;
 pub use ctx::Context;
 pub use helpers::HELPERS;
@@ -111,6 +119,8 @@ pub mod cmd {
     pub const PROG_DETACH: u32 = 9;
     /// `BPF_PROG_TEST_RUN`.
     pub const PROG_TEST_RUN: u32 = 10;
+    /// `BPF_PROG_QUERY`.
+    pub const PROG_QUERY: u32 = 16;
     /// `BPF_PROG_GET_NEXT_ID`.
     pub const PROG_GET_NEXT_ID: u32 = 11;
     /// `BPF_MAP_GET_NEXT_ID`.
@@ -244,6 +254,10 @@ pub trait Env {
     /// The object behind descriptor `fd`: `EBADF` for no descriptor, `EINVAL` for one that is
     /// not a BPF object's.
     fn object(&mut self, fd: u32) -> Result<Handle, Errno>;
+    /// The cgroup behind descriptor `fd` (a directory of a cgroup2 file system), as its chain:
+    /// the group, then each ancestor up to the root, as the personality numbers them. `EBADF`
+    /// for no descriptor or one that is not a cgroup's.
+    fn cgroup(&mut self, fd: u32) -> Result<Vec<u64>, Errno>;
     /// Who asks.
     fn caller(&self) -> Caller;
     /// Nanoseconds since boot (a program's `load_time`).
@@ -348,6 +362,12 @@ pub struct Bpf {
     /// Map types (bits by Linux's number) whose elements cannot be used here, already said
     /// in the log.
     pub(crate) noted: u64,
+    /// Programs attached to cgroups: by group and attach type.
+    pub(crate) cgroups: BTreeMap<(u64, u32), cgroup::Level>,
+    /// The attach types (bits by number) a program that runs is attached for anywhere.
+    pub(crate) attached: u64,
+    /// The attach types whose programs never run here, already said in the log.
+    pub(crate) noted_attach: u64,
     /// Lines for the kernel's log, not yet taken.
     notes: Vec<String>,
 }
@@ -367,6 +387,9 @@ impl Bpf {
             jit_kallsyms: 1,
             noted: 0,
             notes: Vec::new(),
+            cgroups: BTreeMap::new(),
+            attached: 0,
+            noted_attach: 0,
         }
     }
 
@@ -400,12 +423,10 @@ impl Bpf {
             cmd::MAP_GET_FD_BY_ID => self.by_id(&a, Kind::Map, &who),
             cmd::BTF_GET_FD_BY_ID => self.by_id(&a, Kind::Btf, &who),
             cmd::RAW_TRACEPOINT_OPEN => self.raw_tracepoint_open(&a, env),
-            cmd::PROG_ATTACH => self.prog_attach(&a, env, a.u32(4), a.u32(8)),
-            cmd::LINK_CREATE => self.prog_attach(&a, env, a.u32(0), a.u32(8)),
-            cmd::PROG_DETACH => {
-                a.fields_end(28)?;
-                Err(Errno::ENOENT)
-            }
+            cmd::PROG_ATTACH => self.prog_attach(&a, env),
+            cmd::PROG_DETACH => self.prog_detach(&a, env),
+            cmd::PROG_QUERY => self.prog_query(&a, uattr, env),
+            cmd::LINK_CREATE => self.link_create(&a, env),
             // No interpreter: a program is not run on its own here either.
             cmd::PROG_TEST_RUN => {
                 a.fields_end(76)?;
@@ -510,6 +531,19 @@ impl Bpf {
         task: Task,
         env: &mut dyn RunEnv,
     ) -> Result<Result<Ran, Fault>, Errno> {
+        self.run_with(prog, ctx, task, env, 0)
+    }
+
+    /// [`Bpf::run`] with `retval` as the run's `retval` at its start (an option program's
+    /// is its context's field).
+    pub(crate) fn run_with(
+        &mut self,
+        prog: ObjId,
+        ctx: &mut Context,
+        task: Task,
+        env: &mut dyn RunEnv,
+        retval: i32,
+    ) -> Result<Result<Ran, Fault>, Errno> {
         let Some(Obj {
             body: Body::Prog(p),
             ..
@@ -530,7 +564,9 @@ impl Bpf {
         // program.
         let ops = core::mem::take(&mut p.ops);
         let (attach, maps) = (p.expected_attach, p.maps.clone());
-        let out = vm::Machine::new(self, ctx, attach, task, env, maps).run(&ops);
+        let mut m = vm::Machine::new(self, ctx, attach, task, env, maps);
+        m.retval = retval;
+        let out = m.run(&ops);
         if let Some(Obj {
             body: Body::Prog(p),
             ..
@@ -1231,16 +1267,11 @@ impl Bpf {
         Err(Errno::ENOENT)
     }
 
-    fn prog_attach(
-        &mut self,
-        a: &Attr,
-        env: &mut dyn Env,
-        prog_fd: u32,
-        attach_type: u32,
-    ) -> Result<Outcome, Errno> {
-        let prog = self.prog_of(env, prog_fd)?;
-        attach::admit(&attach::Point::Cgroup(attach_type), self.prog_type(prog))?;
-        let _ = a;
+    /// `BPF_LINK_CREATE`: the attach place is asked, and a link is never made: programs are
+    /// attached to cgroups by `BPF_PROG_ATTACH` alone here.
+    fn link_create(&mut self, a: &Attr, env: &mut dyn Env) -> Result<Outcome, Errno> {
+        let prog = self.prog_of(env, a.u32(0))?;
+        attach::admit(&attach::Point::Cgroup(a.u32(8)), self.prog_type(prog))?;
         Err(Errno::EOPNOTSUPP)
     }
 }

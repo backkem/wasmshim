@@ -2,7 +2,9 @@
 
 bpf(2)'s objects as a loader and its consumers see them, behind the `bpf` feature: maps and their
 elements, BTF, programs checked and translated at load, the bpf file system that pins them, and
-the settings under `/proc/sys`. No program runs: every attach is refused.
+the settings under `/proc/sys`. Programs attached to a cgroup run where a socket is made and where
+its options are got and set. Programs of packets and of TCP's segments are attached and never run.
+Every other attach is refused.
 
 ## Turning it on
 
@@ -26,6 +28,9 @@ the personality supplies. One `Bpf` holds:
 - `hold` and `release`. A release that takes the last reference frees the object and lets go of
   what it held (a program's maps and BTF);
 - `attach_socket`, the socket options' way into the one attach place;
+- `run_hook`, the run of the programs attached for a group at a hook, with `attached` (the attach
+  types a program that runs is attached for anywhere), `hook_rings` (the ring buffers they write)
+  and `group_gone`;
 - `mmap` and `poll` of a descriptor: for a ring buffer, the pieces of its memory a mapping is made
   of and what its two positions make `poll` report (the memory itself is the personality's);
 - the three settings;
@@ -60,9 +65,9 @@ were charged.
 | `OBJ_PIN`, `OBJ_GET` | In a bpf file system; `BPF_F_RDONLY` and `BPF_F_WRONLY` for `OBJ_GET` |
 | `OBJ_GET_INFO_BY_FD` | Maps, programs, BTF |
 | `{PROG,MAP,BTF}_GET_NEXT_ID`, `{PROG,MAP,BTF}_GET_FD_BY_ID` | With `CAP_SYS_ADMIN` |
-| `RAW_TRACEPOINT_OPEN`, `PROG_ATTACH`, `LINK_CREATE` | Taken to the attach place, which refuses: below |
-| `PROG_DETACH` | `ENOENT`: nothing is ever attached |
-| `PROG_TEST_RUN` | `EOPNOTSUPP`: nothing runs a program |
+| `PROG_ATTACH`, `PROG_DETACH`, `PROG_QUERY` | Of a cgroup: below |
+| `RAW_TRACEPOINT_OPEN`, `LINK_CREATE` | Taken to the attach place; a tracepoint is `ENOENT`, and no link is made (`EOPNOTSUPP`): below |
+| `PROG_TEST_RUN` | `EOPNOTSUPP`: a program runs at its hook only |
 | every other | `EINVAL`, as a command the kernel does not know |
 
 The attribute follows Linux's size rule: one shorter than this kernel's is read as zeros past its
@@ -179,20 +184,117 @@ records of 16 bytes with jump targets and map references resolved. Its size is w
 
 ### Attaching
 
-Every way of attaching a program asks one place, `attach::admit`. Its list of attach points that
-exist here, `ATTACHABLE`, is empty. **No program is attached anywhere yet**, so none runs. So:
+Every way of attaching a program asks one place, `attach::admit`. Its list of the attach points
+that exist here, `ATTACHABLE`, holds a cgroup's hooks:
+
+| Attach type | Program type | Here |
+|---|---|---|
+| `INET_SOCK_CREATE` (2) | cgroup sock | Runs at `socket()` (below) |
+| `GETSOCKOPT` (21), `SETSOCKOPT` (22) | cgroup sockopt | Run at `getsockopt` and `setsockopt` (below) |
+| `INET_INGRESS` (0), `INET_EGRESS` (1) | cgroup skb | **Attached and never run**: no packet passes through this kernel |
+| `SOCK_OPS` (3) | sock ops | **Attached and never run**: no TCP segment is made in this kernel |
+
+A program of packets or segments is listed by `PROG_QUERY` and held as any attached program is,
+and the first attach of each of these types since boot says so in the kernel's log ("... so it is
+attached and never run"). Whatever it would count stays uncounted, and whatever it would drop
+passes ([known-issues.md](../known-issues.md)).
+
+Everything else is refused:
 
 | Asked | Answer |
 |---|---|
 | A point that does not exist here (a tracepoint name) | `ENOENT`, as a kernel without that event |
-| A hook that exists here and would run the program (cgroup hooks; `SO_ATTACH_BPF` and `SO_ATTACH_REUSEPORT_EBPF` on a socket of any family) | `EOPNOTSUPP` |
-| A program of the wrong type for the hook | `EINVAL` |
+| A hook that exists here and would run the program (a cgroup's bind, connect, post-bind, sendmsg, recvmsg, release and the others; `SO_ATTACH_BPF` and `SO_ATTACH_REUSEPORT_EBPF` on a socket of any family) | `EOPNOTSUPP` |
+| A program of the wrong type for the hook, or (socket, address and option programs) loaded for another attach type (gk) | `EINVAL` |
+| `LINK_CREATE` for a cgroup hook that takes the program | `EOPNOTSUPP`: programs are attached by `PROG_ATTACH` here |
+
+`PROG_ATTACH`, `PROG_DETACH` and `PROG_QUERY` (the module `cgroup`) follow the uapi header's
+comment on the attach flags:
+
+- The target is a descriptor of a directory of a cgroup2 file system (`EBADF` else). The
+  personality gives the group and its ancestors (`Env::cgroup`).
+- Each needs `CAP_NET_ADMIN` (`EPERM`; gk).
+- With no flag, a group keeps one program, and no group below it may have programs of the type
+  (`EPERM`). With `BPF_F_ALLOW_OVERRIDE`, one program, which a group below may put its own in
+  place of. With `BPF_F_ALLOW_MULTI`, up to 64 (gk: `E2BIG` past it), each once (`EEXIST`).
+- Attaching again with no flag or with `BPF_F_ALLOW_OVERRIDE` puts the new program in the old
+  one's place; the same program again is taken. A group's flags must be given again as they are
+  (`EPERM`).
+- `BPF_F_REPLACE` with `BPF_F_ALLOW_MULTI` puts the program in the place of the one
+  `replace_bpf_fd` names (`ENOENT` if it is not there); without `BPF_F_ALLOW_MULTI`, and both
+  `ALLOW` flags together, are `EINVAL`, as is any other flag, `relative_fd` or
+  `expected_revision` (gk).
+- Whether a group below may have programs is said by the nearest group above that has programs of
+  the type (gk).
+- `PROG_DETACH` takes away the program `attach_bpf_fd` names. When that is no program of the type,
+  it takes away the group's one program if the group allows no others (gk). What is not there is
+  `ENOENT`.
+- `PROG_QUERY` gives the group's flags and its programs' ids, or with `BPF_F_QUERY_EFFECTIVE` the
+  ids of the programs that run for it, in their order, and flags 0. Each program's flags are given
+  where `prog_attach_flags` asks (`EINVAL` with `BPF_F_QUERY_EFFECTIVE`, gk). Fewer places than
+  programs: the ids that fit, and `ENOSPC` (gk). `revision` and the link fields are not written.
+- What runs for a group, and in what order: its own programs if it has any, then, going up, each
+  group's programs if no group below had any or they allow more (`BPF_F_ALLOW_MULTI`). In the
+  header's example (groups of programs A and B with `MULTI`, C with `OVERRIDE`, D with `MULTI`,
+  E with `OVERRIDE`, F with none, each the child of the one before) an event in the last runs F,
+  D, A, B, and E, D, A, B once F is detached.
+- An attached program is held by its attachment. A group removed (`rmdir`) lets go of its
+  programs.
+
+### Hooks
+
+The personality runs the programs at three hooks (`bpf_hooks.rs`), each by `Bpf::run_hook`:
+
+- **`socket()`** of an `AF_INET` or `AF_INET6` socket: the programs of `INET_SOCK_CREATE`, before
+  the descriptor is made. A refusal is the call's error and the socket is gone. The `mark`,
+  `priority` and `bound_dev_if` they set are the socket's `SO_MARK`, `SO_PRIORITY` and
+  `SO_BINDTOIFINDEX`. A local socket, an accepted one and a pair are no program's here.
+- **`getsockopt`**, of any socket (local, network and netlink sockets), after the kernel's own
+  answer, as `Documentation/bpf/prog_cgroup_sockopt.rst` says. The programs see at most a page of
+  the caller's buffer as the kernel left it, the length it wrote, and `retval`, the kernel's
+  error or 0. They may change all three. A length past the caller's buffer, or past what they
+  saw, is `EFAULT`. With a buffer larger than a page and the length left as it was, the kernel's
+  answer stands as it was written.
+- **`setsockopt`**, of any socket, before the kernel's own. The programs see at most a page of
+  the value and its length, and may change the level, the name, the value and the length. A length
+  of -1 skips the kernel's own and answers 0. Past what they saw is `EFAULT`. With a value larger
+  than a page and the length left as it was, the kernel reads the caller's value.
+
+At each hook:
+
+- Every program runs, each on what the one before left. One that answers 0 makes the call's
+  answer `EPERM` unless an error is already set; `bpf_set_retval` and an option context's
+  `retval` set it to another.
+- **A fault refuses the call.** A run that faults, reaches its bound or answers other than 0 or 1
+  is a check that could not be completed, and is not passed. The call is `EPERM`, the context is
+  put back as it was before the first program ran (an option's level, name, value and length; a
+  socket's mark), and the kernel's log says, once for each attachment, the program's name and
+  id, the attach type, the instruction and what it did. What the programs wrote to maps before
+  the fault stays written. A program attached by a service that faults is a finding about the
+  service or this machine, not something to let through.
+- The ring buffers the programs wrote wake their readers. A ring buffer's memory is made before
+  the run if no mapping made it yet.
+- **With nothing attached, a call pays one test.** Each hook tests one bit of `Bpf::attached`
+  before anything else: no group is looked up, nothing is allocated, and the machine is not
+  entered (a test counts the machine's entries and the sockets kept). The close of a socket tests
+  whether any socket is kept. Without the feature the hooks are not built.
+
+A socket's programs are its group's. Its group is the one its maker was in at `socket()` if a
+program that runs was attached anywhere then. Otherwise it is the group of the first caller a
+program ran for, kept from then on (Linux's socket keeps its maker's group in every case). A
+group removed leaves its sockets' programs those of its parent, and lets go of its own; Linux
+keeps a removed group's programs running for its sockets until they are gone. The group is let go
+of at the socket's last close, with its socket storage.
+
+A socket's fields as a program reads them: its cookie (the socket's object id, unique while the
+kernel runs and never 0), family, type, protocol, and the local and remote addresses and ports it
+has. `state` is 0 and `rx_queue_mapping` -1. A netlink socket's type reads `SOCK_RAW` (gk).
 
 ### Running
 
 `Bpf::run` runs a cgroup program of one of three types on its context: a socket program
 (`struct bpf_sock`), an address program (`struct bpf_sock_addr`) or an option program
-(`struct bpf_sockopt`). Nothing calls it yet: no hook is attached (above). The machine is the
+(`struct bpf_sockopt`). The hooks call it through `Bpf::run_hook` (above). The machine is the
 module `vm`, its helpers the module `helpers`, the contexts the module `ctx`.
 
 No verifier runs before a program, so the machine checks every step as it is taken:
@@ -292,6 +394,16 @@ are read-only.
 - no program, input or ring position panics, and a loop stops at its bound;
 - a ring buffer's consumer position ahead, far ahead, unaligned and at `u64::MAX`.
 
+The attachments' tests (`src/tests/run/hooks.rs`): the uapi header's example in its order and
+with its detaches, each rule of the flags, `PROG_QUERY`, the checks of the program and the group,
+the hooks of packets taken and said once, a hook running every program, a refusal, a fault and an
+answer other than 0 or 1, said once for each attachment across a checkpoint, and `retval` carried
+from program to program. The personality's (`src/bpf_hooks.rs`): with nothing attached, or only
+programs that never run, `socket`, `getsockopt`, `setsockopt` and `close` enter no machine and keep
+no socket; option programs that answer an option no kernel knows, skip the kernel's own and change
+a value, across a checkpoint; a refusal and a fault at `socket()`, said once, and a mark set; a
+removed group's socket running its parent's programs.
+
 ## The bpf file system
 
 - Each `mount -t bpf` is an instance of its own, under `/sys/fs/bpf` (sysfs has the empty
@@ -383,14 +495,22 @@ not a fresh machine's.
   mappings, kept with their address spaces, share it). On restore each must be a ring buffer's
   memory of its size; one held holds its map once, as a mapping does, and the first settling
   lets go of a hold no mapping shares. What it holds is the guest's and is read as untrusted.
+- In the objects' bytes (their version 3), after the objects: the programs attached to each
+  group and type with the group's flags, whether each attachment's fault was said, and the attach
+  types whose programs never run already said. On restore each must name a program of the type
+  that the attach place takes, once, in a group the hierarchy has.
+- After the ring buffers' memory, the group each kept socket's programs run for, by socket,
+  rising; each must be a group the hierarchy has.
 - A build without the feature refuses a body that holds the section, in words.
-- Body version 22.
+- Body version 24.
 
 ## Where it is not Linux's
 
-- No attach is taken, so no program runs (above). A program is checked for structure, not
+- Programs run at three hooks of a cgroup only (above); the others are refused, and those of
+  packets and segments are attached and never run. A program is checked for structure, not
   verified; run, every step is checked instead, and what Linux's verifier would refuse at load
-  is a fault when it is reached.
+  (a return value out of range, an access past the context) is a fault when it is reached, and
+  refuses the call.
 - A pointer to a hash's element that is deleted, or let go of by a full LRU hash, during a run is
   a fault when it is next used; on Linux the memory stays readable until the run ends.
 - Helpers past the table in "Running" are faults, among them `trace_printk`, tail calls and
@@ -404,8 +524,8 @@ not a fresh machine's.
   (`EACCES`), though it takes a mapping made executable.
 - `epoll` asks a ring buffer whether it is readable at every wait, so it reports what `poll` does.
   Linux's hears of a ring buffer only from a producer's wakeup: a reader that moves its own
-  consumer position away from the producer's is told so by `poll` and not by `epoll` there. No
-  producer runs here, so no wakeup is ever sent.
+  consumer position away from the producer's is told so by `poll` and not by `epoll` there. A
+  program's wakeup here wakes every waiter that polls.
 - A ring buffer of 256 MiB is past the default limit of `bpf_bytes` here (`ENOMEM`); Linux 6.12
   on a machine of 2 GiB made one, and refused 1 GiB (`ENOMEM`).
 - A ring buffer's memory is made at its first mapping and holds a page once it is touched; Linux
@@ -447,7 +567,10 @@ the crate's documentation:
 - the program tag's hash;
 - the id ranges;
 - the SELinux hooks.
-- what a socket program reads at each attach point, and the ring buffer's room rule.
+- what a socket program reads at each attach point, and the ring buffer's room rule;
+- the attach flags' details the header leaves open: which group above decides, `PROG_DETACH`
+  naming no program, `PROG_QUERY`'s `ENOSPC` and per-program flags, the most programs of a group,
+  the capability.
 
 ### Checked against Linux
 
@@ -473,5 +596,11 @@ here, answers the same in all but the lines this note names as different:
   `poll` and `epoll` as its consumer position is written ahead, far ahead, unaligned and to the
   largest word, and a map whose last descriptor is closed while it is mapped.
 
-Where Linux takes a program (a cgroup attach, `SO_ATTACH_BPF`, a raw tracepoint, a test run), this
-kernel refuses, as above.
+Of the attach flags, Linux 6.12 was seen to answer as here: a program attached with no flag over
+one attached with none takes its place (0), the same program again 0, `BPF_F_ALLOW_MULTI` or
+`BPF_F_ALLOW_OVERRIDE` over one attached with none `EPERM`, a program of the wrong type `EINVAL`,
+a target that is no cgroup `EBADF`, a detach of what is not attached `ENOENT`; and the hooks of
+packets and `SOCK_OPS` take a program. Not yet checked: the flags' other rules, the hooks, and the
+option programs' rules as run here. Where Linux takes a program
+and this kernel does not (a cgroup's other hooks, `SO_ATTACH_BPF`, a raw tracepoint, a link, a test
+run), it refuses, as above.

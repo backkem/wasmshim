@@ -24,6 +24,8 @@ mod binder;
 mod block;
 #[cfg(feature = "bpf")]
 mod bpf;
+#[cfg(feature = "bpf")]
+mod bpf_hooks;
 mod caps;
 mod cgroupfs;
 mod checkpoint;

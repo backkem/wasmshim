@@ -12,7 +12,7 @@ use wasmshim_linux_abi::Errno;
 use crate::btf::Btf;
 use crate::map::{self, Map, MapType};
 use crate::prog::{self, MapRef, Prog, ProgType, Records};
-use crate::{Body, Bpf, ID_MAX, Limits, MAX_OBJECTS, Obj, ObjId};
+use crate::{Body, Bpf, ID_MAX, Limits, MAX_OBJECTS, Obj, ObjId, cgroup};
 
 /// Why bytes are not a state this crate could have made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,8 +26,9 @@ impl core::fmt::Display for DecodeError {
 
 const MAGIC: &[u8; 4] = b"BPFo";
 /// 2: a socket storage's elements, by their sockets' cookies (version 1 held none, and reads
-/// the same).
-const VERSION: u8 = 2;
+/// the same). 3: after the objects, the programs attached to cgroups and the attach types said
+/// in the log (versions 1 and 2 had none).
+const VERSION: u8 = 3;
 
 fn put32(w: &mut Vec<u8>, v: u32) {
     w.extend_from_slice(&v.to_le_bytes());
@@ -182,6 +183,18 @@ impl Bpf {
                 }
             }
         }
+        put32(&mut w, self.cgroups.len() as u32);
+        for ((g, t), l) in &self.cgroups {
+            put64(&mut w, *g);
+            put32(&mut w, *t);
+            put32(&mut w, l.flags);
+            put32(&mut w, l.progs.len() as u32);
+            for a in &l.progs {
+                put32(&mut w, a.prog.0);
+                w.push(u8::from(a.faulted));
+            }
+        }
+        put64(&mut w, self.noted_attach);
         w
     }
 
@@ -196,7 +209,8 @@ impl Bpf {
     pub fn decode(bytes: &[u8], limits: Limits) -> Result<Self, DecodeError> {
         let bad = DecodeError;
         let mut r = Reader(bytes);
-        if r.take(4)? != MAGIC || !(1..=VERSION).contains(&r.u8()?) {
+        let version = if r.take(4)? == MAGIC { r.u8()? } else { 0 };
+        if !(1..=VERSION).contains(&version) {
             return Err(bad("not objects of this version"));
         }
         let next_obj = r.u32()?;
@@ -265,9 +279,6 @@ impl Bpf {
                 _ => return Err(bad("an unknown kind")),
             }
         }
-        if !r.0.is_empty() {
-            return Err(bad("bytes after the end"));
-        }
         // Maps' BTF.
         let maps: Vec<(ObjId, Option<ObjId>, u32, u32)> = b
             .objs
@@ -294,8 +305,19 @@ impl Bpf {
             let charge = p.bytes();
             insert(&mut b, h, id, label, Body::Prog(p), charge)?;
         }
-        // References: those the objects hold of each other.
-        let holds: Vec<ObjId> = b.objs.values().flat_map(|o| o.body.holds()).collect();
+        if version >= 3 {
+            read_attached(&mut r, &mut b)?;
+        }
+        if !r.0.is_empty() {
+            return Err(bad("bytes after the end"));
+        }
+        // References: those the objects hold of each other, and each attachment's.
+        let mut holds: Vec<ObjId> = b.objs.values().flat_map(|o| o.body.holds()).collect();
+        holds.extend(
+            b.cgroups
+                .values()
+                .flat_map(|l| l.progs.iter().map(|a| a.prog)),
+        );
         for o in b.objs.values_mut() {
             o.refs = 0;
         }
@@ -304,6 +326,7 @@ impl Bpf {
                 o.refs = o.refs.saturating_add(1);
             }
         }
+        b.recount_attached();
         Ok(b)
     }
 
@@ -548,4 +571,64 @@ impl ProgRaw {
             uid: self.uid,
         })
     }
+}
+
+/// The programs attached to cgroups, and the attach types said in the log: each group and
+/// type once, in order; types that may be attached here, flags a group may keep, programs that
+/// are there, of the type, attached once each.
+fn read_attached(r: &mut Reader<'_>, b: &mut Bpf) -> Result<(), DecodeError> {
+    let bad = DecodeError;
+    let n = r.u32()? as usize;
+    if n > 3 * MAX_OBJECTS {
+        return Err(bad("too many attachments"));
+    }
+    let mut last: Option<(u64, u32)> = None;
+    for _ in 0..n {
+        let key = (r.u64()?, r.u32()?);
+        if last.is_some_and(|l| l >= key) {
+            return Err(bad("attachments not rising"));
+        }
+        last = Some(key);
+        let flags = r.u32()?;
+        let count = r.u32()? as usize;
+        let multi = flags == cgroup::F_ALLOW_MULTI;
+        if !matches!(flags, 0 | cgroup::F_ALLOW_OVERRIDE | cgroup::F_ALLOW_MULTI)
+            || count == 0
+            || count > cgroup::MAX_PROGS
+            || (!multi && count != 1)
+        {
+            return Err(bad("an attachment's flags or count"));
+        }
+        let mut progs: Vec<cgroup::Attached> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let prog = ObjId(r.u32()?);
+            let faulted = r.bool()?;
+            if progs.iter().any(|a| a.prog == prog) {
+                return Err(bad("a program attached twice"));
+            }
+            if b.kind_of(prog) != Some(crate::Kind::Prog) || b.admit_cgroup(prog, key.1).is_err() {
+                return Err(bad(
+                    "an attachment of no program, or of one it does not take",
+                ));
+            }
+            progs.push(cgroup::Attached { prog, faulted });
+        }
+        b.cgroups.insert(key, cgroup::Level { flags, progs });
+    }
+    let noted = r.u64()?;
+    let never: u64 = crate::attach::ATTACHABLE
+        .iter()
+        .filter_map(|a| match *a {
+            crate::attach::Attachable::Cgroup {
+                attach_type,
+                runs: false,
+            } => Some(1u64 << (attach_type & 63)),
+            _ => None,
+        })
+        .fold(0, |m, b| m | b);
+    if noted & !never != 0 {
+        return Err(bad("an attach type said in the log that runs"));
+    }
+    b.noted_attach = noted;
+    Ok(())
 }

@@ -399,7 +399,11 @@ impl Kernel {
         {
             return Err(Errno::EBUSY);
         }
+        #[cfg(feature = "bpf")]
+        let parent = self.cgroups.h.parent(g).unwrap_or(GroupId::ROOT);
         self.cgroups.h.rmdir(g)?;
+        #[cfg(feature = "bpf")]
+        self.bpf_group_gone(g, parent);
         self.cgroups.events.retain(|&(at, _), _| at != g);
         // Its open files' pollers see it gone.
         self.wake(WaitKey::AnyIo, usize::MAX, u32::MAX);

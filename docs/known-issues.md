@@ -44,6 +44,13 @@ compares the two can tell ([cpu.md](design/cpu.md)).
 - **`SO_ATTACH_FILTER`** (a classic BPF filter on a socket) is accepted and ignored: the socket
   gets every packet the filter would have dropped. With the `bpf` feature, `SO_ATTACH_BPF` is
   refused instead ([design/bpf.md](design/bpf.md#attaching)).
+- **BPF programs of packets and of TCP's segments are attached and never run** (the `bpf`
+  feature): a cgroup's `INET_INGRESS`, `INET_EGRESS` and `SOCK_OPS` programs are taken and
+  listed, and the kernel's log says so at the first of each. What they would count stays
+  uncounted, what they would drop passes, and what they would trace is not traced. A cgroup's
+  bind, connect, sendmsg, recvmsg, post-bind and release programs are refused (`EOPNOTSUPP`); its
+  socket creation, `getsockopt` and `setsockopt` programs run, and a fault in one refuses the
+  call ([design/bpf.md](design/bpf.md#hooks)).
 - **`kill(-1)` and `kill(-pgid)` do not count zombies**, so they can return `ESRCH` where Linux
   returns success.
 - **Netlink:** a malformed message is answered with an error where Linux drops it, and the

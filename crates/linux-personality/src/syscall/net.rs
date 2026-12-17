@@ -265,6 +265,26 @@ fn encode(name: Option<&SockName>, family: u16) -> Vec<u8> {
     out
 }
 
+/// The protocol of an in-kernel socket, as `SO_PROTOCOL` gives it.
+pub(crate) fn sock_protocol(b: &UnixSocket) -> u32 {
+    match (b.family, b.ty) {
+        (AF_UNIX, _) => 0,
+        (AF_INET6, _) if b.icmp => IPPROTO_ICMPV6 as u32,
+        _ if b.icmp => IPPROTO_ICMP as u32,
+        (_, SockType::Dgram) => 17,
+        _ => 6,
+    }
+}
+
+/// Where a `setsockopt` value is read from.
+pub(crate) enum OptSrc {
+    /// The caller's memory, at this address.
+    User(u64),
+    /// Bytes the kernel holds (what a program left).
+    #[cfg_attr(not(feature = "bpf"), allow(dead_code))]
+    Kernel(Vec<u8>),
+}
+
 /// A socket behind a descriptor.
 enum Sock {
     /// In-kernel (maybe with a network half).
@@ -481,7 +501,7 @@ impl Kernel {
         }
     }
 
-    fn install_sock(&mut self, tid: Tid, s: UnixRef, flags: u64) -> SysResult {
+    pub(crate) fn install_sock(&mut self, tid: Tid, s: UnixRef, flags: u64) -> SysResult {
         let file = open_file(
             FileKind::Unix(s),
             open::O_RDWR | (flags & SOCK_NONBLOCK),
@@ -752,6 +772,11 @@ impl Kernel {
             sock.sid = self.socket_sid(tid);
         }
         sock.icmp = icmp;
+        // Programs of socket creation, while any program is attached (one test else).
+        #[cfg(feature = "bpf")]
+        if self.bpf.attached() != 0 && family != AF_UNIX {
+            return self.bpf_socket_made(tid, sock, ty);
+        }
         self.install_sock(tid, Rc::new(RefCell::new(sock)), ty)
     }
 
@@ -1866,7 +1891,74 @@ impl Kernel {
         Ok(0)
     }
 
+    /// `getsockopt(fd, level, opt, val, len)`: the kernel's own answer, and the programs
+    /// attached for it, if any (one test else).
     pub(crate) fn sys_getsockopt(
+        &mut self,
+        tid: Tid,
+        fd: u64,
+        level: u64,
+        opt: u64,
+        val: u64,
+        len: u64,
+    ) -> SysResult {
+        #[cfg(feature = "bpf")]
+        if self.bpf.attached() & (1 << wasmshim_linux_bpf::attach::GETSOCKOPT) != 0 {
+            return self.bpf_getsockopt(tid, fd, level, opt, val, len);
+        }
+        self.getsockopt_own(tid, fd, level, opt, val, len)
+    }
+
+    /// `setsockopt(fd, level, opt, val, len)`: the programs attached for it, if any (one
+    /// test else), and the kernel's own.
+    pub(crate) fn sys_setsockopt(
+        &mut self,
+        tid: Tid,
+        fd: u64,
+        level: u64,
+        opt: u64,
+        val: u64,
+        len: u64,
+    ) -> SysResult {
+        #[cfg(feature = "bpf")]
+        if self.bpf.attached() & (1 << wasmshim_linux_bpf::attach::SETSOCKOPT) != 0 {
+            return self.bpf_setsockopt(tid, fd, level, opt, val, len);
+        }
+        self.setsockopt_own(tid, fd, level, opt, &OptSrc::User(val), len)
+    }
+
+    /// `n` bytes of a `setsockopt` value, from `off`.
+    fn opt_bytes(&self, tid: Tid, src: &OptSrc, off: u64, n: usize) -> Result<Vec<u8>, Errno> {
+        match src {
+            OptSrc::User(at) => read_bytes(
+                self.mm(tid).borrow_mut().mem.as_mut(),
+                at.wrapping_add(off),
+                n,
+            ),
+            OptSrc::Kernel(b) => usize::try_from(off)
+                .ok()
+                .and_then(|o| b.get(o..o.checked_add(n)?))
+                .map(<[u8]>::to_vec)
+                .ok_or(Errno::EFAULT),
+        }
+    }
+
+    fn opt_array<const N: usize>(
+        &self,
+        tid: Tid,
+        src: &OptSrc,
+        off: u64,
+    ) -> Result<[u8; N], Errno> {
+        let v = self.opt_bytes(tid, src, off, N)?;
+        <[u8; N]>::try_from(v.as_slice()).map_err(|_| Errno::EFAULT)
+    }
+
+    fn opt_u32(&self, tid: Tid, src: &OptSrc, off: u64) -> Result<u32, Errno> {
+        Ok(u32::from_le_bytes(self.opt_array::<4>(tid, src, off)?))
+    }
+
+    /// `getsockopt`, the kernel's own.
+    pub(crate) fn getsockopt_own(
         &mut self,
         tid: Tid,
         fd: u64,
@@ -1921,13 +2013,7 @@ impl Kernel {
                         int(u32::from(matches!(b.state, UnixState::Listening { .. })))
                     }
                     (SOL_SOCKET, SO_DOMAIN) => int(u32::from(b.family)),
-                    (SOL_SOCKET, SO_PROTOCOL) => int(match (b.family, b.ty) {
-                        (AF_UNIX, _) => 0,
-                        (AF_INET6, _) if b.icmp => IPPROTO_ICMPV6 as u32,
-                        _ if b.icmp => IPPROTO_ICMP as u32,
-                        (_, SockType::Dgram) => 17,
-                        _ => 6,
-                    }),
+                    (SOL_SOCKET, SO_PROTOCOL) => int(sock_protocol(&b)),
                     (SOL_SOCKET, SO_PEERSEC) => {
                         let context = self.peer_context(&b)?;
                         drop(b);
@@ -2020,13 +2106,14 @@ impl Kernel {
         write_u32(mm.mem.as_mut(), lenp, n as u32)
     }
 
-    pub(crate) fn sys_setsockopt(
+    /// `setsockopt`, the kernel's own: the value read from `src`, `len` bytes long.
+    pub(crate) fn setsockopt_own(
         &mut self,
         tid: Tid,
         fd: u64,
         level: u64,
         opt: u64,
-        val: u64,
+        src: &OptSrc,
         len: u64,
     ) -> SysResult {
         /// `SOL_NETLINK`, `IPPROTO_UDP`, `IPPROTO_RAW`.
@@ -2046,8 +2133,7 @@ impl Kernel {
             if len < 4 {
                 return Err(Errno::EINVAL);
             }
-            let prog =
-                crate::uaccess::read_array::<4>(self.mm(tid).borrow_mut().mem.as_mut(), val)?;
+            let prog = self.opt_array::<4>(tid, src, 0)?;
             return Err(self.bpf_attach_socket(tid, u32::from_le_bytes(prog), opt == 52));
         }
         if let Some((n, _)) = netlink {
@@ -2058,12 +2144,7 @@ impl Kernel {
                 SOL_SOCKET => {
                     sockopt_int_len(level, opt, len)?;
                     if len >= 4 {
-                        let v = self
-                            .mm(tid)
-                            .borrow()
-                            .mem
-                            .read_u32(val)
-                            .map_err(|_| Errno::EFAULT)?;
+                        let v = self.opt_u32(tid, src, 0)?;
                         self.netlink_setsockopt(tid, &n, opt, v as i32)?;
                     }
                     Ok(0)
@@ -2091,19 +2172,13 @@ impl Kernel {
         }
         let int = match len {
             // The IP level reads a single byte when that is all there is.
-            1..=3 if level == IPPROTO_IP => {
-                read_bytes(self.mm(tid).borrow_mut().mem.as_mut(), val, 1)?
-                    .first()
-                    .copied()
-                    .map_or(0, u32::from)
-            }
+            1..=3 if level == IPPROTO_IP => self
+                .opt_bytes(tid, src, 0, 1)?
+                .first()
+                .copied()
+                .map_or(0, u32::from),
             0..=3 => 0,
-            _ => self
-                .mm(tid)
-                .borrow()
-                .mem
-                .read_u32(val)
-                .map_err(|_| Errno::EFAULT)?,
+            _ => self.opt_u32(tid, src, 0)?,
         };
         // SO_RCVTIMEO / SO_SNDTIMEO: a 64-bit `struct timeval` (old and new numbers alike).
         let timeout = if matches!(
@@ -2116,7 +2191,7 @@ impl Kernel {
             if len < 16 {
                 return Err(Errno::EINVAL);
             }
-            let tv: [u8; 16] = read_array(self.mm(tid).borrow_mut().mem.as_mut(), val)?;
+            let tv: [u8; 16] = self.opt_array::<16>(tid, src, 0)?;
             let sec = i64::from_le_bytes(tv[..8].try_into().unwrap_or_default());
             let usec = i64::from_le_bytes(tv[8..].try_into().unwrap_or_default());
             if sec < 0 || !(0..1_000_000).contains(&usec) {
@@ -2190,12 +2265,7 @@ impl Kernel {
                 Some(NetOption::KeepAlive(int != 0))
             }
             (SOL_SOCKET, SO_LINGER) if len >= 8 => {
-                let secs = self
-                    .mm(tid)
-                    .borrow()
-                    .mem
-                    .read_u32(val + 4)
-                    .map_err(|_| Errno::EFAULT)?;
+                let secs = self.opt_u32(tid, src, 4)?;
                 n.borrow_mut().linger_zero = int != 0 && secs == 0;
                 None
             }

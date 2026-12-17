@@ -26,6 +26,8 @@ pub(crate) use aio::AioCtx;
 pub(crate) use creds::Creds;
 pub(crate) use itimer::ITimer;
 pub(crate) use msg::MsgTable;
+#[cfg(feature = "bpf")]
+pub(crate) use net::{OptSrc, sock_protocol};
 pub(crate) use ptimer::PosixTimers;
 pub(crate) use sem::{SemTable, SemUndo};
 

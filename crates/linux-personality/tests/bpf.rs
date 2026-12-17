@@ -3,8 +3,8 @@
 //! described, its translation's length given and its code not; objects pinned in a mount of
 //! `bpf`, got again by path, and let go when their last descriptor and pin are gone; each mount
 //! an instance of its own; the file system refusing other files and keeping no attributes;
-//! every attach refused; the settings under `/proc/sys`. The objects' own rules are the tests
-//! of `wasmshim-linux-bpf`.
+//! a socket's filter and a tracepoint refused; the settings under `/proc/sys`. The objects' own rules are the tests
+//! of `wasmshim-linux-bpf`, and a cgroup's hooks those of the personality's `bpf_hooks`.
 
 mod support;
 

@@ -476,6 +476,14 @@ pub struct Kernel {
     /// map lives.
     #[cfg(feature = "bpf")]
     pub(crate) bpf_rings: BTreeMap<wasmshim_linux_bpf::ObjId, crate::bpf::BpfRing>,
+    /// The group each socket's programs run for, by the socket's id (its cookie): kept from
+    /// its making while a program is attached anywhere, else from the first call a program ran
+    /// for; let go at its last close.
+    #[cfg(feature = "bpf")]
+    pub(crate) bpf_socks: BTreeMap<u64, wasmshim_linux_cgroup::GroupId>,
+    /// Hooks that entered the programs' machine (a test's count).
+    #[cfg(all(test, feature = "bpf"))]
+    pub(crate) bpf_hook_runs: u64,
 }
 
 impl Kernel {
@@ -568,6 +576,10 @@ impl Kernel {
             bpf: crate::bpf::new_bpf(bpf_bytes),
             #[cfg(feature = "bpf")]
             bpf_rings: Default::default(),
+            #[cfg(feature = "bpf")]
+            bpf_socks: BTreeMap::new(),
+            #[cfg(all(test, feature = "bpf"))]
+            bpf_hook_runs: 0,
         }
     }
 

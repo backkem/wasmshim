@@ -2700,8 +2700,18 @@ impl Kernel {
                     self.reap_dirs();
                 }
             }
-            FileKind::Unix(s) => self.unix_closed(&s),
-            FileKind::Inet(s) => self.inet_closed(&s),
+            FileKind::Unix(s) => {
+                #[cfg(feature = "bpf")]
+                self.bpf_sock_closed(s.borrow().id);
+                self.unix_closed(&s)
+            }
+            FileKind::Inet(s) => {
+                #[cfg(feature = "bpf")]
+                self.bpf_sock_closed(s.borrow().id);
+                self.inet_closed(&s)
+            }
+            #[cfg(feature = "bpf")]
+            FileKind::Netlink(n) => self.bpf_sock_closed(n.borrow().id),
             FileKind::Userfaultfd(u) => self.userfaultfd_closed(&u),
             FileKind::MntNs { ns } => self.release_ns(ns),
             #[cfg(feature = "binder")]

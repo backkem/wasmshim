@@ -6,6 +6,8 @@ use super::*;
 use crate::ctx::{Context, Sock, SockAddr, Sockopt};
 use crate::vm::{Fault, MAX_STEPS, Ran, RunEnv, Task};
 
+mod hooks;
+
 /// Ring buffers' memory, as the caller would hold it.
 #[derive(Default, Clone, PartialEq, Debug)]
 struct Rings(BTreeMap<ObjId, Vec<u8>>);

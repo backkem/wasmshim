@@ -77,8 +77,10 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// credentials they carry, and after each queued message's sender the credentials it carries.
 /// A local socket's peer's credentials replace the process that made it. 22: after bpf(2)'s
 /// objects the memory of each ring buffer mapped. 23: after each process's `oom_score_adj` floor
-/// whether it is dumpable. One version for every build.
-pub const SNAPSHOT_VERSION: u64 = 23;
+/// whether it is dumpable. 24: after bpf(2)'s ring buffers' memory the group each socket's
+/// programs run for (bpf(2)'s objects carry the programs attached to groups). One version for
+/// every build.
+pub const SNAPSHOT_VERSION: u64 = 24;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -2021,7 +2023,8 @@ impl Kernel {
         }
         // bpf(2) (with the feature, as the word says): its objects and settings, then the memory
         // of each ring buffer mapped since it was made, by object, rising: whether a mapping holds
-        // its map, and the memory (by identity: its mappings share it).
+        // its map, and the memory (by identity: its mappings share it); then the group each kept
+        // socket's programs run for, by socket, rising.
         // What holds the objects is saved where it is: each description of one (its file kind)
         // and each pin (its inode).
         #[cfg(feature = "bpf")]
@@ -2032,6 +2035,11 @@ impl Kernel {
                 obj.0.save(&mut w);
                 ring.held.save(&mut w);
                 s.mem_object(&mut w, &ring.mem)?;
+            }
+            (self.bpf_socks.len() as u64).save(&mut w);
+            for (id, g) in &self.bpf_socks {
+                id.save(&mut w);
+                g.raw().save(&mut w);
             }
         }
         w.bytes(&seccomp);
@@ -2686,6 +2694,18 @@ impl Kernel {
                         }
                     }
                 }
+                // The group each socket's programs run for, by socket, rising: checked against
+                // the hierarchy once it is read.
+                let mut last = None;
+                for _ in 0..u64::load(r)? {
+                    let id = u64::load(r)?;
+                    let g = wasmshim_linux_cgroup::GroupId::from_raw(u32::load(r)?);
+                    if last.is_some_and(|l| l >= id) {
+                        return Err(CkptError::new("sockets' groups out of order"));
+                    }
+                    last = Some(id);
+                    k.bpf_socks.insert(id, g);
+                }
             }
             for raw in l.bpf_files.iter().copied().chain(l.vfs.pins()) {
                 let obj = wasmshim_linux_bpf::ObjId(raw);
@@ -2733,6 +2753,22 @@ impl Kernel {
             k.load_cgroups(&mut cr)?;
             if !cr.done() {
                 return Err(CkptError::new("trailing bytes after the cgroup hierarchy"));
+            }
+            // Programs are attached to groups there are, and sockets' programs run for them.
+            #[cfg(feature = "bpf")]
+            {
+                let h = &k.cgroups.h;
+                let known = |g: u64| {
+                    u32::try_from(g)
+                        .is_ok_and(|g| h.exists(wasmshim_linux_cgroup::GroupId::from_raw(g)))
+                };
+                if !k.bpf.attached_groups().into_iter().all(known)
+                    || !k.bpf_socks.values().all(|g| h.exists(*g))
+                {
+                    return Err(CkptError::new(
+                        "bpf(2) programs or sockets of a group there is not",
+                    ));
+                }
             }
         }
         let roots = {

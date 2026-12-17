@@ -76,6 +76,10 @@ impl Env for Mem {
         Err(Errno::EFAULT)
     }
 
+    fn cgroup(&mut self, _: u32) -> Result<Vec<u64>, Errno> {
+        Err(Errno::EBADF)
+    }
+
     fn object(&mut self, fd: u32) -> Result<Handle, Errno> {
         let obj = *self.fds.get(&fd).ok_or(Errno::EBADF)?;
         Ok(Handle {

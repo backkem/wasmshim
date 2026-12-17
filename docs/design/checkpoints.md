@@ -22,7 +22,7 @@ snapshot::Snapshot            container: kind, version, meta, body, content-addr
 
 **The container** ([`wasmshim-snapshot`](../../crates/snapshot/src/lib.rs)) is one deterministic CBOR map
 ([`wasmshim-cbor`](../../crates/det-cbor/src/lib.rs)): `format`, `kind` (`"linux"`), `version` (the
-body's version, 23 for Linux, with or without a feature), `meta` (text keys, scalar values: what
+body's version, 24 for Linux, with or without a feature), `meta` (text keys, scalar values: what
 the state is valid for), `body`, `pages` (`[key, digest]` pairs in increasing key order) and
 `chunks` (digest to bytes).
 A chunk is named by the SHA-256 of its bytes, so equal pages are stored once.
@@ -85,15 +85,19 @@ sync files and uevent sockets are descriptor kinds and a device's buffer a memor
 tag of their own, which a body without them never holds, so the version stays. A thread in a
 blocking commit waits as any thread waits (it returns 0 at the vblank, the commit made); one in
 `WAIT_VBLANK` runs its call again, the device's note of the call kept with its state.
-With the `bpf` feature (bit 3; body version 19, 22 since ring buffers are mapped) it holds
-bpf(2)'s section after the display's, once its objects or settings are not a fresh machine's: the
-objects as `wasmshim-linux-bpf` encodes them, read back as untrusted and every program checked
-and translated again; a description of an object is a descriptor kind of its own and a pin a node
-of the file system, and each holds its object once on restore ([bpf.md](bpf.md#checkpoints)).
+With the `bpf` feature (bit 3; body version 19, 22 since ring buffers are mapped, 24 since
+programs are attached) it holds bpf(2)'s section after the display's, once its objects or
+settings are not a fresh machine's: the objects as `wasmshim-linux-bpf` encodes them, read back
+as untrusted and every program checked and translated again; a description of an object is a
+descriptor kind of its own and a pin a node of the file system, and each holds its object once
+on restore ([bpf.md](bpf.md#checkpoints)).
 From version 22 the section is followed by the memory of each ring buffer mapped since it was made,
 by object: whether a mapping holds its map, and the memory as a memory object (by identity: the
 mappings, kept with their address spaces, share it); on restore each must be a ring buffer's memory
 of its size, and one held holds its map once, as a mapping does.
+From version 24 the objects carry the programs attached to each cgroup, and the ring buffers'
+memory is followed by the group each socket's programs run for, by socket; on restore each
+attachment and each socket must name a group the hierarchy has.
 An LRU hash's elements are kept in the order they were used, and an LPM trie's with the bits past
 each prefix as written; a body without such elements never holds them, so no version was raised
 for them (a build before them refuses such a body's bpf section, in words).
