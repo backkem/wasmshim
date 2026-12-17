@@ -432,6 +432,13 @@ fn without_enforce_a_refusal_is_logged_and_let_through_once() {
                         .collect();
                     assert_eq!(lines.len(), 1, "{log:?}");
                     assert!(lines[0].ends_with("permissive=1\n"));
+                    // The kernel's own notice (facility 0, level 5), as a program cannot write one.
+                    assert!(lines[0].starts_with("5,"), "{}", lines[0]);
+                    assert!(
+                        lines[0].contains(";audit: type=1400 audit("),
+                        "{}",
+                        lines[0]
+                    );
                     g.exit(0);
                 });
                 unreachable!();

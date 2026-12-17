@@ -26,7 +26,7 @@ pub(crate) const LOG_BUF_LEN: usize = 1 << 17;
 /// the buffer, `PRB_AVGBITS`).
 pub(crate) const LOG_RECORDS: usize = LOG_BUF_LEN >> 5;
 /// The most a write may carry (`PRINTKRB_RECORD_MAX`).
-pub(crate) const RECORD_MAX: usize = 1024;
+const RECORD_MAX: usize = 1024;
 /// `default_message_loglevel`: the level of a write without a prefix (`KERN_WARNING`).
 const DEFAULT_LEVEL: u32 = 4;
 /// `LOG_USER`: the facility of a write without one.
@@ -84,13 +84,18 @@ impl Kmsg {
         if let Some(t) = text.strip_suffix(b"\n") {
             text = t;
         }
+        self.record(facility.wrapping_shl(3) | level, text, ts_ns);
+    }
+
+    /// Appends one record of priority `prio` (`facility << 3 | level`).
+    fn record(&mut self, prio: u32, text: &[u8], ts_ns: u64) {
         let seq = self.next;
         self.next += 1;
         self.bytes += text.len();
         self.records.push_back(Record {
             seq,
             ts_ns,
-            prio: facility.wrapping_shl(3) | level,
+            prio,
             text: text.to_vec(),
         });
         while self.bytes > LOG_BUF_LEN || self.records.len() > LOG_RECORDS {
@@ -139,6 +144,16 @@ impl Kernel {
                 id
             }
         }
+    }
+
+    /// A record of the kernel's own (`printk`): facility 0, `LOG_KERN`, which a program's
+    /// write cannot give; at most [`RECORD_MAX`] bytes less one.
+    #[cfg_attr(not(feature = "selinux"), allow(dead_code))]
+    pub(crate) fn printk(&mut self, level: u32, text: &[u8], now_ns: u64) {
+        let text = &text[..text.len().min(RECORD_MAX - 1)];
+        self.kmsg.record(level & 7, text, now_ns);
+        let id = self.kmsg_id();
+        self.object_changed(id);
     }
 
     /// A write to `/dev/kmsg`.

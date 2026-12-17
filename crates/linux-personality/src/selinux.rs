@@ -254,15 +254,14 @@ impl Kernel {
             None => (0, b"swapper".to_vec()),
         };
         let line = format!(
-            "<5>audit: type={AUDIT_AVC} audit({}.{:03}:{}): {}",
+            "audit: type={AUDIT_AVC} audit({}.{:03}:{}): {}",
             wall / 1_000_000_000,
             (wall / 1_000_000) % 1000,
             self.selinux.serial,
             audit.line(pid, &comm, extra)
         );
-        let mut bytes = line.into_bytes();
-        bytes.truncate(crate::kmsg::RECORD_MAX);
-        let _ = self.kmsg_write(&bytes, host.monotonic_ns());
+        // KERN_NOTICE, as Linux's audit prints a record when no daemon takes it.
+        self.printk(5, line.as_bytes(), host.monotonic_ns());
     }
 
     /// A check of the kernel's own (`avc_has_perm`): its line logged when the policy audits
