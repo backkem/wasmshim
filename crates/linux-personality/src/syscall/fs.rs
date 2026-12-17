@@ -364,6 +364,20 @@ impl Kernel {
                         ctl: Some(seen),
                         watch,
                     };
+                } else if let Some(c) = ctl
+                    && at_offset.unwrap_or(f.offset) == 0
+                {
+                    // A setting is read afresh from the start, as Linux's sysctl and
+                    // `oom_score_adj` handlers format the value at each read.
+                    if let Some(d) = self.ctl_reading(c)? {
+                        data = std::rc::Rc::new(d);
+                        f.kind = FileKind::Proc {
+                            mnt,
+                            data: data.clone(),
+                            ctl,
+                            watch,
+                        };
+                    }
                 }
                 let pos = at_offset.unwrap_or(f.offset).min(data.len() as u64) as usize;
                 let n = buf.len().min(data.len() - pos);

@@ -128,3 +128,37 @@ fn oom_score_adj_has_a_range_and_a_floor() {
         g.exit(0);
     });
 }
+
+/// A setting is read afresh from a description's start: a write through another description
+/// is seen by one opened before it, and a read past the start sees the bytes it had (a write and
+/// a read back through two descriptions, as a program checks what the kernel took).
+#[test]
+fn a_setting_is_read_afresh_from_its_start() {
+    run(|g| {
+        for (path, value) in [
+            ("/proc/sys/vm/mmap_rnd_bits", "24\n"),
+            ("/proc/sys/kernel/kptr_restrict", "2\n"),
+            ("/proc/self/oom_score_adj", "-300\n"),
+            ("/proc/sys/fs/mount-max", "5000\n"),
+        ] {
+            let before = read(g, path).unwrap();
+            let fd = g.openat(-100, path, O_RDONLY, 0);
+            assert!(fd >= 0, "{path}");
+            assert_eq!(write(g, path, value), value.len() as i64, "{path}");
+            assert_eq!(
+                String::from_utf8(g.read_vec(fd, 4096)).unwrap(),
+                value,
+                "{path}"
+            );
+            assert_eq!(g.read_vec(fd, 4096), b"", "{path}: past its end");
+            assert_eq!(write(g, path, &before), before.len() as i64, "{path}");
+            assert_eq!(g.lseek(fd, 0, 0), 0);
+            assert_eq!(
+                String::from_utf8(g.read_vec(fd, 4096)).unwrap(),
+                before,
+                "{path}"
+            );
+            g.close(fd);
+        }
+    });
+}

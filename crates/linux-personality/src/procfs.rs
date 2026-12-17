@@ -224,6 +224,23 @@ impl Kernel {
         Ok(())
     }
 
+    /// What setting `ctl` reads now: a read from a description's start sees the value as it is
+    /// then, not as it was at open, so a program that writes and reads back through two
+    /// descriptions opened before sees its write. A process that has gone is `ESRCH` (from
+    /// knowledge, unchecked). A cgroup's file is read by [`Kernel::cgroup_reading`].
+    pub(crate) fn ctl_reading(&self, ctl: Ctl) -> Result<Option<Vec<u8>>, Errno> {
+        let n = match ctl {
+            Ctl::Cgroup { .. } => return Ok(None),
+            Ctl::MountMax => self.vfs.mount_max as i64,
+            Ctl::MmapRndBits => i64::from(self.sysctl.mmap_rnd_bits),
+            Ctl::KptrRestrict => i64::from(self.sysctl.kptr_restrict),
+            Ctl::OomScoreAdj { pid } => {
+                i64::from(self.procs.get(&pid).ok_or(Errno::ESRCH)?.oom_score_adj)
+            }
+        };
+        Ok(Some(format!("{n}\n").into_bytes()))
+    }
+
     /// A write to `/proc/<pid>/oom_score_adj` (proc(5)): a decimal integer from -1000 to 1000
     /// (`EINVAL` else). Without `CAP_SYS_RESOURCE` it may not go below the last value set by a
     /// writer holding it (`EACCES`); a writer holding it sets that floor too (from knowledge,
