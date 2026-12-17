@@ -39,7 +39,7 @@ use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::ops::ControlFlow;
 
 pub use dir::DirEntry;
@@ -221,6 +221,8 @@ pub struct Ext4<S> {
     tables: Vec<u64>,
     /// Block lists of files read lately, by inode number.
     maps: RefCell<BTreeMap<u32, Rc<map::Map>>>,
+    /// What `maps` holds: its lists' runs, and one for each list.
+    kept: Cell<usize>,
 }
 
 impl<S: Source> Ext4<S> {
@@ -335,6 +337,7 @@ impl<S: Source> Ext4<S> {
             sb,
             tables,
             maps: RefCell::new(BTreeMap::new()),
+            kept: Cell::new(0),
         })
     }
 
@@ -510,15 +513,17 @@ impl<S: Source> Ext4<S> {
             return Ok(m.clone());
         }
         let m = Rc::new(map::Map::of(self, inode)?);
-        // What is kept is bounded by its runs, whatever the files share.
-        if m.runs() <= RUNS_KEPT {
-            let mut maps = self.maps.borrow_mut();
-            let kept: usize = maps.values().map(|m| m.runs()).sum();
-            if kept + m.runs() > RUNS_KEPT {
-                maps.clear();
-            }
-            maps.insert(inode.ino, m.clone());
+        // What is kept is bounded by its runs, whatever the files share, each list counting
+        // one more. A list larger than the bound is kept alone: it is in memory for the read
+        // anyway, and the next read of that file need not walk it again.
+        let cost = m.runs() + 1;
+        let mut maps = self.maps.borrow_mut();
+        if self.kept.get() + cost > RUNS_KEPT {
+            maps.clear();
+            self.kept.set(0);
         }
+        maps.insert(inode.ino, m.clone());
+        self.kept.set(self.kept.get() + cost);
         Ok(m)
     }
 
