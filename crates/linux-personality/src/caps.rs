@@ -286,3 +286,33 @@ impl Kernel {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(sets: [u64; 5], bits: u32) -> Vec<u8> {
+        let mut w = Writer::new();
+        sets.save(&mut w);
+        bits.save(&mut w);
+        w.into_bytes()
+    }
+
+    #[test]
+    fn checkpoints_keep_the_sets_and_refuse_what_no_thread_holds() {
+        let c = Caps::from_parts([0xff, 0x0f, 0x30, 0x1ff, 0x10], 0x15).unwrap();
+        let mut w = Writer::new();
+        save_caps(&c, &mut w);
+        let b = w.into_bytes();
+        assert_eq!(load_caps(&mut Reader::new(&b)).ok(), Some(c));
+        for (sets, bits) in [
+            ([0x0f, 0xff, 0, 0, 0], 0),
+            ([0xff, 0, 0, 0, 1], 0),
+            ([1 << 41, 0, 0, 0, 0], 0),
+            ([0, 0, 0, 0, 0], 1 << 10),
+        ] {
+            assert!(load_caps(&mut Reader::new(&bytes(sets, bits))).is_err());
+        }
+        assert!(load_caps(&mut Reader::new(&b[..b.len() - 1])).is_err());
+    }
+}
