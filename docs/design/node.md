@@ -52,6 +52,8 @@ The first argument that is not an option starts the guest's `argv`.
 | `--iface NAME,mac=..[,mtu=N][,addr=A/P]...` | the provider's | an interface besides `lo` that netlink, `/proc/net` and the interface ioctls report (descriptive only); without any, the socket provider's own (`SocketExt::interfaces`, `net` builds) |
 | `--host-loopback` | off | loopback traffic with no local listener goes to the network |
 | `--dns-stub ADDR[:PORT]` | off | the DNS stub answers the guest's UDP queries to that address (port 53 unless given) from the embedder's name lookup ([below](#the-dns-stub); `net` builds only) |
+| `--drm WxH[@HZ]` | off | a DRM/KMS display of that mode (1 to 8192 pixels a side, 1 to 240 Hz, 60 unless given) attached at boot: `/dev/dri/card0`, `/dev/dri/renderD128`, `/dev/dma_heap/system` ([personality.md](personality.md#the-display-drm)); the node takes its frames after each run and keeps its latest picture, and with `--stats` prints a line a frame and `display N: frames=M` at exit (`drm` builds only) |
+| `--display-out PATH` | off | with `--drm`, the display's latest picture written to `PATH` as a binary PPM whenever it changes, and once when the display first shows something (a WASI path in a directory the host preopened; `drm` builds only) |
 
 The exit status is the guest's (128 + signal number for a signal death). When the guest calls
 `reboot(2)` to restart, halt or power off, the node exits 0, as a virtual machine told not to
@@ -72,6 +74,7 @@ that could wake one).
 | `profile-out` | tooling: `--profile-out PATH` writes the profile of an `--engine profile` run, or of what a translated run interpreted, when the guest exits, through `wasi:filesystem` (`cargo xtask build --profiler` builds it into `target/profiler/`) |
 | `binder` | Linux's binder driver and binderfs in the personality (`wasmshim-linux`'s `binder`; [binder.md](binder.md)); `cargo xtask build --binder` builds it into `target/binder/` |
 | `selinux` | SELinux in the personality (`wasmshim-linux`'s `selinux`; [selinux.md](selinux.md)), alone or with `binder`; `cargo xtask build --selinux` builds it into `target/selinux/`, `--binder --selinux` into `target/binder-selinux/` |
+| `drm` | the DRM display in the personality (`wasmshim-linux`'s `drm`), and `--drm` and `--display-out`, which write through `wasi:filesystem`; with the others or alone, `cargo xtask build --drm` builds it into `target/drm/` (`--binder --selinux --drm` into `target/binder-selinux-drm/`) |
 
 **The profiling node.** The node's contract is WASI plus `linux:host`, and the plain node
 writes nothing but its standard streams. A profile is tooling output, so it leaves through a
@@ -250,7 +253,7 @@ calls `shared.wake.notify()`.
 
 [`wasmshim-run`](../../crates/linux-run/src/main.rs) runs a node under wasmtime:
 `wasmshim-run [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel] [--sample US
-[--sample-out FILE]] [--profile-out FILE] NODE.wasm [NODE ARGS...]`. Its clocks are virtual
+[--sample-out FILE]] [--profile-out FILE] [--display-out DIR] NODE.wasm [NODE ARGS...]`. Its clocks are virtual
 (monotonic from 0, wall clock from 2026-01-01T00:00:00Z) and jump to the next timer whenever the
 node waits; every `wasi:random` stream is a splitmix64 generator from `--seed` (default 1);
 `--image` serves the tar as blob `rootfs`. It prints a timing line on stderr unless `--quiet`.
@@ -260,6 +263,10 @@ gets a fresh empty directory next to `FILE`, preopened as `/profile-out` (no oth
 directory), and the option `--profile-out /profile-out/profile` ahead of its own; after the
 run the file moves to `FILE` and the directory is removed. No file is a failure (exit 125).
 The guest sees none of this: its file system is the image.
+
+`--display-out DIR`, for a node built with `drm` and run with `--drm`, makes `DIR` if it is missing,
+preopens it as `/display-out` and gives the node `--display-out /display-out/display.ppm`: the
+display's latest picture is there as the run goes and after it.
 
 The guest's stdout and stderr are written through to the process's as they are produced. Its
 stdin is the process's, for a console (`--console`) and for a plain program alike, delivered one

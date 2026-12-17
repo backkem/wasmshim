@@ -128,8 +128,8 @@ A process with `CAP_MKNOD` makes device nodes (`mknod` of a character or block d
 others, and for a socket, which only `bind` makes). A character device opens its number's driver,
 whatever its name and wherever it is: the memory devices (1:3 `null`, 1:5 `zero`, 1:7 `full`, 1:8
 and 1:9 `random`, 1:11 `kmsg`), the terminals (5:0, 5:1 the console, 5:2 `ptmx`, 136:n a
-pseudoterminal's other side), and attached framebuffers (29:n) and HID devices (241:n). A number no
-driver has, and any block device, is made and not opened (`ENXIO`; `O_PATH` takes it), as in Linux
+pseudoterminal's other side), and attached framebuffers (29:n), HID devices (241:n) and the DRM
+display ([below](#the-display-drm)). A number no driver has, and any block device, is made and not opened (`ENXIO`; `O_PATH` takes it), as in Linux
 with no driver loaded; so is binderfs's number, whatever the minor: its devices open through its own
 inodes only, as Linux registers no character device for them (general knowledge, not checked); on a
 `nodev` mount any device node is `EACCES` first. `stat` gives the number as Linux's `dev_t` (minor
@@ -173,7 +173,8 @@ and what the `selinux` feature does at a `nosuid` mount ([selinux.md](selinux.md
 The tree always has `/dev` (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`,
 `ptmx`, `kmsg`, `pts/`, `shm/`, and `stdin`/`stdout`/`stderr`/`fd` links into `/proc/self`) and
 `/tmp`. `/dev/hidraw<n>` and `/dev/fb<n>` appear when the embedder attaches input devices or
-framebuffers ([`devices.rs`](../../crates/linux-personality/src/devices.rs)).
+framebuffers ([`devices.rs`](../../crates/linux-personality/src/devices.rs)), and `/dev/dri/` and
+`/dev/dma_heap/` when it attaches the DRM display.
 
 `/dev/kmsg` is the kernel's log as Linux keeps it ([`kmsg.rs`](../../crates/linux-personality/src/kmsg.rs);
 Documentation/ABI/testing/dev-kmsg): a write is one record (its `<N>` prefix the level and
@@ -195,6 +196,52 @@ File locks (POSIX, open-file-description and `flock`), inotify (synthesised from
 and delivered before the writing syscall returns), extended attributes in the `user.`, `trusted.`
 and `security.` namespaces, and `MAP_SHARED` file mappings with a page cache shared with
 `read`/`write` are implemented.
+
+## The display (`drm`)
+
+With the `drm` feature an embedder may attach one DRM/KMS display of a fixed mode
+(`Kernel::attach_drm`): `/dev/dri/card0` (226:0), `/dev/dri/renderD128` (226:128) and the
+DMA-BUF heap `/dev/dma_heap/system` (242:0, a fixed stand-in for the number Linux gives at boot),
+each `0600`. The device is [`wasmshim-linux-drm`](../../crates/linux-drm/src/lib.rs), a state
+machine with no I/O: Linux's DRM core with one virtual output as the `vkms` driver offers it (a
+CRTC, an encoder, a connector `Virtual-1`, a primary plane of four 32-bit formats), atomic
+commits with out-fences, in-fences and flip events, the legacy `SETCRTC`, `PAGE_FLIP` and
+`DIRTYFB`, dumb buffers, framebuffers, PRIME, the master, and `WAIT_VBLANK`; the personality
+([`drm.rs`](../../crates/linux-personality/src/drm.rs)) gives it memory, descriptors, blocking and
+the clock. Vblank `k` falls at the attach time plus `ceil(k * 1e9 / Hz)` ns of the machine's
+clock, and nothing ticks: the kernel takes a deadline only while a commit or an event waits.
+
+A buffer is a memory object: a dumb buffer, a heap allocation and every dma-buf descriptor and
+mapping of one share its bytes, and its mappings do not grow (`mremap` past its size is
+`EFAULT`, as Linux's `VM_DONTEXPAND`). A dma-buf descriptor maps, `lseek`s to its end and takes
+`DMA_BUF_IOCTL_SYNC` and `DMA_BUF_SET_NAME`; a sync file (an out-fence) is readable from its
+vblank and answers `SYNC_IOC_FILE_INFO` and `SYNC_IOC_MERGE`. `SET_MASTER` and `DROP_MASTER` of
+a file that never held the master ask `CAP_SYS_ADMIN`. A blocking commit waits for its vblank
+uninterruptibly and returns 0 there, never run again; `WAIT_VBLANK` ends `EINTR` at a signal,
+whatever `SA_RESTART` says, and gives up after 3 s (`EBUSY`). What is shown leaves as the frames
+the embedder takes (`Kernel::take_frames`), the rows that changed at each vblank, as a
+framebuffer's do; displays are numbered in the order they were attached, framebuffers and this
+one alike. A checkpoint keeps the display ([checkpoints.md](checkpoints.md)).
+
+**Where it is not Linux's.**
+
+- What a program writes into the buffer shown appears at the next commit or `DIRTYFB`, not at
+  every vblank (vkms reads the buffer each frame). A small libdrm program that draws into its one
+  buffer after `SETCRTC` and never flips or calls `DIRTYFB` shows what the buffer held at the
+  commit; modetest calls `DIRTYFB` after drawing, and programs that flip show each frame.
+- `DIRTYFB` answers 0 and has the shown framebuffer taken again; vkms has no dirty hook, so Linux
+  answers `ENOSYS` there.
+- The plane covers the display exactly, unscaled (vkms can position it); one mode, the attached
+  one; no cursor or overlay planes, gamma, colour matrix, writeback, modifiers or syncobj.
+- The render node takes the dumb-buffer requests too, which the programs run here use there (the
+  kernel's DRM uapi documentation names only PRIME among a render node's buffer requests).
+- Bounds of its own where Linux has only memory: handles, framebuffers and blobs a file holds,
+  the property assignments of one commit, a heap allocation of at most 4 GiB (`ENOMEM`).
+
+Its numbers and layouts are from drm(7), drm-kms(7), drm-memory(7), libdrm's headers (MIT) and
+what the composer and allocator of an Android image asked of it when run here. The order of its
+errors and the cases its crate lists as "from knowledge of Linux, unchecked against it" were not
+compared with a kernel.
 
 ## Processes and threads
 
@@ -288,6 +335,8 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
   `getifaddrs`, `ip addr` and `ip route`/`route`. The routes are the main table's subnet routes of
   the configured addresses (no gateway is known, so no default route). The interfaces are
   `Config::interfaces`: the node's `--iface`, or its socket provider's (`SocketExt::interfaces`).
+  `NETLINK_KOBJECT_UEVENT` sockets are made and bound (to their one group) and never hear an
+  event: no device comes or goes once the machine runs. What is written to one is dropped.
 
 `SOCK_RAW` is `EPERM`; other families are `EAFNOSUPPORT`.
 
