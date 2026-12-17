@@ -972,3 +972,29 @@ fn a_detached_mount_takes_no_mount() {
         g.exit(0);
     });
 }
+
+/// With `RESOLVE_NO_XDEV`, an absolute symbolic link met in another mount than the root's
+/// jumps across mounts (`EXDEV`), even to a file of its own mount; an absolute path given to
+/// the call is no such jump.
+#[test]
+fn no_xdev_refuses_an_absolute_link_out_of_a_mount() {
+    const NO_XDEV: u64 = 0x01;
+    run(|g| {
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, ""), 0);
+        assert_eq!(write_file(g, "/data/m/f", "x"), 0);
+        assert_eq!(g.symlink("/data/m/f", "/data/m/abs"), 0);
+        assert_eq!(g.symlink("f", "/data/m/rel"), 0);
+        assert_eq!(g.symlink("/etc/hostname", "/data/m/out"), 0);
+        assert_eq!(g.symlink("/etc/hostname", "/data/abs"), 0);
+        let m = g.open("/data/m", O_RDONLY | O_DIRECTORY);
+        assert!(openat2(g, m, "rel", NO_XDEV) >= 0);
+        assert_eq!(openat2(g, m, "abs", NO_XDEV), -EXDEV);
+        // To a file of the root's mount: the jump itself is the crossing.
+        assert_eq!(openat2(g, m, "out", NO_XDEV), -EXDEV);
+        let root = g.open("/", O_RDONLY | O_DIRECTORY);
+        assert!(openat2(g, root, "data/abs", NO_XDEV) >= 0);
+        assert!(openat2(g, m, "/etc/hostname", NO_XDEV) >= 0);
+        g.exit(0);
+    });
+}

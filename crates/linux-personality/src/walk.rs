@@ -315,16 +315,22 @@ impl Kernel {
         // The places walked from the anchor, for `..` of a confined walk.
         let mut stack: Vec<Place> = Vec::new();
         let mut cur = start;
-        let restart = |stack: &mut Vec<Place>, cur: &mut Place| -> Result<(), Errno> {
+        // A jump to the root: an absolute path, or an absolute link met on the way (`link`),
+        // which with RESOLVE_NO_XDEV is EXDEV from another mount than the root's.
+        let restart = |stack: &mut Vec<Place>, cur: &mut Place, link: bool| -> Result<(), Errno> {
             if r.beneath {
                 return Err(Errno::EXDEV);
             }
-            stack.clear();
-            *cur = if r.in_root {
+            let root = if r.in_root {
                 anchor.clone()
             } else {
                 self.place(ROOT_LOC)
             };
+            if link && r.no_xdev && cur.mnt() != root.mnt() {
+                return Err(Errno::EXDEV);
+            }
+            stack.clear();
+            *cur = root;
             Ok(())
         };
         // RESOLVE_NO_XDEV: a step onto another mount, down or up, is EXDEV.
@@ -335,7 +341,7 @@ impl Kernel {
             Ok(to)
         };
         if path[0] == b'/' {
-            restart(&mut stack, &mut cur)?;
+            restart(&mut stack, &mut cur, false)?;
         }
         let trailing_slash = path.ends_with(b"/");
         let mut todo: VecDeque<Vec<u8>> = components(path).map(<[u8]>::to_vec).collect();
@@ -389,7 +395,7 @@ impl Kernel {
                         {
                             link(&mut links, true, at.mnt)?;
                             if target.first() == Some(&b'/') {
-                                restart(&mut stack, &mut cur)?;
+                                restart(&mut stack, &mut cur, true)?;
                             }
                             for c in components(target).rev() {
                                 todo.push_front(c.to_vec());
