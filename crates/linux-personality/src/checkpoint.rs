@@ -2417,19 +2417,7 @@ pub(crate) mod tests {
     /// Two processes sharing a descriptor table (as after `clone(CLONE_FILES)`), a pipe with
     /// bytes in it, an eventfd and an epoll set over both, pending signals, an address space
     /// with written anonymous pages and a private file mapping.
-    pub(crate) fn machine_for_tests() -> Kernel {
-        machine()
-    }
-
-    pub(crate) fn saved_for_tests(k: &mut Kernel) -> Vec<u8> {
-        saved(k)
-    }
-
-    pub(crate) fn restored_for_tests(bytes: &[u8]) -> Result<Kernel, CkptError> {
-        restored(bytes)
-    }
-
-    fn machine() -> Kernel {
+    pub(crate) fn machine() -> Kernel {
         let mut k = Kernel::new(Config::default(), Arch::Aarch64, Box::new(Front), vfs());
         let fds = Rc::new(RefCell::new(FdTable::new()));
         let pipe = Rc::new(RefCell::new(Pipe {
@@ -2552,11 +2540,11 @@ pub(crate) mod tests {
     }
 
     /// The checkpoint as container bytes.
-    fn saved(k: &mut Kernel) -> Vec<u8> {
+    pub(crate) fn saved(k: &mut Kernel) -> Vec<u8> {
         k.checkpoint().unwrap().encode()
     }
 
-    fn restored(bytes: &[u8]) -> Result<Kernel, CkptError> {
+    pub(crate) fn restored(bytes: &[u8]) -> Result<Kernel, CkptError> {
         let snap = Snapshot::decode(bytes).map_err(|e| CkptError(format!("{e:?}")))?;
         Kernel::restore(
             Config::default(),

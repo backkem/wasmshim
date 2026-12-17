@@ -328,10 +328,17 @@ impl Kernel {
     /// again and every chain is held to its length.
     pub(crate) fn load_seccomp(&mut self, r: &mut Reader<'_>) -> Result<(), CkptError> {
         let bad = |what: &str| CkptError(format!("seccomp: {what}"));
-        self.seccomp_on = Ckpt::load(r)?;
+        // The saved word is not believed: the check is on whenever a thread has a mode.
+        let saved_on: bool = Ckpt::load(r)?;
+        let held = u64::load(r)?;
         let mut chains: Vec<Chain> = Vec::new();
-        for _ in 0..u64::load(r)? {
+        let mut last: Option<Tid> = None;
+        for _ in 0..held {
             let tid: Tid = Ckpt::load(r)?;
+            if last.is_some_and(|l| l >= tid) {
+                return Err(bad("a thread named twice, or out of order"));
+            }
+            last = Some(tid);
             let s = match u8::load(r)? {
                 0 => Seccomp::Strict,
                 1 => {
@@ -360,6 +367,9 @@ impl Kernel {
                         c = c.push(f).map_err(|_| bad("filters past their length"))?;
                         chains.push(c.clone());
                     }
+                    if c.is_empty() {
+                        return Err(bad("a filter mode with no filter"));
+                    }
                     Seccomp::Filter(c)
                 }
                 _ => return Err(bad("a mode")),
@@ -371,6 +381,7 @@ impl Kernel {
                 .ok_or_else(|| bad("a thread that is not there"))?;
             t.seccomp = s;
         }
+        self.seccomp_on = saved_on || held > 0;
         Ok(())
     }
 }
@@ -381,7 +392,7 @@ mod tests {
     use wasmshim_linux_seccomp::{Chain, Filter, Insn};
 
     use super::Seccomp;
-    use crate::checkpoint::tests::{machine_for_tests, restored_for_tests, saved_for_tests};
+    use crate::checkpoint::tests::{machine, restored, saved};
     use crate::kernel::Tid;
 
     fn ret(k: u32) -> Insn {
@@ -397,7 +408,7 @@ mod tests {
     /// checked again, and what is wrong is refused in words.
     #[test]
     fn filters_round_trip_shared_and_are_checked_on_load() {
-        let mut k = machine_for_tests();
+        let mut k = machine();
         let tids: Vec<Tid> = k.core.tasks.keys().copied().collect();
         let base = Chain::EMPTY
             .push(Filter::new(&[ret(0x7fff_0000)]).unwrap())
@@ -408,7 +419,7 @@ mod tests {
         k.core.tasks.get_mut(&tids[0]).unwrap().seccomp = Seccomp::Filter(base);
         k.core.tasks.get_mut(&tids[1]).unwrap().seccomp = Seccomp::Filter(top);
         k.seccomp_on = true;
-        let r = restored_for_tests(&saved_for_tests(&mut k)).unwrap();
+        let r = restored(&saved(&mut k)).unwrap();
         assert!(r.seccomp_on);
         let chain = |t: Tid| match &r.core.tasks[&t].seccomp {
             Seccomp::Filter(c) => c.clone(),
@@ -432,7 +443,7 @@ mod tests {
             w.into_bytes()
         };
         let allow = ret(0x7fff_0000).to_bytes();
-        let mut k = machine_for_tests();
+        let mut k = machine();
         assert!(
             k.load_seccomp(&mut Reader::new(&bytes(tids[0], 0, allow)))
                 .is_ok()
@@ -443,6 +454,45 @@ mod tests {
             (bytes(999, 0, allow), "not there"),
         ] {
             let e = k.load_seccomp(&mut Reader::new(&b)).err().unwrap();
+            assert!(e.to_string().contains(what), "{e}");
+        }
+    }
+
+    /// The check at a system call's entry is on whenever a restored thread has a mode, whatever
+    /// the bytes say; a thread named twice, and a filter mode with no filter, are refused.
+    #[test]
+    fn a_restored_mode_is_asked() {
+        let mut k = machine();
+        let tids: Vec<Tid> = k.core.tasks.keys().copied().collect();
+        let one = |w: &mut Writer, tid: Tid, filters: u64| {
+            tid.save(w);
+            1u8.save(w);
+            0u64.save(w);
+            filters.save(w);
+            for _ in 0..filters {
+                1u64.save(w);
+                w.bytes(&ret(0x0005_000d).to_bytes());
+            }
+        };
+        let mut w = Writer::new();
+        false.save(&mut w);
+        1u64.save(&mut w);
+        one(&mut w, tids[0], 1);
+        k.load_seccomp(&mut Reader::new(&w.into_bytes())).unwrap();
+        assert!(k.seccomp_on, "a thread has filters");
+
+        for (count, filters, what) in [(2, 1, "twice"), (1, 0, "no filter")] {
+            let mut w = Writer::new();
+            true.save(&mut w);
+            (count as u64).save(&mut w);
+            for _ in 0..count {
+                one(&mut w, tids[0], filters);
+            }
+            let mut k = machine();
+            let e = k
+                .load_seccomp(&mut Reader::new(&w.into_bytes()))
+                .err()
+                .unwrap();
             assert!(e.to_string().contains(what), "{e}");
         }
     }
