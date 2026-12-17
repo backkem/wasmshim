@@ -6,7 +6,7 @@ mod support;
 
 use support::*;
 use wasmshim_linux::{Config, NetInterface};
-use wasmshim_linux_abi::consts::open::O_RDONLY;
+use wasmshim_linux_abi::consts::open::{O_RDONLY, O_WRONLY};
 
 const AF_INET: u64 = 2;
 const SOCK_DGRAM: u64 = 2;
@@ -191,4 +191,101 @@ fn a_uevent_socket_binds_and_hears_nothing() {
         assert_eq!(g.read(s, buf, 256), -11);
         assert_eq!(g.syscall(Sysno::socket, &[AF_NETLINK, SOCK_DGRAM, 16]), -93);
     });
+}
+
+/// `/sys/class/net` links each interface to its directory under `/sys/devices/virtual/net`,
+/// which holds its attributes from the table rtnetlink answers from: `lo` and the configured
+/// `eth0`, each value as Linux prints it. Nothing there changes an interface.
+#[test]
+fn sys_class_net_shows_the_interfaces() {
+    let out = machine().run(|g| {
+        let fd = g.open("/sys/class/net", O_RDONLY);
+        let mut names: Vec<(String, u8)> = g.list_dir(fd);
+        g.close(fd);
+        names.retain(|(n, _)| !n.starts_with('.'));
+        names.sort();
+        assert_eq!(names, [("eth0".into(), 10), ("lo".into(), 10)]);
+        assert_eq!(
+            g.readlink("/sys/class/net/lo").1,
+            b"../../devices/virtual/net/lo"
+        );
+        assert_eq!(
+            g.readlink("/sys/class/net/eth0/subsystem").1,
+            b"../../../../class/net"
+        );
+        let attr =
+            |g: &mut Guest, i: &str, a: &str| read_file(g, &format!("/sys/class/net/{i}/{a}"));
+        for (a, lo, eth0) in [
+            ("ifindex", "1\n", "2\n"),
+            ("iflink", "1\n", "2\n"),
+            ("type", "772\n", "1\n"),
+            ("address", "00:00:00:00:00:00\n", "02:00:00:00:05:01\n"),
+            ("broadcast", "00:00:00:00:00:00\n", "ff:ff:ff:ff:ff:ff\n"),
+            ("addr_len", "6\n", "6\n"),
+            ("mtu", "65536\n", "1500\n"),
+            ("flags", "0x9\n", "0x1003\n"),
+            ("operstate", "unknown\n", "up\n"),
+            ("carrier", "1\n", "1\n"),
+            ("tx_queue_len", "1000\n", "1000\n"),
+            ("ifalias", "", ""),
+            ("dev_id", "0x0\n", "0x0\n"),
+            ("threaded", "0\n", "0\n"),
+            (
+                "uevent",
+                "INTERFACE=lo\nIFINDEX=1\n",
+                "INTERFACE=eth0\nIFINDEX=2\n",
+            ),
+        ] {
+            assert_eq!((a, attr(g, "lo", a).as_str()), (a, lo));
+            assert_eq!((a, attr(g, "eth0", a).as_str()), (a, eth0));
+        }
+        assert_eq!(attr(g, "lo", "name_assign_type"), "2\n");
+        // How eth0 was named is the provider's: Linux answers EINVAL for a name of unknown origin.
+        assert_eq!(
+            g.stat("/sys/class/net/eth0/name_assign_type").0,
+            -i64::from(Errno::ENOENT.0)
+        );
+        // lo's directory, as Linux 6.12 lists it, but for what is left out.
+        let fd = g.open("/sys/class/net/lo/", O_RDONLY);
+        let mut entries: Vec<String> = g.list_dir(fd).into_iter().map(|(n, _)| n).collect();
+        g.close(fd);
+        entries.retain(|n| !n.starts_with('.'));
+        entries.sort();
+        assert_eq!(
+            entries.join(" "),
+            "addr_assign_type addr_len address broadcast carrier carrier_changes dev_id dev_port \
+             dormant flags gro_flush_timeout ifalias ifindex iflink link_mode mtu \
+             name_assign_type napi_defer_hard_irqs netdev_group operstate proto_down subsystem \
+             testing threaded tx_queue_len type uevent"
+        );
+        // Read-only: the interfaces are the provider's (Linux lets root write mtu). The machine
+        // mounts /sys read-only; a sysfs mounted writable shows the files' own refusal.
+        let (r, st) = g.stat("/sys/devices/virtual/net/eth0/mtu");
+        assert_eq!((r, st.mode & 0o170777), (0, 0o100444));
+        assert_eq!(
+            g.open("/sys/class/net/eth0/mtu", O_WRONLY),
+            -i64::from(Errno::EROFS.0)
+        );
+        assert_eq!(g.mkdir("/tmp/sys", 0o755), 0);
+        let (src, target, fstype) = (g.cstr("sysfs"), g.cstr("/tmp/sys"), g.cstr("sysfs"));
+        assert_eq!(g.syscall(Sysno::mount, &[src, target, fstype, 0, 0]), 0);
+        assert_eq!(read_file(g, "/tmp/sys/class/net/eth0/mtu"), "1500\n");
+        assert_eq!(
+            g.open("/tmp/sys/class/net/eth0/mtu", O_WRONLY),
+            -i64::from(Errno::EACCES.0)
+        );
+        assert_eq!(
+            g.stat("/sys/class/net/wlan0").0,
+            -i64::from(Errno::ENOENT.0)
+        );
+        assert_eq!(
+            g.stat("/sys/class/net/lo/statistics").0,
+            -i64::from(Errno::ENOENT.0)
+        );
+        let fd = g.open("/sys/class", O_RDONLY);
+        let classes = g.list_dir(fd);
+        g.close(fd);
+        assert!(classes.iter().any(|(n, _)| n == "net"), "{classes:?}");
+    });
+    assert_eq!(out.status.shell_code(), 0);
 }

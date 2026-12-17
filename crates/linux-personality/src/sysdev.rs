@@ -233,9 +233,14 @@ impl Kernel {
     /// `devices` are the skeleton's ([`crate::sysfs`]) with the table's entries added by
     /// [`Kernel::sysdev_entries`].
     pub(crate) fn sysdev_lookup(&self, parts: &[&str]) -> Option<Result<ProcNode, Errno>> {
+        if let Some(node) = self.sysnet_lookup(parts) {
+            return Some(node);
+        }
         let devs = self.devices_now();
         let subsystems = || {
             let mut s: Vec<&str> = devs.iter().map(|d| d.subsystem).collect();
+            // The network interfaces ([`crate::sysnet`]), `lo` always among them.
+            s.push("net");
             s.sort_unstable();
             s.dedup();
             s

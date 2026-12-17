@@ -56,6 +56,7 @@ mod symbols;
 mod syscall;
 mod sysdev;
 mod sysfs;
+mod sysnet;
 mod task;
 mod uaccess;
 pub mod vfs;

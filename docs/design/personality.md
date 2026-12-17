@@ -520,6 +520,24 @@ and their own `add` and `remove`, which Linux sends beside a loop device's; a lo
 `change` when it is bound or cleared; the devices of `/dev/pts`; and the devices the embedder
 attaches (framebuffers, HID and DRM devices), which have nodes in `/dev` and nothing in `/sys`.
 
+The network interfaces ([`sysnet.rs`](../../crates/linux-personality/src/sysnet.rs)) are in
+`/sys` from the same table rtnetlink's `RTM_GETLINK` answers from: `lo` and each configured
+interface, each a virtual device, as a tunnel or a bridge is on Linux.
+`/sys/class/net/<name>` links to `/sys/devices/virtual/net/<name>`, which holds the attributes
+Linux 6.12 gives `lo` whose value is known (names and meanings from
+`ABI/testing/sysfs-class-net`): `ifindex`, `iflink`, `type`, `address`, `broadcast`,
+`addr_len`, `mtu`, `flags` (the flags set on the interface, without the state rtnetlink adds:
+`0x9` for `lo`), `operstate`, `carrier`, `tx_queue_len`, `ifalias`, the settings at 0,
+`name_assign_type` (`lo`'s only, 2: how a configured interface was named is the provider's,
+and Linux answers `EINVAL` for a name of unknown origin), `uevent` (`INTERFACE`, `IFINDEX`)
+and the link `subsystem`, each made when it is read; `lo`'s were compared with Linux 6.12.
+Left out: `statistics/` (the bytes go through the network provider, which does not count them;
+a directory of zeros would say nothing passed), `queues/`, `power/`, `carrier_up_count`,
+`carrier_down_count`, and the attributes Linux answers with an error for `lo` (`speed`,
+`duplex`, `phys_port_id`, `phys_port_name`, `phys_switch_id`). Nothing there changes an
+interface: they are the provider's. Every attribute is read-only (mode 0444, `EACCES`), where
+Linux lets root write `mtu` and the other settings (mode 0644).
+
 ### The walk
 
 `/proc` and `/sys` are not in the VFS. One walk ([`walk.rs`](../../crates/linux-personality/src/walk.rs))

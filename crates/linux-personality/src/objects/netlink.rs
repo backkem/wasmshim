@@ -371,31 +371,65 @@ pub(crate) fn all(ifaces: &[NetInterface]) -> Vec<(u32, NetInterface, bool)> {
 }
 
 fn link_body(index: u32, f: &NetInterface, lo: bool) -> Vec<u8> {
+    let link = link_facts(lo);
     let mut b = Vec::new();
     b.push(0); // ifi_family: AF_UNSPEC
     b.push(0);
-    b.extend_from_slice(&(if lo { ARPHRD_LOOPBACK } else { ARPHRD_ETHER }).to_le_bytes());
+    b.extend_from_slice(&link.ty.to_le_bytes());
     b.extend_from_slice(&(index as i32).to_le_bytes());
-    let flags = if lo {
-        IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP
-    } else {
-        IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST | IFF_LOWER_UP
-    };
-    b.extend_from_slice(&flags.to_le_bytes());
+    b.extend_from_slice(&link.flags.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes()); // ifi_change
     let mut name = f.name.as_bytes().to_vec();
     name.push(0);
     attr(&mut b, IFLA_IFNAME, &name);
     attr(&mut b, IFLA_MTU, &f.mtu.to_le_bytes());
-    attr(&mut b, IFLA_TXQLEN, &1000u32.to_le_bytes());
-    attr(
-        &mut b,
-        IFLA_OPERSTATE,
-        &[if lo { IF_OPER_UNKNOWN } else { IF_OPER_UP }],
-    );
+    attr(&mut b, IFLA_TXQLEN, &link.txqlen.to_le_bytes());
+    attr(&mut b, IFLA_OPERSTATE, &[link.operstate]);
     attr(&mut b, IFLA_ADDRESS, &f.mac);
-    attr(&mut b, IFLA_BROADCAST, &if lo { [0; 6] } else { [0xff; 6] });
+    attr(&mut b, IFLA_BROADCAST, &link.broadcast);
     b
+}
+
+/// What a link is beyond its name, address and MTU: one answer for rtnetlink and for `/sys`
+/// ([`crate::sysnet`]).
+pub(crate) struct LinkFacts {
+    /// `ARPHRD_*`.
+    pub(crate) ty: u16,
+    /// The flags rtnetlink reports (`ifi_flags`), the kernel's state among them
+    /// ([`IFF_KERNEL_STATE`]).
+    pub(crate) flags: u32,
+    /// `IF_OPER_*`, and its name in `/sys`.
+    pub(crate) operstate: u8,
+    pub(crate) operstate_name: &'static str,
+    pub(crate) txqlen: u32,
+    pub(crate) broadcast: [u8; 6],
+}
+
+/// The flags rtnetlink adds from the link's state to those set on it (`IFF_RUNNING`,
+/// `IFF_LOWER_UP`, `IFF_DORMANT`): `/sys`'s `flags` shows only the ones set.
+pub(crate) const IFF_KERNEL_STATE: u32 = IFF_RUNNING | IFF_LOWER_UP | 0x2_0000;
+
+/// The facts of `lo` (if `lo`) or of an interface of the configuration: an Ethernet that is up.
+pub(crate) fn link_facts(lo: bool) -> LinkFacts {
+    if lo {
+        LinkFacts {
+            ty: ARPHRD_LOOPBACK,
+            flags: IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP,
+            operstate: IF_OPER_UNKNOWN,
+            operstate_name: "unknown",
+            txqlen: 1000,
+            broadcast: [0; 6],
+        }
+    } else {
+        LinkFacts {
+            ty: ARPHRD_ETHER,
+            flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST | IFF_LOWER_UP,
+            operstate: IF_OPER_UP,
+            operstate_name: "up",
+            txqlen: 1000,
+            broadcast: [0xff; 6],
+        }
+    }
 }
 
 fn addr_body(index: u32, f: &NetInterface, lo: bool, addr: IpAddr, len: u8) -> Vec<u8> {

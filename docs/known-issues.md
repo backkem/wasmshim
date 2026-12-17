@@ -48,6 +48,9 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   returns success.
 - **Netlink:** a malformed message is answered with an error where Linux drops it, and the
   replies to one large write of dump requests are not bounded by a receive buffer.
+- **`/sys/class/net` has no `statistics/`** and its attributes are read-only: root's write of
+  `mtu` and the other settings is `EACCES`, where Linux changes the interface
+  ([personality.md](design/personality.md#devices-in-sys-and-their-uevents)).
 - **`/proc` is found only by a path that names it from the root** (or from an open `/proc`
   directory). A relative path that reaches it from the VFS (`proc/self/status` with the working
   directory at `/`, or `..` back up out of a directory reached through `/proc/self/fd/<n>/`) is
