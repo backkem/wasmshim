@@ -26,6 +26,8 @@ the personality supplies. One `Bpf` holds:
 - `hold` and `release`. A release that takes the last reference frees the object and lets go of
   what it held (a program's maps and BTF);
 - `attach_socket`, the socket options' way into the one attach place;
+- `mmap` and `poll` of a descriptor: for a ring buffer, the pieces of its memory a mapping is made
+  of and what its two positions make `poll` report (the memory itself is the personality's);
 - the three settings;
 - `encode` and `decode` for checkpoints.
 
@@ -103,14 +105,39 @@ end. One longer must be zero past it, or the call is `E2BIG`. So is one past a p
   - Walked as Linux walks it: each subtree before its root, the side of a 0 bit first, so a
     longer prefix before one that covers it. A key not in the trie walks from the first.
 - **Socket and task storage, devmap hash:** made and held. Their element calls are `EOPNOTSUPP`.
-- **Ring buffer:** made and held. Its element calls are `EINVAL`, as Linux's are for a ring buffer.
+- **Ring buffer:** made, mapped and polled. Its element calls are `EINVAL`, as Linux's are for a
+  ring buffer. No program runs, so nothing produces into it: it stays as empty as its reader's
+  consumer position says (below).
 - **Kernel log:** the first map of each held type made says so there, once: "bpf: a map of type N
-  (name) was created; its elements can't be used here".
-- **`mmap`:** an array made without `BPF_F_MMAPABLE` `EINVAL`, as Linux; every other map (a ring
-  buffer, an mmapable array) and every program and BTF `ENODEV`. Linux maps a ring buffer's pages
-  and an mmapable array.
-- **`poll`:** a map other than a ring buffer reports `EPOLLERR`, as Linux; a ring buffer nothing,
-  since nothing ever writes one.
+  (name) was created; its elements can't be used here". A ring buffer, which has no elements on
+  Linux either, says nothing.
+- **`mmap` of a ring buffer**, as Linux 6.12 answers:
+  - The file is the ring's memory laid out as Linux lays it out: the consumer position's page at
+    offset 0, the producer position's page at one page, the data at two pages, and the data again
+    right after it, so a record that wraps reads as one run of bytes. A fresh ring's pages are
+    zeros: both positions 0, empty.
+  - A writable mapping is the consumer's page alone, offset 0 and one page; any other writable
+    mapping is `EPERM`. A mapping made read-only can never be made writable (`mprotect`,
+    `EACCES`); one made writable may be made read-only and writable again.
+  - A private mapping is `EINVAL`, and so is one past the data's second copy.
+  - A descriptor not opened for reading maps nothing (`EACCES`); one not opened for writing
+    refuses a writable mapping (`EACCES`) and a read-only one (`EINVAL`).
+  - The memory is the kernel's, one object for each ring that every mapping shares, as
+    selinuxfs's status page is. It is the map's: it lives as long as the map, so what the consumer
+    wrote is there for the next mapping after every mapping is gone, and goes when the map is
+    freed. A mapping holds the ring buffer, as Linux's does: with its last descriptor and pin
+    gone, the map is still listed and found by its id while a mapping is left, and freed after
+    the last one goes. A mapping does not say when it goes, so this is settled when a
+    description or pin of an object goes, before each bpf(2) command and before each
+    checkpoint, which is where whether a map lives can be seen.
+- **`mmap` of anything else:** an array made without `BPF_F_MMAPABLE` `EINVAL`, as Linux; every
+  other map (an mmapable array among them) and every program and BTF `ENODEV`.
+- **`poll`:** a map other than a ring buffer reports `EPOLLERR`, as Linux. A ring buffer is
+  readable (`EPOLLIN | EPOLLRDNORM`) while the producer position in its memory differs from the
+  consumer position, and reports nothing else. Both are words its reader may have written to
+  anything (the consumer's page is the reader's to write; a checkpoint's bytes hold both), so they
+  are read as untrusted: a difference taken with wrapping, nothing derived from them, any value
+  taken. `epoll` asks the same.
 - **Every other type:** `EINVAL`, as unknown.
 
 ### Programs
@@ -229,6 +256,10 @@ object is made, as Linux charges a map that allocates its elements at creation. 
 - **A BTF** is charged its bytes.
 - **Objects:** at most 65,536 of each kind.
 
+- **A ring buffer** is charged its size and 256 bytes at creation, once. Its memory (its two
+  pages and its data) is the personality's, made at its first mapping and kept as long as the
+  map; the substrate holds a page of it only once it is touched, so an empty ring costs its two pages at most.
+
 The maps of the loaders seen declare about 16 MiB in all on these terms.
 
 ## Checkpoints
@@ -243,14 +274,33 @@ not a fresh machine's.
   - every program is checked and translated again;
   - each description and pin holds its object once;
   - one that names no object fails the load.
+- After the section, the memory of each ring buffer mapped since it was made, by object,
+  rising: whether a mapping holds the map, and the memory as a memory object (by identity: its
+  mappings, kept with their address spaces, share it). On restore each must be a ring buffer's
+  memory of its size; one held holds its map once, as a mapping does, and the first settling
+  lets go of a hold no mapping shares. What it holds is the guest's and is read as untrusted.
 - A build without the feature refuses a body that holds the section, in words.
-- Body version 19.
+- Body version 22.
 
 ## Where it is not Linux's
 
 - No program runs, and no attach is taken (above). A program is checked for structure, not
   verified.
-- The held map types' elements, and `mmap` of a ring buffer or an mmapable array.
+- The held map types' elements, and `mmap` of an mmapable array.
+- A ring buffer's mapping that takes the data's second copy is two mappings here: the first copy
+  with the pages before it, and the second copy, which `/proc/<pid>/maps` shows as a line of its
+  own whose offset is the data's (Linux shows one line). Every access, `mprotect` and `munmap`
+  behaves as on Linux.
+- `mprotect` adding `PROT_EXEC` to a mapping of a ring buffer is taken here; Linux refuses it
+  (`EACCES`), though it takes a mapping made executable.
+- `epoll` asks a ring buffer whether it is readable at every wait, so it reports what `poll` does.
+  Linux's hears of a ring buffer only from a producer's wakeup: a reader that moves its own
+  consumer position away from the producer's is told so by `poll` and not by `epoll` there. No
+  producer runs here, so no wakeup is ever sent.
+- A ring buffer of 256 MiB is past the default limit of `bpf_bytes` here (`ENOMEM`); Linux 6.12
+  on a machine of 2 GiB made one, and refused 1 GiB (`ENOMEM`).
+- A ring buffer's memory is made at its first mapping and holds a page once it is touched; Linux
+  allocates it whole at creation. Nothing a caller sees differs.
 - A full LRU hash lets go of exactly the element written longest ago, one at a time; Linux's
   choice is approximate and takes several.
 - An array's value past 4 MiB is `E2BIG` here; Linux 6.12 made an array of one value of 1 GiB.
@@ -308,6 +358,10 @@ here, answers the same in all but the lines this note names as different:
 - `kernel.unprivileged_bpf_disabled`: which commands an ordinary user is refused at 2, 0 and 1,
   the values it takes, and 1 kept once written;
 - record locks on two descriptors of maps and of eventfds, on the same range.
+- a ring buffer's sizes, its mappings (writable, read-only, private, of each piece, past the end,
+  through descriptors of one access), `mprotect` of them, its fresh pages, the data mapped twice,
+  `poll` and `epoll` as its consumer position is written ahead, far ahead, unaligned and to the
+  largest word, and a map whose last descriptor is closed while it is mapped.
 
 Where Linux takes a program (a cgroup attach, `SO_ATTACH_BPF`, a raw tracepoint, a test run), this
 kernel refuses, as above.

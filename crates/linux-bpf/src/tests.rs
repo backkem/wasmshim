@@ -665,14 +665,14 @@ fn held_maps_are_made_and_said_once() {
     let _ = w.map(25, 4, 4, 8, 0).unwrap();
     assert_eq!(w.lookup(a, &[0; 4], 4), Err(Errno::EOPNOTSUPP));
     assert_eq!(w.update(a, &[0; 4], &[0; 4], 0), Err(Errno::EOPNOTSUPP));
-    // The LRU hash and the LPM trie are used, and not said.
+    // The LRU hash, the LPM trie and the ring buffer are used, and not said.
     let _ = w.map(9, 4, 4, 8, 0).unwrap();
     let _ = w.map(11, 8, 4, 8, 1).unwrap();
     let rb = w.map(27, 0, 0, 4096, 0).unwrap();
     assert_eq!(w.next_key(rb, None, 4), Err(Errno::EINVAL));
     assert_eq!(w.map(27, 0, 0, 4095, 0), Err(Errno::EINVAL));
     let notes = w.bpf.take_notes();
-    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("devmap_hash") && notes[0].contains("can't be used here"));
     assert!(w.bpf.take_notes().is_empty());
     // A type this machine does not make.
@@ -1456,4 +1456,141 @@ fn a_hash_key_and_value_share_one_bound_and_a_trie_value_has_its_own() {
     assert!(w.map(11, 8, lpm, 1, 1).is_ok());
     assert_eq!(w.map(11, 8, lpm + 1, 1, 1), Err(Errno::EINVAL));
     assert!(w.map(11, 260, lpm, 1, 1).is_ok());
+}
+
+/// Every page of a ring buffer's file is a page of its memory: the consumer's, the producer's
+/// and the data at their own offsets, the data's second copy at the data's; a mapping's pieces
+/// cover it in order, whatever offset and length it takes, and none reaches past the memory.
+#[test]
+fn a_ring_buffers_file_is_its_memory_with_the_data_twice() {
+    let mut w = World::new();
+    let size = 4 * PAGE;
+    let fd = w.map(27, 0, 0, size as u32, 0).unwrap();
+    let obj = w.m.fds[&fd].obj;
+    let bytes = w.bpf.ring_bytes(obj).unwrap();
+    assert_eq!(bytes, 2 * PAGE + size);
+    let pages = (2 * PAGE + 2 * size) / PAGE;
+    for first in 0..pages {
+        for n in 1..=pages - first {
+            let (off, len) = (first * PAGE, n * PAGE);
+            let m = w.bpf.mmap(obj, off, len, false, true, true).unwrap();
+            assert_eq!(m.bytes, bytes);
+            assert!(!m.may_write, "a read-only mapping never becomes writable");
+            let mut at = 0;
+            for p in &m.pieces {
+                assert_eq!(p.at, at, "in order, with no gap");
+                assert!(p.len > 0 && p.from + p.len <= bytes);
+                for page in 0..p.len / PAGE {
+                    let x = off + p.at + page * PAGE;
+                    let expect = if x < 2 * PAGE + size { x } else { x - size };
+                    assert_eq!(p.from + page * PAGE, expect, "file offset {x:#x}");
+                }
+                at += p.len;
+            }
+            assert_eq!(at, len);
+        }
+        assert_eq!(
+            w.bpf.mmap(
+                obj,
+                first * PAGE,
+                (pages - first + 1) * PAGE,
+                false,
+                true,
+                true
+            ),
+            Err(Errno::EINVAL),
+            "past the data's second copy"
+        );
+    }
+    assert_eq!(
+        w.bpf.mmap(obj, !(PAGE - 1), PAGE, false, true, true),
+        Err(Errno::EINVAL)
+    );
+}
+
+/// A writable mapping is the consumer's page and nothing else; a private one is refused; other
+/// maps are not mapped.
+#[test]
+fn only_the_consumers_page_is_mapped_writable() {
+    let mut w = World::new();
+    let fd = w.map(27, 0, 0, PAGE as u32, 0).unwrap();
+    let obj = w.m.fds[&fd].obj;
+    let m = w.bpf.mmap(obj, 0, PAGE, true, true, true).unwrap();
+    assert!(m.may_write);
+    assert_eq!(
+        m.pieces,
+        [RingPiece {
+            at: 0,
+            len: PAGE,
+            from: 0
+        }]
+    );
+    assert_eq!(
+        w.bpf.mmap(obj, 0, 2 * PAGE, true, true, true),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        w.bpf.mmap(obj, PAGE, PAGE, true, true, true),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        w.bpf.mmap(obj, 0, PAGE, false, false, true),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        w.bpf.mmap(obj, 0, PAGE, true, false, true),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        w.bpf.mmap(obj, 0, PAGE, false, true, false),
+        Err(Errno::EINVAL),
+        "read-only descriptor"
+    );
+    let array = w.map(2, 4, 8, 1, 0).unwrap();
+    let array = w.m.fds[&array].obj;
+    assert_eq!(
+        w.bpf.mmap(array, 0, PAGE, false, true, true),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(w.bpf.ring_bytes(array), None);
+    let hash = w.map(1, 4, 8, 1, 0).unwrap();
+    let hash = w.m.fds[&hash].obj;
+    assert_eq!(
+        w.bpf.mmap(hash, 0, PAGE, false, true, true),
+        Err(Errno::ENODEV)
+    );
+}
+
+/// A ring buffer is readable while its producer is anywhere but at its consumer: the positions
+/// are words its reader may have written to anything, and none of them is trusted.
+#[test]
+fn a_ring_buffer_polls_readable_while_its_positions_differ() {
+    const IN: u32 = 0x1 | 0x40;
+    let mut w = World::new();
+    let fd = w.map(27, 0, 0, PAGE as u32, 0).unwrap();
+    let obj = w.m.fds[&fd].obj;
+    assert_eq!(w.bpf.poll(obj, (0, 0)), 0, "empty");
+    for (c, p) in [
+        (8, 0),
+        (0, 8),
+        (4097, 0),
+        (1 << 40, 0),
+        (u64::MAX, 0),
+        (0, u64::MAX),
+        (u64::MAX - 7, 1),
+    ] {
+        assert_eq!(
+            w.bpf.poll(obj, (c, p)),
+            IN,
+            "consumer {c:#x} producer {p:#x}"
+        );
+    }
+    assert_eq!(w.bpf.poll(obj, (u64::MAX, u64::MAX)), 0);
+    let hash = w.map(1, 4, 8, 1, 0).unwrap();
+    let hash = w.m.fds[&hash].obj;
+    assert_eq!(
+        w.bpf.poll(hash, (0, 8)),
+        0x8,
+        "EPOLLERR, whatever it is handed"
+    );
 }

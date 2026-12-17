@@ -94,6 +94,18 @@ impl Env for CallEnv<'_> {
     }
 }
 
+/// A ring buffer's memory, kept by the kernel for as long as its map lives.
+#[derive(Clone)]
+pub(crate) struct BpfRing {
+    /// The pages every mapping of it shares.
+    pub(crate) mem: crate::shm::MemRef,
+    /// The map's Linux id when the memory was made: a handle that comes to name another object
+    /// is told apart by it.
+    pub(crate) id: u32,
+    /// Whether the entry holds the map once, for the mappings that share its memory.
+    pub(crate) held: bool,
+}
+
 impl Kernel {
     /// `bpf(cmd, attr, size)`.
     pub(crate) fn sys_bpf(
@@ -106,6 +118,7 @@ impl Kernel {
     ) -> SysResult {
         let cmd = u32::try_from(cmd).map_err(|_| Errno::EINVAL)?;
         let size = u32::try_from(size).map_err(|_| Errno::E2BIG)?;
+        self.bpf_rings_sweep();
         #[cfg(feature = "selinux")]
         self.sel_bpf_command(tid, cmd, host)?;
         let who = self.bpf_caller(tid);
@@ -254,11 +267,93 @@ impl Kernel {
         for raw in self.vfs.take_dropped_pins() {
             self.bpf.release(ObjId(raw));
         }
+        self.bpf_rings_sweep();
     }
 
     /// A description of an object closed for the last time.
     pub(crate) fn bpf_closed(&mut self, obj: ObjId) {
         self.bpf.release(obj);
+        self.bpf_rings_sweep();
+    }
+
+    /// Settles the ring buffers' table. A mapping holds its ring buffer, as Linux's does: an
+    /// entry's hold is let go of once no mapping shares its memory (no reference to it besides
+    /// the table's). An entry goes with its map: once the object is freed, or its handle names
+    /// another object (its Linux id differs). No mapping says when it goes, so this is asked
+    /// where whether a map still lives can be seen: when a description or a pin of an object
+    /// goes, before each bpf(2) command and before a checkpoint.
+    pub(crate) fn bpf_rings_sweep(&mut self) {
+        let unmapped: Vec<ObjId> = self
+            .bpf_rings
+            .iter()
+            .filter(|(_, r)| r.held && std::rc::Rc::strong_count(&r.mem) == 1)
+            .map(|(obj, _)| *obj)
+            .collect();
+        for obj in unmapped {
+            if let Some(r) = self.bpf_rings.get_mut(&obj) {
+                r.held = false;
+            }
+            self.bpf.release(obj);
+        }
+        let bpf = &self.bpf;
+        self.bpf_rings
+            .retain(|obj, r| bpf.id_of(*obj) == Some(r.id));
+    }
+
+    /// The memory of ring buffer `obj`, made at its first mapping: `bytes` of zeros, an empty
+    /// ring. It is kept as long as the map lives; while a mapping shares it, it holds the map
+    /// ([`Kernel::bpf_rings_sweep`]). Charged once, at the map's creation (its declared size);
+    /// the substrate holds a page only once it is touched.
+    pub(crate) fn bpf_ring_memory(
+        &mut self,
+        obj: ObjId,
+        bytes: u64,
+    ) -> Result<crate::shm::MemRef, Errno> {
+        let id = self.bpf.id_of(obj).ok_or(Errno::ENODEV)?;
+        if self.bpf_rings.get(&obj).is_some_and(|r| r.id != id) {
+            self.bpf_rings.remove(&obj);
+        }
+        if let Some(r) = self.bpf_rings.get(&obj) {
+            let (mem, held) = (r.mem.clone(), r.held);
+            if !held
+                && self.bpf.hold(obj)
+                && let Some(r) = self.bpf_rings.get_mut(&obj)
+            {
+                r.held = true;
+            }
+            return Ok(mem);
+        }
+        let mem = self.new_mem_object(None, Some(bytes))?;
+        if !self.bpf.hold(obj) {
+            return Err(Errno::ENODEV);
+        }
+        self.bpf_rings.insert(
+            obj,
+            BpfRing {
+                mem: mem.clone(),
+                id,
+                held: true,
+            },
+        );
+        Ok(mem)
+    }
+
+    /// The consumer and producer positions ring buffer `obj`'s memory holds, as words anyone
+    /// with a mapping may have written: zeros before its first mapping.
+    pub(crate) fn bpf_ring_positions(&self, obj: ObjId) -> (u64, u64) {
+        let Some(m) = self.bpf_rings.get(&obj).map(|r| &r.mem) else {
+            return (0, 0);
+        };
+        let word = |at: u64| {
+            let mut b = [0u8; 8];
+            m.pages
+                .read(at, &mut b)
+                .map_or(0, |()| u64::from_le_bytes(b))
+        };
+        (
+            word(wasmshim_linux_bpf::CONSUMER_POS),
+            word(wasmshim_linux_bpf::PRODUCER_POS),
+        )
     }
 
     /// `SO_ATTACH_BPF` and `SO_ATTACH_REUSEPORT_EBPF` with the program behind `fd`: asks the

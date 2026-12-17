@@ -466,6 +466,11 @@ pub struct Kernel {
     /// bpf(2)'s objects.
     #[cfg(feature = "bpf")]
     pub(crate) bpf: wasmshim_linux_bpf::Bpf,
+    /// The memory of each ring buffer mapped since it was made, by object: kernel-owned pages, as
+    /// selinuxfs's status page is, that every mapping of the ring shares, kept for as long as the
+    /// map lives.
+    #[cfg(feature = "bpf")]
+    pub(crate) bpf_rings: BTreeMap<wasmshim_linux_bpf::ObjId, crate::bpf::BpfRing>,
 }
 
 impl Kernel {
@@ -556,6 +561,8 @@ impl Kernel {
             drm: None,
             #[cfg(feature = "bpf")]
             bpf: crate::bpf::new_bpf(bpf_bytes),
+            #[cfg(feature = "bpf")]
+            bpf_rings: Default::default(),
         }
     }
 

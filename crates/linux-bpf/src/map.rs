@@ -38,7 +38,7 @@ pub enum MapType {
     SkStorage,
     /// `BPF_MAP_TYPE_DEVMAP_HASH`: made and held.
     DevmapHash,
-    /// `BPF_MAP_TYPE_RINGBUF`: made and held; it cannot be mapped here.
+    /// `BPF_MAP_TYPE_RINGBUF`: made, held, mapped and polled; no program writes it here.
     Ringbuf,
     /// `BPF_MAP_TYPE_TASK_STORAGE`: made and held.
     TaskStorage,

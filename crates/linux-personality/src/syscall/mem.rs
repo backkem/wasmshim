@@ -106,6 +106,14 @@ enum Backing {
         path: Vec<u8>,
         may_write: bool,
     },
+    /// A bpf(2) ring buffer: its object, the path, and whether its description was opened for
+    /// writing.
+    #[cfg(feature = "bpf")]
+    BpfRing {
+        obj: wasmshim_linux_bpf::ObjId,
+        path: Vec<u8>,
+        fd_write: bool,
+    },
 }
 
 impl Kernel {
@@ -232,8 +240,23 @@ impl Kernel {
                     _ => return Err(Errno::ENODEV),
                 });
             }
+            // `do_mmap`'s checks of the description first, as Linux 6.12 answers: reading it,
+            // and a shared writable mapping writing it; the rest is the map's (`Bpf::mmap`).
             #[cfg(feature = "bpf")]
-            FileKind::Bpf { obj } => return Err(self.bpf.mmap(obj)),
+            FileKind::Bpf { obj } => {
+                let acc = f.flags & open::O_ACCMODE;
+                if acc == open::O_WRONLY {
+                    return Err(Errno::EACCES);
+                }
+                if shared && prot_ & prot::PROT_WRITE != 0 && acc != open::O_RDWR {
+                    return Err(Errno::EACCES);
+                }
+                return Ok(Backing::BpfRing {
+                    obj,
+                    path: f.path.clone(),
+                    fd_write: acc == open::O_RDWR,
+                });
+            }
             #[cfg(feature = "binder")]
             FileKind::Binder { id, .. } => {
                 self.binder_mmap_check(tid, &file, id, prot_)?;
@@ -323,6 +346,15 @@ impl Kernel {
         // Objects first (they need `self`), then the address space.
         #[cfg_attr(not(feature = "drm"), allow(unused_mut, unused_variables))]
         let mut map_off = off;
+        #[cfg(feature = "bpf")]
+        let ring = match &backing {
+            Backing::BpfRing { obj, fd_write, .. } => {
+                let writable = prot_ & prot::PROT_WRITE != 0;
+                let layout = self.bpf.mmap(*obj, off, len, writable, shared, *fd_write)?;
+                Some((self.bpf_ring_memory(*obj, layout.bytes)?, layout))
+            }
+            _ => None,
+        };
         let object = match &backing {
             #[cfg(feature = "drm")]
             Backing::Drm { id, .. } => {
@@ -424,6 +456,25 @@ impl Kernel {
             }
             #[cfg(feature = "binder")]
             (Backing::Binder { .. }, None) => return Err(Errno::ENODEV),
+            // The ring's pieces, the data's second copy among them: one mapping each (Linux's is
+            // one), each writable only if the mapping was asked writable.
+            #[cfg(feature = "bpf")]
+            (Backing::BpfRing { path, .. }, _) => {
+                let Some((mem, layout)) = ring else {
+                    return Err(Errno::ENODEV);
+                };
+                for p in &layout.pieces {
+                    mm.map_shared(
+                        start + p.at,
+                        start + p.at + p.len,
+                        perms,
+                        &mem,
+                        p.from,
+                        path.clone(),
+                        layout.may_write,
+                    )?;
+                }
+            }
             #[cfg(feature = "selinux")]
             (Backing::SelinuxStatus { path }, Some(obj)) => {
                 mm.map_shared(start, end, perms, &obj, 0, path, false)?

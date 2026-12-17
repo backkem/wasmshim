@@ -75,9 +75,9 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// record whole-log reads give, and `dmesg_restrict` and `/proc/kmsg` as an open file's. 21:
 /// after a local socket's labels its `SO_PASSCRED`, after its queued stream bytes the
 /// credentials they carry, and after each queued message's sender the credentials it carries.
-/// A local socket's peer's credentials replace the process that made it. One version for
-/// every build.
-pub const SNAPSHOT_VERSION: u64 = 21;
+/// A local socket's peer's credentials replace the process that made it. 22: after bpf(2)'s
+/// objects the memory of each ring buffer mapped. One version for every build.
+pub const SNAPSHOT_VERSION: u64 = 22;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -1715,6 +1715,9 @@ impl Kernel {
     /// `meta` (which image) before encoding.
     pub fn checkpoint(&mut self) -> Result<Snapshot, CkptError> {
         self.refuse_unsupported()?;
+        // Ring buffers no mapping holds any more are let go first, as a bpf(2) command would.
+        #[cfg(feature = "bpf")]
+        self.bpf_rings_sweep();
         let mut w = Writer::new();
         write_header(&mut w);
         // Which of the build's features the body holds, then the boot's id. The binder driver is
@@ -2013,12 +2016,20 @@ impl Kernel {
             }
             w.bytes(&d.shown);
         }
-        // bpf(2) (with the feature, as the word says): its objects and settings. What holds
-        // them is saved where it is: each description of one (its file kind) and each pin (its
-        // inode).
+        // bpf(2) (with the feature, as the word says): its objects and settings, then the memory
+        // of each ring buffer mapped since it was made, by object, rising: whether a mapping holds
+        // its map, and the memory (by identity: its mappings share it).
+        // What holds the objects is saved where it is: each description of one (its file kind)
+        // and each pin (its inode).
         #[cfg(feature = "bpf")]
         if held & BODY_BPF != 0 {
             w.bytes(&bpf);
+            (self.bpf_rings.len() as u64).save(&mut w);
+            for (obj, ring) in &self.bpf_rings {
+                obj.0.save(&mut w);
+                ring.held.save(&mut w);
+                s.mem_object(&mut w, &ring.mem)?;
+            }
         }
         w.bytes(&seccomp);
         w.bytes(&cgroups);
@@ -2644,6 +2655,34 @@ impl Kernel {
                     crate::bpf::limits(k.cfg.limits.bpf_bytes),
                 )
                 .map_err(|e| CkptError(format!("bpf(2)'s objects: {}", e.0)))?;
+                // Each ring buffer's memory: a ring buffer's, of its size, rising; held for its
+                // mappings, it holds its map once (the next sweep lets go of a hold no mapping
+                // shares). What it holds is the guest's to have written, and read as untrusted
+                // wherever it is read.
+                let mut last = None;
+                for _ in 0..u64::load(r)? {
+                    let obj = wasmshim_linux_bpf::ObjId(u32::load(r)?);
+                    let held = bool::load(r)?;
+                    let mem = l.mem_object(r)?;
+                    if last.is_some_and(|o| o >= obj) {
+                        return Err(CkptError::new("ring buffers' memory out of order"));
+                    }
+                    last = Some(obj);
+                    match (k.bpf.ring_bytes(obj), k.bpf.id_of(obj)) {
+                        (Some(bytes), Some(id)) if mem.size == Some(bytes) => {
+                            if held {
+                                k.bpf.hold(obj);
+                            }
+                            let ring = crate::bpf::BpfRing { mem, id, held };
+                            k.bpf_rings.insert(obj, ring);
+                        }
+                        _ => {
+                            return Err(CkptError::new(
+                                "memory of a ring buffer that is not one, or not of its size",
+                            ));
+                        }
+                    }
+                }
             }
             for raw in l.bpf_files.iter().copied().chain(l.vfs.pins()) {
                 let obj = wasmshim_linux_bpf::ObjId(raw);
@@ -2653,6 +2692,10 @@ impl Kernel {
                 k.bpf.hold(obj);
             }
             k.bpf.settle();
+            // The memory of a map nothing holds goes with it.
+            let bpf = &k.bpf;
+            k.bpf_rings
+                .retain(|obj, ring| bpf.id_of(*obj) == Some(ring.id));
             // An object's label is a SID of the restored security server: one past the SIDs it
             // holds would name whatever context the server interns next, so it is refused.
             #[cfg(feature = "selinux")]
@@ -4514,5 +4557,125 @@ pub(crate) mod tests {
             let e = restored(&saved(&mut k)).err().unwrap();
             assert!(e.to_string().contains("does not hold"), "{e}");
         }
+    }
+
+    /// A ring buffer's memory is kept by a checkpoint, by identity: what its consumer wrote and
+    /// what its data holds read back through the same mappings, the data's second copy the same
+    /// pages; saved again as the same bytes. Memory of another size than the ring's is refused.
+    #[cfg(feature = "bpf")]
+    #[test]
+    fn a_ring_buffers_memory_round_trips_with_its_mappings() {
+        struct Clock;
+        impl crate::host::Host for Clock {
+            fn monotonic_ns(&mut self) -> u64 {
+                5
+            }
+            fn realtime_ns(&mut self) -> u64 {
+                5
+            }
+            fn random(&mut self, buf: &mut [u8]) {
+                buf.fill(0);
+            }
+            fn stdout(&mut self, _: &[u8]) {}
+            fn stderr(&mut self, _: &[u8]) {}
+            fn stdin(&mut self, _: &mut [u8]) -> usize {
+                0
+            }
+            fn diag(&mut self, _: &str) {}
+        }
+        const P: u64 = 4096;
+        const S: u64 = 2 * P;
+        const ATTR: u64 = 0x10000;
+        fn call(k: &mut Kernel, number: u64, args: [u64; 6]) -> u64 {
+            let frame = wasmshim_cpu::SyscallFrame {
+                number,
+                pc: 0,
+                args,
+            };
+            match k.dispatch(1, frame, &mut Clock) {
+                wasmshim_kernel::sched::Flow::Ret(v) => v,
+                _ => panic!("a call that does not return"),
+            }
+        }
+        fn read(k: &Kernel, at: u64) -> Vec<u8> {
+            let mut b = vec![0u8; 8];
+            k.procs[&1].mm.borrow_mut().mem.read(at, &mut b).unwrap();
+            b
+        }
+
+        let mut k = machine();
+        let mut a = vec![0u8; 72];
+        a[0..4].copy_from_slice(&27u32.to_le_bytes());
+        a[12..16].copy_from_slice(&(S as u32).to_le_bytes());
+        k.procs[&1].mm.borrow_mut().mem.write(ATTR, &a).unwrap();
+        let fd = k.sys_bpf(1, 0, ATTR, 72, &mut Clock).unwrap();
+        let c = call(&mut k, 222, [0, P, 3, 1, fd, 0]);
+        let p = call(&mut k, 222, [0, P + 2 * S, 1, 1, fd, P]);
+        assert!(c < u64::MAX - 4096 && p < u64::MAX - 4096, "{c:#x} {p:#x}");
+        k.procs[&1]
+            .mm
+            .borrow_mut()
+            .mem
+            .write(c, &u64::MAX.to_le_bytes())
+            .unwrap();
+        let (&obj, ring) = k.bpf_rings.iter().next().unwrap();
+        let mem = &ring.mem;
+        // A record that wraps: its end at the data's start, read as one run through the copy.
+        mem.pages.write(2 * P + S - 4, b"wrap").unwrap();
+        mem.pages.write(2 * P, b"ping").unwrap();
+        assert_eq!(read(&k, p + P + S - 4), b"wrapping");
+        assert_eq!(
+            &read(&k, p + P + 2 * S - 8)[4..],
+            b"wrap",
+            "the second copy's end"
+        );
+        let bytes = saved(&mut k);
+
+        let mut back = restored(&bytes).unwrap();
+        assert_eq!(back.bpf_ring_positions(obj), (u64::MAX, 0));
+        assert_eq!(back.bpf.poll(obj, back.bpf_ring_positions(obj)), 0x41);
+        assert_eq!(read(&back, c), u64::MAX.to_le_bytes());
+        assert_eq!(read(&back, p + P + S - 4), b"wrapping");
+        back.bpf_rings[&obj]
+            .mem
+            .pages
+            .write(2 * P, b"one page")
+            .unwrap();
+        assert_eq!(read(&back, p + P), b"one page");
+        assert_eq!(read(&back, p + P + S), b"one page", "still one memory");
+        back.bpf_rings[&obj]
+            .mem
+            .pages
+            .write(2 * P, b"ping\0\0\0\0")
+            .unwrap();
+        assert_eq!(saved(&mut back), bytes);
+
+        // Unmapped, the memory stays with its map, which the descriptor holds: through a
+        // checkpoint, and mapped again. Once the map goes, so does its memory.
+        assert_eq!(call(&mut back, 215, [c, P, 0, 0, 0, 0]), 0);
+        assert_eq!(call(&mut back, 215, [p, P + 2 * S, 0, 0, 0, 0]), 0);
+        let mut again = restored(&saved(&mut back)).unwrap();
+        assert!(!again.bpf_rings[&obj].held, "no mapping holds the map");
+        assert_eq!(again.bpf_ring_positions(obj), (u64::MAX, 0));
+        let c = call(&mut again, 222, [0, P, 3, 1, fd, 0]);
+        assert!(c < u64::MAX - 4096, "{c:#x}");
+        assert_eq!(read(&again, c), u64::MAX.to_le_bytes());
+        assert!(again.bpf_rings[&obj].held);
+        assert_eq!(call(&mut again, 57, [fd, 0, 0, 0, 0, 0]), 0);
+        assert!(!again.bpf.is_empty(), "held by the mapping");
+        assert_eq!(call(&mut again, 215, [c, P, 0, 0, 0, 0]), 0);
+        again.bpf_rings_sweep();
+        assert!(
+            again.bpf.is_empty() && again.bpf_rings.is_empty(),
+            "nothing left"
+        );
+
+        // Memory of another size under the ring's name.
+        let other = k.new_mem_object(None, Some(P)).unwrap();
+        let mapped = other.clone();
+        k.bpf_rings.get_mut(&obj).unwrap().mem = other;
+        let e = restored(&saved(&mut k)).err().unwrap();
+        assert!(e.to_string().contains("not of its size"), "{e}");
+        drop(mapped);
     }
 }

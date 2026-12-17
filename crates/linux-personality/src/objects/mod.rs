@@ -154,9 +154,9 @@ impl Kernel {
                 ctl: Some(c @ crate::procfs::Ctl::Cgroup { .. }),
                 ..
             } => self.cgroup_poll(*c),
-            // A map: an error but for a ring buffer (`Bpf::poll`).
+            // A map: an error but for a ring buffer, by the positions its memory holds.
             #[cfg(feature = "bpf")]
-            FileKind::Bpf { obj } => (self.bpf.poll(*obj), 0),
+            FileKind::Bpf { obj } => (self.bpf.poll(*obj, self.bpf_ring_positions(*obj)), 0),
             // Regular files, devices, /proc and the host's streams never block.
             _ => (EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM, 0),
         }

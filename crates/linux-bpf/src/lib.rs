@@ -19,10 +19,12 @@
 //!   command a kernel does not know.
 //! * Map types: array, percpu array, hash, percpu hash, LRU hash and LPM trie, made and used.
 //!   A full LRU hash lets go of the element written longest ago, exactly (the module `lru`); an
-//!   LPM trie answers the longest prefix that matches (the module `lpm`). Socket and task
-//!   storage, the device hash map and the ring buffer are made and held, and their elements
-//!   cannot be used here: an element call is `EOPNOTSUPP` (`EINVAL` for the ring buffer), and the
-//!   first map of each such type since boot is said in the kernel's log ([`Bpf::take_notes`]).
+//!   LPM trie answers the longest prefix that matches (the module `lpm`). A ring buffer is
+//!   made, mapped and polled ([`Bpf::mmap`], [`Bpf::poll`]; the module `ring`): its memory is
+//!   the personality's, and nothing produces into it, since no program runs. Socket and task
+//!   storage and the device hash map are made and held, and their elements cannot be used here:
+//!   an element call is `EOPNOTSUPP` (`EINVAL` for the ring buffer, as Linux's), and the first
+//!   map of each such type since boot is said in the kernel's log ([`Bpf::take_notes`]).
 //!   Every other type is `EINVAL`.
 //! * Programs are checked for structure at load, not proved safe as Linux's verifier proves
 //!   them (the module `prog` says what is checked), and translated into the form this machine
@@ -53,6 +55,7 @@ mod lpm;
 mod lru;
 mod map;
 mod prog;
+mod ring;
 #[cfg(test)]
 mod tests;
 
@@ -67,6 +70,7 @@ use wasmshim_linux_abi::Errno;
 pub use ckpt::DecodeError;
 pub use map::MapType;
 pub use prog::ProgType;
+pub use ring::{CONSUMER_POS, PRODUCER_POS, RingMapping, RingPiece};
 
 use attr::Attr;
 use btf::Btf;
@@ -416,28 +420,60 @@ impl Bpf {
     }
 
     /// What `poll` reports for a descriptor of `obj`, as Linux's `EPOLL*` bits: a map that is
-    /// not a ring buffer `EPOLLERR` (it has no `poll`), a ring buffer nothing (nothing ever
-    /// writes it), a program or BTF what a file without `poll` reports.
-    pub fn poll(&self, obj: ObjId) -> u32 {
+    /// not a ring buffer `EPOLLERR` (it has no `poll`), a ring buffer readable while the
+    /// positions its memory holds differ (`ring`, the consumer's then the producer's, read
+    /// from that memory as untrusted words; both zero while it was never mapped), a program or
+    /// BTF what a file without `poll` reports.
+    pub fn poll(&self, obj: ObjId, ring: (u64, u64)) -> u32 {
         const EPOLLIN: u32 = 0x1;
         const EPOLLOUT: u32 = 0x4;
         const EPOLLERR: u32 = 0x8;
         const EPOLLRDNORM: u32 = 0x40;
         const EPOLLWRNORM: u32 = 0x100;
         match self.map(obj) {
-            Some(m) if m.ty == map::MapType::Ringbuf => 0,
+            Some(m) if m.ty == map::MapType::Ringbuf => ring::poll(ring.0, ring.1),
             Some(_) => EPOLLERR,
             None => EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM,
         }
     }
 
-    /// Why `mmap` of a descriptor of `obj` is refused: an array made without `BPF_F_MMAPABLE`
-    /// `EINVAL`, as Linux; every other map and object `ENODEV`, since no map's memory is
-    /// shared here (Linux maps a ring buffer and an mmapable array).
-    pub fn mmap(&self, obj: ObjId) -> Errno {
+    /// `mmap` of `len` bytes from offset `off` of a descriptor of `obj` (whole pages, checked by
+    /// the caller), `writable` if asked with `PROT_WRITE`, `shared` unless `MAP_PRIVATE`, through a
+    /// descriptor opened for writing if `described_writable`: for a
+    /// ring buffer, the pieces of its memory to map ([`RingMapping`]); an array made without
+    /// `BPF_F_MMAPABLE` `EINVAL`, as Linux; every other map and object `ENODEV`, since no
+    /// other map's memory is shared here (Linux maps an mmapable array too).
+    pub fn mmap(
+        &self,
+        obj: ObjId,
+        off: u64,
+        len: u64,
+        writable: bool,
+        shared: bool,
+        described_writable: bool,
+    ) -> Result<RingMapping, Errno> {
         match self.map(obj) {
-            Some(m) if m.ty == map::MapType::Array && m.flags & map::MMAPABLE == 0 => Errno::EINVAL,
-            _ => Errno::ENODEV,
+            Some(m) if m.ty == map::MapType::Ringbuf => ring::mapping(
+                m.max_entries,
+                off,
+                len,
+                writable,
+                shared,
+                described_writable,
+            ),
+            Some(m) if m.ty == map::MapType::Array && m.flags & map::MMAPABLE == 0 => {
+                Err(Errno::EINVAL)
+            }
+            _ => Err(Errno::ENODEV),
+        }
+    }
+
+    /// The bytes of `obj`'s memory if it is a ring buffer ([`RingMapping::bytes`]): what a
+    /// checkpoint's copy of that memory must measure.
+    pub fn ring_bytes(&self, obj: ObjId) -> Option<u64> {
+        match self.map(obj) {
+            Some(m) if m.ty == map::MapType::Ringbuf => Some(ring::ring_bytes(m.max_entries)),
+            _ => None,
         }
     }
 
@@ -736,7 +772,8 @@ impl Bpf {
         let charge = m.declared_bytes();
         let obj = self.add(Body::Map(m), charge, who.label)?;
         let bit = 1u64 << (ty.code() & 63);
-        if !ty.usable() && self.noted & bit == 0 {
+        // A ring buffer has no elements on Linux either: nothing to say.
+        if !ty.usable() && ty != map::MapType::Ringbuf && self.noted & bit == 0 {
             self.noted |= bit;
             self.note(format!(
                 "bpf: a map of type {} ({}) was created; its elements can't be used here",
