@@ -1926,6 +1926,20 @@ impl Kernel {
         let netlink = self.netlink_of(tid, fd)?;
         // `optlen` is an int; a negative one is EINVAL (net/socket.c, `__sys_setsockopt`).
         let len = u32::try_from(len as i32).map_err(|_| Errno::EINVAL)?;
+        // `SO_ATTACH_BPF`, `SO_ATTACH_REUSEPORT_EBPF`: a program's descriptor, taken to the one
+        // place a program is attached, which refuses.
+        #[cfg(feature = "bpf")]
+        if level == SOL_SOCKET && (opt == 50 || opt == 52) {
+            if netlink.is_none() {
+                self.any_sock(tid, fd)?;
+            }
+            if len < 4 {
+                return Err(Errno::EINVAL);
+            }
+            let prog =
+                crate::uaccess::read_array::<4>(self.mm(tid).borrow_mut().mem.as_mut(), val)?;
+            return Err(self.bpf_attach_socket(tid, u32::from_le_bytes(prog), opt == 52));
+        }
         if let Some((n, _)) = netlink {
             // The receive buffer and `SO_PASSCRED` are kept; the rest is accepted and tunes
             // nothing. A level the socket has no options at is ENOPROTOOPT

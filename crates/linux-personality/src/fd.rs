@@ -101,6 +101,10 @@ pub enum FileKind {
     /// A sync file: a fence signalled at `at`.
     #[cfg(feature = "drm")]
     SyncFile { at: u64 },
+    /// A bpf(2) object's descriptor (`anon_inode:bpf-map`, `bpf-prog`, `btf`): one reference of
+    /// the object.
+    #[cfg(feature = "bpf")]
+    Bpf { obj: wasmshim_linux_bpf::ObjId },
     /// A file of selinuxfs, or a process's attribute, that takes writes or is mapped.
     #[cfg(feature = "selinux")]
     Selinux(crate::selinux::SelFile),

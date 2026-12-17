@@ -49,7 +49,12 @@ pub(crate) fn lookup(parts: &[&str]) -> Result<ProcNode, Errno> {
     ];
     match parts {
         [] => dir(&[("devices", true), ("fs", true), ("kernel", true)]),
-        // Where cgroup2 is mounted; nothing else is there.
+        // Where cgroup2 and bpf are mounted; nothing else is there.
+        #[cfg(feature = "bpf")]
+        ["fs"] => dir(&[("bpf", true), ("cgroup", true)]),
+        #[cfg(feature = "bpf")]
+        ["fs", "bpf"] => dir(&[]),
+        #[cfg(not(feature = "bpf"))]
         ["fs"] => dir(&[("cgroup", true)]),
         ["fs", "cgroup"] => dir(&[]),
         ["devices"] => dir(&[("system", true)]),

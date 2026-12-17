@@ -50,6 +50,9 @@ pub(crate) enum Ctl {
     MmapRndBits,
     /// `/proc/sys/kernel/kptr_restrict`.
     KptrRestrict,
+    /// A setting of bpf(2) (`kernel.unprivileged_bpf_disabled`, `net.core.bpf_jit_*`).
+    #[cfg(feature = "bpf")]
+    Bpf(crate::bpf::BpfCtl),
     /// `/proc/<pid>/oom_score_adj` (and the same file under each of its threads).
     OomScoreAdj {
         /// The process.
@@ -84,6 +87,8 @@ impl Ctl {
             b"/proc/sys/fs/mount-max" => Some(Self::MountMax),
             b"/proc/sys/vm/mmap_rnd_bits" => Some(Self::MmapRndBits),
             b"/proc/sys/kernel/kptr_restrict" => Some(Self::KptrRestrict),
+            #[cfg(feature = "bpf")]
+            k if crate::bpf::BpfCtl::of(k).is_some() => crate::bpf::BpfCtl::of(k).map(Self::Bpf),
             _ => {
                 let parts: Vec<&[u8]> = components(key.strip_prefix(b"/proc")?).collect();
                 match parts.as_slice() {
@@ -122,6 +127,11 @@ impl Ctl {
                 7u8.save(w);
                 n.save(w);
             }
+            #[cfg(feature = "bpf")]
+            Self::Bpf(c) => {
+                8u8.save(w);
+                c.code().save(w);
+            }
         }
     }
 
@@ -151,6 +161,10 @@ impl Ctl {
             }
             6 => Ok(Self::Scheduler { n: Ckpt::load(r)? }),
             7 => Ok(Self::NrRequests { n: Ckpt::load(r)? }),
+            #[cfg(feature = "bpf")]
+            8 => crate::bpf::BpfCtl::from_code(u8::load(r)?)
+                .map(Self::Bpf)
+                .ok_or_else(|| CkptError::new("a bad setting of bpf")),
             _ => Err(CkptError::new("a bad setting")),
         }
     }
@@ -247,6 +261,8 @@ impl Kernel {
             Ctl::Uevent { block, rdev } => self.uevent_write(block, rdev, data)?,
             Ctl::Scheduler { n } => self.scheduler_write(n, data)?,
             Ctl::NrRequests { n } => self.nr_requests_write(n, data)?,
+            #[cfg(feature = "bpf")]
+            Ctl::Bpf(c) => self.bpf_ctl_write(tid, c, data)?,
         }
         Ok(())
     }
@@ -333,6 +349,8 @@ impl Kernel {
                 | Ctl::Scheduler { .. }
                 | Ctl::NrRequests { .. },
             ) if euid == 0 => Ok(()),
+            #[cfg(feature = "bpf")]
+            Some(Ctl::Bpf(_)) if euid == 0 => Ok(()),
             Some(Ctl::OomScoreAdj { pid })
                 if euid == 0 || self.procs.get(&pid).is_some_and(|p| p.creds.euid == euid) =>
             {
@@ -358,6 +376,16 @@ impl Kernel {
             },
             Some(Ctl::MmapRndBits) => Stat {
                 mode: mode::S_IFREG | 0o600,
+                ..st
+            },
+            #[cfg(feature = "bpf")]
+            Some(Ctl::Bpf(c)) => Stat {
+                mode: mode::S_IFREG
+                    | if c == crate::bpf::BpfCtl::JitKallsyms {
+                        0o600
+                    } else {
+                        0o644
+                    },
                 ..st
             },
             Some(Ctl::Cgroup { group, file, .. }) => self.cgroup_stat(group, Some(file), st),
@@ -787,9 +815,25 @@ impl Kernel {
                 if cfg!(feature = "selinux") {
                     s.push_str("nodev\tselinuxfs\n");
                 }
+                if cfg!(feature = "bpf") {
+                    s.push_str("nodev\tbpf\n");
+                }
                 file(s)
             }
+            #[cfg(feature = "bpf")]
+            ["sys"] => Ok(ProcNode::Dir(vec![(b"fs".to_vec(), dtype::DT_DIR), (b"kernel".to_vec(), dtype::DT_DIR), (b"net".to_vec(), dtype::DT_DIR), (b"user".to_vec(), dtype::DT_DIR), (b"vm".to_vec(), dtype::DT_DIR)])),
+            #[cfg(not(feature = "bpf"))]
             ["sys"] => Ok(ProcNode::Dir(vec![(b"fs".to_vec(), dtype::DT_DIR), (b"kernel".to_vec(), dtype::DT_DIR), (b"user".to_vec(), dtype::DT_DIR), (b"vm".to_vec(), dtype::DT_DIR)])),
+            #[cfg(feature = "bpf")]
+            ["sys", "net"] => Ok(ProcNode::Dir(vec![(b"core".to_vec(), dtype::DT_DIR)])),
+            #[cfg(feature = "bpf")]
+            ["sys", "net", "core"] => Ok(dir(&["bpf_jit_enable", "bpf_jit_kallsyms"])),
+            #[cfg(feature = "bpf")]
+            ["sys", "net", "core", "bpf_jit_enable"] => file(self.bpf_ctl_text(crate::bpf::BpfCtl::JitEnable)),
+            #[cfg(feature = "bpf")]
+            ["sys", "net", "core", "bpf_jit_kallsyms"] => file(self.bpf_ctl_text(crate::bpf::BpfCtl::JitKallsyms)),
+            #[cfg(feature = "bpf")]
+            ["sys", "kernel", "unprivileged_bpf_disabled"] => file(self.bpf_ctl_text(crate::bpf::BpfCtl::UnprivilegedDisabled)),
             ["sys", "fs"] => Ok(dir(&["mount-max"])),
             ["sys", "fs", "mount-max"] => file(format!("{}\n", self.vfs.mount_max)),
             // Read-only here: the bound is fixed at boot.
@@ -798,6 +842,7 @@ impl Kernel {
             ["sys", "kernel"] => Ok(ProcNode::Dir(
                 ["hostname", "osrelease", "ostype", "version", "pid_max", "ngroups_max", "cap_last_cap", "kptr_restrict"]
                     .iter()
+                    .chain(if cfg!(feature = "bpf") { &["unprivileged_bpf_disabled"][..] } else { &[] })
                     .map(|n| (n.as_bytes().to_vec(), dtype::DT_REG))
                     .chain([(b"random".to_vec(), dtype::DT_DIR)])
                     .collect(),

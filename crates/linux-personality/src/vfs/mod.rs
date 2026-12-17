@@ -190,6 +190,10 @@ pub enum Node {
     Special,
     /// An AF_UNIX socket bound to this path (the kernel maps the inode to the socket).
     Socket,
+    /// A pin of a bpf(2) object in a bpf file system: the object's handle
+    /// (`wasmshim_linux_bpf::ObjId`), which the pin holds while it has a name.
+    #[cfg(feature = "bpf")]
+    Bpf(u32),
 }
 
 /// One inode.
@@ -272,6 +276,9 @@ pub struct Vfs {
     sb_use: BTreeMap<mounts::SbId, SbUse>,
     /// The most mounts there may be (`/proc/sys/fs/mount-max`).
     pub(crate) mount_max: u64,
+    /// The objects of pins freed since the kernel last asked ([`Vfs::take_dropped_pins`]).
+    #[cfg(feature = "bpf")]
+    dropped_pins: Vec<u32>,
 }
 
 impl Default for Vfs {
@@ -315,6 +322,8 @@ impl Vfs {
             mounts: Mounts::new(),
             mount_max: DEFAULT_MOUNT_MAX,
             sb_use: BTreeMap::new(),
+            #[cfg(feature = "bpf")]
+            dropped_pins: Vec::new(),
         };
         let epoch = Timespec::default();
         let root = vfs.alloc(
@@ -900,6 +909,35 @@ impl Vfs {
         self.touch(dir, now);
         self.note_child(dir, name, ino, fsmask::IN_CREATE, 0);
         Ok(ino)
+    }
+
+    /// A pin of bpf(2) object `obj` named `name` in `dir` (a regular file to `stat`).
+    #[cfg(feature = "bpf")]
+    pub(crate) fn mkpin(
+        &mut self,
+        dir: Ino,
+        name: &[u8],
+        perm: u32,
+        obj: u32,
+        now: Timespec,
+    ) -> Result<Ino, Errno> {
+        self.dir_mut(dir)?;
+        self.check_live(dir)?;
+        if self.lookup(dir, name).is_ok() {
+            return Err(Errno::EEXIST);
+        }
+        self.room_for_inode(dir)?;
+        let ino = self.alloc(mode::S_IFREG | (perm & 0o7777), dir, Node::Bpf(obj), now);
+        self.link_into(dir, name, ino);
+        self.touch(dir, now);
+        self.note_child(dir, name, ino, fsmask::IN_CREATE, 0);
+        Ok(ino)
+    }
+
+    /// The objects of the pins freed since the last call: each one reference fewer.
+    #[cfg(feature = "bpf")]
+    pub(crate) fn take_dropped_pins(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.dropped_pins)
     }
 
     /// `mknod` of a FIFO or a device (`ty` its type, `rdev` its number): a node like those of
@@ -1562,6 +1600,10 @@ impl Vfs {
         }
         if let Node::File(FileData::Mem(v)) = &i.node {
             self.uncharge(i.sb, v.len() as u64);
+        }
+        #[cfg(feature = "bpf")]
+        if let Node::Bpf(obj) = i.node {
+            self.dropped_pins.push(obj);
         }
     }
 

@@ -643,6 +643,8 @@ impl Saver<'_> {
 
     fn kind(&mut self, w: &mut Writer, k: &FileKind) -> Result<(), CkptError> {
         match k {
+            #[cfg(feature = "bpf")]
+            FileKind::Bpf { .. } => return Err(CkptError::new("a bpf(2) object's descriptor")),
             FileKind::Stdio(s) => {
                 0u8.save(w);
                 (*s as u8).save(w);
@@ -2014,6 +2016,10 @@ impl Kernel {
                 add(what);
             }
         }
+        #[cfg(feature = "bpf")]
+        if !self.bpf.is_empty() {
+            add("bpf(2) objects");
+        }
         let mut seen = std::collections::BTreeSet::new();
         for p in self.procs.values() {
             if !seen.insert(Rc::as_ptr(&p.fds) as usize) {
@@ -2058,6 +2064,10 @@ impl Kernel {
             (!self.mqueues.is_empty(), "POSIX message queues"),
             (!self.loops.at_rest(), "loop devices in use"),
         ];
+        #[cfg(feature = "bpf")]
+        if !self.bpf.is_empty() {
+            return Err(unsupported("bpf(2) objects"));
+        }
         match checks.iter().find(|(bad, _)| *bad) {
             Some((_, what)) => Err(unsupported(what)),
             None => Ok(()),

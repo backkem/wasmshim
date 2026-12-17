@@ -1571,6 +1571,7 @@ dependencies = [
  "wasmshim-kernel",
  "wasmshim-linux-abi",
  "wasmshim-linux-binder",
+ "wasmshim-linux-bpf",
  "wasmshim-linux-capability",
  "wasmshim-linux-cgroup",
  "wasmshim-linux-drm",

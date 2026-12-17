@@ -186,6 +186,8 @@ fn parse_options(opts: &mut SbOpts, data: &[u8], fresh: bool) -> Result<(), Errn
             }
             // Whether it shows the statistics is fixed when it is made.
             (SbOpts::Binderfs { stats, .. }, b"stats", Some(b"global")) if fresh => *stats = true,
+            // gk: bpf takes `mode` (octal, its permission bits) and nothing else in 6.6.
+            (SbOpts::Bpf { mode }, b"mode", Some(v)) => *mode = (number(v, 8)? & 0o7777) as u32,
             _ => return Err(Errno::EINVAL),
         }
     }
@@ -437,6 +439,7 @@ impl Kernel {
                 max: None,
                 stats: false,
             },
+            FsKind::Bpf => SbOpts::Bpf { mode: 0o777 },
             _ => SbOpts::None,
         };
         // A shared instance (sysfs, devpts, selinuxfs, cgroup2) takes no options from a second mount.
@@ -456,6 +459,7 @@ impl Kernel {
             None => {
                 let (mode, uid, gid) = match opts {
                     SbOpts::Tmpfs { mode, uid, gid, .. } => (mode, uid, gid),
+                    SbOpts::Bpf { mode } => (0o1000 | mode, 0, 0),
                     _ => (0o755, 0, 0),
                 };
                 let mode = if kind.generated().is_some() {

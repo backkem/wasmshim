@@ -82,6 +82,8 @@ pub enum FsKind {
     Cgroup2,
     /// `ext4`, read-only, from a loop device (the `ext4` feature).
     Ext4,
+    /// `bpf`: pins of bpf(2) objects, an instance of its own for each mount (the `bpf` feature).
+    Bpf,
 }
 
 impl FsKind {
@@ -94,7 +96,9 @@ impl FsKind {
             // A key of its own: sysfs's `fs/selinux` is an empty directory, mounted on or not.
             Self::Selinuxfs => Some(b"/selinuxfs"),
             Self::Cgroup2 => Some(crate::cgroupfs::ROOT_KEY),
-            Self::Rootfs | Self::Tmpfs | Self::Devpts | Self::Binderfs | Self::Ext4 => None,
+            Self::Rootfs | Self::Tmpfs | Self::Devpts | Self::Binderfs | Self::Ext4 | Self::Bpf => {
+                None
+            }
         }
     }
 
@@ -110,6 +114,7 @@ impl FsKind {
             Self::Binderfs => "binder",
             Self::Cgroup2 => "cgroup2",
             Self::Ext4 => "ext4",
+            Self::Bpf => "bpf",
         }
     }
 
@@ -127,6 +132,8 @@ impl FsKind {
             b"cgroup2" => Self::Cgroup2,
             #[cfg(feature = "ext4")]
             b"ext4" => Self::Ext4,
+            #[cfg(feature = "bpf")]
+            b"bpf" => Self::Bpf,
             _ => return None,
         })
     }
@@ -142,6 +149,7 @@ impl FsKind {
             Self::Binderfs => 6,
             Self::Cgroup2 => 7,
             Self::Ext4 => 8,
+            Self::Bpf => 9,
         }
     }
 
@@ -156,6 +164,7 @@ impl FsKind {
             6 => Self::Binderfs,
             7 => Self::Cgroup2,
             8 => Self::Ext4,
+            9 => Self::Bpf,
             _ => return None,
         })
     }
@@ -253,6 +262,8 @@ pub enum SbOpts {
     /// binderfs: the most binder devices it holds (`max`, if named) and whether it shows the
     /// driver's statistics (`stats=global`).
     Binderfs { max: Option<u32>, stats: bool },
+    /// bpf: its root's permission bits (`mode`, 0777 unless named; the root is sticky too).
+    Bpf { mode: u32 },
     /// ext4: the loop device it was mounted from, and what its superblock says of its size
     /// (its blocks and inodes, and how many are free).
     Ext4 {
@@ -922,6 +933,10 @@ impl SbOpts {
                 max.save(w);
                 stats.save(w);
             }
+            Self::Bpf { mode } => {
+                6u8.save(w);
+                mode.save(w);
+            }
             // Never saved: a checkpoint is refused while its loop device is in use.
             Self::Ext4 { .. } => 5u8.save(w),
         }
@@ -949,6 +964,9 @@ impl SbOpts {
             4 => Self::Binderfs {
                 max: Ckpt::load(r)?,
                 stats: Ckpt::load(r)?,
+            },
+            6 => Self::Bpf {
+                mode: Ckpt::load(r)?,
             },
             5 => return Err(CkptError::new("an ext4 superblock")),
             _ => return Err(CkptError::new("bad superblock options")),
@@ -1256,6 +1274,8 @@ fn type_opts(out: &mut Vec<u8>, opts: &SbOpts) {
             }
             s
         }
+        SbOpts::Bpf { mode } if mode != 0o777 => format!(",mode={mode:o}"),
+        SbOpts::Bpf { .. } => String::new(),
         SbOpts::Ext4 { .. } => String::new(),
     };
     out.extend_from_slice(s.as_bytes());

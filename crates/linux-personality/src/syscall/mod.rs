@@ -329,6 +329,8 @@ impl Kernel {
             }
             Sysno::membarrier => Ok(0),
             Sysno::memfd_create => self.sys_memfd_create(tid, a[0], a[1], host),
+            #[cfg(feature = "bpf")]
+            Sysno::bpf => self.sys_bpf(tid, a[0], a[1], a[2], host),
             Sysno::shmget => self.sys_shmget(tid, a[0], a[1], a[2], host),
             Sysno::shmat => self.sys_shmat(tid, a[0], a[1], a[2], host),
             Sysno::shmdt => self.sys_shmdt(tid, untagged_addr(a[0]), host),
@@ -425,6 +427,9 @@ impl Kernel {
 
             _ => Err(Errno::ENOSYS),
         };
+        // Pins whose last name went let go of their objects.
+        #[cfg(feature = "bpf")]
+        self.bpf_drop_pins();
         self.finish(r, &frame)
     }
 }

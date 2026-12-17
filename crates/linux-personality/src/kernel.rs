@@ -458,6 +458,9 @@ pub struct Kernel {
     /// The DRM display, once attached.
     #[cfg(feature = "drm")]
     pub(crate) drm: Option<crate::drm::Display>,
+    /// bpf(2)'s objects.
+    #[cfg(feature = "bpf")]
+    pub(crate) bpf: wasmshim_linux_bpf::Bpf,
 }
 
 impl Kernel {
@@ -544,6 +547,8 @@ impl Kernel {
             selinux: crate::selinux::Selinux::default(),
             #[cfg(feature = "drm")]
             drm: None,
+            #[cfg(feature = "bpf")]
+            bpf: crate::bpf::new_bpf(),
         }
     }
 

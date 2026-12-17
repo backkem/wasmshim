@@ -22,6 +22,8 @@ mod arch;
 #[cfg(feature = "binder")]
 mod binder;
 mod block;
+#[cfg(feature = "bpf")]
+mod bpf;
 mod caps;
 mod cgroupfs;
 mod checkpoint;

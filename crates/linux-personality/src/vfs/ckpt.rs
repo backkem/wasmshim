@@ -154,6 +154,11 @@ fn save_node(n: &Node, w: &mut Writer) -> Result<(), CkptError> {
         }
         Node::Special => 4u8.save(w),
         Node::Socket => 5u8.save(w),
+        #[cfg(feature = "bpf")]
+        Node::Bpf(obj) => {
+            6u8.save(w);
+            obj.save(w);
+        }
     }
     Ok(())
 }
@@ -166,6 +171,8 @@ fn load_node(r: &mut Reader<'_>) -> Result<Node, CkptError> {
         3 => Node::Device(Ckpt::load(r)?),
         4 => Node::Special,
         5 => Node::Socket,
+        #[cfg(feature = "bpf")]
+        6 => Node::Bpf(Ckpt::load(r)?),
         _ => return Err(CkptError::new("bad inode")),
     })
 }

@@ -101,7 +101,7 @@ impl Kernel {
         self.reap_mounts();
     }
 
-    fn umask_of(&self, tid: Tid) -> u32 {
+    pub(crate) fn umask_of(&self, tid: Tid) -> u32 {
         self.procs[&self.pid_of(tid)].umask
     }
 
@@ -279,6 +279,15 @@ impl Kernel {
                 blksize: 4096,
                 ..Stat::default()
             },
+            #[cfg(feature = "bpf")]
+            FileKind::Bpf { .. } => Stat {
+                dev: 0xe,
+                ino: 1,
+                mode: 0o600,
+                nlink: 1,
+                blksize: 4096,
+                ..Stat::default()
+            },
             FileKind::HidRaw(ref h) => self.vfs.stat(h.borrow().ino),
             FileKind::Tty { ino, ref tty, .. } => {
                 if self.vfs.exists(ino) {
@@ -438,6 +447,9 @@ impl Kernel {
             }
             #[cfg(feature = "drm")]
             FileKind::DmaBuf(_) | FileKind::SyncFile { .. } => Err(Errno::EINVAL),
+            // No `read` and no `write` in an object's file operations (gk).
+            #[cfg(feature = "bpf")]
+            FileKind::Bpf { .. } => Err(Errno::EINVAL),
             FileKind::PidFd { .. } | FileKind::MntNs { .. } => Err(Errno::EINVAL),
             FileKind::MQueue(q) => {
                 let data = q.borrow().status();
@@ -638,6 +650,8 @@ impl Kernel {
             FileKind::Drm { .. } | FileKind::DmaBuf(_) | FileKind::SyncFile { .. } => {
                 Err(Errno::EINVAL)
             }
+            #[cfg(feature = "bpf")]
+            FileKind::Bpf { .. } => Err(Errno::EINVAL),
             FileKind::Unix(s) => {
                 if at_offset.is_some() {
                     return Err(Errno::ESPIPE);
@@ -991,6 +1005,8 @@ impl Kernel {
             FileKind::Binder { .. } => return Err(Errno::ESPIPE),
             #[cfg(feature = "drm")]
             FileKind::Drm { .. } | FileKind::SyncFile { .. } => return Err(Errno::ESPIPE),
+            #[cfg(feature = "bpf")]
+            FileKind::Bpf { .. } => return Err(Errno::ESPIPE),
             #[cfg(feature = "drm")]
             FileKind::DmaBuf(ref mem) => {
                 let mem = mem.clone();
@@ -1167,6 +1183,8 @@ impl Kernel {
                 let (Loc { mnt, ino: parent }, name) = self.vfs.creation_target(parent, name)?;
                 #[cfg(feature = "binder")]
                 self.binderfs_may_create(parent, &name, true)?;
+                #[cfg(feature = "bpf")]
+                self.bpffs_may_create(parent, &name, true)?;
                 let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
                 created = true;
                 #[cfg(feature = "selinux")]
@@ -1198,6 +1216,10 @@ impl Kernel {
             Node::Device(d) => Some(d),
             Node::Symlink(_) if flags & open::O_PATH == 0 => return Err(Errno::ELOOP),
             Node::Socket if flags & open::O_PATH == 0 => return Err(Errno::ENXIO),
+            // gk: a pin opens as no file here (Linux answers `EIO` for a program's, and shows a
+            // map with type information as text).
+            #[cfg(feature = "bpf")]
+            Node::Bpf(_) if flags & open::O_PATH == 0 => return Err(Errno::EIO),
             _ => None,
         };
         let device_node = device.is_some()
@@ -1787,6 +1809,8 @@ impl Kernel {
             (FsKind::Selinuxfs, _) => none(SELINUX_MAGIC),
             (FsKind::Binderfs, _) => none(BINDERFS_SUPER_MAGIC),
             (FsKind::Cgroup2, _) => none(crate::cgroupfs::CGROUP2_SUPER_MAGIC),
+            // `BPF_FS_MAGIC`.
+            (FsKind::Bpf, _) => none(0xcafe_4a11),
             // In blocks of 4096 bytes, as `f_bsize` says.
             (
                 FsKind::Ext4,
@@ -2005,6 +2029,8 @@ impl Kernel {
         }
         let rdev = crate::vfs::decode_dev(dev as u32);
         let dir = parent.ino;
+        #[cfg(feature = "bpf")]
+        self.bpffs_may_create(dir, &name, false)?;
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
         let perm = (kind as u32) & !self.umask_of(tid) & 0o7777;
@@ -2656,6 +2682,8 @@ impl Kernel {
             FileKind::Binder { id, ino } => self.binder_release(id, ino),
             #[cfg(feature = "drm")]
             FileKind::Drm { id, ino } => self.drm_release(id, ino),
+            #[cfg(feature = "bpf")]
+            FileKind::Bpf { obj } => self.bpf_closed(obj),
             FileKind::Proc { .. } | FileKind::ProcDir { .. } if self.unhold_mount(file) => {
                 self.reap_mounts();
             }
