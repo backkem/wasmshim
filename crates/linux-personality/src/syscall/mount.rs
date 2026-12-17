@@ -284,7 +284,9 @@ impl Kernel {
         self.binderfs_forget_freed();
     }
 
-    /// The directory `mount(2)`'s `target` names. In a generated file system it must be a
+    /// The directory `mount(2)`'s `target` names, on the topmost mount there (a walk that ends
+    /// at a root, `/` among them, stays under what is mounted over it; a mount goes on top, as
+    /// Linux's does, and is propagated as the topmost is). In a generated file system it must be a
     /// directory there, and not one of a process (`/proc/<pid>/...`): Linux drops such a mount
     /// with the directory; here it is refused (`EINVAL`), so a reused pid never has one.
     fn mount_target(&self, tid: Tid, target: u64) -> Result<Target, Errno> {
@@ -298,7 +300,7 @@ impl Kernel {
             if !self.vfs.inode(at.ino).is_dir() {
                 return Err(Errno::ENOTDIR);
             }
-            return Ok(Target::Loc(at));
+            return Ok(Target::Loc(self.vfs.mounts.enter(at)));
         }
         let Place::Gen(g) = place else {
             return Err(Errno::ENOENT);
@@ -318,7 +320,10 @@ impl Kernel {
         if g.key.len() > crate::vfs::mounts::MAX_KEY {
             return Err(Errno::ENAMETOOLONG);
         }
-        Ok(Target::Key(g))
+        Ok(match self.vfs.mounts.enter_key(g.mnt, &g.key) {
+            Some(top) => Target::Loc(top),
+            None => Target::Key(g),
+        })
     }
 
     /// The mount root `target` names, for a remount or an unmount: `EINVAL` for a place that

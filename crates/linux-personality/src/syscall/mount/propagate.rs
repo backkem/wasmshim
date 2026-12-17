@@ -347,18 +347,10 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let plan = self.plan_propagation(&dest, 0, tree.len() as u64)?;
-        // Stacked on top of what is at the target.
-        let (parent, point) = match &at {
-            Target::Loc(l) => {
-                let top = self.vfs.mounts.enter(*l);
-                (top.mnt, Point::Ino(top.ino))
-            }
-            Target::Key(g) => match self.vfs.mounts.enter_key(g.mnt, &g.key) {
-                Some(top) => (top.mnt, Point::Ino(top.ino)),
-                None => (g.mnt, Point::Key(g.key.clone())),
-            },
-        };
-        self.vfs.mounts.move_mount(from.mnt, parent, point);
+        // On top of what is at the target ([`Kernel::mount_target`] went there).
+        self.vfs
+            .mounts
+            .move_mount(from.mnt, dest.parent, dest.point);
         self.propagate_tree(&tree, plan);
         self.object_changed(crate::objects::MOUNT_TABLE);
         Ok(0)

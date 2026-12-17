@@ -852,3 +852,40 @@ fn a_forked_process_shares_with_its_threads() {
         g.exit(0);
     });
 }
+
+/// A mount on `/` while something is mounted over `/` goes on the topmost mount, and is
+/// propagated as that one is: to its peer in another namespace.
+#[test]
+fn a_mount_on_a_covered_root_goes_to_the_top() {
+    run(|g| {
+        let child = g.fork(|g| {
+            assert_eq!(unshare(g, CLONE_NEWNS), 0);
+            assert_eq!(mount(g, "", "/", "", MS_SHARED | MS_REC), 0);
+            let (_, r, w) = g.pipe2(0);
+            let (_, back_r, back_w) = g.pipe2(0);
+            let peer = g.fork(move |g| {
+                assert_eq!(unshare(g, CLONE_NEWNS), 0);
+                g.write_all(back_w, b"1");
+                assert_eq!(g.read_vec(r, 1), b"2");
+                // Here, as there: "u" on "t".
+                let rows = mountinfo(g);
+                let source = |r: &Vec<String>| {
+                    let dash = r.iter().position(|f| f == "-").unwrap();
+                    r[dash + 2].clone()
+                };
+                let u = rows.iter().find(|r| source(r) == "u").expect("u seen here");
+                let parent = rows.iter().find(|r| r[0] == u[1]).unwrap();
+                assert_eq!(source(parent), "t");
+                g.exit(0);
+            });
+            assert_eq!(g.read_vec(back_r, 1), b"1");
+            assert_eq!(mount(g, "t", "/", "tmpfs", 0), 0);
+            assert_eq!(mount(g, "u", "/", "tmpfs", 0), 0);
+            g.write_all(w, b"2");
+            assert_eq!(reap(g, peer), 0);
+            g.exit(0);
+        });
+        assert_eq!(reap(g, child), 0);
+        g.exit(0);
+    });
+}
