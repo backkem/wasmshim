@@ -13,17 +13,20 @@ extracted onto the host filesystem: archives are only read, in memory.
 
 ```text
 offset 0     ustar header  ".linux-image-index"     regular file
-             index data    "LXIMGIX2", end, entry count, one record per member
+             index data    "LXIMGIX3", end, entry count, one record per member
              ...           the archive's members, unchanged
 end          two zero blocks
 ```
 
-The index ([`vfs/index.rs`](../../crates/linux-personality/src/vfs/index.rs), format version 2,
-little-endian) holds the magic `LXIMGIX2`, `end: u64` (where the described members end), a
+The index ([`vfs/index.rs`](../../crates/linux-personality/src/vfs/index.rs), format version 3,
+little-endian) holds the magic `LXIMGIX3`, `end: u64` (where the described members end), a
 `u32` entry count, then per member: `kind: u8` (file, hard link, symlink, character device,
 block device, directory, FIFO), `mode`, `uid`, `gid: u32`, `mtime: i64`, `size`,
 `data_offset: u64` (where its contents start in the whole archive), `dev_major`,
-`dev_minor: u32`, and the path and link target, each as a `u32` length and bytes.
+`dev_minor: u32`, the path and link target, each as a `u32` length and bytes, and the
+member's extended attributes: a `u32` count, then each name and value as a `u32` length and
+bytes. Version 2 (`LXIMGIX2`) is the same without the extended attributes; an index is
+written in it when no member has any, so such an image keeps its bytes, and it is still read.
 
 Mounting (`Vfs::mount_image`) reads the index with one blob read instead of every header, then
 scans whatever follows `end` header by header. An archive without an index is scanned
@@ -37,6 +40,14 @@ a later member took its name. The tar reader
 and GNU long names (`L`, `K`); it reads headers only, and file contents stay in the blob,
 referenced by offset, until the guest reads them. A member whose data would reach past the end
 of the blob is a bad header, and mounting fails.
+
+Extended attributes come from pax records `SCHILY.xattr.<name>`, the form GNU tar writes with
+`--xattrs`, and are set on the member's inode (the image's SELinux labels, `security.selinux`,
+among them). A record applies to the next member only; the same name twice, the later wins. An
+attribute of a namespace Linux lacks (other than `security.`, `system.`, `trusted.`, `user.`)
+is not kept, as `tar -x` cannot set it either. A name that is empty, holds a NUL or is longer
+than 255 bytes, or a value longer than 65,536 bytes (Linux's `XATTR_NAME_MAX` and
+`XATTR_SIZE_MAX`), is a bad header.
 
 `wasmshim_linux::vfs::index::with_index` puts an index in front of any tar (rebuilding an
 existing one).

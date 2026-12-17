@@ -38,6 +38,37 @@ pub struct Entry {
     pub link: Vec<u8>,
     pub dev_major: u32,
     pub dev_minor: u32,
+    /// Extended attributes (pax `SCHILY.xattr.<name>` records), by name.
+    pub xattrs: Vec<Xattr>,
+}
+
+/// An extended attribute: its name and value.
+pub type Xattr = (Vec<u8>, Vec<u8>);
+
+/// The pax key prefix of an extended attribute, as GNU tar and star write it.
+const XATTR_KEY: &[u8] = b"SCHILY.xattr.";
+/// Linux's bounds on an extended attribute's name and value (`XATTR_NAME_MAX`,
+/// `XATTR_SIZE_MAX`).
+const XATTR_NAME_MAX: usize = 255;
+const XATTR_SIZE_MAX: usize = 65536;
+/// The namespaces Linux has (`xattr.h`); an attribute of another is not kept, as `tar -x`
+/// cannot set it either.
+const XATTR_NAMESPACES: [&[u8]; 4] = [b"security.", b"system.", b"trusted.", b"user."];
+
+/// An extended attribute from a pax record: `Ok(None)` for one of a namespace Linux lacks,
+/// an error for a name or value no Linux file can have.
+fn xattr(name: &[u8], value: Vec<u8>) -> Result<Option<Xattr>, ()> {
+    if name.is_empty()
+        || name.len() > XATTR_NAME_MAX
+        || name.contains(&0)
+        || value.len() > XATTR_SIZE_MAX
+    {
+        return Err(());
+    }
+    let known = XATTR_NAMESPACES
+        .iter()
+        .any(|ns| name.len() > ns.len() && name.starts_with(ns));
+    Ok(known.then(|| (name.to_vec(), value)))
 }
 
 /// A malformed archive.
@@ -174,6 +205,7 @@ impl<'b> TarReader<'b> {
         let mut long_name: Option<Vec<u8>> = None;
         let mut long_link: Option<Vec<u8>> = None;
         let mut pax_size: Option<u64> = None;
+        let mut xattrs: Vec<Xattr> = Vec::new();
         loop {
             let header_end = self.pos.checked_add(BLOCK);
             if self.done || header_end.is_none_or(|end| end > self.blob.len()) {
@@ -216,6 +248,18 @@ impl<'b> TarReader<'b> {
                             b"size" => {
                                 pax_size = std::str::from_utf8(&v).ok().and_then(|s| s.parse().ok())
                             }
+                            k if k.starts_with(XATTR_KEY) => {
+                                let name = &k[XATTR_KEY.len()..];
+                                match xattr(name, v) {
+                                    Ok(Some(x)) => {
+                                        // A name given twice: the later record wins.
+                                        xattrs.retain(|(n, _)| *n != x.0);
+                                        xattrs.push(x);
+                                    }
+                                    Ok(None) => {}
+                                    Err(()) => return Err(TarError::BadHeader(at)),
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -255,6 +299,7 @@ impl<'b> TarReader<'b> {
                     long_name = None;
                     long_link = None;
                     pax_size = None;
+                    xattrs.clear();
                     continue;
                 }
             };
@@ -291,6 +336,11 @@ impl<'b> TarReader<'b> {
                 link,
                 dev_major: field(329..337).unwrap_or(0) as u32,
                 dev_minor: field(337..345).unwrap_or(0) as u32,
+                xattrs: {
+                    let mut x = std::mem::take(&mut xattrs);
+                    x.sort();
+                    x
+                },
             };
             self.skip_data(size, at)?;
             return Ok(Some(entry));
@@ -333,7 +383,11 @@ pub(crate) mod tests {
             oct(&mut h, 100, 8, u64::from(mode));
             oct(&mut h, 108, 8, 0);
             oct(&mut h, 116, 8, 0);
-            let size = if ty == b'0' { data.len() as u64 } else { 0 };
+            let size = if ty == b'0' || ty == b'x' {
+                data.len() as u64
+            } else {
+                0
+            };
             oct(&mut h, 124, 12, size);
             oct(&mut h, 136, 12, 1_700_000_000);
             h[156] = ty;
@@ -347,7 +401,7 @@ pub(crate) mod tests {
             let s = format!("{sum:06o}\0 ");
             h[148..156].copy_from_slice(s.as_bytes());
             out.extend_from_slice(&h);
-            if ty == b'0' {
+            if ty == b'0' || ty == b'x' {
                 out.extend_from_slice(data);
                 out.resize(out.len().div_ceil(512) * 512, 0);
             }
@@ -422,5 +476,109 @@ pub(crate) mod tests {
             TarReader::new(&mut blob).next_entry(),
             Err(TarError::BadHeader(0))
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod xattr_tests {
+    use super::tests::{MemBlob, build_tar};
+    use super::*;
+
+    /// A pax extended header's data: each record `"<len> <key>=<value>\n"`.
+    pub(crate) fn pax(records: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (k, v) in records {
+            let body = k.len() + v.len() + 3; // ' ', '=', '\n'
+            let mut n = body + 1;
+            while n != body + n.to_string().len() {
+                n = body + n.to_string().len();
+            }
+            out.extend_from_slice(format!("{n} ").as_bytes());
+            out.extend_from_slice(k);
+            out.push(b'=');
+            out.extend_from_slice(v);
+            out.push(b'\n');
+        }
+        out
+    }
+
+    fn read_all(tar: Vec<u8>) -> Result<Vec<Entry>, TarError> {
+        let mut blob = MemBlob(tar);
+        let mut r = TarReader::new(&mut blob);
+        let mut out = Vec::new();
+        while let Some(e) = r.next_entry()? {
+            out.push(e);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn extended_attributes_come_with_their_member_only() {
+        let label: &[u8] = b"u:object_r:system_file:s0\0";
+        let binary: &[u8] = b"a=b\nc\0\xff";
+        let h = pax(&[
+            (b"SCHILY.xattr.security.selinux", label),
+            (b"SCHILY.xattr.user.b", binary),
+            (b"SCHILY.xattr.com.apple.quarantine", b"x"),
+            (b"SCHILY.xattr.user.b", b"later"),
+        ]);
+        let tar = build_tar(&[
+            ("PaxHeaders/bin", b'x', 0o644, &h),
+            ("bin/", b'5', 0o755, b""),
+            ("bin/sh", b'0', 0o755, b"sh"),
+        ]);
+        let e = read_all(tar).unwrap();
+        assert_eq!(
+            e[0].xattrs,
+            [
+                (b"security.selinux".to_vec(), label.to_vec()),
+                (b"user.b".to_vec(), b"later".to_vec())
+            ]
+        );
+        assert!(e[1].xattrs.is_empty());
+    }
+
+    #[test]
+    fn extended_attributes_past_linuxs_bounds_are_a_bad_header() {
+        let long_name = [b'n'; 250];
+        let mut name = b"user.".to_vec();
+        name.extend_from_slice(&long_name); // 255: the most
+        let at_limit = vec![7u8; 65536];
+        let ok = pax(&[
+            (&[b"SCHILY.xattr.".as_slice(), &name].concat(), b"v"),
+            (b"SCHILY.xattr.user.big", &at_limit),
+        ]);
+        let tar = build_tar(&[("h", b'x', 0o644, &ok), ("f", b'0', 0o644, b"")]);
+        let e = read_all(tar).unwrap();
+        assert_eq!(e[0].xattrs.len(), 2);
+        name.push(b'n');
+        let past = vec![7u8; 65537];
+        for bad in [
+            pax(&[(&[b"SCHILY.xattr.".as_slice(), &name].concat(), b"v")]),
+            pax(&[(b"SCHILY.xattr.user.big", &past)]),
+            pax(&[(b"SCHILY.xattr.", b"v")]),
+            pax(&[(b"SCHILY.xattr.user.a\0b", b"v")]),
+        ] {
+            let tar = build_tar(&[("h", b'x', 0o644, &bad), ("f", b'0', 0o644, b"")]);
+            assert_eq!(read_all(tar), Err(TarError::BadHeader(0)));
+        }
+        // A record whose length is wrong is a bad header, as before.
+        let mut wrong = pax(&[(b"SCHILY.xattr.user.a", b"v")]);
+        wrong[0] = b'9';
+        let tar = build_tar(&[("h", b'x', 0o644, &wrong), ("f", b'0', 0o644, b"")]);
+        assert!(read_all(tar).is_err());
+    }
+
+    #[test]
+    fn extended_attributes_do_not_pass_a_skipped_member() {
+        let h = pax(&[(b"SCHILY.xattr.user.a", b"v")]);
+        let tar = build_tar(&[
+            ("h", b'x', 0o644, &h),
+            ("odd", b'V', 0o644, b""),
+            ("f", b'0', 0o644, b""),
+        ]);
+        let e = read_all(tar).unwrap();
+        assert_eq!(e.len(), 1);
+        assert!(e[0].xattrs.is_empty());
     }
 }

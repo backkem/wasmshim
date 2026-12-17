@@ -15,17 +15,22 @@
 //! index, with offsets into *that* image) is ignored, as is any index that does not decode or
 //! describes more than the archive holds.
 //!
-//! Format (version 2, little-endian): the magic `LXIMGIX2`, `end: u64` (where the described
+//! Format (version 3, little-endian): the magic `LXIMGIX3`, `end: u64` (where the described
 //! members end), a `u32` entry count, then per entry: `kind: u8`, `mode`, `uid`, `gid: u32`,
 //! `mtime: i64`, `size`, `data_offset: u64`, `dev_major`, `dev_minor: u32`, `path_len: u32`,
-//! `path`, `link_len: u32`, `link`.
+//! `path`, `link_len: u32`, `link`, and its extended attributes: a `u32` count, then each
+//! name and value as a `u32` length and bytes. Version 2 (`LXIMGIX2`) is the same without the
+//! extended attributes; an index is written in it when no member has any, so such an image
+//! keeps its bytes.
 
 use super::tar::{BLOCK, Entry, EntryKind, TarError, TarReader};
 use crate::host::{Blob, BlobError};
 
 /// The path of the index member (the archive's first member).
 pub const INDEX_NAME: &[u8] = b".linux-image-index";
-const MAGIC: &[u8; 8] = b"LXIMGIX2";
+const MAGIC: &[u8; 8] = b"LXIMGIX3";
+/// The format before extended attributes, still read.
+const MAGIC_2: &[u8; 8] = b"LXIMGIX2";
 /// Largest index we read.
 const MAX_INDEX: u64 = 64 << 20;
 
@@ -57,8 +62,10 @@ fn kind_of(code: u8) -> Option<EntryKind> {
 /// Encodes `entries` (content offsets moved by `shift`) and the end of the members they
 /// describe.
 pub fn encode(entries: &[Entry], shift: u64, end: u64) -> Vec<u8> {
+    // Without extended attributes, format 2: an image without them keeps the bytes it had.
+    let with_xattrs = entries.iter().any(|e| !e.xattrs.is_empty());
     let mut out = Vec::with_capacity(24 + entries.len() * 96);
-    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(if with_xattrs { MAGIC } else { MAGIC_2 });
     out.extend_from_slice(&end.to_le_bytes());
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for e in entries {
@@ -75,6 +82,16 @@ pub fn encode(entries: &[Entry], shift: u64, end: u64) -> Vec<u8> {
         for s in [&e.path, &e.link] {
             out.extend_from_slice(&(s.len() as u32).to_le_bytes());
             out.extend_from_slice(s);
+        }
+        if !with_xattrs {
+            continue;
+        }
+        out.extend_from_slice(&(e.xattrs.len() as u32).to_le_bytes());
+        for (n, v) in &e.xattrs {
+            for s in [n, v] {
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s);
+            }
         }
     }
     out
@@ -111,9 +128,11 @@ impl<'a> Cursor<'a> {
 /// it describes end. That end, and every content range, must lie in the archive.
 pub fn decode(data: &[u8], archive_len: u64) -> Option<(Vec<Entry>, u64)> {
     let mut c = Cursor(data);
-    if c.take(8)? != MAGIC {
-        return None;
-    }
+    let with_xattrs = match c.take(8)? {
+        m if m == MAGIC => true,
+        m if m == MAGIC_2 => false,
+        _ => return None,
+    };
     let end = c.u64()?;
     if end > archive_len {
         return None;
@@ -133,6 +152,16 @@ pub fn decode(data: &[u8], archive_len: u64) -> Option<(Vec<Entry>, u64)> {
         let (dev_major, dev_minor) = (c.u32()?, c.u32()?);
         let path = c.bytes()?;
         let link = c.bytes()?;
+        let mut xattrs = Vec::new();
+        if with_xattrs {
+            let n = c.u32()? as usize;
+            if n > c.0.len() / 8 {
+                return None;
+            }
+            for _ in 0..n {
+                xattrs.push((c.bytes()?, c.bytes()?));
+            }
+        }
         if data_offset.checked_add(size)? > end {
             return None;
         }
@@ -148,6 +177,7 @@ pub fn decode(data: &[u8], archive_len: u64) -> Option<(Vec<Entry>, u64)> {
             link,
             dev_major,
             dev_minor,
+            xattrs,
         });
     }
     c.0.is_empty().then_some((entries, end))
@@ -263,12 +293,85 @@ impl Blob for SliceBlob<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::tar::tests::build_tar;
+    use super::super::tar::xattr_tests::pax;
     use super::*;
 
+    /// The index of format 2, as it was written before extended attributes.
+    fn encode_2(entries: &[Entry], end: u64) -> Vec<u8> {
+        let mut out = MAGIC_2.to_vec();
+        out.extend_from_slice(&end.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for e in entries {
+            out.push(kind_code(e.kind));
+            for v in [e.mode, e.uid, e.gid] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&e.mtime.to_le_bytes());
+            out.extend_from_slice(&e.size.to_le_bytes());
+            out.extend_from_slice(&e.data_offset.to_le_bytes());
+            for v in [e.dev_major, e.dev_minor] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for s in [&e.path, &e.link] {
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn labels_reach_the_inodes_through_the_index_and_a_scan() {
+        let tar = sample();
+        for image in [tar.clone(), with_index(&tar).unwrap()] {
+            let mut v = super::super::Vfs::new();
+            v.mount_image(Box::new(SliceBlob(Box::leak(image.into_boxed_slice()))))
+                .unwrap();
+            let f = v.resolve(super::super::ROOT, b"/bin/hello", true).unwrap();
+            assert_eq!(
+                v.get_xattr(f, b"security.selinux"),
+                Some(&b"u:object_r:a:s0\0"[..])
+            );
+            let d = v.resolve(super::super::ROOT, b"/bin", true).unwrap();
+            assert_eq!(v.get_xattr(d, b"security.selinux"), None);
+        }
+    }
+
+    #[test]
+    fn an_index_of_format_2_is_still_read() {
+        let tar = sample();
+        let plain = entries(&mut SliceBlob(&tar)).unwrap();
+        let index = encode_2(&plain, tar.len() as u64 - 1024);
+        // Without extended attributes, `encode` writes format 2 itself.
+        let bare: Vec<Entry> = plain
+            .iter()
+            .cloned()
+            .map(|e| Entry {
+                xattrs: Vec::new(),
+                ..e
+            })
+            .collect();
+        assert_eq!(
+            encode(&bare, 0, tar.len() as u64 - 1024),
+            encode_2(&bare, tar.len() as u64 - 1024)
+        );
+        let (listed, _) = decode(&index, tar.len() as u64).unwrap();
+        let without: Vec<Entry> = plain
+            .into_iter()
+            .map(|e| Entry {
+                xattrs: Vec::new(),
+                ..e
+            })
+            .collect();
+        assert_eq!(listed, without);
+    }
+
     fn sample() -> Vec<u8> {
+        let label = pax(&[(b"SCHILY.xattr.security.selinux", b"u:object_r:a:s0\0")]);
         build_tar(&[
             ("./", b'5', 0o755, b""),
             ("bin/", b'5', 0o755, b""),
+            ("PaxHeaders/hello", b'x', 0o644, &label),
             ("bin/hello", b'0', 0o755, b"hello world\n"),
             ("bin/hi", b'2', 0o777, b"hello"),
             ("etc/hosts", b'0', 0o644, &[b'x'; 700]),

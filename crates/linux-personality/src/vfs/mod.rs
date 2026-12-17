@@ -519,6 +519,7 @@ impl Vfs {
             i.uid = e.uid;
             i.gid = e.gid;
             i.mtime = now;
+            i.xattrs = e.xattrs.iter().cloned().collect();
             return true;
         }
         if let Ok(old) = self.lookup(dir, name) {
@@ -585,6 +586,7 @@ impl Vfs {
         let i = self.inode_mut(ino);
         i.uid = e.uid;
         i.gid = e.gid;
+        i.xattrs = e.xattrs.iter().cloned().collect();
         true
     }
 
