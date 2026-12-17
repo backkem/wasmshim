@@ -542,6 +542,10 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             .borrow_mut()
             .set_network(Box::new(crate::net::WasiNet::new(shared.clone())));
     }
+    // `--console-loglevel`: the kernel log's console, on standard error.
+    kernel
+        .borrow_mut()
+        .set_console_loglevel(opts.console_loglevel);
     // With `--console`, stdio is a terminal; its input is a raw byte stream read from
     // wasi:cli/stdin by a pump task, or typed by the embedder ([`Stdio::typed`]).
     let console = opts.console.map(|(cols, rows)| {
@@ -691,6 +695,15 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
                 let pending = k.console_output_pending();
                 k.drain_console(pending, &mut host);
                 break status;
+            }
+            // The guest restarted, halted or powered the machine off: the run ends, as a virtual
+            // machine told not to reboot ends, with status 0 and a line saying how.
+            RunStatus::Rebooted(how) => {
+                let mut k = kernel.borrow_mut();
+                let pending = k.console_output_pending();
+                k.drain_console(pending, &mut host);
+                host.diag(&reboot_line(how, k.reboot_command()));
+                break wasmshim_linux::ExitStatus::Code(0);
             }
             // Without a network or a console nothing but time can wake the guest.
             #[cfg(not(feature = "net"))]
@@ -843,4 +856,18 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     Ok(status.shell_code())
+}
+
+/// The line the node prints when the guest ended the machine with `reboot(2)`.
+fn reboot_line(how: wasmshim_linux::Reboot, command: Option<&[u8]>) -> String {
+    use wasmshim_linux::Reboot;
+    match (how, command) {
+        (Reboot::Restart, Some(c)) => {
+            format!("reboot: restart ({})", String::from_utf8_lossy(c))
+        }
+        (Reboot::Restart, None) => "reboot: restart".to_owned(),
+        (Reboot::Halt, _) => "reboot: halt".to_owned(),
+        (Reboot::PowerOff, _) => "reboot: power off".to_owned(),
+        _ => "reboot".to_owned(),
+    }
 }

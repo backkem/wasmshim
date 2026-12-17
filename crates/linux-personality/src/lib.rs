@@ -51,7 +51,7 @@ pub mod vfs;
 pub use arch::Arch;
 pub use checkpoint::{SNAPSHOT_KIND, SNAPSHOT_VERSION, Snapshot};
 pub use host::{Blob, BlobError, Frontend, Host};
-pub use kernel::{Config, ExitStatus, Kernel, Limits, Pid, RunStatus, Spawn, SpawnError};
+pub use kernel::{Config, ExitStatus, Kernel, Limits, Pid, Reboot, RunStatus, Spawn, SpawnError};
 pub use mm::SIGTRAMP;
 pub use objects::netlink::NetInterface;
 pub use objects::tty::{ConsoleDecoder, ConsoleEvent, READING_HINT};

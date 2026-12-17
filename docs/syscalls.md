@@ -39,7 +39,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 `mount_setattr`, `move_mount`, `move_pages`, `mseal`, `name_to_handle_at`, `nfsservctl`,
 `open_by_handle_at`, `open_tree`, `perf_event_open`, `personality`, `pivot_root`, `pkey_alloc`,
 `pkey_free`, `pkey_mprotect`, `process_madvise`, `process_mrelease`, `process_vm_readv`,
-`process_vm_writev`, `ptrace`, `quotactl`, `quotactl_fd`, `reboot`, `remap_file_pages`,
+`process_vm_writev`, `ptrace`, `quotactl`, `quotactl_fd`, `remap_file_pages`,
 `request_key`, `restart_syscall`, `rseq`, `sched_getattr`, `sched_rr_get_interval`,
 `sched_setattr`, `seccomp`, `set_mempolicy`, `set_mempolicy_home_node`, `setdomainname`,
 `sethostname`, `setns`, `statmount`, `swapoff`, `swapon`, `syslog`, `umount2`, `unshare`,
@@ -117,7 +117,8 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 |---|---|
 | `clone` | Threads, `fork`, `vfork`. Namespace flags and `CLONE_PIDFD` are `EINVAL`. No process or thread limit. |
 | `execve`, `execveat` | ELF64 AArch64 (static, PIE, dynamic); `#!` up to four levels. With the `selinux` feature, the policy's transition and checks, and `AT_SECURE` when it says so ([design/selinux.md](design/selinux.md#exec)). |
-| `exit`, `exit_group` | |
+| `exit`, `exit_group` | When process 1 ends, the run ends with its status, after the line Linux panics with (`Kernel panic - not syncing: Attempted to kill init! exitcode=0x...`, level 0, on the console if one is asked for). |
+| `reboot` | `CAP_SYS_BOOT` (root) or `EPERM`, then the magic numbers or `EINVAL` (man 2 reboot). `LINUX_REBOOT_CMD_RESTART`, `RESTART2` (its command copied, at most 255 bytes), `HALT` and `POWER_OFF` end the run (`RunStatus::Rebooted`; the node exits 0 and says how) after Linux's line (`reboot: Power down`, ...); the caller never returns. `CAD_ON` and `CAD_OFF` return 0 and change nothing (nothing sends Ctrl-Alt-Del). `SW_SUSPEND` and `KEXEC` are `EINVAL`, as on a kernel built without them. |
 | `wait4`, `waitid` | |
 | `set_tid_address` | |
 | `set_robust_list` | Returns 0; no robust list is walked at thread exit. |
@@ -129,7 +130,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `getgroups`, `setgroups` | |
 | `capget` | Root's capabilities: effective while the effective uid is 0, permitted while any of the real, effective or saved uids is 0. |
 | `capset` | Returns 0 without effect. |
-| `prctl` | `PR_SET_NAME`, `PR_GET_NAME` (per thread; the first thread's is the process's `comm`), `PR_GET_DUMPABLE` (1); `PR_SET_TAGGED_ADDR_CTRL` and `PR_GET_TAGGED_ADDR_CTRL` with `PR_TAGGED_ADDR_ENABLE` alone (no MTE: its bits are `EINVAL`), per thread ([personality.md](design/personality.md#tagged-addresses)); `PR_SET_VMA` with `PR_SET_VMA_ANON_NAME`, private anonymous memory only; `PR_SET_PDEATHSIG` and `PR_SET_DUMPABLE` accepted without effect; anything else is `EINVAL`. |
+| `prctl` | `PR_SET_NAME`, `PR_GET_NAME` (per thread; the first thread's is the process's `comm`), `PR_GET_DUMPABLE` (1); `PR_SET_TAGGED_ADDR_CTRL` and `PR_GET_TAGGED_ADDR_CTRL` with `PR_TAGGED_ADDR_ENABLE` alone (no MTE: its bits are `EINVAL`), per thread ([personality.md](design/personality.md#tagged-addresses)); `PR_SET_VMA` with `PR_SET_VMA_ANON_NAME`, private anonymous memory only; `PR_SET_PDEATHSIG` and `PR_SET_DUMPABLE` accepted without effect; `PR_CAPBSET_READ` 1 for every capability up to `CAP_LAST_CAP` (40), `EINVAL` past it; anything else is `EINVAL`. |
 | `prlimit64`, `getrlimit` | Fixed values (`RLIMIT_NOFILE` 1024, `RLIMIT_NPROC` 4096, `RLIMIT_STACK` 8 MiB, `RLIMIT_CORE` 0, others unlimited); a new limit is ignored. |
 | `setrlimit` | Returns 0 without effect. |
 | `getrusage` | Only `ru_utime`, of the calling thread, whatever `who` says. |

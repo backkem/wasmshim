@@ -10,9 +10,17 @@
 //! the records it was at were overwritten (and goes on from the oldest), `EINVAL` (the record
 //! skipped) when the buffer is too small, and waits or says `EAGAIN` when it has read them all.
 //! `lseek(fd, 0, SEEK_SET | SEEK_DATA)` goes to the oldest record, `SEEK_END` past the newest.
-//! Writes are not rate limited: the kernel runs as with `printk.devkmsg=on`. Nothing is shown
-//! on the console. Programs write the log; the kernel itself writes in it only with the feature
-//! `selinux`, whose denials it records there as Linux's `avc` lines.
+//! Writes are not rate limited: the kernel runs as with `printk.devkmsg=on`.
+//!
+//! The console shows a record whose level is below the console log level (`console_loglevel`,
+//! Linux's `loglevel=`), as `[seconds.micros] text` and a newline (`printk.time=1`), on the
+//! node's standard error. The level is 0 unless the embedder sets one
+//! ([`Kernel::set_console_loglevel`]), so by default the console shows nothing. `syslog(2)`
+//! and `/proc/sys/kernel/printk`, which change the level from inside, are not offered.
+//!
+//! Programs write the log; the kernel itself writes in it with the feature `selinux`, whose
+//! denials it records there as Linux's `avc` lines, and when process 1 ends (Linux's panic
+//! line).
 
 use std::collections::VecDeque;
 
@@ -54,6 +62,10 @@ pub(crate) struct Kmsg {
     pub(crate) next: u64,
     /// Bytes of text held.
     pub(crate) bytes: usize,
+    /// The console log level: records of a lower level go to the console.
+    pub(crate) console_level: u32,
+    /// Console lines not yet handed to the host.
+    pub(crate) console: Vec<u8>,
 }
 
 impl Kmsg {
@@ -89,6 +101,18 @@ impl Kmsg {
 
     /// Appends one record of priority `prio` (`facility << 3 | level`).
     fn record(&mut self, prio: u32, text: &[u8], ts_ns: u64) {
+        if prio & 7 < self.console_level {
+            self.console.extend_from_slice(
+                format!(
+                    "[{:5}.{:06}] ",
+                    ts_ns / 1_000_000_000,
+                    (ts_ns / 1000) % 1_000_000
+                )
+                .as_bytes(),
+            );
+            self.console.extend_from_slice(text);
+            self.console.push(b'\n');
+        }
         let seq = self.next;
         self.next += 1;
         self.bytes += text.len();
@@ -135,6 +159,20 @@ fn format(r: &Record) -> Vec<u8> {
 }
 
 impl Kernel {
+    /// Sets the console log level (Linux's `loglevel=`): records of a level below it are shown on
+    /// the node's standard error from now on. 0, the default, shows none; 8 shows every level.
+    pub fn set_console_loglevel(&mut self, level: u32) {
+        self.kmsg.console_level = level.min(8);
+    }
+
+    /// Hands the console lines written since the last call to the host's standard error.
+    pub(crate) fn flush_kmsg_console(&mut self, host: &mut dyn crate::Host) {
+        if !self.kmsg.console.is_empty() {
+            let lines = std::mem::take(&mut self.kmsg.console);
+            host.stderr(&lines);
+        }
+    }
+
     fn kmsg_id(&mut self) -> u64 {
         match self.kmsg.id {
             Some(id) => id,
@@ -148,7 +186,6 @@ impl Kernel {
 
     /// A record of the kernel's own (`printk`): facility 0, `LOG_KERN`, which a program's
     /// write cannot give; at most [`RECORD_MAX`] bytes less one.
-    #[cfg_attr(not(feature = "selinux"), allow(dead_code))]
     pub(crate) fn printk(&mut self, level: u32, text: &[u8], now_ns: u64) {
         let text = &text[..text.len().min(RECORD_MAX - 1)];
         self.kmsg.record(level & 7, text, now_ns);

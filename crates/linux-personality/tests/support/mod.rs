@@ -80,6 +80,8 @@ pub struct Outcome {
     pub now: u64,
     /// With a console: each drain of its output, the instant and how many bytes.
     pub drains: Vec<(u64, usize)>,
+    /// How `reboot(2)` ended the machine, if it did (then `status` is 0).
+    pub reboot: Option<wasmshim_linux::Reboot>,
     /// The machine, for looking at its state afterwards (the VFS is public).
     pub kernel: Kernel,
 }
@@ -105,6 +107,8 @@ pub struct Machine {
     pub network: Option<Box<dyn wasmshim_linux::net::Network>>,
     /// A console on stdio, if any.
     pub console: Option<Console>,
+    /// The console log level (`Kernel::set_console_loglevel`): 0, none, by default.
+    pub console_loglevel: u32,
 }
 
 impl Default for Machine {
@@ -120,6 +124,7 @@ impl Default for Machine {
             stdin: Vec::new(),
             network: None,
             console: None,
+            console_loglevel: 0,
         }
     }
 }
@@ -136,6 +141,7 @@ impl Machine {
         let next = Rc::new(RefCell::new(None));
         let frontend = ScriptedFrontend { next: next.clone() };
         let mut kernel = Kernel::new(self.config, Arch::Aarch64, Box::new(frontend), vfs);
+        kernel.set_console_loglevel(self.console_loglevel);
         if let Some(net) = self.network {
             kernel.set_network(net);
         }
@@ -158,6 +164,7 @@ impl Machine {
             envp: vec![b"HOME=/".to_vec()],
         };
         kernel.spawn(&spawn, &mut host).expect("the program loads");
+        let mut reboot = None;
         let status = loop {
             if let Some(c) = &mut console {
                 while c.typed.last().is_some_and(|t| t.0 <= host.now) {
@@ -201,6 +208,10 @@ impl Machine {
                     kernel.drain_console(pending, &mut host);
                     break status;
                 }
+                RunStatus::Rebooted(how) => {
+                    reboot = Some(how);
+                    break ExitStatus::Code(0);
+                }
                 RunStatus::Wait { until: Some(t) } => {
                     host.now = host.now.max(t);
                     assert!(
@@ -222,6 +233,7 @@ impl Machine {
             diag: host.diag,
             now: host.now,
             drains,
+            reboot,
             kernel,
         }
     }

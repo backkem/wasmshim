@@ -185,6 +185,9 @@ impl Kernel {
             prctl::PR_SET_VMA => self.set_vma_anon_name(tid, arg, args[1], args[2], args[3]),
             prctl::PR_SET_PDEATHSIG | prctl::PR_SET_DUMPABLE => Ok(0),
             prctl::PR_GET_DUMPABLE => Ok(1),
+            // Every capability is in every bounding set: nothing here drops one.
+            prctl::PR_CAPBSET_READ if arg <= prctl::CAP_LAST_CAP => Ok(1),
+            prctl::PR_CAPBSET_READ => Err(Errno::EINVAL),
             _ => Err(Errno::EINVAL),
         }
     }

@@ -69,11 +69,27 @@ impl ExitStatus {
     }
 }
 
+/// How the guest ended the machine with `reboot(2)` (the run ends there: there is no firmware
+/// to start again, as under a virtual machine monitor told not to reboot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Reboot {
+    /// `LINUX_REBOOT_CMD_RESTART` or `RESTART2` ([`Kernel::reboot_command`] gives the latter's
+    /// command).
+    Restart,
+    /// `LINUX_REBOOT_CMD_HALT`.
+    Halt,
+    /// `LINUX_REBOOT_CMD_POWER_OFF`.
+    PowerOff,
+}
+
 /// What [`Kernel::run`] returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
     /// The initial process ended.
     Exited(ExitStatus),
+    /// A process with `CAP_SYS_BOOT` called `reboot(2)` to restart, halt or power off.
+    Rebooted(Reboot),
     /// Let virtual time pass until `until` (monotonic ns), then call `run` again. `None` means
     /// every thread is blocked with no deadline: nothing can ever happen (a guest deadlock).
     Wait { until: Option<u64> },
@@ -318,6 +334,8 @@ pub struct Kernel {
     pub(crate) zombies: BTreeMap<Pid, Zombie>,
     pub(crate) next_pid: Pid,
     pub(crate) init_exit: Option<ExitStatus>,
+    /// How `reboot(2)` ended the machine, and the command `LINUX_REBOOT_CMD_RESTART2` gave.
+    pub(crate) reboot: Option<(Reboot, Vec<u8>)>,
     /// Next ephemeral port to try.
     pub(crate) next_ephemeral: u16,
     /// Bound socket names (paths, abstract names, loopback ports).
@@ -396,6 +414,7 @@ impl Kernel {
             zombies: BTreeMap::new(),
             next_pid: 1,
             init_exit: None,
+            reboot: None,
             next_ephemeral: 49152,
             unix_names: BTreeMap::new(),
             net: None,
@@ -659,12 +678,36 @@ impl Kernel {
 
     /// Runs guest threads until the initial process exits or every thread waits.
     pub fn run(&mut self, host: &mut dyn Host) -> RunStatus {
-        match wasmshim_kernel::run(&mut Machine(self), host) {
-            wasmshim_kernel::Status::Exited => RunStatus::Exited(
-                self.init_exit
-                    .expect("the substrate reports an exit only when the personality has one"),
-            ),
+        let status = wasmshim_kernel::run(&mut Machine(self), host);
+        self.flush_kmsg_console(host);
+        match status {
+            wasmshim_kernel::Status::Exited if self.reboot.is_some() => {
+                RunStatus::Rebooted(self.reboot.as_ref().map_or(Reboot::Halt, |r| r.0))
+            }
+            wasmshim_kernel::Status::Exited => {
+                let status = self
+                    .init_exit
+                    .expect("the substrate reports an exit only when the personality has one");
+                // Linux panics when its init ends (kernel/exit.c); the run ends here instead,
+                // with init's status, after the same line.
+                let line = format!(
+                    "Kernel panic - not syncing: Attempted to kill init! exitcode=0x{:08x}",
+                    status.wait_status()
+                );
+                self.printk(0, line.as_bytes(), host.monotonic_ns());
+                self.flush_kmsg_console(host);
+                RunStatus::Exited(status)
+            }
             wasmshim_kernel::Status::Wait { until } => RunStatus::Wait { until },
+        }
+    }
+
+    /// The command a `LINUX_REBOOT_CMD_RESTART2` restart gave (`bootloader`, `recovery`), if
+    /// the run ended so.
+    pub fn reboot_command(&self) -> Option<&[u8]> {
+        match &self.reboot {
+            Some((Reboot::Restart, cmd)) if !cmd.is_empty() => Some(cmd),
+            _ => None,
         }
     }
 
@@ -716,7 +759,7 @@ impl wasmshim_kernel::Personality for Machine<'_> {
     }
 
     fn finished(&self) -> bool {
-        self.0.init_exit.is_some()
+        self.0.init_exit.is_some() || self.0.reboot.is_some()
     }
 
     fn observer(&mut self) -> Option<&mut wasmshim_kernel::observe::Observer> {
@@ -796,6 +839,7 @@ impl wasmshim_kernel::Personality for Machine<'_> {
     fn after_syscall(&mut self, host: &mut dyn Host) {
         self.0.dispatch_fs_events();
         self.0.flush_console(host);
+        self.0.flush_kmsg_console(host);
     }
 
     fn describe(&self, number: u64) -> Option<(&'static str, usize)> {

@@ -121,3 +121,56 @@ fn a_blocking_read_waits_for_a_record() {
         assert_eq!(g.wait4(child, 0), (child, 0));
     });
 }
+
+/// The console's lines on the node's standard error: `[seconds.micros] text`.
+fn console_lines(stderr: &[u8]) -> Vec<String> {
+    String::from_utf8(stderr.to_vec())
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let (stamp, text) = l.split_once("] ").expect("a console line has a time stamp");
+            let (secs, micros) = stamp
+                .trim_start_matches('[')
+                .trim()
+                .split_once('.')
+                .unwrap();
+            assert!(secs.parse::<u64>().is_ok() && micros.len() == 6, "{l:?}");
+            text.to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn the_console_shows_nothing_unless_asked() {
+    let out = Machine::default().run(|g| {
+        let w = g.open("/dev/kmsg", O_WRONLY);
+        assert_eq!(g.write_all(w, b"<0>emergency"), 12);
+        g.exit(0);
+    });
+    assert_eq!(out.stderr, b"");
+}
+
+#[test]
+fn the_console_shows_the_levels_below_its_own() {
+    let out = Machine {
+        console_loglevel: 4,
+        ..Machine::default()
+    }
+    .run(|g| {
+        let w = g.open("/dev/kmsg", O_WRONLY);
+        assert_eq!(g.write_all(w, b"<3>init: an error\n"), 18);
+        assert_eq!(g.write_all(w, b"<4>a warning"), 12);
+        assert_eq!(g.write_all(w, b"<14>user info"), 13);
+        assert_eq!(g.write_all(w, b"<8>user emergency"), 17);
+        g.exit(3);
+    });
+    assert_eq!(
+        console_lines(&out.stderr),
+        [
+            "init: an error",
+            "user emergency",
+            // Linux panics when its init ends; the run ends with init's status instead.
+            "Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000300",
+        ]
+    );
+}

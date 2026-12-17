@@ -664,6 +664,10 @@ pub mod prctl {
     pub const PR_SET_DUMPABLE: u64 = 4;
     pub const PR_SET_NAME: u64 = 15;
     pub const PR_GET_NAME: u64 = 16;
+    /// Whether a capability is in the caller's bounding set.
+    pub const PR_CAPBSET_READ: u64 = 23;
+    /// The highest capability number (`CAP_CHECKPOINT_RESTORE`).
+    pub const CAP_LAST_CAP: u64 = 40;
     /// The tagged-address ABI (`Documentation/arch/arm64/tagged-address-abi.rst`).
     pub const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
     pub const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;

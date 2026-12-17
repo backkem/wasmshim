@@ -44,13 +44,17 @@ The first argument that is not an option starts the guest's `argv`.
 | `--console`, `--console-size COLSxROWS` | off, 80x24 | stdio is a terminal; stdin is raw keystrokes |
 | `--console-hints` | off | an in-band marker on output when a reader waits for input |
 | `--console-rate BYTES` | off | the console's line speed, in bytes a second of the node's clock ([below](#the-consoles-line-speed); needs `--console`) |
+| `--console-loglevel N` | 0 | the kernel log's console: records of a level below `N` (0 to 8, Linux's `loglevel=`) go to stderr as `[seconds.micros] text`; 0 shows none |
 | `--hostname H` | `linux` | `uname -n` |
 | `--kernel-release`, `--kernel-version`, `--kernel-builder` | `6.6.0`, `#1 SMP PREEMPT`, `linux` | what `uname` and `/proc/version` report |
 | `--iface NAME,mac=..[,mtu=N][,addr=A/P]...` | the provider's | an interface besides `lo` that netlink, `/proc/net` and the interface ioctls report (descriptive only); without any, the socket provider's own (`SocketExt::interfaces`, `net` builds) |
 | `--host-loopback` | off | loopback traffic with no local listener goes to the network |
 | `--dns-stub ADDR[:PORT]` | off | the DNS stub answers the guest's UDP queries to that address (port 53 unless given) from the embedder's name lookup ([below](#the-dns-stub); `net` builds only) |
 
-The exit status is the guest's (128 + signal number for a signal death). The node itself exits
+The exit status is the guest's (128 + signal number for a signal death). When the guest calls
+`reboot(2)` to restart, halt or power off, the node exits 0, as a virtual machine told not to
+reboot does, after a line saying which (`[linux] reboot: power off`, `[linux] reboot: restart
+(bootloader)`). The node itself exits
 with 125 for bad options, a missing image or a guest deadlock (every thread blocked, nothing
 that could wake one).
 

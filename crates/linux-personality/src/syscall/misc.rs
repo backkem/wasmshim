@@ -249,3 +249,75 @@ impl Kernel {
         Ok(0)
     }
 }
+
+/// `reboot(2)`'s magic numbers and commands (`<linux/reboot.h>`).
+mod reboot {
+    pub const MAGIC1: u32 = 0xfee1_dead;
+    /// `LINUX_REBOOT_MAGIC2`, `2A`, `2B`, `2C`.
+    pub const MAGIC2: [u32; 4] = [0x2812_1969, 0x0512_1996, 0x1604_1998, 0x2011_2000];
+    pub const CMD_RESTART: u32 = 0x0123_4567;
+    pub const CMD_HALT: u32 = 0xcdef_0123;
+    pub const CMD_CAD_ON: u32 = 0x89ab_cdef;
+    pub const CMD_CAD_OFF: u32 = 0;
+    pub const CMD_POWER_OFF: u32 = 0x4321_fedc;
+    pub const CMD_RESTART2: u32 = 0xa1b2_c3d4;
+    /// The most of `RESTART2`'s command the kernel copies, its NUL included.
+    pub const CMD_MAX: usize = 256;
+}
+
+impl Kernel {
+    /// `reboot(2)`: restart, halt and power off end the run ([`crate::RunStatus::Rebooted`]),
+    /// after the line Linux prints on the console; the caller never returns. `CAP_SYS_BOOT`
+    /// (root, as every capability here) or `EPERM`; wrong magic numbers or a command this
+    /// kernel lacks (`SW_SUSPEND`, `KEXEC`: not configured) `EINVAL`. Ctrl-Alt-Del's two
+    /// commands succeed and change nothing: nothing here sends Ctrl-Alt-Del.
+    pub(super) fn sys_reboot(
+        &mut self,
+        tid: Tid,
+        magic1: u64,
+        magic2: u64,
+        cmd: u64,
+        arg: u64,
+        host: &mut dyn Host,
+    ) -> SysResult {
+        use crate::kernel::Reboot;
+        if self.creds(tid).euid != 0 {
+            return Err(Errno::EPERM);
+        }
+        if magic1 as u32 != reboot::MAGIC1 || !reboot::MAGIC2.contains(&(magic2 as u32)) {
+            return Err(Errno::EINVAL);
+        }
+        let (how, command) = match cmd as u32 {
+            reboot::CMD_CAD_ON | reboot::CMD_CAD_OFF => return Ok(0),
+            reboot::CMD_RESTART => (Reboot::Restart, Vec::new()),
+            reboot::CMD_HALT => (Reboot::Halt, Vec::new()),
+            reboot::CMD_POWER_OFF => (Reboot::PowerOff, Vec::new()),
+            reboot::CMD_RESTART2 => {
+                let mm = self.mm(tid);
+                let mut mm = mm.borrow_mut();
+                // strncpy_from_user of at most 255 bytes: a longer command is cut, not refused.
+                let max = reboot::CMD_MAX - 1;
+                let s = match mm.mem.read_cstr(arg, max).map_err(|_| Errno::EFAULT)? {
+                    Some(s) => s,
+                    None => crate::uaccess::read_bytes(mm.mem.as_mut(), arg, max)?,
+                };
+                (Reboot::Restart, s)
+            }
+            _ => return Err(Errno::EINVAL),
+        };
+        let line = match (how, command.is_empty()) {
+            (Reboot::Restart, true) => "reboot: Restarting system".to_owned(),
+            (Reboot::Restart, false) => format!(
+                "reboot: Restarting system with command '{}'",
+                String::from_utf8_lossy(&command)
+            ),
+            (Reboot::Halt, _) => "reboot: System halted".to_owned(),
+            (Reboot::PowerOff, _) => "reboot: Power down".to_owned(),
+        };
+        self.printk(0, line.as_bytes(), host.monotonic_ns());
+        self.reboot = Some((how, command));
+        // The machine stops before anything runs again: the caller waits on nothing.
+        let id = self.new_object_id();
+        Err(self.wait_for(crate::kernel::WaitKey::Object(id), None, None))
+    }
+}

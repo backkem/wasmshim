@@ -78,6 +78,9 @@ pub struct Options {
     pub console: Option<(u16, u16)>,
     /// `--console-hints`: the console signals a waiting reader in band.
     pub console_hints: bool,
+    /// `--console-loglevel N`: the kernel log's records below level `N` go to standard error
+    /// (Linux's `loglevel=`); 0, none, by default.
+    pub console_loglevel: u32,
     /// `--console-rate BYTES`: the console's line speed, in bytes a second of the node's clock
     /// ([`ConsoleLine`]); a writer blocks while [`CONSOLE_QUEUE`] bytes wait. None by default:
     /// the console takes every write at once.
@@ -184,6 +187,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         profile_out: None,
         console: None,
         console_hints: false,
+        console_loglevel: 0,
         console_rate: None,
         dns_stub: None,
         env: Vec::new(),
@@ -206,6 +210,13 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 o.console.get_or_insert(DEFAULT_CONSOLE);
             }
             "--console-hints" => o.console_hints = true,
+            "--console-loglevel" => {
+                o.console_loglevel = value("--console-loglevel")?
+                    .parse()
+                    .ok()
+                    .filter(|n| *n <= 8)
+                    .ok_or("--console-loglevel: expected a level from 0 to 8")?;
+            }
             "--console-rate" => o.console_rate = Some(parse_rate(&value("--console-rate")?)?),
             "--console-size" => {
                 o.console = Some(parse_size(&value("--console-size")?)?);
@@ -1175,6 +1186,10 @@ mod tests {
         assert!(o.env.iter().any(|e| e.starts_with("PATH=")));
         assert!(parse_args(&s(&["--bogus", "x"])).is_err());
         assert!(parse_args(&s(&[])).is_err());
+        assert_eq!(parse_args(&s(&["/init"])).unwrap().console_loglevel, 0);
+        let o = parse_args(&s(&["--console-loglevel", "8", "/init"])).unwrap();
+        assert_eq!(o.console_loglevel, 8);
+        assert!(parse_args(&s(&["--console-loglevel", "9", "/init"])).is_err());
         let o = parse_args(&s(&[
             "--jit-max-records",
             "64",
