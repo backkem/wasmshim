@@ -1422,6 +1422,19 @@ impl Vfs {
         Ok(())
     }
 
+    /// How many bytes of file data `ino`'s file system may still take: what is left of the
+    /// bound on all written files and of a tmpfs's `size`.
+    fn room(&self, ino: Ino) -> u64 {
+        let all = self.limits.total_bytes.saturating_sub(self.written);
+        let sb = self.inode(ino).sb;
+        match self.mounts.sbs.get(&sb).map(|s| &s.opts) {
+            Some(mounts::SbOpts::Tmpfs { size, .. }) if *size != 0 => {
+                all.min(size.saturating_sub(self.sb_use(sb).bytes))
+            }
+            _ => all,
+        }
+    }
+
     /// Accounts for `bytes` more of written data of superblock `sb`, unbounded (what the
     /// kernel makes, or a restore).
     fn add_written(&mut self, sb: mounts::SbId, bytes: u64) {
@@ -1578,7 +1591,7 @@ impl Vfs {
         now: Timespec,
     ) -> Result<usize, Errno> {
         let start = usize::try_from(offset).map_err(|_| Errno::EFBIG)?;
-        let end = start.checked_add(data.len()).ok_or(Errno::EFBIG)?;
+        let mut end = start.checked_add(data.len()).ok_or(Errno::EFBIG)?;
         if end as u64 > self.limits.file_bytes {
             return Err(Errno::EFBIG);
         }
@@ -1592,18 +1605,27 @@ impl Vfs {
             mem.pages.write(offset, data).map_err(|_| Errno::EIO)?;
         } else {
             let old = self.copy_up(ino)?.len();
-            if old < end {
+            if old < end
+                && let Err(e) = self.charge(ino, (end - old) as u64)
+            {
+                // As much as fits is written, a short count (write(2)); ENOSPC if nothing does.
+                let room = usize::try_from(self.room(ino)).unwrap_or(usize::MAX);
+                let fits = old.saturating_add(room);
+                if e != Errno::ENOSPC || fits <= start {
+                    return Err(e);
+                }
+                end = fits;
                 self.charge(ino, (end - old) as u64)?;
             }
             let v = self.copy_up(ino)?;
             if old < end {
                 v.resize(end, 0);
             }
-            v[start..end].copy_from_slice(data);
+            v[start..end].copy_from_slice(&data[..end - start]);
         }
         self.touch(ino, now);
         self.note(ino, fsmask::IN_MODIFY);
-        Ok(data.len())
+        Ok(end - start)
     }
 
     /// Sets the file size.
@@ -1999,7 +2021,7 @@ mod tests {
             let f = vfs.create(d, b"f", 0o644, t).unwrap();
             vfs.write(f, 0, &[1; 5000], t).unwrap();
             assert_eq!(vfs.sb_use(sb).bytes, 5000);
-            assert_eq!(vfs.write(f, 1, &[1; 1 << 20], t), Err(Errno::ENOSPC));
+            assert_eq!(vfs.write(f, 1 << 20, &[1; 10], t), Err(Errno::ENOSPC));
             vfs.mounts.detach(mnt);
             assert_eq!(vfs.mounts.forget(mnt), Some(sb));
             vfs.free_superblock(sb);

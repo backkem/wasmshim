@@ -723,8 +723,9 @@ fn a_second_proc_s_links_stay_in_it() {
 }
 
 /// A tmpfs holds at most its `size` in bytes of files and its `nr_inodes` inodes, its root
-/// among them (tmpfs(5)): past either, a write or a new name is `ENOSPC`; what is removed is
-/// free again.
+/// among them (tmpfs(5)): a write past the size writes what fits (a short count, as Linux 6.12
+/// does) and is `ENOSPC` once nothing fits; a truncation or a new name past either is `ENOSPC`;
+/// what is removed is free again.
 #[test]
 fn a_tmpfs_holds_its_size_and_its_inodes() {
     use wasmshim_linux_abi::consts::open::{O_CREAT, O_WRONLY};
@@ -735,7 +736,7 @@ fn a_tmpfs_holds_its_size_and_its_inodes() {
             0
         );
         let fd = g.openat(-100, "/data/m/a", O_WRONLY | O_CREAT, 0o644);
-        assert_eq!(g.write_all(fd, &[7; 8192]), 8192);
+        assert_eq!(g.write_all(fd, &[7; 10000]), 8192);
         assert_eq!(g.write_all(fd, b"x"), -ENOSPC);
         let p = g.cstr("/data/m/a");
         assert_eq!(g.syscall(Sysno::truncate, &[p, 8193]), -ENOSPC);
