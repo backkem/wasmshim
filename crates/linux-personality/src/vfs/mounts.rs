@@ -494,6 +494,17 @@ impl Mounts {
         !self.over.is_empty() && self.over.keys().any(|&(_, i)| i == ino)
     }
 
+    /// Whether a mount is attached at `at` (keyed by its mount and inode: a mountpoint
+    /// reached through another mount is another place).
+    pub fn is_mountpoint(&self, at: Loc) -> bool {
+        self.over.contains_key(&(at.mnt, at.ino))
+    }
+
+    /// Whether mount `mnt` has flag `flag` ([`flags`]).
+    pub fn has_flag(&self, mnt: MntId, flag: u32) -> bool {
+        self.mounts.get(&mnt).is_some_and(|m| m.flags & flag != 0)
+    }
+
     /// Whether the mount `mnt` or its superblock is read-only.
     pub fn read_only(&self, mnt: MntId) -> bool {
         match self.mounts.get(&mnt) {

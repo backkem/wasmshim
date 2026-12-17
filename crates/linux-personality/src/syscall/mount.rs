@@ -208,11 +208,15 @@ impl Kernel {
 
     /// Whether a file of superblock `sb` is open for writing.
     fn sb_open_for_writing(&self, sb: SbId) -> bool {
+        self.open_for_writing(|mnt| self.vfs.mounts.get(mnt).is_some_and(|m| m.sb == sb))
+    }
+
+    /// Whether a file open for writing was opened through a mount `through` says yes to.
+    fn open_for_writing(&self, through: impl Fn(MntId) -> bool) -> bool {
         self.procs.values().any(|p| {
             p.fds.borrow().iter().any(|(_, fd)| {
                 let f = fd.file.borrow();
-                matches!(f.kind, FileKind::Inode { mnt, .. }
-                    if self.vfs.mounts.get(mnt).is_some_and(|m| m.sb == sb))
+                matches!(f.kind, FileKind::Inode { mnt, .. } if through(mnt))
                     && f.flags & open::O_ACCMODE != open::O_RDONLY
                     && f.flags & open::O_PATH == 0
             })
@@ -435,6 +439,13 @@ impl Kernel {
         } else {
             mount_flags(ms) & atime_mask
         };
+        // A mount made read-only waits for the files written through it, as its superblock does.
+        if new & flags::RDONLY != 0
+            && m.flags & flags::RDONLY == 0
+            && self.open_for_writing(|mnt| mnt == at.mnt)
+        {
+            return Err(Errno::EBUSY);
+        }
         if ms & MS_BIND == 0 {
             let Some(sb) = self.vfs.mounts.sbs.get(&m.sb).cloned() else {
                 return Err(Errno::EINVAL);

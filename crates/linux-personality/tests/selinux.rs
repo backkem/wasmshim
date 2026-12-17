@@ -78,6 +78,11 @@ const PROCESS: [&str; 31] = [
 /// security server, `setexec` and `dyntransition` to `sm`, and the relabelling of a file
 /// of `file_t` (the `file` initial SID) to `init_exec`.
 fn policy() -> Vec<u8> {
+    write(&spec())
+}
+
+/// [`policy`] before it is written.
+fn spec() -> wasmshim_linux_selinux::testing::Spec {
     let mut s = base();
     s.classes[0].2 = vec![
         "compute_av",
@@ -117,7 +122,7 @@ fn policy() -> Vec<u8> {
         bit("setexec") | bit("setcurrent") | bit("setfscreate"),
     ));
     s.rules.push((1, 4, 2, 1, bit("dyntransition")));
-    write(&s)
+    s
 }
 
 fn mount_selinuxfs(g: &mut Guest, target: &str) -> i64 {
@@ -177,9 +182,13 @@ fn loaded(g: &mut Guest) {
 
 /// The test policy loaded into a mounted selinuxfs, `enforce` on.
 fn load(g: &mut Guest) {
-    let policy = policy();
+    load_policy(g, &policy());
+}
+
+/// `policy` loaded into a mounted selinuxfs, `enforce` on.
+fn load_policy(g: &mut Guest, policy: &[u8]) {
     assert_eq!(
-        transaction(g, "/sys/fs/selinux/load", &policy),
+        transaction(g, "/sys/fs/selinux/load", policy),
         Ok(Vec::new())
     );
     assert_eq!(
@@ -633,5 +642,41 @@ fn generated_files_are_labelled_by_genfscon() {
         let n = g.syscall(Sysno::fgetxattr, &[fd as u64, name, buf, 64]);
         assert_eq!(g.bytes(buf, n as usize), b"u:object_r:other:s0\0");
         g.exit(0);
+    });
+}
+
+/// From a `nosuid` mount, `exec` changes domain only where the policy has the capability
+/// `nnp_nosuid_transition` and allows `process2:nosuid_transition` (`EACCES` otherwise).
+#[test]
+fn a_nosuid_mount_holds_back_a_transition() {
+    const MS_REMOUNT: u64 = 32;
+    const MS_NOSUID: u64 = 2;
+    let remount = |g: &mut Guest, flags: u64| {
+        let (none, root) = (g.cstr(""), g.cstr("/"));
+        g.syscall(Sysno::mount, &[none, root, none, MS_REMOUNT | flags, 0])
+    };
+    run(move |g| {
+        loaded(g);
+        label(g, "/bin/prog", "u:object_r:init_exec:s0");
+        assert_eq!(remount(g, MS_NOSUID), 0);
+        assert_eq!(g.execve("/bin/prog", &["prog"], |g| g.exit(9)), EACCES);
+        // The capability, and the permission from kernel (1) to init (2): `process2` is the
+        // policy's sixth class, `nosuid_transition` its second permission.
+        let mut s = spec();
+        s.polcaps.push(5);
+        s.classes.push((
+            "process2",
+            0,
+            vec!["nnp_transition", "nosuid_transition"],
+            vec![],
+        ));
+        let class = s.classes.len() as u16;
+        s.rules.push((1, 2, class, 1, 0b10));
+        load_policy(g, &write(&s));
+        g.execve("/bin/prog", &["prog"], |g| {
+            assert_eq!(read_all(g, "/proc/self/attr/current"), b"u:r:init:s0\0");
+            g.exit(0);
+        });
+        unreachable!();
     });
 }

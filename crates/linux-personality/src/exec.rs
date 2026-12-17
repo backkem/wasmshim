@@ -86,6 +86,9 @@ impl Kernel {
         // The file `exec` was asked for (a script, not its interpreter), whose label decides.
         #[cfg(feature = "selinux")]
         let mut first_ino = None;
+        // Whether that file's mount is `nosuid`.
+        #[cfg(feature = "selinux")]
+        let mut nosuid = None;
         let mut looked_up;
         loop {
             let lookup = alias.take().unwrap_or_else(|| path.clone());
@@ -113,8 +116,23 @@ impl Kernel {
                 }
             };
             let ino = at.ino;
+            // execve(2): EACCES "The file or a script interpreter is on a filesystem mounted
+            // noexec".
+            if self
+                .vfs
+                .mounts
+                .has_flag(at.mnt, crate::vfs::mounts::flags::NOEXEC)
+            {
+                return Err(Errno::EACCES);
+            }
             #[cfg(feature = "selinux")]
             first_ino.get_or_insert(ino);
+            #[cfg(feature = "selinux")]
+            nosuid.get_or_insert(
+                self.vfs
+                    .mounts
+                    .has_flag(at.mnt, crate::vfs::mounts::flags::NOSUID),
+            );
             let inode = self.vfs.inode(ino);
             // execve(2): EACCES "The file or a script interpreter is not a regular file"
             // (a directory too: may_open refuses to execute one).
@@ -151,7 +169,7 @@ impl Kernel {
         // of the process changes.
         #[cfg(feature = "selinux")]
         let sel = match first_ino {
-            Some(ino) => self.sel_exec_check(caller, pid, ino, host)?,
+            Some(ino) => self.sel_exec_check(caller, pid, ino, nosuid.unwrap_or(false), host)?,
             None => return Err(Errno::ENOENT),
         };
         #[cfg(feature = "selinux")]
@@ -166,11 +184,18 @@ impl Kernel {
         // A dynamically linked program: load its interpreter (`ld.so`) too and start there.
         let interp = match elf.interp() {
             Some(ipath) => {
-                let ino = self
+                let at = self
                     .vfs
                     .resolve(ROOT_LOC, ipath, true)
-                    .map_err(|_| Errno::ENOENT)?
-                    .ino;
+                    .map_err(|_| Errno::ENOENT)?;
+                if self
+                    .vfs
+                    .mounts
+                    .has_flag(at.mnt, crate::vfs::mounts::flags::NOEXEC)
+                {
+                    return Err(Errno::EACCES);
+                }
+                let ino = at.ino;
                 if !matches!(self.vfs.inode(ino).node, Node::File(_)) {
                     return Err(Errno::EACCES);
                 }

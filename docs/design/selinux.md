@@ -91,7 +91,10 @@ The new context is the `exec` attribute, or else the policy's transition from th
 label: the first file, so a script's rather than its interpreter's. Then:
 
 - If the context stays, `exec` asks `file:execute_no_trans`.
-- Otherwise it asks `process:transition` and `file:entrypoint`, then `process:noatsecure`,
+- Otherwise, from a `nosuid` mount, the change needs the policy capability
+  `nnp_nosuid_transition` and `process2:nosuid_transition`: without either the `exec` is
+  `EACCES` (a new domain bounded by the old is no exception here, as it is on Linux).
+- Then it asks `process:transition` and `file:entrypoint`, then `process:noatsecure`,
   `process:siginh` and `process:rlimitinh`. These three are logged as any check is (a policy's
   `dontaudit` is what quiets them), and their refusal changes what passes rather than
   refusing the `exec`:
@@ -222,8 +225,8 @@ The crate states these as laws:
 - **The threads of a process share its SIDs.** Writing `current` in a process of more than one
   thread is `EPERM`. Linux allows it there when the policy bounds the new domain by the old.
 - **exec**:
-  - `no_new_privs` and `nosuid` mounts are not considered (`process2:nnp_transition`,
-    `nosuid_transition`);
+  - `no_new_privs` is not considered (`process2:nnp_transition`), and a bounded domain is no
+    exception for a `nosuid` mount;
   - `process:share` and `process:ptrace` are not asked;
   - descriptors the new domain may not use are not closed (Linux's
     `flush_unauthorized_files`);

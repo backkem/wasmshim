@@ -183,8 +183,21 @@ impl Kernel {
                 return Ok(Backing::Binder { id, path });
             }
             FileKind::Inode {
-                ino, device: None, ..
-            } if !self.vfs.inode(ino).is_dir() => ino,
+                ino,
+                mnt,
+                device: None,
+            } if !self.vfs.inode(ino).is_dir() => {
+                // mmap(2): EPERM for PROT_EXEC of a file on a file system mounted noexec.
+                if prot_ & prot::PROT_EXEC != 0
+                    && self
+                        .vfs
+                        .mounts
+                        .has_flag(mnt, crate::vfs::mounts::flags::NOEXEC)
+                {
+                    return Err(Errno::EPERM);
+                }
+                ino
+            }
             _ => return Err(Errno::ENODEV),
         };
         let acc = f.flags & open::O_ACCMODE;

@@ -1048,6 +1048,25 @@ impl Kernel {
         {
             return Err(Errno::EISDIR);
         }
+        if flags & open::O_PATH == 0 {
+            // mount(2), MS_NODEV: the devices of such a mount are not opened (`EACCES`).
+            if device.is_some()
+                && self
+                    .vfs
+                    .mounts
+                    .has_flag(at.mnt, crate::vfs::mounts::flags::NODEV)
+            {
+                return Err(Errno::EACCES);
+            }
+            // open(2): EROFS for write access to a file of a read-only file system; a device
+            // is opened for writing all the same.
+            if device.is_none()
+                && (acc != open::O_RDONLY || flags & open::O_TRUNC != 0)
+                && self.vfs.mounts.read_only(at.mnt)
+            {
+                return Err(Errno::EROFS);
+            }
+        }
         // A file this call created is empty already (Linux skips the truncate, and its event).
         if flags & open::O_TRUNC != 0
             && !created
@@ -1755,6 +1774,7 @@ impl Kernel {
         }
         let (parent, name) = self.parent_at(tid, dirfd, path, Change::Remove)?;
         let dir = parent.ino;
+        self.not_a_mountpoint(parent, &name)?;
         #[cfg(feature = "binder")]
         self.binderfs_may_unlink(dir, &name, flags & at::AT_REMOVEDIR != 0)?;
         let now = Timespec::from_nanos(host.realtime_ns());
@@ -1790,6 +1810,8 @@ impl Kernel {
         }
         let oparent = self.may_change(&oparent, &oname, Change::Remove)?;
         let nparent = self.may_change(&nparent, &nname, Change::RenameTo)?;
+        self.not_a_mountpoint(oparent, &oname)?;
+        self.not_a_mountpoint(nparent, &nname)?;
         let (odir, ndir) = (oparent.ino, nparent.ino);
         #[cfg(feature = "binder")]
         self.binderfs_may_rename(odir, &oname, ndir, &nname)?;
@@ -1858,11 +1880,35 @@ impl Kernel {
         self.vfs.link(ino, dir, &name, now).map(|_| 0)
     }
 
+    /// rmdir(2), unlink(2), rename(2): `EBUSY` for a name in `dir` that a mount is attached at.
+    fn not_a_mountpoint(&self, dir: Loc, name: &[u8]) -> Result<(), Errno> {
+        match self.vfs.lookup(dir.ino, name) {
+            Ok(ino)
+                if name != b"."
+                    && name != b".."
+                    && self.vfs.mounts.is_mountpoint(Loc { mnt: dir.mnt, ino }) =>
+            {
+                Err(Errno::EBUSY)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The inode descriptor `fd` holds, for a change to it (`EROFS` on a read-only mount).
     fn fd_ino(&self, tid: Tid, fd: u64) -> Result<Option<Ino>, Errno> {
         Ok(match self.file(tid, fd)?.borrow().kind {
-            FileKind::Inode { ino, .. } => Some(ino),
+            FileKind::Inode { mnt, ino, .. } => Some(self.changeable(Loc { mnt, ino })?),
             _ => None,
         })
+    }
+
+    /// `at`'s inode, for a change to its attributes or contents: `EROFS` on a read-only
+    /// mount or file system.
+    fn changeable(&self, at: Loc) -> Result<Ino, Errno> {
+        if self.vfs.mounts.read_only(at.mnt) {
+            return Err(Errno::EROFS);
+        }
+        Ok(at.ino)
     }
 
     pub(super) fn sys_fchmod(
@@ -1887,10 +1933,8 @@ impl Kernel {
         perm: u64,
         host: &mut dyn Host,
     ) -> SysResult {
-        let ino = self
-            .lookup_at(tid, dirfd, path, 0)?
-            .ok_or(Errno::EBADF)?
-            .ino;
+        let at = self.lookup_at(tid, dirfd, path, 0)?.ok_or(Errno::EBADF)?;
+        let ino = self.changeable(at)?;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.chmod(ino, perm as u32, now);
         Ok(0)
@@ -1912,13 +1956,14 @@ impl Kernel {
         if flags & !(at::AT_SYMLINK_NOFOLLOW | at::AT_EMPTY_PATH) != 0 {
             return Err(Errno::EINVAL);
         }
-        let ino = self
+        let at = self
             .lookup_at(tid, dirfd, path, flags)?
-            .ok_or(Errno::EBADF)?
-            .ino;
+            .ok_or(Errno::EBADF)?;
+        let ino = at.ino;
         if self.vfs.stat(ino).mode & mode::S_IFMT == mode::S_IFLNK {
             return Err(Errno::EOPNOTSUPP);
         }
+        self.changeable(at)?;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.chmod(ino, perm as u32, now);
         Ok(0)
@@ -1950,10 +1995,10 @@ impl Kernel {
         flags: u64,
         host: &mut dyn Host,
     ) -> SysResult {
-        let ino = self
+        let at = self
             .lookup_at(tid, dirfd, path, flags)?
-            .ok_or(Errno::EBADF)?
-            .ino;
+            .ok_or(Errno::EBADF)?;
+        let ino = self.changeable(at)?;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.chown(ino, uid as u32, gid as u32, now);
         Ok(0)
@@ -1971,7 +2016,10 @@ impl Kernel {
         let ino = if path == 0 {
             self.fd_ino(tid, dirfd)?
         } else {
-            self.lookup_at(tid, dirfd, path, flags)?.map(|at| at.ino)
+            match self.lookup_at(tid, dirfd, path, flags)? {
+                Some(at) => Some(self.changeable(at)?),
+                None => None,
+            }
         };
         let Some(ino) = ino else { return Ok(0) };
         let now = Timespec::from_nanos(host.realtime_ns());
@@ -2001,10 +2049,10 @@ impl Kernel {
         len: u64,
         host: &mut dyn Host,
     ) -> SysResult {
-        let ino = self
+        let at = self
             .lookup_at(tid, at::AT_FDCWD as u64, path, 0)?
-            .ok_or(Errno::EINVAL)?
-            .ino;
+            .ok_or(Errno::EINVAL)?;
+        let ino = self.changeable(at)?;
         if (len as i64) < 0 {
             return Err(Errno::EINVAL);
         }

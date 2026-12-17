@@ -46,7 +46,8 @@ const OPEN_HOW_SIZE_VER0: u64 = 24;
 
 /// Where an xattr call points.
 enum XattrTarget {
-    Inode(Ino),
+    /// An inode, and whether its mount is read-only (a change is `EROFS`).
+    Inode { ino: Ino, ro: bool },
     /// A `/proc` file: a regular file without xattr support.
     None,
     /// A pipe, socket or other non-VFS object: a special inode without xattr support.
@@ -55,11 +56,7 @@ enum XattrTarget {
     /// directory: [`XattrTarget::None`] when named by a path, [`XattrTarget::Special`] by a
     /// descriptor, but for SELinux's label.
     #[cfg_attr(not(feature = "selinux"), allow(dead_code))]
-    Generated {
-        path: Vec<u8>,
-        dir: bool,
-        fd: bool,
-    },
+    Generated { path: Vec<u8>, dir: bool, fd: bool },
 }
 
 impl XattrTarget {
@@ -88,7 +85,12 @@ impl Kernel {
     fn xattr_path(&self, tid: Tid, path: u64, follow: bool) -> Result<XattrTarget, Errno> {
         let flags = if follow { 0 } else { at::AT_SYMLINK_NOFOLLOW };
         let path = match self.found_at(tid, at::AT_FDCWD as u64, path, flags)? {
-            Found::Loc(at) => return Ok(XattrTarget::Inode(at.ino)),
+            Found::Loc(at) => {
+                return Ok(XattrTarget::Inode {
+                    ino: at.ino,
+                    ro: self.vfs.mounts.read_only(at.mnt),
+                });
+            }
             Found::Desc => return Ok(XattrTarget::None),
             Found::Gen(g) => g.key,
         };
@@ -114,8 +116,13 @@ impl Kernel {
             return Err(Errno::EBADF);
         }
         Ok(match f.kind {
-            FileKind::Inode { ino, .. } if self.vfs.exists(ino) => XattrTarget::Inode(ino),
-            FileKind::Tty { ino, .. } if self.vfs.exists(ino) => XattrTarget::Inode(ino),
+            FileKind::Inode { ino, mnt, .. } if self.vfs.exists(ino) => XattrTarget::Inode {
+                ino,
+                ro: self.vfs.mounts.read_only(mnt),
+            },
+            FileKind::Tty { ino, .. } if self.vfs.exists(ino) => {
+                XattrTarget::Inode { ino, ro: false }
+            }
             FileKind::Proc { .. } => XattrTarget::Generated {
                 path: f.path.clone(),
                 dir: false,
@@ -194,7 +201,8 @@ impl Kernel {
         }
         let data = read_bytes(self.mm(tid).borrow_mut().mem.as_mut(), value, size as usize)?;
         let ino = match target?.plain() {
-            XattrTarget::Inode(ino) => ino,
+            XattrTarget::Inode { ro: true, .. } => return Err(Errno::EROFS),
+            XattrTarget::Inode { ino, .. } => ino,
             XattrTarget::None => return Err(Errno::EOPNOTSUPP),
             _ => return Err(special_xattr(&name, true)),
         };
@@ -242,7 +250,7 @@ impl Kernel {
             Some(l) => l,
             None => {
                 let ino = match target.plain() {
-                    XattrTarget::Inode(ino) => ino,
+                    XattrTarget::Inode { ino, .. } => ino,
                     XattrTarget::None => return Err(Errno::EOPNOTSUPP),
                     _ => return Err(special_xattr(&name, false)),
                 };
@@ -283,7 +291,7 @@ impl Kernel {
         list: u64,
         size: u64,
     ) -> SysResult {
-        let XattrTarget::Inode(ino) = target? else {
+        let XattrTarget::Inode { ino, .. } = target? else {
             return Ok(0);
         };
         let root = self.creds(tid).euid == 0;
@@ -316,7 +324,8 @@ impl Kernel {
     ) -> SysResult {
         let name = self.xattr_name(tid, name)?;
         let ino = match target?.plain() {
-            XattrTarget::Inode(ino) => ino,
+            XattrTarget::Inode { ro: true, .. } => return Err(Errno::EROFS),
+            XattrTarget::Inode { ino, .. } => ino,
             XattrTarget::None => return Err(Errno::EOPNOTSUPP),
             _ => return Err(special_xattr(&name, true)),
         };

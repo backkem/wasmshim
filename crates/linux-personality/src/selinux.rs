@@ -186,6 +186,9 @@ fn with_nul(mut c: Vec<u8>) -> Vec<u8> {
 }
 
 /// The bit of permission `name` of `class` (named by this kernel; never missing).
+/// The policy capability `nnp_nosuid_transition` (its number in a policy's capabilities).
+const POLICYCAP_NNP_NOSUID_TRANSITION: u32 = 5;
+
 fn bit(class: Class, name: &str) -> u32 {
     class.bit(name).unwrap_or(0)
 }
@@ -405,12 +408,15 @@ impl Kernel {
     // ---- exec ----
 
     /// The checks of an `exec` of the file `ino` (`selinux_bprm_creds_for_exec`), before
-    /// anything of the process changes.
+    /// anything of the process changes. From a `nosuid` mount, a change of domain needs the
+    /// policy capability `nnp_nosuid_transition` and `process2:nosuid_transition` (`EACCES`
+    /// otherwise; a bounded type is not an exception here).
     pub(crate) fn sel_exec_check(
         &mut self,
         tid: Option<Tid>,
         pid: Pid,
         ino: Ino,
+        nosuid: bool,
         host: &mut dyn Host,
     ) -> Result<ExecSel, Errno> {
         let t = self.sel_task(pid);
@@ -433,6 +439,18 @@ impl Kernel {
                 secure: false,
                 siginh: true,
             });
+        }
+        if nosuid {
+            if !self
+                .selinux
+                .server
+                .policycap(POLICYCAP_NNP_NOSUID_TRANSITION)
+            {
+                return Err(Errno::EACCES);
+            }
+            let perm = bit(Class::Process2, "nosuid_transition");
+            self.sel_check(tid, (old, new), Class::Process2, perm, "", host)
+                .map_err(|_| Errno::EACCES)?;
         }
         let transition = bit(Class::Process, "transition");
         self.sel_check(tid, (old, new), Class::Process, transition, "", host)?;

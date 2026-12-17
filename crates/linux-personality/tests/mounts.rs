@@ -782,3 +782,120 @@ fn mounting_again_and_again_holds_nothing_more() {
     });
     assert_eq!(out.kernel.vfs.written_bytes(), 0);
 }
+
+/// rmdir(2), unlink(2) and rename(2) of a mountpoint, or rename onto one, are `EBUSY`.
+#[test]
+fn a_mountpoint_is_busy() {
+    run(|g| {
+        for d in ["/data/m", "/data/n"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, ""), 0);
+        assert_eq!(g.unlinkat(-100, "/data/m", 0x200), -EBUSY);
+        assert_eq!(g.rename("/data/m", "/data/x"), -EBUSY);
+        assert_eq!(g.rename("/data/n", "/data/m"), -EBUSY);
+        assert_eq!(umount(g, "/data/m", 0), 0);
+        assert_eq!(g.rename("/data/n", "/data/m"), 0);
+        assert_eq!(g.unlinkat(-100, "/data/m", 0x200), 0);
+        g.exit(0);
+    });
+}
+
+/// A read-only mount, or one whose superblock is read-only, refuses every change to its
+/// files (`EROFS`); a mount made read-only by itself (`MS_BIND`) waits for its writers.
+#[test]
+fn a_read_only_mount_refuses_changes() {
+    use wasmshim_linux_abi::consts::open::{O_TRUNC, O_WRONLY};
+    run(|g| {
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, ""), 0);
+        assert_eq!(write_file(g, "/data/m/f", "x"), 0);
+        let rdonly = g.open("/data/m/f", O_RDONLY);
+        for (flags, what) in [
+            (MS_REMOUNT | MS_RDONLY, "superblock"),
+            (MS_REMOUNT | MS_BIND | MS_RDONLY, "mount"),
+        ] {
+            assert_eq!(mount(g, "x", "/data/m", "tmpfs", flags, ""), 0, "{what}");
+            assert_eq!(g.open("/data/m/f", O_WRONLY), -EROFS, "{what}");
+            assert_eq!(g.open("/data/m/f", O_RDONLY | O_TRUNC), -EROFS, "{what}");
+            assert!(g.open("/data/m/f", O_RDONLY) >= 0, "{what}");
+            let (p, name, value) = (g.cstr("/data/m/f"), g.cstr("user.a"), g.put(b"v"));
+            assert_eq!(g.syscall(Sysno::truncate, &[p, 0]), -EROFS, "{what}");
+            assert_eq!(
+                g.syscall(Sysno::fchmodat, &[-100i64 as u64, p, 0o600]),
+                -EROFS
+            );
+            assert_eq!(g.syscall(Sysno::fchmod, &[rdonly as u64, 0o600]), -EROFS);
+            assert_eq!(
+                g.syscall(Sysno::fchownat, &[-100i64 as u64, p, 1, 1, 0]),
+                -EROFS
+            );
+            assert_eq!(
+                g.syscall(Sysno::utimensat, &[-100i64 as u64, p, 0, 0]),
+                -EROFS
+            );
+            assert_eq!(g.syscall(Sysno::setxattr, &[p, name, value, 1, 0]), -EROFS);
+            assert_eq!(g.syscall(Sysno::removexattr, &[p, name]), -EROFS);
+            assert_eq!(g.mkdir("/data/m/d", 0o755), -EROFS);
+            assert_eq!(g.unlinkat(-100, "/data/m/f", 0), -EROFS);
+            assert_eq!(mount(g, "x", "/data/m", "tmpfs", MS_REMOUNT, ""), 0);
+        }
+        // Read-only by itself, while a file is open for writing through it: EBUSY.
+        let w = g.open("/data/m/f", O_WRONLY);
+        assert!(w >= 0);
+        assert_eq!(
+            mount(
+                g,
+                "x",
+                "/data/m",
+                "tmpfs",
+                MS_REMOUNT | MS_BIND | MS_RDONLY,
+                ""
+            ),
+            -EBUSY
+        );
+        g.close(w);
+        assert_eq!(
+            mount(
+                g,
+                "x",
+                "/data/m",
+                "tmpfs",
+                MS_REMOUNT | MS_BIND | MS_RDONLY,
+                ""
+            ),
+            0
+        );
+        g.exit(0);
+    });
+}
+
+/// A `noexec` mount's files are not run (execve(2): `EACCES`, a script too) nor mapped
+/// executable (mmap(2): `EPERM`).
+#[test]
+fn a_noexec_mount_runs_nothing() {
+    use wasmshim_linux_abi::consts::map::MAP_PRIVATE;
+    use wasmshim_linux_abi::consts::prot::{PROT_EXEC, PROT_READ};
+    const MS_NOEXEC: u64 = 8;
+    run(|g| {
+        for (d, flags) in [("/data/x", MS_NOEXEC), ("/data/y", 0)] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+            assert_eq!(mount(g, "x", d, "tmpfs", flags, ""), 0);
+            let f = format!("{d}/script");
+            assert_eq!(write_file(g, &f, "#!/bin/prog\n"), 0);
+            let p = g.cstr(&f);
+            assert_eq!(g.syscall(Sysno::fchmodat, &[-100i64 as u64, p, 0o755]), 0);
+        }
+        assert_eq!(
+            g.execve("/data/x/script", &["script"], |g| g.exit(9)),
+            -EACCES
+        );
+        let fd = g.open("/data/x/script", O_RDONLY);
+        let exec = PROT_READ | PROT_EXEC;
+        assert_eq!(g.mmap(0, 4096, exec, MAP_PRIVATE, fd, 0), -EPERM);
+        assert!(g.mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0) > 0);
+        let fd = g.open("/data/y/script", O_RDONLY);
+        assert!(g.mmap(0, 4096, exec, MAP_PRIVATE, fd, 0) > 0);
+        g.exit(0);
+    });
+}

@@ -90,6 +90,21 @@ them: a write, a truncation or a new name past either is `ENOSPC`, and what is r
 again. Its bytes count against the bound on all written files as well (Limits); a file whose
 bytes moved into a page cache object (mapped shared) no longer counts against its tmpfs.
 
+A mountpoint is busy: `rmdir`, `unlink` and `rename` of it or onto it are `EBUSY`. A mountpoint
+is a directory as one mount shows it (mount and inode); only directories are mountpoints until
+bind mounts, so a file's other names are no question yet. A read-only mount, or one whose
+superblock is read-only, refuses every change to its files with `EROFS`: opening one for writing
+or with `O_TRUNC` (a device is opened for writing all the same), `truncate`, `chmod`, `chown`,
+`utimensat`, `setxattr`, `removexattr`, and making, removing or renaming a name. A remount that
+makes a mount read-only by itself (`MS_BIND`) is `EBUSY` while a file opened through it is open
+for writing, as its superblock's is. `noexec`: a program, script or interpreter on such a mount
+is not run (execve(2): `EACCES`) and its files are not mapped executable (mmap(2): `EPERM`);
+`mprotect` adding `PROT_EXEC` to such a mapping is not refused, where Linux refuses it. `nodev`:
+a device on such a mount is not opened (`EACCES`). `nosuid`: no program here gains an owner by
+its set-user-ID bit, so it changes nothing but, with the `selinux` feature, a change of domain
+at `exec` ([selinux.md](selinux.md#exec)). Errors not named by a man page above are from what
+Linux does, not checked against its code.
+
 The tree always has `/dev` (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`,
 `ptmx`, `kmsg`, `pts/`, `shm/`, and `stdin`/`stdout`/`stderr`/`fd` links into `/proc/self`) and
 `/tmp`. `/dev/hidraw<n>` and `/dev/fb<n>` appear when the embedder attaches input devices or
