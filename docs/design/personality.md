@@ -65,47 +65,45 @@ of at least 1 (`EINVAL` otherwise), and a checkpoint keeps it.
 `mount(2)` ([`syscall/mount.rs`](../../crates/linux-personality/src/syscall/mount.rs)) mounts
 `tmpfs`, `proc`, `sysfs`, `devpts` and `cgroup2` ([cgroup.md](cgroup.md#in-the-personality)) on a
 directory, and with their features `selinuxfs` ([selinux.md](selinux.md#selinuxfs)) and `binder`
-([binder.md](binder.md)), with `CAP_SYS_ADMIN`. The target is looked
-up first (its `ENOENT` and the like come before all else), then `EPERM` without the capability,
-then the
-flags; a new mount with no type is `EINVAL`, one of a type there is none of `ENODEV`; every inode belongs to one superblock, whose device number `stat`
-reports. A tmpfs takes tmpfs(5)'s `size` (with a suffix or a share of `MemTotal`), `nr_inodes`,
-`mode`, `uid`, `gid` and `inode64` (listed always: inode numbers are 64 bits wide), its defaults those Linux derives for this machine's 4 GiB (2 GiB,
-524288 inodes, 01777; a `size` or `nr_inodes` of 0 is no bound); proc takes `hidepid` and `gid`,
-which it keeps and lists but which hide nothing yet; devpts `mode`, `ptmxmode` and `gid`. An
-option a type does not take is `EINVAL`. Every proc mount is a superblock of its own; sysfs,
-devpts and cgroup2 have one each, which a second mount shows again. The flags `MS_RDONLY`, `MS_NOSUID`,
-`MS_NODEV`, `MS_NOEXEC`, `MS_NOSYMFOLLOW`, `MS_NODIRATIME` and the access time modes are kept
-per mount. The access time mode is `relatime` unless `noatime` is named, `strictatime` taking
-away both (it wins over `noatime`), `nodiratime` going with either; a remount that names no mode
-keeps the mount's whole mode, `nodiratime` with it. `nosymfollow`: a symbolic link met in such a
-mount, in the middle of a path or at its end, is not followed (`ELOOP`), nor are proc's `self`,
-`thread-self` and magic links in a proc mounted so; what counts is the mount the link is in, and
-reading a link still works. `MS_REMOUNT` changes a superblock's options and
-read-only state (`EBUSY` while one of its files is open for writing; a tmpfs's `size` or
-`nr_inodes` below what it holds is `EINVAL`) and the mount's flags, or with `MS_BIND` the mount's
-flags alone; its target must be a mount's root (`EINVAL`). `MS_BIND`, `MS_MOVE` and the
-propagation flags are `EINVAL` for now. `umount2(2)` checks its flags (`EINVAL`), looks the target up, then refuses a caller without
-`CAP_SYS_ADMIN` (`EPERM`); it takes a mount's root (`EINVAL` otherwise;
-`/` is `EBUSY`): busy (`EBUSY`) while a mount is under it, a working directory or a descriptor is
-through it (in a descriptor table or in flight, `SCM_RIGHTS`), or a file of its superblock is
-open and no other mount shows it; `MNT_DETACH` takes it, and every mount under it, out of the
-tree at once and keeps it while it is used, then frees it and, when no mount shows
-its superblock, the superblock's files; `MNT_EXPIRE` marks it the first time (`EAGAIN`) and
-unmounts it the second if it is not busy, the mark kept until then (Linux clears it when the
-mount is used; here nothing clears it, and a restore does); `MNT_FORCE` is an ordinary unmount
-(no type here has a forced one). `MNT_EXPIRE` with `MNT_FORCE` or `MNT_DETACH` is `EINVAL`. A mount
-out of the tree is no longer unmounted or remounted (`EINVAL`), and nothing is mounted in it
-(`ENOENT`).
+([binder.md](binder.md)), with `CAP_SYS_ADMIN`. The target is looked up first (its `ENOENT` and the
+like come before all else), then `EPERM` without the capability, then the flags; a new mount with no
+type is `EINVAL`, one of a type there is none of `ENODEV`; every inode belongs to one superblock,
+whose device number `stat` reports. A tmpfs takes tmpfs(5)'s `size` (with a suffix or a share of
+`MemTotal`), `nr_inodes`, `mode`, `uid`, `gid` and `inode64` (listed always: inode numbers are 64
+bits wide), its defaults those Linux derives for this machine's 4 GiB (2 GiB, 524288 inodes, 01777;
+a `size` or `nr_inodes` of 0 is no bound); proc takes `hidepid` and `gid`, which it keeps and lists
+but which hide nothing yet; devpts `mode`, `ptmxmode` and `gid`. An option a type does not take is
+`EINVAL`. Every proc mount is a superblock of its own; sysfs, devpts and cgroup2 have one each,
+which a second mount shows again. The flags `MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`,
+`MS_NOSYMFOLLOW`, `MS_NODIRATIME` and the access time modes are kept per mount. The access time mode
+is `relatime` unless `noatime` is named, `strictatime` taking away both (it wins over `noatime`),
+`nodiratime` going with either; a remount that names no mode keeps the mount's whole mode,
+`nodiratime` with it. `nosymfollow`: a symbolic link met in such a mount, in the middle of a path or
+at its end, is not followed (`ELOOP`), nor are proc's `self`, `thread-self` and magic links in a
+proc mounted so; what counts is the mount the link is in, and reading a link still works.
+`MS_REMOUNT` changes a superblock's options and read-only state (`EBUSY` while one of its files is
+open for writing; a tmpfs's `size` or `nr_inodes` below what it holds is `EINVAL`) and the mount's
+flags, or with `MS_BIND` the mount's flags alone; its target must be a mount's root (`EINVAL`).
+`MS_BIND`, `MS_MOVE` and the propagation flags are `EINVAL` for now. `umount2(2)` checks its flags
+(`EINVAL`), looks the target up, then refuses a caller without `CAP_SYS_ADMIN` (`EPERM`); it takes a
+mount's root (`EINVAL` otherwise; `/` is `EBUSY`): busy (`EBUSY`) while a mount is under it, a
+working directory or a descriptor is through it (in a descriptor table or in flight, `SCM_RIGHTS`),
+or a file of its superblock is open and no other mount shows it; `MNT_DETACH` takes it, and every
+mount under it, out of the tree at once and keeps it while it is used, then frees it and, when no
+mount shows its superblock, the superblock's files; `MNT_EXPIRE` marks it the first time (`EAGAIN`)
+and unmounts it the second if it is not busy, the mark kept until then (Linux clears it when the
+mount is used; here nothing clears it, and a restore does); `MNT_FORCE` is an ordinary unmount (no
+type here has a forced one). `MNT_EXPIRE` with `MNT_FORCE` or `MNT_DETACH` is `EINVAL`. A mount out
+of the tree is no longer unmounted or remounted (`EINVAL`), and nothing is mounted in it (`ENOENT`).
 When a superblock goes, each inotify watch on one of its inodes hears `IN_UNMOUNT`, then
-`IN_IGNORED`, and ends (inotify(7)). An
-open file or directory of proc or sysfs keeps its mount as one of the VFS does; a file mapped
-from a mount does not keep it busy. A tmpfs holds at most its `size` in bytes of file data
-(counted in bytes, not in pages as Linux counts them) and its `nr_inodes` inodes, its root among
-them: a write past the size writes what still fits and returns that count (`ENOSPC` once
-nothing fits), a truncation or a new name past either is `ENOSPC`, and what is removed is free
-again. Its bytes count against the bound on all written files as well (Limits); a file whose
-bytes moved into a page cache object (mapped shared) no longer counts against its tmpfs.
+`IN_IGNORED`, and ends (inotify(7)). An open file or directory of proc or sysfs keeps its mount as
+one of the VFS does; a file mapped from a mount does not keep it busy. A tmpfs holds at most its
+`size` in bytes of file data (counted in bytes, not in pages as Linux counts them) and its
+`nr_inodes` inodes, its root among them: a write past the size writes what still fits and returns
+that count (`ENOSPC` once nothing fits), a truncation or a new name past either is `ENOSPC`, and
+what is removed is free again. Its bytes count against the bound on all written files as well
+(Limits); a file whose bytes moved into a page cache object (mapped shared) no longer counts against
+its tmpfs.
 
 A mountpoint is busy: `rmdir`, `unlink` and `rename` of it or onto it are `EBUSY` (after the
 name's type: `unlink` of a directory is `EISDIR`, `rmdir` of a file `ENOTDIR`). A mountpoint
@@ -126,16 +124,16 @@ whether it may become executable. `nodev`: a device on such a mount is not opene
 its file capabilities ([capabilities.md](capabilities.md#exec)), and with the `selinux` feature
 a change of domain there is restricted ([selinux.md](selinux.md#exec)).
 
-A process with `CAP_MKNOD` makes device nodes (`mknod` of a character or block device; `EPERM` for others, and for
-a socket, which only `bind` makes). A character device opens its number's driver, whatever its
-name and wherever it is: the memory devices (1:3 `null`, 1:5 `zero`, 1:7 `full`, 1:8 and 1:9
-`random`, 1:11 `kmsg`), the terminals (5:0, 5:1 the console, 5:2 `ptmx`, 136:n a
-pseudoterminal's other side), and attached framebuffers (29:n) and HID devices (241:n). A
-number no driver has, and any block device, is made and not opened (`ENXIO`; `O_PATH` takes
-it), as in Linux with no driver loaded; so is binderfs's number, whatever the minor: its
-devices open through its own inodes only, as Linux registers no character device for them
-(general knowledge, not checked); on a `nodev` mount any device node is `EACCES` first. `stat`
-gives the number as Linux's `dev_t` (minor numbers past 255 included).
+A process with `CAP_MKNOD` makes device nodes (`mknod` of a character or block device; `EPERM` for
+others, and for a socket, which only `bind` makes). A character device opens its number's driver,
+whatever its name and wherever it is: the memory devices (1:3 `null`, 1:5 `zero`, 1:7 `full`, 1:8
+and 1:9 `random`, 1:11 `kmsg`), the terminals (5:0, 5:1 the console, 5:2 `ptmx`, 136:n a
+pseudoterminal's other side), and attached framebuffers (29:n) and HID devices (241:n). A number no
+driver has, and any block device, is made and not opened (`ENXIO`; `O_PATH` takes it), as in Linux
+with no driver loaded; so is binderfs's number, whatever the minor: its devices open through its own
+inodes only, as Linux registers no character device for them (general knowledge, not checked); on a
+`nodev` mount any device node is `EACCES` first. `stat` gives the number as Linux's `dev_t` (minor
+numbers past 255 included).
 
 A FIFO (`mknod`, `mkfifo`, or one of the image) is a pipe between the opens of its name
 (fifo(7)): an open for reading waits for a writer and one for writing for a reader, `O_RDWR`
@@ -188,15 +186,15 @@ The console shows the records below its log level on the node's standard error a
 (`Kernel::set_console_loglevel`, Linux's `loglevel=`). Programs write it; the kernel does only with the `selinux`
 feature, whose denials it records there ([selinux.md](selinux.md#the-log)). A checkpoint keeps it.
 
-The guest's first process runs as root with every capability. Calls that need a privilege ask
-for a capability as Linux does ([capabilities.md](capabilities.md)), and set-user-ID programs and
-file capabilities change ids and capabilities at `execve`. Permission bits and owners are
-recorded and reported (`stat`, `getuid`, `/proc/<pid>/status`) but not enforced on files,
-except that `execve` needs an execute bit: a process without `CAP_DAC_OVERRIDE` reads and
-writes what any other does. File locks (POSIX, open-file-description and `flock`), inotify (synthesised from
-VFS events, exact and delivered before the writing syscall returns), extended attributes in
-the `user.`, `trusted.` and `security.` namespaces, and `MAP_SHARED` file mappings with a page
-cache shared with `read`/`write` are implemented.
+The guest's first process runs as root with every capability. Calls that need a privilege ask for a
+capability as Linux does ([capabilities.md](capabilities.md)), and set-user-ID programs and file
+capabilities change ids and capabilities at `execve`. Permission bits and owners are recorded and
+reported (`stat`, `getuid`, `/proc/<pid>/status`) but not enforced on files, except that `execve`
+needs an execute bit: a process without `CAP_DAC_OVERRIDE` reads and writes what any other does.
+File locks (POSIX, open-file-description and `flock`), inotify (synthesised from VFS events, exact
+and delivered before the writing syscall returns), extended attributes in the `user.`, `trusted.`
+and `security.` namespaces, and `MAP_SHARED` file mappings with a page cache shared with
+`read`/`write` are implemented.
 
 ## Processes and threads
 
@@ -299,21 +297,21 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
 they are opened: `cpuinfo`, `meminfo`, `stat`, `uptime`, `version`, `loadavg`, `filesystems`,
 `cmdline` and `bootconfig` (the configuration's `cmdline` and `bootconfig`, as a boot loader gives
 them; empty unless set), `mounts`, `sys/fs/mount-max`, `sys/kernel/*`, `sys/vm/*`, and per process
-`cgroup`, `cmdline`, `comm`, `environ`, `auxv`, `maps`, `mounts`, `mountinfo`, `stat`, `statm`, `status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`; and
-`net/dev`, `net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`;
-the counters are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`).
-A process's `mounts` and `mountinfo` report a change of the mount table (a mount, an unmount,
-a remount) to `poll` and `epoll` as Linux does (proc(5)): readable always, and `POLLPRI |
-POLLERR` once per description after each change; a call that waits for it wakes. Of /proc's
-files only those two are taken by `epoll` (the others are `EPERM`, as regular files are). That
-a remount counts as a change is from general knowledge, not checked.
-`sys/kernel/random/boot_id` is a version 4 UUID made from the host's entropy at its first read
-and the same for the life of the machine (a checkpoint keeps it); `sys/kernel/random/uuid` is a
-new one at each open. A machine that opens neither draws no entropy for them, so its runs are
-those it had before they existed.
-[`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA
-node, transparent huge page settings. With the `selinux` feature, selinuxfs (a generated type of its own, mounted at
-`/sys/fs/selinux`) and each process's `attr/` are SELinux's ([selinux.md](selinux.md)).
+`cgroup`, `cmdline`, `comm`, `environ`, `auxv`, `maps`, `mounts`, `mountinfo`, `stat`, `statm`,
+`status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`; and `net/dev`, `net/route`, `net/if_inet6`
+from the interfaces netlink reports (`ifconfig`, `route`; the counters are zero, and `/proc/net` is
+a directory, where Linux has a link to `self/net`). A process's `mounts` and `mountinfo` report a
+change of the mount table (a mount, an unmount, a remount) to `poll` and `epoll` as Linux does
+(proc(5)): readable always, and `POLLPRI | POLLERR` once per description after each change; a call
+that waits for it wakes. Of /proc's files only those two are taken by `epoll` (the others are
+`EPERM`, as regular files are). That a remount counts as a change is from general knowledge, not
+checked. `sys/kernel/random/boot_id` is a version 4 UUID made from the host's entropy at its first
+read and the same for the life of the machine (a checkpoint keeps it); `sys/kernel/random/uuid` is a
+new one at each open. A machine that opens neither draws no entropy for them, so its runs are those
+it had before they existed. [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static
+skeleton: one CPU, one NUMA node, transparent huge page settings. With the `selinux` feature,
+selinuxfs (a generated type of its own, mounted at `/sys/fs/selinux`) and each process's `attr/` are
+SELinux's ([selinux.md](selinux.md)).
 
 `/proc` and `/sys` are not in the VFS. One walk ([`walk.rs`](../../crates/linux-personality/src/walk.rs))
 goes through both: at a proc or sysfs mount it goes on in the generator, standing at that mount

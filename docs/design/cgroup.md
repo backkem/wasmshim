@@ -5,7 +5,8 @@ The cgroup v2 hierarchy as Linux has it (cgroups(7), the kernel's
 process, the interface files that show and change them, one controller, `pids`, and freezing.
 
 The crate keeps the hierarchy; the personality mounts it as `cgroup2`, keeps it as processes and
-threads are made and end, and carries out what its files ask ([In the personality](#in-the-personality)).
+threads are made and end, and carries out what its files ask ([In the
+personality](#in-the-personality)).
 
 ## The crate
 
@@ -31,23 +32,28 @@ threads only as numbers, and files only as the `File` it names. It has one `Hier
   `encode` and `decode` for checkpoints.
 
 Nothing in it panics, whatever the guest writes and whatever bytes `decode` is given. It holds at
-most 4096 groups (the root among them; `mkdir` past it is `EAGAIN`, a bound of this
-implementation, not Linux's), names of at most 255 bytes, labels of at most 4096 bytes, and
-takes writes of at most 4096 bytes. It keeps, for each process, the set of its threads, and for each group a count of its threads, so that an exit and a move cost the work of one process, not of the whole hierarchy.
+most 4096 groups (the root among them; `mkdir` past it is `EAGAIN`, a bound of this implementation,
+not Linux's), names of at most 255 bytes, labels of at most 4096 bytes, and takes writes of at most
+4096 bytes. It keeps, for each process, the set of its threads, and for each group a count of its
+threads, so that an exit and a move cost the work of one process, not of the whole hierarchy, and
+for each group whether it is frozen, so that asking walks nothing and a write to `cgroup.freeze`
+visits each group below it at most once.
 
-Its tests are laws over random sequences of operations: after every operation the tree, the
-members and the counts agree; a new process or thread is refused exactly when a `pids.max` above
-it is reached; `pids.peak` is never below the count and `pids.events` counts each refusal at the refusing group and above; `take_changes` names exactly the groups whose `populated` changed and the files a refusal changed; bytes round
-trip, every byte changed and every cut is refused or read as the one encoding of what it gives,
-and random bytes never panic. Twenty-four deliberate faults in the crate (a limit off by one, a check left out of `decode`, a
-count not moved, a number read as the wrong width) each fail a law or an example.
+Its tests are laws over random sequences of operations: after every operation the tree, the members
+and the counts agree; a new process or thread is refused exactly when a `pids.max` above it is
+reached; `pids.peak` is never below the count and `pids.events` counts each refusal at the refusing
+group and above; `take_changes` names exactly the groups whose `populated` changed and the files a
+refusal changed; bytes round trip, every byte changed and every cut is refused or read as the one
+encoding of what it gives, and random bytes never panic. Twenty-four deliberate faults in the crate
+(a limit off by one, a check left out of `decode`, a count not moved, a number read as the wrong
+width) each fail a law or an example.
 
 ## Groups
 
 - `mkdir` of `.`, `..`, a child's name or the name of an interface file the group has now is
   `EEXIST`. The name of a file the group does not have (`pids.max` where the parent does not
   enable `pids`) makes a group; enabling `pids` there afterwards is then `EEXIST`, as the group's
-  file and the child would have one name. A thread's id is never another process's id; an empty name or one with `/`, a newline or a zero byte is
+  file and the child would have one name. An empty name or one with `/`, a newline or a zero byte is
   `EINVAL`; past 255 bytes `ENAMETOOLONG` (Linux takes a longer name: below).
 - `rmdir` of the root, of a group with children and of a group holding a task is `EBUSY`. Ids are
   never given again within a hierarchy.
@@ -86,14 +92,20 @@ as `kstrtoll` reads it: its digits, then its size (`ERANGE`), then what follows 
 so `99999999999999999999x` is `ERANGE` and `1x` `EINVAL`.
 
 `cgroup.subtree_control` takes the whole write or none of it. A word without `+` or `-`, or a
-controller other than `pids` (`memory`, `cpu`, `io`, `cpuset` and every other name) is
-`EINVAL`, as on a kernel built with none of them. Enabling one the group does not have
-(`cgroup.controllers`) is `ENOENT`; disabling one a child still enables is `EBUSY`. When `pids`
-is turned on or off for a group's children, their `pids.max`, `pids.peak` and both events files start again; `pids.peak` starts at the subtree's count.
+controller other than `pids` (`memory`, `cpu`, `io`, `cpuset` and every other name) is `EINVAL`, as
+on a kernel built with none of them. Enabling one the group does not have (`cgroup.controllers`) is
+`ENOENT`; disabling one a child still enables is `EBUSY`. When `pids` is turned on or off for a
+group's children, their `pids.max`, `pids.peak` and both events files start again; `pids.peak`
+starts at the subtree's count.
 
 `pids.max` is kept when a task is made, never when one is moved: as on Linux, `attach` can put a
 subtree over its limit, and a limit can be set below the count. A refused `fork` or `clone` is
-`EAGAIN`, counted in the `pids.events.local` of the group whose limit refused it and in the `pids.events` of that group and of every group above it that has `pids` (as Linux 6.11 and later count them by default; before, `pids.events` counted only the group's own refusals). Linux charges a new task from its group upwards and takes the charge back at the limit that refuses it, so each group below that limit counts the refused task in its `pids.peak`, and the groups from the limit up do not.
+`EAGAIN`, counted in the `pids.events.local` of the group whose limit refused it and in the
+`pids.events` of that group and of every group above it that has `pids` (as Linux 6.11 and later
+count them by default; before, `pids.events` counted only the group's own refusals). Linux charges a
+new task from its group upwards and takes the charge back at the limit that refuses it, so each
+group below that limit counts the refused task in its `pids.peak`, and the groups from the limit up
+do not.
 
 ## Events
 
@@ -184,7 +196,8 @@ shows it as the file system `cgroup2`:
   system (`ENAMETOOLONG`); Linux 6.12 made a group of a 256-byte name, kernfs setting no bound of
   its own.
 - **A directory lists its entries by name.** Linux lists a cgroup directory in its own hash order.
-- **No `pids_localevents`**, the mount option that makes `pids.events` count only the group's own refusals.
+- **No `pids_localevents`**, the mount option that makes `pids.events` count only the group's own
+  refusals.
 - **No dying groups**: a removed group is gone at once, so `nr_dying_descendants` is 0.
 - **inotify** sees no change of `cgroup.events` or `pids.events`.
 - **A bound** of 4096 groups.
@@ -200,13 +213,13 @@ shows it as the file system `cgroup2`:
 
 ## Checkpoints
 
-`encode` gives the hierarchy as bytes, canonical: one encoding for each hierarchy. `decode`
-reads them as untrusted and refuses anything no hierarchy has: a group before its parent, two
-children of one name, a name `mkdir` refuses, a controller the parent does not enable, a process
-in a group that is not there, controller state without the controller, an owner of a file the group does
-not have, a process without a thread, a thread with another process's id, a child named as a file
-its parent has, more local refusals than refusals, a peak below the count, more than 4096 groups, bytes left over. Changes not yet
-taken are not kept.
+`encode` gives the hierarchy as bytes, canonical: one encoding for each hierarchy. `decode` reads
+them as untrusted and refuses anything no hierarchy has: a group before its parent, two children of
+one name, a name `mkdir` refuses, a controller the parent does not enable, a process in a group that
+is not there, controller state without the controller, an owner of a file the group does not have, a
+process without a thread, a thread with another process's id, a child named as a file its parent
+has, more local refusals than refusals, a peak below the count, more than 4096 groups, bytes left
+over. Changes not yet taken are not kept.
 
 A checkpoint of the machine (version 14) holds the hierarchy's bytes (each group's
 `cgroup.freeze` among them) and how many events each file has had, each open interface file's
@@ -219,15 +232,17 @@ stopped by a freeze must be in a frozen group.
 
 Written from cgroups(7), clone(2) (`CLONE_INTO_CGROUP`), signal(7) and the kernel's
 `Documentation/admin-guide/cgroup-v2.rst`. The errors of `mkdir` and `rmdir`, of
-`cgroup.subtree_control`, `cgroup.type` and `cgroup.threads`, `cgroup.kill`'s `ERANGE`,
-`kstrtoll`'s and `kstrtoint`'s forms and errors, which files read a number as an `int`, `E2BIG` past 4096 bytes, `pids.peak`, the hierarchical `pids.events` and `pids.events.local`, a `mkdir` of a file's name the group does not have, the default modes (`0644` for files that are
-written, `0444` for those only read, `0200` for `cgroup.kill`), the order of a directory's
-entries, `pids.max`'s upper bound and that a move is never refused by it came from general
-knowledge of the kernel. So did the personality's side: kernfs's `ENODEV` and `POLLERR | POLLPRI` for a removed
-node, its `poll` mask and the count of events an open file keeps from its last read, seq_file
-starting again at offset 0, `EINVAL` for a read or write a file has no use for,
-the owner (the maker's file-system ids) and mode (asked less the umask) of a group made by
-`mkdir`, the root's `0555`, and the errors of `unlink` and `rmdir` in the hierarchy.
+`cgroup.subtree_control`, `cgroup.type` and `cgroup.threads`, `cgroup.kill`'s `ERANGE`, `kstrtoll`'s
+and `kstrtoint`'s forms and errors, which files read a number as an `int`, `E2BIG` past 4096 bytes,
+`pids.peak`, the hierarchical `pids.events` and `pids.events.local`, a `mkdir` of a file's name the
+group does not have, the default modes (`0644` for files that are written, `0444` for those only
+read, `0200` for `cgroup.kill`), the order of a directory's entries, `pids.max`'s upper bound and
+that a move is never refused by it came from general knowledge of the kernel. So did the
+personality's side: kernfs's `ENODEV` and `POLLERR | POLLPRI` for a removed node, its `poll` mask
+and the count of events an open file keeps from its last read, seq_file starting again at offset 0,
+`EINVAL` for a read or write a file has no use for, the owner (the maker's file-system ids) and mode
+(asked less the umask) of a group made by `mkdir`, the root's `0555`, and the errors of `unlink` and
+`rmdir` in the hierarchy.
 
 Checked against Linux 6.12 (Debian's 6.12.111 for arm64, under QEMU), by a probe run as root in
 a group of its own and in this personality, its answers compared line by line: the `mkdir`
