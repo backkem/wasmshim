@@ -22,7 +22,7 @@ snapshot::Snapshot            container: kind, version, meta, body, content-addr
 
 **The container** ([`wasmshim-snapshot`](../../crates/snapshot/src/lib.rs)) is one deterministic CBOR map
 ([`wasmshim-cbor`](../../crates/det-cbor/src/lib.rs)): `format`, `kind` (`"linux"`), `version` (the
-body's version, 14 for Linux, with or without a feature), `meta` (text keys, scalar values: what the state is valid for),
+body's version, 15 for Linux, with or without a feature), `meta` (text keys, scalar values: what the state is valid for),
 `body`, `pages` (`[key, digest]` pairs in increasing key order) and `chunks` (digest to bytes).
 A chunk is named by the SHA-256 of its bytes, so equal pages are stored once.
 `Snapshot::id` is the SHA-256 of the manifest (everything but the chunks): the same whether the
@@ -67,7 +67,11 @@ filter once however many threads share it, every program checked again as `secco
 it and the chain held to its length ([capabilities.md](capabilities.md), [seccomp.md](seccomp.md)). Version 14
 keeps, after the seccomp filters, the cgroup hierarchy, how many events each of its files has
 had, each open interface file's group, file and events seen, and the park of a thread a freeze
-stopped ([cgroup.md](cgroup.md#checkpoints)). With the
+stopped ([cgroup.md](cgroup.md#checkpoints)). Version 15 keeps, in the mount table, its
+namespaces (each one's root and holders) and the propagation state of its mounts, and after the
+cgroup hierarchy the processes whose root or namespace is not the first's; a namespace's
+descriptor is a descriptor kind of its own, which names its namespace
+([mount-namespaces.md](mount-namespaces.md#checkpoints)). With the
 `binder` feature the body holds, after the framebuffers, the binder driver's state, the descriptions it holds in
 flight, the processes' areas and the binderfs instances ([binder.md](binder.md)).
 With the `selinux` feature it holds SELinux's section after that ([selinux.md](selinux.md#checkpoints)).

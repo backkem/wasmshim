@@ -49,17 +49,18 @@ mount's root through the mountpoint by `..`. Open files and working directories 
 they were reached through, and `getcwd` and `/proc/<pid>/cwd` name a directory through it. The
 table holds the image's file system on `/`, proc on `/proc` and sysfs on `/sys`, mounted at boot
 where Linux's init mounts them (the directories made, mode 0555, where the image has none).
-`/proc/<pid>/mounts` and `mountinfo` (proc(5)) list the mounts in the tree in the order they
-were attached: each one's source, place, type and options (`ro` or `rw`, the flags set, a
+`/proc/<pid>/mounts` and `mountinfo` (proc(5)) list the mounts of the process's mount namespace
+under its root, in the order of the tree ([mount-namespaces.md](mount-namespaces.md)): each one's source, place, type and options (`ro` or `rw`, the flags set, a
 tmpfs's options where they are not the defaults, proc's `hidepid` and `gid`, devpts's `gid`,
 `mode` and `ptmxmode`), names' blanks and backslashes as octal escapes; `mountinfo` adds the
 mount's number (from 1, the root's), its parent's (the root its own), the device as
-`major:minor` and the superblock's own `ro` or `rw`. No mount has peers, so no optional fields
-precede the `-`. `statfs` answers for the file system a path is on: proc, sysfs, devpts and cgroup2
+`major:minor` and the superblock's own `ro` or `rw`; before the `-`, `shared:N`, `master:N`,
+`propagate_from:N` and `unbindable` as the mount's propagation has them. `statfs` answers for the file system a path is on: proc, sysfs, devpts and cgroup2
 with their magic numbers (statfs(2)) and no blocks, a tmpfs with its size and what it holds in
 4096-byte blocks and inodes, the image's file system with `TMPFS_MAGIC` and fixed amounts as
 before; `f_flags` holds the mount's flags and `ST_VALID`. `/proc/sys/fs/mount-max` (100000)
-bounds the mounts in the tree: a mount past it is `ENOSPC`; root writes it as a decimal number
+bounds the mounts of each mount namespace: a mount past it, or one whose propagated copies
+would take a namespace past it, is `ENOSPC`; root writes it as a decimal number
 of at least 1 (`EINVAL` otherwise), and a checkpoint keeps it.
 
 `mount(2)` ([`syscall/mount.rs`](../../crates/linux-personality/src/syscall/mount.rs)) mounts
@@ -90,9 +91,11 @@ a remount's to change), and with `MS_REC` the mounts under the directory too, ea
 copy (one on a directory of proc or sysfs at the same place in the copy of that mount; all found
 before any is made, so a target under the source copies nothing twice); `mountinfo`'s fourth field
 is then the directory's path in its superblock. A source in proc or sysfs, out of the tree, or a
-file is `EINVAL` here (Linux binds those). `MS_MOVE` and the propagation flags are `EINVAL` for now.
+file is `EINVAL` here (Linux binds those). `MS_MOVE` and the propagation flags, and a mount
+namespace of each process, are in [mount-namespaces.md](mount-namespaces.md).
 `umount2(2)` checks its flags (`EINVAL`), looks the target up, then refuses a caller without
-`CAP_SYS_ADMIN` (`EPERM`); it takes a mount's root (`EINVAL` otherwise; `/` is `EBUSY`): busy
+`CAP_SYS_ADMIN` (`EPERM`); it takes a mount's root (`EINVAL` otherwise; the caller's own root it makes read-only,
+[mount-namespaces.md](mount-namespaces.md)): busy
 (`EBUSY`) while a mount is under it, a working directory or a descriptor is through it (in a
 descriptor table or in flight, `SCM_RIGHTS`), or a file of its superblock is open and no other mount
 shows it; `MNT_DETACH` takes it, and every mount under it, out of the tree at once and keeps it
@@ -226,7 +229,8 @@ and in a writable sysfs; a mount detached from inside it. They differ, and stay 
 
 - a tmpfs on a directory of a process (`/proc/self/task`): Linux takes it; here it is `EINVAL`
   (below);
-- bind and move mounts, propagation and `unshare(CLONE_NEWNS)`: not yet (`EINVAL`, `ENOSYS`);
+- bind and move mounts, propagation and `unshare(CLONE_NEWNS)`, when that program was run (a
+  probe of their own compares them now, [mount-namespaces.md](mount-namespaces.md#sources));
 - `mprotect` adding `PROT_EXEC` on a `noexec` mount (above);
 - what follows from the machine and its setup, not from the calls: memory and so a tmpfs's
   default size, the flags of the `/proc` and `/sys` mounted at boot (`/sys` read-only here),
@@ -314,8 +318,9 @@ knowledge of Linux, unchecked against it" were not compared with a kernel.
 
 Every thread is a substrate task; a `Process` has its address space, descriptor table, signal
 handlers, credentials, timers and children ([`task.rs`](../../crates/linux-personality/src/task.rs)).
-`clone` supports threads, `fork` (copy-on-write) and `vfork`; namespace flags and
-`CLONE_PIDFD` are `EINVAL`. Pids are never reused within one kernel. `execve` loads ELF64
+`clone` supports threads, `fork` (copy-on-write) and `vfork`, and `CLONE_NEWNS`
+([mount-namespaces.md](mount-namespaces.md)); other namespace flags and `CLONE_PIDFD` are
+`EINVAL`. Pids are never reused within one kernel. `execve` loads ELF64
 AArch64 images through [`wasmshim-linux-elf`](../../crates/linux-elf/src/lib.rs), follows `#!` up to
 four levels, and resolves `/proc/self/exe`. Memory placement is deterministic and top-down
 ([`mm.rs`](../../crates/linux-personality/src/mm.rs)); there is no address randomisation.
@@ -491,7 +496,7 @@ space, and `setrlimit` succeeds without effect: the limits are the embedder's, n
 
 ## Deliberately not modelled
 
-Mounts, namespaces, `chroot` (`EPERM`), `ptrace`, io_uring, permission checks on files,
+Namespaces but the mount namespace, `ptrace`, io_uring, permission checks on files,
 guest-set resource limits (`setrlimit` succeeds without effect; see Limits), more than one CPU,
 real memory pressure (`sysinfo` and `meminfo` report fixed sizes), job control, `SIGIO`,
 core dumps, robust futex lists, priority-inheritance futexes, `ITIMER_VIRTUAL`/`ITIMER_PROF`

@@ -40,8 +40,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 `process_vm_writev`, `ptrace`, `quotactl`, `quotactl_fd`, `remap_file_pages`,
 `request_key`, `restart_syscall`, `rseq`, `sched_getattr`, `sched_rr_get_interval`,
 `sched_setattr`, `set_mempolicy`, `set_mempolicy_home_node`, `setdomainname`,
-`sethostname`, `setns`, `statmount`, `swapoff`, `swapon`, `syslog`, `unshare`,
-`vhangup`.
+`sethostname`, `statmount`, `swapoff`, `swapon`, `syslog`, `vhangup`.
 
 ## Files and directories
 
@@ -49,7 +48,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 |---|---|
 | `openat` | `O_TMPFILE` is `EOPNOTSUPP`. Paths under `/proc` and `/sys` are generated, not read from the VFS; a path through one of `/proc`'s magic links (`/proc/self/fd/<n>/name`) goes on in the file the link stands for, in this call and every other that takes a path ([personality.md](design/personality.md#proc-and-sys)). |
 | `openat2` | Its `RESOLVE_*` rules hold for the whole walk, in `/proc` and `/sys` as in the VFS ([personality.md](design/personality.md#proc-and-sys)). |
-| `mount`, `umount2` | `tmpfs`, `proc`, `sysfs`, `devpts`, `cgroup2` ([design/cgroup.md](design/cgroup.md)), and with their features binderfs ([design/binder.md](design/binder.md)), selinuxfs ([design/selinux.md](design/selinux.md)) and `ext4`, read-only from a loop device; `MS_BIND` of a directory, with `MS_REC` the mounts under it; `MS_MOVE` and propagation are `EINVAL` ([personality.md](design/personality.md#files-and-the-vfs)). |
+| `mount`, `umount2` | `tmpfs`, `proc`, `sysfs`, `devpts`, `cgroup2` ([design/cgroup.md](design/cgroup.md)), and with their features binderfs ([design/binder.md](design/binder.md)), selinuxfs ([design/selinux.md](design/selinux.md)) and `ext4`, read-only from a loop device; `MS_BIND` of a directory, with `MS_REC` the mounts under it (a bind of any other file is `EINVAL`); `MS_MOVE`; `MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE` and `MS_UNBINDABLE`, mounts, binds, moves and unmounts propagated between peers and to slaves, in the caller's mount namespace ([personality.md](design/personality.md#files-and-the-vfs), [design/mount-namespaces.md](design/mount-namespaces.md)). |
 | `close` | |
 | `close_range` | `CLOSE_RANGE_CLOEXEC` honoured; other flags ignored. |
 | `read`, `write`, `readv`, `writev` | |
@@ -87,8 +86,10 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `sync`, `syncfs` | Return 0; there is nothing to write back. |
 | `fsync`, `fdatasync`, `fadvise64` | Check the descriptor, then return 0. |
 | `sync_file_range` | Checks its arguments, then returns 0. |
-| `getcwd`, `chdir`, `fchdir`, `umask` | |
-| `chroot` | Always `EPERM`. |
+| `getcwd`, `chdir`, `fchdir`, `umask` | `getcwd` is from the caller's root, with `(unreachable)` before a working directory outside it. |
+| `chroot` | Needs `CAP_SYS_CHROOT`; the caller's root, for its walks, `/proc/<pid>/root` and `getcwd` ([design/mount-namespaces.md](design/mount-namespaces.md)). |
+| `unshare` | `CLONE_NEWNS` (with `CAP_SYS_ADMIN`) gives the process a copy of its mount namespace; in a process of several threads it moves them all, where Linux moves the caller alone, and says so in the kernel's log. `CLONE_FILES` gives it a descriptor table of its own; `CLONE_FS` marks the caller's root and working directory its own, which `setns` asks, and changes nothing else; `CLONE_THREAD`, `CLONE_SIGHAND` and `CLONE_VM` change nothing in a process of one thread and are `EINVAL` with more; `CLONE_SYSVSEM` changes nothing. Other namespaces are `EINVAL` ([design/mount-namespaces.md](design/mount-namespaces.md)). |
+| `setns` | A mount namespace, by a `/proc/<pid>/ns/mnt` file or a pidfd, with `CAP_SYS_ADMIN` and `CAP_SYS_CHROOT`, by a thread whose root and working directory no other thread shares (`EINVAL`), moving its whole process; a pidfd's other namespaces are the machine's one of each, joined as they are; `CLONE_NEWUSER` is `EINVAL` ([design/mount-namespaces.md](design/mount-namespaces.md)). |
 | `inotify_init1`, `inotify_add_watch`, `inotify_rm_watch` | Events synthesised from the VFS, delivered before the writing call returns. |
 | `io_setup`, `io_destroy`, `io_submit` | Native AIO: every request completes at submission. |
 | `io_getevents`, `io_pgetevents` | |
@@ -114,7 +115,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 
 | Call | Note |
 |---|---|
-| `clone` | Threads, `fork`, `vfork`. Namespace flags and `CLONE_PIDFD` are `EINVAL`. No process or thread limit. |
+| `clone` | Threads, `fork`, `vfork`. `CLONE_NEWNS` gives the child a copy of the mount namespace (`CAP_SYS_ADMIN`; `EINVAL` with `CLONE_FS` or `CLONE_THREAD`); other namespace flags and `CLONE_PIDFD` are `EINVAL`. No process or thread limit. |
 | `execve`, `execveat` | ELF64 AArch64 (static, PIE, dynamic); `#!` up to four levels. Set-user-ID and set-group-ID bits, file capabilities (`security.capability`) and `no_new_privs` give the new ids and capability sets, and `AT_SECURE`, `AT_UID` to `AT_EGID` ([design/capabilities.md](design/capabilities.md#exec)); filters and the seccomp mode are kept. Called from a thread other than the first, the other threads end and the caller keeps its own thread id, where Linux gives it the first thread's (the process id). With the `selinux` feature, the policy's transition and checks, and `AT_SECURE` when it says so ([design/selinux.md](design/selinux.md#exec)). |
 | `exit`, `exit_group` | When process 1 ends, the run ends with its status, after the line Linux panics with (`Kernel panic - not syncing: Attempted to kill init! exitcode=0x...`, level 0, on the console if one is asked for). |
 | `reboot` | `CAP_SYS_BOOT` or `EPERM`, then the magic numbers or `EINVAL` (man 2 reboot). `LINUX_REBOOT_CMD_RESTART`, `RESTART2` (its command copied, at most 255 bytes), `HALT` and `POWER_OFF` end the run (`RunStatus::Rebooted`; the node exits 0 and says how) after Linux's line (`reboot: Power down`, ...); the caller never returns. `CAD_ON` and `CAD_OFF` return 0 and change nothing (nothing sends Ctrl-Alt-Del). `SW_SUSPEND` and `KEXEC` are `EINVAL`, as on a kernel built without them. |
