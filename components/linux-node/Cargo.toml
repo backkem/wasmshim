@@ -74,7 +74,7 @@ drm = ["wasmshim-linux/drm", "dep:wasip2"]
 # `cargo xtask build --ext4`, with the others in any combination.
 ext4 = ["wasmshim-linux/ext4"]
 # bpf(2) and the bpf file system in the personality (`wasmshim-linux`'s `bpf`): maps, BTF and
-# programs loaded and pinned; no program runs. `cargo xtask build --bpf`, with the others in any
+# programs loaded and pinned, and cgroup programs run at their socket hooks. `cargo xtask build --bpf`, with the others in any
 # combination.
 bpf = ["wasmshim-linux/bpf"]
 

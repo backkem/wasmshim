@@ -194,8 +194,8 @@ impl Kernel {
     /// Socket `id`'s last description is closed: the release programs of its group run on
     /// `facts` (an `AF_INET` or `AF_INET6` socket's), and what programs kept for it goes. They
     /// run as the task whose call closed it ([`Kernel::bpf_closing`]), or as the kernel (pid 0)
-    /// where none is named. A socket whose group was never kept (made while nothing was attached, and no program ran for it)
-    /// runs none.
+    /// where none is named. A socket whose group was never kept (made while nothing was
+    /// attached, and no program ran for it) runs none.
     pub(crate) fn bpf_sock_closed(&mut self, id: u64, facts: impl FnOnce() -> Option<Sock>) {
         if self.bpf_socks.is_empty() {
             return;

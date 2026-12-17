@@ -42,8 +42,8 @@ selinux = ["dep:wasmshim-linux-selinux"]
 # heap: `Kernel::attach_drm`. Off by default; with it off its code is compiled out.
 drm = ["dep:wasmshim-linux-drm"]
 # bpf(2) and the bpf file system (`wasmshim-linux-bpf`): maps, BTF and programs loaded, pinned
-# and found again. No program runs: each is checked and translated at load, and every attach is
-# refused. Off by default; with it off `bpf` is `ENOSYS` and its code is compiled out.
+# and found again, and programs attached to cgroups run at their socket hooks (those of packets
+# and TCP segments are attached and never run). Off by default; with it off `bpf` is `ENOSYS` and its code is compiled out.
 bpf = ["dep:wasmshim-linux-bpf"]
 
 [lints]

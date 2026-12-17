@@ -48,9 +48,9 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   feature): a cgroup's `INET_INGRESS`, `INET_EGRESS` and `SOCK_OPS` programs are taken and
   listed, and the kernel's log says so at the first of each. What they would count stays
   uncounted, what they would drop passes, and what they would trace is not traced. A cgroup's
-  programs of sockets, addresses and options run, and a fault in one refuses the call; a UDP send
-  program's source address is not taken. Its `getsockname`
-  and `getpeername` programs are refused (`EOPNOTSUPP`)
+  programs of sockets, addresses and options run, and a fault in one refuses the call (at a UDP
+  receive, with the datagram already taken from the queue); a UDP send program's source address
+  is not taken. Its `getsockname` and `getpeername` programs are refused (`EOPNOTSUPP`)
   ([design/bpf.md](design/bpf.md#hooks)).
 - **`kill(-1)` and `kill(-pgid)` do not count zombies**, so they can return `ESRCH` where Linux
   returns success.
