@@ -1672,17 +1672,34 @@ impl Kernel {
         amode: u64,
         flags: u64,
     ) -> SysResult {
-        let ino = match self.found_at(tid, dirfd, path, flags)? {
+        let at = match self.found_at(tid, dirfd, path, flags)? {
             Found::Gen(g) => {
                 self.proc_stat(tid, &g, flags & at::AT_SYMLINK_NOFOLLOW == 0)?;
+                // access(2): EROFS for write access on a read-only file system.
+                if amode & access::W_OK != 0 && self.vfs.mounts.read_only(g.mnt) {
+                    return Err(Errno::EROFS);
+                }
                 return Ok(0);
             }
-            Found::Loc(at) => at.ino,
+            Found::Loc(at) => at,
             Found::Desc => return Err(Errno::EBADF),
         };
-        if amode & access::X_OK != 0 {
-            let i = self.vfs.inode(ino);
-            if !i.is_dir() && i.mode & 0o111 == 0 {
+        let i = self.vfs.inode(at.ino);
+        // access(2): EROFS for write access to a file (not a device, FIFO or socket) on a
+        // read-only file system; a regular file on a noexec one is not executable (EACCES).
+        if amode & access::W_OK != 0
+            && self.vfs.mounts.read_only(at.mnt)
+            && matches!(i.node, Node::File(_) | Node::Dir(_) | Node::Symlink(_))
+        {
+            return Err(Errno::EROFS);
+        }
+        if amode & access::X_OK != 0 && !i.is_dir() {
+            let noexec = matches!(i.node, Node::File(_))
+                && self
+                    .vfs
+                    .mounts
+                    .has_flag(at.mnt, crate::vfs::mounts::flags::NOEXEC);
+            if noexec || i.mode & 0o111 == 0 {
                 return Err(Errno::EACCES);
             }
         }
@@ -1775,6 +1792,14 @@ impl Kernel {
         }
         let (parent, name) = self.parent_at(tid, dirfd, path, Change::Remove)?;
         let dir = parent.ino;
+        // The name's type is checked before whether a mount is on it.
+        if let Ok(ino) = self.vfs.lookup(dir, &name) {
+            match (self.vfs.inode(ino).is_dir(), flags & at::AT_REMOVEDIR != 0) {
+                (true, false) => return Err(Errno::EISDIR),
+                (false, true) => return Err(Errno::ENOTDIR),
+                _ => {}
+            }
+        }
         self.not_a_mountpoint(parent, &name)?;
         #[cfg(feature = "binder")]
         self.binderfs_may_unlink(dir, &name, flags & at::AT_REMOVEDIR != 0)?;
@@ -1809,8 +1834,16 @@ impl Kernel {
         if oparent.mnt() != nparent.mnt() {
             return Err(Errno::EXDEV);
         }
-        let oparent = self.may_change(&oparent, &oname, Change::Remove)?;
-        let nparent = self.may_change(&nparent, &nname, Change::RenameTo)?;
+        // Both names are looked up before either change is refused: a name a generated
+        // directory lacks is ENOENT first.
+        let old = self.may_change(&oparent, &oname, Change::Remove);
+        let new = self.may_change(&nparent, &nname, Change::RenameTo);
+        for r in [&old, &new] {
+            if let Err(Errno::ENOENT) = r {
+                return Err(Errno::ENOENT);
+            }
+        }
+        let (oparent, nparent) = (old?, new?);
         self.not_a_mountpoint(oparent, &oname)?;
         self.not_a_mountpoint(nparent, &nname)?;
         let (odir, ndir) = (oparent.ino, nparent.ino);
@@ -2438,6 +2471,9 @@ impl Kernel {
             ProcNode::Link(_) => return Err(Errno::ELOOP),
             ProcNode::File(data) => {
                 // A setting (`/proc/sys/...`) takes root's writes; nothing else does.
+                if acc != open::O_RDONLY && self.vfs.mounts.read_only(g.mnt) {
+                    return Err(Errno::EROFS);
+                }
                 let ctl = crate::procfs::Ctl::of(&g.key);
                 if acc != open::O_RDONLY && (ctl.is_none() || self.creds(tid).euid != 0) {
                     return Err(Errno::EACCES);

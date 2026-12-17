@@ -516,8 +516,8 @@ impl Change {
 impl Kernel {
     /// Whether the change `change` of `name` in directory `dir` may be made, and the
     /// directory it is made in. In the VFS: `EROFS` on a read-only mount (after `EEXIST` for a
-    /// name made that exists, and `ENOENT` for one removed that does not, as Linux looks the
-    /// name up first). In a generated directory the file system's type answers: the place a
+    /// name made that exists; a name removed is refused before it is looked up, as Linux 6.12
+    /// answers). In a generated directory the file system's type answers: the place a
     /// type whose directories take changes plugs in. None does here, and these are their
     /// refusals: proc's own lookup says `ENOENT` for a name it does not have, so making
     /// anything is `ENOENT` (`EEXIST` for one it has); a sysfs (or selinuxfs) name made is
@@ -536,8 +536,7 @@ impl Kernel {
                 if ro {
                     let exists = self.vfs.lookup(l.ino, name).is_ok();
                     let refuse = match change {
-                        Change::Remove => exists,
-                        Change::RenameTo => true,
+                        Change::Remove | Change::RenameTo => true,
                         _ => !exists,
                     };
                     if refuse {

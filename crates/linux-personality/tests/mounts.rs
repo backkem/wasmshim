@@ -1202,3 +1202,43 @@ fn a_directory_moves_within_a_mount() {
         g.exit(0);
     });
 }
+
+/// What Linux 6.12 answers on read-only and noexec mounts and in proc: `access` with `W_OK`
+/// is `EROFS` and with `X_OK` on a noexec mount `EACCES`; a name removed on a read-only mount
+/// is `EROFS` before it is looked up; `unlink` of a directory is `EISDIR` though a mount is on
+/// it; a rename to a name proc lacks is `ENOENT`; a proc file opened for writing on a
+/// read-only proc is `EROFS`.
+#[test]
+fn answers_on_read_only_mounts_and_in_proc() {
+    use wasmshim_linux_abi::consts::open::{O_CREAT, O_WRONLY};
+    const MS_NOEXEC: u64 = 8;
+    run(|g| {
+        let access = |g: &mut Guest, path: &str, mode: u64| {
+            let p = g.cstr(path);
+            g.syscall(Sysno::faccessat, &[-100i64 as u64, p, mode, 0])
+        };
+        for d in ["/data/r", "/data/x", "/data/p"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "x", "/data/r", "tmpfs", 0, ""), 0);
+        assert_eq!(write_file(g, "/data/r/f", "x"), 0);
+        assert_eq!(
+            mount(g, "x", "/data/r", "tmpfs", MS_REMOUNT | MS_RDONLY, ""),
+            0
+        );
+        assert_eq!(access(g, "/data/r/f", 2), -EROFS);
+        assert_eq!(access(g, "/data/r/f", 4), 0);
+        assert_eq!(g.unlinkat(-100, "/data/r/none", 0x200), -EROFS);
+        assert_eq!(g.unlinkat(-100, "/data/r/none", 0), -EROFS);
+        assert_eq!(mount(g, "x", "/data/x", "tmpfs", MS_NOEXEC, ""), 0);
+        let fd = g.openat(-100, "/data/x/f", O_WRONLY | O_CREAT, 0o755);
+        g.close(fd);
+        assert_eq!(access(g, "/data/x/f", 1), -EACCES);
+        assert_eq!(access(g, "/data/x", 1), 0);
+        assert_eq!(g.unlinkat(-100, "/data/x", 0), -EISDIR);
+        assert_eq!(g.rename("/proc/self/comm", "/proc/self/x"), -ENOENT);
+        assert_eq!(mount(g, "proc", "/data/p", "proc", MS_RDONLY, ""), 0);
+        assert_eq!(g.open("/data/p/self/comm", O_WRONLY), -EROFS);
+        g.exit(0);
+    });
+}
