@@ -474,10 +474,12 @@ impl Groups {
     }
 
     /// Reads [`Groups::encode`]'s bytes as untrusted: ids in rising order and not 0, at most
-    /// `max` groups and mounts, every group with a member and a master that is a group, no
+    /// `max` groups and mounts, no group numbered above `max_id` (numbers are the lowest free, so
+    /// none is above the most groups there can ever have been at once; the free numbers below
+    /// the highest are rebuilt, so this bounds the memory a load takes), every group with a member and a master that is a group, no
     /// chain of masters that goes round, a shared mount's master its group's, an unbindable
     /// mount neither shared nor a slave, no private mount listed, no byte left over.
-    pub fn decode(bytes: &[u8], max: u32) -> Result<Self, DecodeError> {
+    pub fn decode(bytes: &[u8], max: u32, max_id: u32) -> Result<Self, DecodeError> {
         let bad = |what| Err(DecodeError(what));
         let mut r = bytes
             .strip_prefix(MAGIC.as_slice())
@@ -498,6 +500,9 @@ impl Groups {
             let master = u32_(&mut r)?;
             if g <= last {
                 return bad("group ids out of order");
+            }
+            if g > max_id {
+                return bad("a group number past the bound");
             }
             last = g;
             groups.insert(

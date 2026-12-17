@@ -314,7 +314,7 @@ fn random_changes_agree_with_the_naive_model() {
             }
             assert_eq!(g.group_count(), n.groups().len());
             let bytes = g.encode();
-            assert_eq!(Groups::decode(&bytes, u32::MAX), Ok(g.clone()));
+            assert_eq!(Groups::decode(&bytes, u32::MAX, 1 << 16), Ok(g.clone()));
         }
     }
 }
@@ -398,12 +398,15 @@ fn decoding_refuses_what_no_state_gives() {
     g.make_unbindable(3);
     let bytes = g.encode();
     for n in 0..bytes.len() {
-        assert!(Groups::decode(&bytes[..n], u32::MAX).is_err(), "{n} bytes");
+        assert!(
+            Groups::decode(&bytes[..n], u32::MAX, 1 << 16).is_err(),
+            "{n} bytes"
+        );
     }
     let mut more = bytes.clone();
     more.push(0);
-    assert!(Groups::decode(&more, u32::MAX).is_err());
-    assert!(Groups::decode(&bytes, 1).is_err());
+    assert!(Groups::decode(&more, u32::MAX, 1 << 16).is_err());
+    assert!(Groups::decode(&bytes, 1, u32::MAX).is_err());
     // Two groups each the other's master.
     let raw = |groups: &[(u32, u32)], mounts: &[(u32, u32, u32, u8)]| {
         let mut w = Vec::new();
@@ -423,7 +426,7 @@ fn decoding_refuses_what_no_state_gives() {
         w
     };
     let fine = raw(&[(1, 0), (2, 1)], &[(1, 1, 0, 0), (2, 2, 0, 0)]);
-    assert!(Groups::decode(&fine, u32::MAX).is_ok());
+    assert!(Groups::decode(&fine, u32::MAX, 1 << 16).is_ok());
     for wrong in [
         raw(&[(1, 2), (2, 1)], &[(1, 1, 0, 0), (2, 2, 0, 0)]),
         raw(&[(1, 1)], &[(1, 1, 0, 0)]),
@@ -436,16 +439,48 @@ fn decoding_refuses_what_no_state_gives() {
         raw(&[(1, 0)], &[(1, 1, 0, 2)]),
         raw(&[(0, 0)], &[(1, 0, 0, 1)]),
     ] {
-        assert!(Groups::decode(&wrong, u32::MAX).is_err(), "{wrong:?}");
+        assert!(
+            Groups::decode(&wrong, u32::MAX, 1 << 16).is_err(),
+            "{wrong:?}"
+        );
     }
     // Every byte changed in turn: refused or another state, never a panic.
     for i in 0..bytes.len() {
         for v in [0u8, 1, 2, 0xff] {
             let mut b = bytes.clone();
             b[i] = v;
-            if let Ok(d) = Groups::decode(&b, u32::MAX) {
+            if let Ok(d) = Groups::decode(&b, u32::MAX, 1 << 16) {
                 check_invariants(&d);
             }
         }
     }
+}
+
+/// A group number past the bound is refused before its free numbers are rebuilt (one numbered
+/// `u32::MAX` would have meant four billion of them); a state whose last group outlived 99
+/// others, numbered past the groups there are, still loads.
+#[test]
+fn group_numbers_are_bounded() {
+    let mut g = Groups::new();
+    for m in 1..=100 {
+        g.make_shared(m);
+    }
+    for m in 1..100 {
+        g.make_private(m);
+    }
+    assert_eq!(g.state(100).group, Some(100));
+    let bytes = g.encode();
+    assert_eq!(Groups::decode(&bytes, 1, 100), Ok(g.clone()));
+    assert!(Groups::decode(&bytes, 1, 99).is_err());
+    // The same, its group numbered u32::MAX: in the groups' list (after the magic and the
+    // count) and as the one mount's group (its entry the last 13 bytes).
+    let mut crafted = bytes.clone();
+    let max = u32::MAX.to_le_bytes();
+    crafted[8..12].copy_from_slice(&max);
+    let entry = crafted.len() - 13;
+    crafted[entry + 4..entry + 8].copy_from_slice(&max);
+    assert_eq!(
+        Groups::decode(&crafted, 1, 1 << 20),
+        Err(DecodeError("a group number past the bound"))
+    );
 }

@@ -307,7 +307,10 @@ impl Mounts {
         max_mounts: u64,
     ) -> Result<(), CkptError> {
         let most = u32::try_from(self.mounts.len()).unwrap_or(u32::MAX);
-        let prop = wasmshim_linux_propagation::Groups::decode(&bytes, most)
+        // Group numbers are the lowest free, so none is above the most mounts there can have been
+        // at once.
+        let most_ids = u32::try_from(MAX_SAVED_MOUNTS).unwrap_or(u32::MAX);
+        let prop = wasmshim_linux_propagation::Groups::decode(&bytes, most, most_ids)
             .map_err(|e| CkptError::new(e.0))?;
         if prop.entries().any(|(m, _)| !self.attached(m)) {
             return Err(CkptError::new(
