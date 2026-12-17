@@ -29,9 +29,20 @@
 //! # Where it is not Linux's
 //!
 //! * The plane must cover the display exactly, unscaled (vkms can position it).
-//! * A render node also takes the dumb-buffer requests, which the programs run here use there.
-//! * Bounds of its own where Linux has only memory: handles, framebuffers and blob bytes per
-//!   file, and the property assignments of one commit.
+//! * A render node takes the dumb-buffer requests too, which the programs run here use there.
+//!   The kernel's DRM uapi documentation allows no modesetting request on a render node and
+//!   names only PRIME among its buffer requests: this is a difference by that documentation.
+//! * Bounds of its own where Linux has only memory: handles, framebuffers, blobs and blob bytes
+//!   per file, and the objects and property assignments of one commit.
+//!
+//! # From knowledge of Linux, unchecked against it
+//!
+//! What these refuse and when is as far as it is known here, not compared with a kernel:
+//! `TEST_ONLY` with `PAGE_FLIP_EVENT` (`EINVAL`); `PAGE_FLIP_EVENT` on a commit with no CRTC in
+//! it, or of a CRTC off before and after (`EINVAL`); a non-blocking commit while one is to be
+//! shown (`EBUSY`); `WAIT_VBLANK` with the CRTC off (`EINVAL`), giving up after 3 s (`EBUSY`) and
+//! ended with success by the CRTC turned off; a blocking commit's wait not interrupted by a
+//! signal; 4096 bytes of events a file (`ENOMEM`).
 //! * Writes into the shown buffer appear at the next commit or `DIRTYFB`, not at every vblank.
 
 mod atomic;
@@ -41,7 +52,7 @@ mod tests;
 pub mod uapi;
 mod vblank;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use wasmshim_linux_abi::Errno;
 
@@ -131,9 +142,10 @@ pub enum Outcome {
 /// What a signal that arrives while a call waits does to the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnSignal {
-    /// The call runs again after the handler, whatever `SA_RESTART` says (Linux's
-    /// `ERESTARTNOINTR`). A blocking commit: it is made, and the call made again only waits.
-    Restart,
+    /// The signal waits until the call is over (at most a frame); a fatal one still ends the
+    /// thread. A blocking commit: Linux waits for it uninterruptibly. The call runs again at
+    /// `until` and only waits: the commit is made.
+    Wait,
     /// The call fails `EINTR`, whatever `SA_RESTART` says. `WAIT_VBLANK`: libdrm calls it
     /// again with the request the first call wrote back.
     Interrupt,
@@ -202,6 +214,9 @@ struct Buffer {
     size: u64,
     /// Its fake offset for `mmap` of the device, once `MAP_DUMB` gave one.
     map: Option<u64>,
+    /// The handles (of every file) and framebuffers that name it. At 0, and on the display no
+    /// more, the device lets it go.
+    uses: u32,
 }
 
 /// A framebuffer (`ADDFB`, `ADDFB2`).
@@ -236,7 +251,14 @@ struct Event {
 struct File {
     node: Node,
     handles: BTreeMap<u32, BufId>,
+    /// `handles` the other way round: a buffer has one handle in a file (PRIME's rule).
+    by_buf: BTreeMap<BufId, u32>,
     next_handle: u32,
+    /// Its framebuffers.
+    fbs: BTreeSet<u32>,
+    /// Its blobs, and their bytes.
+    blobs: BTreeSet<u32>,
+    blob_bytes: usize,
     stereo: bool,
     universal_planes: bool,
     atomic: bool,
@@ -245,6 +267,8 @@ struct File {
     was_master: bool,
     events: VecDeque<Event>,
     event_space: u32,
+    /// Events read so far (with those readable now: the poll generation).
+    events_read: u64,
 }
 
 impl File {
@@ -252,7 +276,11 @@ impl File {
         Self {
             node,
             handles: BTreeMap::new(),
+            by_buf: BTreeMap::new(),
             next_handle: 1,
+            fbs: BTreeSet::new(),
+            blobs: BTreeSet::new(),
+            blob_bytes: 0,
             stereo: false,
             universal_planes: false,
             atomic: false,
@@ -261,28 +289,22 @@ impl File {
             was_master: false,
             events: VecDeque::new(),
             event_space: EVENT_SPACE,
+            events_read: 0,
         }
     }
 
-    /// The handle of `buf` in this file, making one if it has none (PRIME's one handle per
-    /// buffer).
-    fn handle_for(&mut self, buf: BufId) -> Result<u32, Errno> {
-        if let Some((&h, _)) = self.handles.iter().find(|(_, b)| **b == buf) {
-            return Ok(h);
-        }
-        self.new_handle(buf)
-    }
-
+    /// A new handle of `buf` in this file (the caller counts the use).
     fn new_handle(&mut self, buf: BufId) -> Result<u32, Errno> {
         if self.handles.len() >= MAX_HANDLES {
             return Err(Errno::ENOMEM);
         }
-        // The lowest free handle from the last one given, as an idr's cyclic allocation would.
+        // The next free handle from the last one given, as an idr's cyclic allocation would.
         let mut h = self.next_handle.max(1);
         while self.handles.contains_key(&h) {
             h = h.checked_add(1).unwrap_or(1);
         }
         self.handles.insert(h, buf);
+        self.by_buf.insert(buf, h);
         self.next_handle = h.checked_add(1).unwrap_or(1);
         Ok(h)
     }
@@ -334,13 +356,22 @@ struct Pending {
     view: Option<View>,
 }
 
-/// A thread in a blocking commit: when it runs again it has committed already.
+/// A thread in a call that waits, which runs the call again: what the run again must know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Waiter {
     file: FileId,
     pc: u64,
     arg: u64,
     until: u64,
+    kind: WaitKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitKind {
+    /// A blocking commit, made already: the run again only waits for its vblank.
+    Commit,
+    /// `WAIT_VBLANK`: given up at `give_up` (`EBUSY`), ended by the CRTC turned off.
+    Vblank { give_up: u64 },
 }
 
 /// The device.
@@ -364,6 +395,10 @@ pub struct Drm {
     /// A `DIRTYFB` asked the shown buffer to be taken again at this vblank time.
     dirty: Option<(u64, u64)>,
     waiters: BTreeMap<u32, Waiter>,
+    /// Where `MAP_DUMB` put each buffer it gave an offset, by that offset.
+    maps: BTreeMap<u64, BufId>,
+    /// The CRTC was turned off: `WAIT_VBLANK`s waiting end.
+    vblank_wake: bool,
     /// Buffers the device let go of since the embedder last asked.
     forgotten: Vec<BufId>,
 }
@@ -386,6 +421,8 @@ impl Drm {
             pending: VecDeque::new(),
             dirty: None,
             waiters: BTreeMap::new(),
+            maps: BTreeMap::new(),
+            vblank_wake: false,
             forgotten: Vec::new(),
         }
     }
@@ -413,33 +450,37 @@ impl Drm {
     /// The last reference to `file` is gone: its framebuffers are removed (a plane showing one
     /// is turned off), its blobs, handles and events go, and the master with it.
     pub fn release(&mut self, file: FileId, now: u64) {
-        let Some(_) = self.files.remove(&file) else {
+        let Some(f) = self.files.remove(&file) else {
             return;
         };
         if self.master == Some(file) {
             self.master = None;
         }
-        let fbs: Vec<u32> = self
-            .fbs
-            .iter()
-            .filter(|(_, f)| f.owner == file)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in fbs {
-            self.remove_fb(id, now);
+        for id in &f.fbs {
+            self.remove_fb(*id, now);
         }
-        for b in self.blobs.values_mut() {
-            if b.owner == Some(file) {
+        for buf in f.handles.values() {
+            self.drop_use(*buf);
+        }
+        for id in &f.blobs {
+            if let Some(b) = self.blobs.get_mut(id) {
                 b.owner = None;
             }
+            self.maybe_drop_blob(*id);
         }
         self.waiters.retain(|_, w| w.file != file);
-        self.collect();
     }
 
-    /// Thread `tid` is gone: a blocking commit it waited in is no longer waited for.
-    pub fn thread_gone(&mut self, tid: u32) {
+    /// Thread `tid`'s wait ended without its call coming back (a signal ended a `WAIT_VBLANK`,
+    /// or the thread is gone): the call made next is a new one.
+    pub fn wait_ended(&mut self, tid: u32) {
         self.waiters.remove(&tid);
+    }
+
+    /// Whether the CRTC was turned off since the last call: the threads in `WAIT_VBLANK` are to
+    /// run their call again now (it ends).
+    pub fn take_vblank_wake(&mut self) -> bool {
+        std::mem::take(&mut self.vblank_wake)
     }
 
     /// The buffers the device let go of since the last call: the embedder may drop them unless
@@ -458,24 +499,30 @@ impl Drm {
         self.buffers.keys().copied()
     }
 
+    /// What the display shows now (`None`: black).
+    pub fn showing(&self) -> Option<View> {
+        self.shown
+    }
+
     /// What `mmap` of the device at byte `offset` for `len` bytes by `file` maps: the buffer
     /// and the offset in it. `EINVAL` if no buffer has that range; `EACCES` if the file has no
     /// handle of it (Linux: `drm_vma_node_is_allowed`).
     pub fn map(&self, file: FileId, offset: u64, len: u64) -> Result<(BufId, u64), Errno> {
         let end = offset.checked_add(len).ok_or(Errno::EINVAL)?;
-        let (&id, b) = self
-            .buffers
-            .iter()
-            .find(|(_, b)| {
-                b.map
-                    .is_some_and(|m| offset >= m && end <= m.saturating_add(b.size))
-            })
+        let (&start, &id) = self
+            .maps
+            .range(..=offset)
+            .next_back()
             .ok_or(Errno::EINVAL)?;
+        let size = self.buffers.get(&id).map_or(0, |b| b.size);
+        if end > start.saturating_add(size) {
+            return Err(Errno::EINVAL);
+        }
         let f = self.files.get(&file).ok_or(Errno::EBADF)?;
-        if !f.handles.values().any(|&h| h == id) {
+        if !f.by_buf.contains_key(&id) {
             return Err(Errno::EACCES);
         }
-        Ok((id, offset - b.map.unwrap_or(0)))
+        Ok((id, offset - start))
     }
 
     /// The earliest time the device must be woken at: a commit to show, or a `DIRTYFB`. `None`
@@ -498,7 +545,10 @@ impl Drm {
                 break;
             }
             self.pending.pop_front();
-            self.shown = p.view;
+            let old = std::mem::replace(&mut self.shown, p.view);
+            if let Some(v) = old {
+                self.maybe_forget(v.buf);
+            }
             out.push(Scanout {
                 at: p.at,
                 vblank: p.vblank,
@@ -519,13 +569,11 @@ impl Drm {
                 view: self.shown,
             });
         }
-        if !out.is_empty() {
-            self.collect();
-        }
         out
     }
 
-    /// Whether `file` has an event to read at `now`, and else when its next one comes.
+    /// Whether `file` has an event to read at `now`, and else when its next one comes (a
+    /// deadline for a `poll` or a blocking `read` of it).
     pub fn events_ready(&self, file: FileId, now: u64) -> (bool, Option<u64>) {
         let Some(f) = self.files.get(&file) else {
             return (false, None);
@@ -535,6 +583,14 @@ impl Drm {
             Some(e) => (false, Some(e.at)),
             None => (false, None),
         }
+    }
+
+    /// The events of `file` that became readable by `now`, read or not: it grows by one with
+    /// each (the generation an edge-triggered `epoll` compares).
+    pub fn events_generation(&self, file: FileId, now: u64) -> u64 {
+        self.files.get(&file).map_or(0, |f| {
+            f.events_read + f.events.iter().take_while(|e| e.at <= now).count() as u64
+        })
     }
 
     /// `read` of `file` at `now` into `len` bytes: the whole events that fit (`drm_read`).
@@ -548,6 +604,7 @@ impl Drm {
             }
             out.extend_from_slice(&e.bytes);
             f.events.pop_front();
+            f.events_read += 1;
             f.event_space = f.event_space.saturating_add(size::EVENT_VBLANK as u32);
         }
         if out.is_empty() && !f.events.front().is_some_and(|e| e.at <= now) {
@@ -560,10 +617,15 @@ impl Drm {
     ///
     /// The structure is copied in and out as Linux's `drm_ioctl` does: the directions both the
     /// request and the kernel's definition have, the caller's size (zero beyond it), and copied
-    /// out even when the call fails or waits. A call that waits has written what it needs to
-    /// run again: `WAIT_VBLANK` turns a relative request into the absolute one it came to (the
-    /// target is fixed at the first call), and a blocking commit keeps a note of its thread, so
-    /// the call made again from the same place does not commit twice or make a second fence.
+    /// out even when the call fails or waits.
+    ///
+    /// A call that waits keeps a note of its thread for when it runs again. A blocking commit
+    /// is made before it waits and its wait is not ended by a signal ([`OnSignal::Wait`]): the
+    /// call run again (same file, place and argument) only waits for its vblank, whatever has
+    /// changed meanwhile, the master included. `WAIT_VBLANK` turns a relative request into the
+    /// absolute one it came to and writes it back, so the target is fixed at the first call;
+    /// its note keeps when it gives up. The note goes whenever the call comes back other than
+    /// waiting, and with [`Drm::wait_ended`].
     pub fn ioctl(
         &mut self,
         c: &Caller,
@@ -573,6 +635,38 @@ impl Drm {
     ) -> Result<Outcome, Errno> {
         // As Linux's `drm_ioctl`, the type byte is not looked at.
         let req = Request::parse(cmd);
+        let same = |w: &Waiter, n: u32| (w.file, w.pc, w.arg, req.nr) == (c.file, c.pc, arg, n);
+        if let Some(w) = self.waiters.get(&c.tid).copied()
+            && w.kind == WaitKind::Commit
+            && same(&w, nr::MODE_ATOMIC)
+        {
+            if c.now >= w.until {
+                self.waiters.remove(&c.tid);
+                return Ok(Outcome::Done(0));
+            }
+            return Ok(Outcome::Block {
+                until: w.until,
+                signal: OnSignal::Wait,
+            });
+        } else if let Some(w) = self.waiters.get(&c.tid)
+            && !(matches!(w.kind, WaitKind::Vblank { .. }) && same(w, nr::WAIT_VBLANK))
+        {
+            self.waiters.remove(&c.tid);
+        }
+        let r = self.checked_call(c, req, arg, env);
+        if !matches!(r, Ok(Outcome::Block { .. })) {
+            self.waiters.remove(&c.tid);
+        }
+        r
+    }
+
+    fn checked_call(
+        &mut self,
+        c: &Caller,
+        req: Request,
+        arg: u64,
+        env: &mut dyn Env,
+    ) -> Result<Outcome, Errno> {
         let node = self.files.get(&c.file).ok_or(Errno::EBADF)?.node;
         let def = kms::def(req.nr).ok_or(Errno::EINVAL)?;
         if node == Node::Render && !def.render {
@@ -636,7 +730,7 @@ impl Drm {
             nr::MODE_GETPROPERTY => done(kms::get_property(b, env)),
             nr::MODE_OBJ_GETPROPERTIES => done(self.obj_get_properties(c.file, b, env)),
             nr::MODE_ATOMIC => self.atomic(c, arg, b, env),
-            nr::WAIT_VBLANK => self.wait_vblank(c, b),
+            nr::WAIT_VBLANK => self.wait_vblank(c, arg, b),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -710,8 +804,9 @@ impl Drm {
     fn gem_close(&mut self, file: FileId, b: &[u8]) -> Result<(), Errno> {
         let handle = get32(b, 0);
         let f = self.file_mut(file)?;
-        f.handles.remove(&handle).ok_or(Errno::EINVAL)?;
-        self.collect();
+        let buf = f.handles.remove(&handle).ok_or(Errno::EINVAL)?;
+        f.by_buf.remove(&buf);
+        self.drop_use(buf);
         Ok(())
     }
 
@@ -734,8 +829,15 @@ impl Drm {
             return Err(Errno::ENOMEM);
         }
         let buf = env.new_buffer(size)?;
-        self.buffers.insert(buf, Buffer { size, map: None });
-        let handle = self.file_mut(file)?.new_handle(buf)?;
+        self.buffers.insert(
+            buf,
+            Buffer {
+                size,
+                map: None,
+                uses: 0,
+            },
+        );
+        let handle = self.new_handle(file, buf)?;
         put32(b, 16, handle);
         put32(b, 20, pitch);
         put64(b, 24, size);
@@ -755,6 +857,7 @@ impl Drm {
                 let end = next.checked_add(entry.size).ok_or(Errno::ENOMEM)?;
                 entry.map = Some(next);
                 self.next_map = end;
+                self.maps.insert(next, buf);
                 next
             }
         };
@@ -774,40 +877,134 @@ impl Drm {
         Ok(())
     }
 
+    /// `PRIME_FD_TO_HANDLE`: the file's handle of the buffer, made if it has none.
     fn prime_import(&mut self, file: FileId, b: &mut [u8], env: &mut dyn Env) -> Result<(), Errno> {
         let fd = get32(b, 8) as i32;
         let (buf, size) = env.import(fd)?;
-        let handle = self.file_mut(file)?.handle_for(buf)?;
-        self.buffers
-            .entry(buf)
-            .or_insert(Buffer { size, map: None });
+        let f = self.files.get(&file).ok_or(Errno::EBADF)?;
+        let handle = match f.by_buf.get(&buf) {
+            Some(&h) => h,
+            None => {
+                self.buffers.entry(buf).or_insert(Buffer {
+                    size,
+                    map: None,
+                    uses: 0,
+                });
+                self.new_handle(file, buf)?
+            }
+        };
         put32(b, 0, handle);
         Ok(())
     }
 
-    /// Drops what nothing names any more: buffers without a handle, a framebuffer or a place
-    /// on the display, blobs destroyed and no longer in the state.
-    fn collect(&mut self) {
-        let mut live: std::collections::BTreeSet<BufId> = std::collections::BTreeSet::new();
+    /// A new handle of `buf` in `file`, its use counted. A buffer the device just took that
+    /// gets none is let go of again.
+    fn new_handle(&mut self, file: FileId, buf: BufId) -> Result<u32, Errno> {
+        let r = self.file_mut(file).and_then(|f| f.new_handle(buf));
+        match r {
+            Ok(h) => {
+                if let Some(b) = self.buffers.get_mut(&buf) {
+                    b.uses = b.uses.saturating_add(1);
+                }
+                Ok(h)
+            }
+            Err(e) => {
+                self.maybe_forget(buf);
+                Err(e)
+            }
+        }
+    }
+
+    /// One use of `buf` (a handle, a framebuffer) went.
+    pub(crate) fn drop_use(&mut self, buf: BufId) {
+        if let Some(b) = self.buffers.get_mut(&buf) {
+            b.uses = b.uses.saturating_sub(1);
+        }
+        self.maybe_forget(buf);
+    }
+
+    /// Lets `buf` go if nothing names it: no handle, no framebuffer, not shown or to be shown.
+    pub(crate) fn maybe_forget(&mut self, buf: BufId) {
+        let Some(b) = self.buffers.get(&buf) else {
+            return;
+        };
+        let on_display = self.shown.is_some_and(|v| v.buf == buf)
+            || self
+                .pending
+                .iter()
+                .any(|p| p.view.is_some_and(|v| v.buf == buf));
+        if b.uses > 0 || on_display {
+            return;
+        }
+        if let Some(m) = b.map {
+            self.maps.remove(&m);
+        }
+        self.buffers.remove(&buf);
+        self.forgotten.push(buf);
+    }
+
+    /// Drops blob `id` if it was destroyed and the state no longer names it.
+    pub(crate) fn maybe_drop_blob(&mut self, id: u32) {
+        if self.blobs.get(&id).is_some_and(|b| b.owner.is_none()) && self.state.mode_blob != id {
+            self.blobs.remove(&id);
+        }
+    }
+
+    /// Makes `st` the state; what it no longer names may go.
+    pub(crate) fn set_state(&mut self, st: State) {
+        let old = std::mem::replace(&mut self.state, st);
+        if old.active && !st.active {
+            self.vblank_wake = true;
+        }
+        if old.mode_blob != st.mode_blob {
+            self.maybe_drop_blob(old.mode_blob);
+        }
+    }
+}
+
+/// Checks the device's counts against a walk of everything (the laws call it).
+#[cfg(test)]
+impl Drm {
+    pub(crate) fn audit(&self) {
+        let mut uses: BTreeMap<BufId, u32> = BTreeMap::new();
         for f in self.files.values() {
-            live.extend(f.handles.values().copied());
+            assert_eq!(f.handles.len(), f.by_buf.len());
+            for (h, b) in &f.handles {
+                assert_eq!(f.by_buf.get(b), Some(h));
+                *uses.entry(*b).or_default() += 1;
+            }
+            assert!(f.fbs.iter().all(|id| self.fbs.contains_key(id)));
+            let bytes: usize = f.blobs.iter().map(|id| self.blobs[id].data.len()).sum();
+            assert_eq!(bytes, f.blob_bytes);
         }
-        live.extend(self.fbs.values().map(|f| f.buf));
-        live.extend(self.pending.iter().filter_map(|p| p.view.map(|v| v.buf)));
-        live.extend(self.shown.map(|v| v.buf));
-        let dead: Vec<BufId> = self
-            .buffers
-            .keys()
-            .filter(|b| !live.contains(b))
-            .copied()
-            .collect();
-        for b in dead {
-            self.buffers.remove(&b);
-            self.forgotten.push(b);
+        for (id, fb) in &self.fbs {
+            assert!(self.files[&fb.owner].fbs.contains(id));
+            *uses.entry(fb.buf).or_default() += 1;
         }
-        let mode_blob = self.state.mode_blob;
-        self.blobs
-            .retain(|&id, b| b.owner.is_some() || id == mode_blob);
+        for (id, b) in &self.blobs {
+            match b.owner {
+                Some(o) => assert!(self.files[&o].blobs.contains(id)),
+                None => assert_eq!(*id, self.state.mode_blob),
+            }
+        }
+        let shown = self.pending.iter().map(|p| p.view).chain([self.shown]);
+        let on_display: BTreeSet<BufId> = shown.flatten().map(|v| v.buf).collect();
+        for (id, b) in &self.buffers {
+            assert_eq!(b.uses, uses.get(id).copied().unwrap_or(0), "uses of {id}");
+            assert!(
+                b.uses > 0 || on_display.contains(id),
+                "{id} held for nothing"
+            );
+            if let Some(m) = b.map {
+                assert_eq!(self.maps.get(&m), Some(id));
+            }
+        }
+        assert_eq!(
+            self.maps.len(),
+            self.buffers.values().filter(|b| b.map.is_some()).count()
+        );
+        assert!(uses.keys().all(|b| self.buffers.contains_key(b)));
+        assert!(on_display.iter().all(|b| self.buffers.contains_key(b)));
     }
 }
 

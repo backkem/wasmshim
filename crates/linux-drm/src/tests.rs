@@ -20,6 +20,9 @@ const MEM: usize = 1 << 20;
 /// Where each call's structure goes, and its arrays.
 const ARG: u64 = BASE;
 const ARRAYS: u64 = BASE + 0x1000;
+/// An address an out-fence can be written to, and one it cannot.
+const OUT_GOOD: u64 = BASE + 0x8000;
+const OUT_BAD: u64 = 0x10;
 
 struct TestEnv {
     mem: Vec<u8>,
@@ -29,6 +32,8 @@ struct TestEnv {
     dmabufs: BTreeMap<i32, BufId>,
     fences: BTreeMap<i32, u64>,
     closed: Vec<i32>,
+    /// Addresses that read and cannot be written.
+    read_only: Option<std::ops::Range<u64>>,
 }
 
 impl TestEnv {
@@ -41,6 +46,7 @@ impl TestEnv {
             dmabufs: BTreeMap::new(),
             fences: BTreeMap::new(),
             closed: Vec::new(),
+            read_only: None,
         }
     }
     fn at(&self, addr: u64, len: usize) -> Result<usize, Fault> {
@@ -67,6 +73,9 @@ impl Env for TestEnv {
         Ok(())
     }
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), Fault> {
+        if self.read_only.as_ref().is_some_and(|r| r.contains(&addr)) {
+            return Err(Fault);
+        }
         let off = self.at(addr, data.len())?;
         self.mem[off..off + data.len()].copy_from_slice(data);
         Ok(())
@@ -118,6 +127,8 @@ struct World {
     drm: Drm,
     env: TestEnv,
     now: u64,
+    /// The calling thread.
+    tid: u32,
 }
 
 const MASTER: FileId = 1;
@@ -128,6 +139,7 @@ impl World {
             drm: Drm::new(MODE, 0),
             env: TestEnv::new(),
             now: 1,
+            tid: 7,
         };
         w.drm.open(MASTER, Node::Primary).unwrap();
         w.call(
@@ -143,7 +155,7 @@ impl World {
     fn caller(&self, file: FileId) -> Caller {
         Caller {
             file,
-            tid: 7,
+            tid: self.tid,
             pc: 0x1000,
             may_admin: true,
             now: self.now,
@@ -311,7 +323,9 @@ impl Rng {
 }
 
 /// A random commit over the display's objects, of values that are right, wrong and edges.
-fn random_sets(g: &mut Rng, fbs: &[u32], blobs: &[u32]) -> Vec<(u32, u32, u64)> {
+/// `fences` are in-fence descriptors; `OUT_GOOD` and `OUT_BAD` an address that can be written
+/// and one that cannot.
+fn random_sets(g: &mut Rng, fbs: &[u32], blobs: &[u32], fences: &[u64]) -> Vec<(u32, u32, u64)> {
     let (w, h) = (u64::from(MODE.width), u64::from(MODE.height));
     // Half of them start from a commit that may hold: on, off, a flip.
     let mut sets = match g.below(6) {
@@ -334,7 +348,7 @@ fn random_sets(g: &mut Rng, fbs: &[u32], blobs: &[u32]) -> Vec<(u32, u32, u64)> 
     for _ in 0..more {
         let fb = u64::from(g.pick(fbs));
         let blob = u64::from(g.pick(blobs));
-        let s = match g.below(16) {
+        let s = match g.below(18) {
             0 => (CRTC, p::ACTIVE, g.pick(&[0, 1, 2])),
             1 => (CRTC, p::MODE_ID, g.pick(&[0, blob, 999])),
             2 => (
@@ -362,6 +376,16 @@ fn random_sets(g: &mut Rng, fbs: &[u32], blobs: &[u32]) -> Vec<(u32, u32, u64)> 
                 g.pick(&[0, 1, u64::MAX]),
             ),
             14 => (CONNECTOR, g.pick(&[p::DPMS, p::EDID]), 0),
+            15 => (
+                CRTC,
+                p::OUT_FENCE_PTR,
+                g.pick(&[0, OUT_GOOD, OUT_GOOD, OUT_BAD]),
+            ),
+            16 => {
+                let f = g.pick(fences);
+                let v = g.pick(&[u64::MAX, f, 999, (-2i64) as u64]);
+                (PLANE, p::IN_FENCE_FD, v)
+            }
             _ => (g.pick(&[CRTC, PLANE, 77]), p::CRTC_ID, u64::from(CRTC)),
         };
         sets.push(s);
@@ -381,6 +405,10 @@ fn law_test_only_agrees_and_refusals_change_nothing() {
         let (h1, h2) = (w.dumb(MASTER), w.dumb(MASTER));
         let fbs = [w.fb(MASTER, h1), w.fb(MASTER, h2)];
         let blobs = [w.mode_blob(MASTER)];
+        let fences = [
+            w.env.new_fence(0).unwrap() as u64,
+            w.env.new_fence(100_000_000).unwrap() as u64,
+        ];
         if g.below(2) == 0 {
             let on = on_sets(fbs[0], blobs[0]);
             w.commit(MASTER, fl::ALLOW_MODESET | fl::NONBLOCK, &on, 0)
@@ -388,12 +416,13 @@ fn law_test_only_agrees_and_refusals_change_nothing() {
         }
         for _ in 0..40 {
             w.settle();
-            let sets = random_sets(&mut g, &fbs, &blobs);
+            let sets = random_sets(&mut g, &fbs, &blobs, &fences);
             let flags = fl::NONBLOCK | g.pick(&[0, fl::ALLOW_MODESET]);
             let before = w.drm.clone();
             let test = w.commit(MASTER, flags | fl::TEST_ONLY, &sets, 0);
             assert_eq!(w.drm, before, "TEST_ONLY changed the device: {sets:?}");
             let real = w.commit(MASTER, flags, &sets, 0);
+            w.drm.audit();
             assert_eq!(test.map(|_| ()), real.map(|_| ()), "seed {seed}: {sets:?}");
             match real {
                 Err(e) => {
@@ -408,6 +437,9 @@ fn law_test_only_agrees_and_refusals_change_nothing() {
                         let got = read.iter().find(|(id, _)| id == prop).map(|x| x.1);
                         let expect = match (*obj, *prop) {
                             (o, pr) if o == PLANE && pr == p::CRTC_X => st.crtc_x as i64 as u64,
+                            // Linux reads these back as 0 and -1.
+                            (_, pr) if pr == p::OUT_FENCE_PTR => 0,
+                            (_, pr) if pr == p::IN_FENCE_FD => u64::MAX,
                             _ => *v,
                         };
                         // The last assignment of a property is the one that holds.
@@ -426,7 +458,13 @@ fn law_test_only_agrees_and_refusals_change_nothing() {
     }
     // The law was tried on commits that hold and on every way of failing.
     assert!(accepted > 1000, "{accepted} accepted");
-    let want = [Errno::EINVAL, Errno::ENOENT, Errno::ENOSPC, Errno::ERANGE];
+    let want = [
+        Errno::EINVAL,
+        Errno::ENOENT,
+        Errno::ENOSPC,
+        Errno::ERANGE,
+        Errno::EFAULT,
+    ];
     assert!(want.iter().all(|e| errors.contains(e)), "{errors:?}");
 }
 
@@ -520,6 +558,7 @@ fn law_any_bytes_are_safe() {
             w.now += g.below(40_000_000);
             w.drm.expire(w.now);
             let _ = w.drm.read_events(MASTER, w.now, g.below(100) as usize);
+            w.drm.audit();
         }
     }
 }
@@ -578,6 +617,7 @@ fn law_closing_every_file_leaves_nothing() {
                 }
             }
         }
+        w.drm.audit();
         assert!(made == 0 || w.drm.buffers().count() > 0);
         for f in [MASTER, 2, 3] {
             w.drm.release(f, w.now);
@@ -656,7 +696,7 @@ fn a_blocking_commit_run_again_commits_once() {
         r,
         Outcome::Block {
             until: 16_666_667,
-            signal: OnSignal::Restart
+            signal: OnSignal::Wait
         }
     );
     assert_eq!(w.env.fences.len(), 1);
@@ -669,7 +709,7 @@ fn a_blocking_commit_run_again_commits_once() {
         r,
         Outcome::Block {
             until: 16_666_667,
-            signal: OnSignal::Restart
+            signal: OnSignal::Wait
         }
     );
     assert_eq!((w.env.fences.len(), w.drm.pending.len()), (1, 1));
@@ -925,4 +965,173 @@ fn law_what_a_file_holds_is_bounded() {
     w.drm.release(2, w.now);
     assert_eq!(w.drm.buffers().count(), 0);
     assert!(w.drm.blobs.is_empty() && w.drm.fbs.is_empty());
+}
+
+/// A blocking commit run again only waits, whatever changed meanwhile (the master dropped by
+/// another thread); a commit whose structure cannot be written back fails `EFAULT` and leaves
+/// no note, so the next commit from the same place is made.
+#[test]
+fn a_blocking_commits_note_serves_its_run_again_only() {
+    let mut w = World::new();
+    let (h1, h2) = (w.dumb(MASTER), w.dumb(MASTER));
+    let (fb1, fb2) = (w.fb(MASTER, h1), w.fb(MASTER, h2));
+    let blob = w.mode_blob(MASTER);
+    let on = on_sets(fb1, blob);
+    let until = 16_666_667;
+    assert_eq!(
+        w.commit(MASTER, fl::ALLOW_MODESET, &on, 0),
+        Ok(Outcome::Block {
+            until,
+            signal: OnSignal::Wait
+        })
+    );
+    // Another thread drops the master; the call run again is not refused for it.
+    let mut other = w.caller(MASTER);
+    other.tid = 8;
+    w.env.put(ARG, &[]);
+    w.drm
+        .ioctl(&other, drm_iowr(nr::DROP_MASTER, 0), ARG, &mut w.env)
+        .unwrap();
+    w.now = until;
+    assert_eq!(
+        w.commit(MASTER, fl::ALLOW_MODESET, &on, 0),
+        Ok(Outcome::Done(0))
+    );
+    assert_eq!(w.drm.pending.len(), 1);
+    w.drm
+        .ioctl(&other, drm_iowr(nr::SET_MASTER, 0), ARG, &mut w.env)
+        .unwrap();
+    w.settle();
+    // The structure readable, not writable: the commit is made, the call fails, no note.
+    w.env.read_only = Some(ARG..ARG + 1);
+    let flip = [(PLANE, p::FB_ID, u64::from(fb2))];
+    assert_eq!(w.commit(MASTER, 0, &flip, 0), Err(Errno::EFAULT));
+    assert!(w.drm.waiters.is_empty());
+    w.env.read_only = None;
+    w.settle();
+    let flip = [(PLANE, p::FB_ID, u64::from(fb1))];
+    assert!(matches!(
+        w.commit(MASTER, 0, &flip, 0),
+        Ok(Outcome::Block { .. })
+    ));
+    assert_eq!(w.drm.state.plane_fb, fb1);
+}
+
+/// `OUT_FENCE_PTR` gets -1 as it is set, `TEST_ONLY` too; an address that cannot be written
+/// fails the commit, `TEST_ONLY` too. `PAGE_FLIP_EVENT` with no CRTC in the commit is refused.
+#[test]
+fn out_fence_pointers_and_events_without_a_crtc() {
+    let mut w = World::new();
+    let h = w.dumb(MASTER);
+    let fb = w.fb(MASTER, h);
+    let blob = w.mode_blob(MASTER);
+    let mut on = on_sets(fb, blob);
+    on.push((CRTC, p::OUT_FENCE_PTR, OUT_GOOD));
+    w.env.put(OUT_GOOD, &7u32.to_le_bytes());
+    let test = fl::ALLOW_MODESET | fl::TEST_ONLY;
+    assert_eq!(w.commit(MASTER, test, &on, 0), Ok(Outcome::Done(0)));
+    assert_eq!(w.env.get(OUT_GOOD, 4), (-1i32).to_le_bytes());
+    assert!(w.env.fences.is_empty());
+    let last = on.len() - 1;
+    on[last].2 = OUT_BAD;
+    assert_eq!(w.commit(MASTER, test, &on, 0), Err(Errno::EFAULT));
+    assert_eq!(
+        w.commit(MASTER, fl::ALLOW_MODESET | fl::NONBLOCK, &on, 0),
+        Err(Errno::EFAULT)
+    );
+    // A commit refused after the pointer was set leaves -1 there.
+    on[last].2 = OUT_GOOD;
+    on[7].2 = 1;
+    w.env.put(OUT_GOOD, &7u32.to_le_bytes());
+    assert_eq!(
+        w.commit(MASTER, fl::ALLOW_MODESET | fl::NONBLOCK, &on, 0),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(w.env.get(OUT_GOOD, 4), (-1i32).to_le_bytes());
+    // The display off, a plane's property alone brings no CRTC in.
+    let ev = fl::NONBLOCK | fl::PAGE_FLIP_EVENT;
+    assert_eq!(
+        w.commit(MASTER, ev, &[(PLANE, p::SRC_X, 0)], 0),
+        Err(Errno::EINVAL)
+    );
+    // A huge count of objects with nothing to set is refused before any is read.
+    let mut a = le32(&[fl::NONBLOCK, u32::MAX]);
+    a.extend(le64(&[ARRAYS, ARRAYS, ARRAYS, ARRAYS, 0, 0]));
+    assert_eq!(
+        w.call(MASTER, nr::MODE_ATOMIC, size::ATOMIC, &a)
+            .map(|x| x.0),
+        Err(Errno::EINVAL)
+    );
+}
+
+/// `WAIT_VBLANK` gives up after 3 s (`EBUSY`), ends when the CRTC is turned off, and after
+/// [`Drm::wait_ended`] (a signal) the call made again is a new one.
+#[test]
+fn wait_vblank_gives_up_and_ends_with_the_crtc() {
+    let mut w = World::new();
+    let h = w.dumb(MASTER);
+    let fb = w.fb(MASTER, h);
+    let blob = w.mode_blob(MASTER);
+    let on = on_sets(fb, blob);
+    w.commit(MASTER, fl::ALLOW_MODESET | fl::NONBLOCK, &on, 0)
+        .unwrap();
+    w.settle();
+    let start = w.now;
+    let vbl = |n: u32| {
+        let mut r = le32(&[uapi::vblank::RELATIVE, n]);
+        r.extend(le64(&[0, 0]));
+        r
+    };
+    // 300 vblanks on is past 3 s: it waits until then and gives up.
+    let (r, b) = w
+        .call(MASTER, nr::WAIT_VBLANK, size::WAIT_VBLANK, &vbl(300))
+        .unwrap();
+    let give_up = start + 3_000_000_000;
+    assert_eq!(
+        r,
+        Outcome::Block {
+            until: give_up,
+            signal: OnSignal::Interrupt
+        }
+    );
+    w.now = give_up;
+    assert_eq!(
+        w.call(MASTER, nr::WAIT_VBLANK, size::WAIT_VBLANK, &b)
+            .map(|x| x.0),
+        Err(Errno::EBUSY)
+    );
+    // Interrupted (a signal), then called again: a new wait of its own 3 s.
+    let (_, b) = w
+        .call(MASTER, nr::WAIT_VBLANK, size::WAIT_VBLANK, &vbl(300))
+        .unwrap();
+    w.drm.wait_ended(7);
+    w.now += 1_000_000_000;
+    let (r, _) = w
+        .call(MASTER, nr::WAIT_VBLANK, size::WAIT_VBLANK, &b)
+        .unwrap();
+    assert_eq!(
+        r,
+        Outcome::Block {
+            until: w.now + 3_000_000_000,
+            signal: OnSignal::Interrupt
+        }
+    );
+    // The CRTC turned off by another thread: the wait ends, with success.
+    let off = [
+        (CRTC, p::ACTIVE, 0),
+        (CRTC, p::MODE_ID, 0),
+        (CONNECTOR, p::CRTC_ID, 0),
+        (PLANE, p::FB_ID, 0),
+        (PLANE, p::CRTC_ID, 0),
+    ];
+    let saved = w.env.get(ARG, size::WAIT_VBLANK);
+    w.tid = 8;
+    w.commit(MASTER, fl::ALLOW_MODESET | fl::NONBLOCK, &off, 0)
+        .unwrap();
+    w.tid = 7;
+    assert!(w.drm.take_vblank_wake());
+    let (r, _) = w
+        .call(MASTER, nr::WAIT_VBLANK, size::WAIT_VBLANK, &saved)
+        .unwrap();
+    assert_eq!(r, Outcome::Done(0));
 }

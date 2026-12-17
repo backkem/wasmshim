@@ -208,8 +208,9 @@ const fn d(size: usize, input: bool, output: bool, master: bool, render: bool) -
     }
 }
 
-/// The requests handled. The dumb-buffer requests are allowed on the render node too (where
-/// this differs from Linux: the programs run here use them there).
+/// The requests handled. The dumb-buffer requests are allowed on the render node too, a
+/// difference by the kernel's uapi documentation (which names only PRIME there): the programs
+/// run here use them there.
 pub(crate) fn def(n: u32) -> Option<Def> {
     Some(match n {
         nr::VERSION => d(size::VERSION, true, true, false, true),
@@ -367,7 +368,8 @@ pub(crate) fn object_kind(drm: &Drm, id: u32) -> Option<u32> {
     }
 }
 
-/// The properties of object `id` and their values in `st`, as `file` sees them.
+/// The properties of object `id` and their values in `st`; the atomic ones only to a client
+/// that set the atomic capability (`atomic`).
 pub(crate) fn object_props(st: &State, id: u32, atomic: bool) -> Vec<(u32, u64)> {
     let all: Vec<(u32, u64)> = match id {
         PLANE => vec![
@@ -421,11 +423,10 @@ impl Drm {
         env: &mut dyn Env,
     ) -> Result<(), Errno> {
         let fbs: Vec<u32> = self
-            .fbs
-            .iter()
-            .filter(|(_, f)| f.owner == file)
-            .map(|(&id, _)| id)
-            .collect();
+            .files
+            .get(&file)
+            .map(|f| f.fbs.iter().copied().collect())
+            .unwrap_or_default();
         let lists: [(usize, usize, &[u32]); 4] = [
             (0, 32, &fbs),
             (8, 36, &[CRTC]),
@@ -613,10 +614,14 @@ impl Drm {
         if need > have {
             return Err(Errno::EINVAL);
         }
-        if self.fbs.values().filter(|f| f.owner == file).count() >= MAX_FBS {
+        if f.fbs.len() >= MAX_FBS {
             return Err(Errno::ENOMEM);
         }
         let id = self.new_object_id()?;
+        self.file_mut(file)?.fbs.insert(id);
+        if let Some(b) = self.buffers.get_mut(&buf) {
+            b.uses = b.uses.saturating_add(1);
+        }
         self.fbs.insert(
             id,
             Fb {
@@ -692,14 +697,18 @@ impl Drm {
             _ => return Err(Errno::ENOENT),
         }
         self.remove_fb(id, now);
-        self.collect();
         Ok(())
     }
 
     /// Removes framebuffer `id`. If the plane shows it, the plane is turned off and with it the
     /// CRTC (it is the primary plane), shown at the next vblank.
     pub(crate) fn remove_fb(&mut self, id: u32, now: u64) {
-        self.fbs.remove(&id);
+        let Some(fb) = self.fbs.remove(&id) else {
+            return;
+        };
+        if let Some(f) = self.files.get_mut(&fb.owner) {
+            f.fbs.remove(&id);
+        }
         if self.state.plane_fb == id {
             let mut st = self.state;
             st.plane_fb = 0;
@@ -707,7 +716,7 @@ impl Drm {
             st.active = false;
             st.mode_blob = 0;
             st.conn_crtc = 0;
-            self.state = st;
+            self.set_state(st);
             let (at, vblank) = self.slot(now, None);
             self.pending.push_back(crate::Pending {
                 at,
@@ -715,6 +724,7 @@ impl Drm {
                 view: None,
             });
         }
+        self.drop_use(fb.buf);
     }
 
     pub(crate) fn create_blob(
@@ -727,17 +737,17 @@ impl Drm {
         if length == 0 {
             return Err(Errno::EINVAL);
         }
-        let (count, held) = self
-            .blobs
-            .values()
-            .filter(|x| x.owner == Some(file))
-            .fold((0usize, 0usize), |(n, s), x| (n + 1, s + x.data.len()));
+        let f = self.files.get(&file).ok_or(Errno::EBADF)?;
+        let (count, held) = (f.blobs.len(), f.blob_bytes);
         if count >= MAX_BLOBS || held.saturating_add(length as usize) > MAX_BLOB_BYTES {
             return Err(Errno::ENOMEM);
         }
         let mut bytes = vec![0u8; length as usize];
         env.read(data, &mut bytes).map_err(|_| Errno::EFAULT)?;
         let id = self.new_object_id()?;
+        let f = self.file_mut(file)?;
+        f.blobs.insert(id);
+        f.blob_bytes += bytes.len();
         self.blobs.insert(
             id,
             Blob {
@@ -759,7 +769,11 @@ impl Drm {
             Some(_) => return Err(Errno::EPERM),
             None => return Err(Errno::EINVAL),
         }
-        self.collect();
+        let len = blob.data.len();
+        let f = self.file_mut(file)?;
+        f.blobs.remove(&id);
+        f.blob_bytes = f.blob_bytes.saturating_sub(len);
+        self.maybe_drop_blob(id);
         Ok(())
     }
 

@@ -4,7 +4,9 @@ use wasmshim_linux_abi::Errno;
 
 use crate::kms::CRTC;
 use crate::uapi::{event, size, vblank as vb};
-use crate::{Caller, Drm, Event, FileId, OnSignal, Outcome, get32, get64, put32, put64};
+use crate::{
+    Caller, Drm, Event, FileId, OnSignal, Outcome, WaitKind, Waiter, get32, get64, put32, put64,
+};
 
 impl Drm {
     /// The time of vblank `k`: `t0 + ceil(k * den * 1e9 / num)`.
@@ -85,7 +87,33 @@ impl Drm {
     /// the current vblank. With `_DRM_VBLANK_EVENT` the call answers at once and an event
     /// (`DRM_EVENT_VBLANK`, its `user_data` the request's `signal`) is readable at the target.
     /// With the CRTC off, another CRTC, or `_DRM_VBLANK_SIGNAL`, it is `EINVAL`.
-    pub(crate) fn wait_vblank(&mut self, c: &Caller, b: &mut [u8]) -> Result<Outcome, Errno> {
+    ///
+    /// From knowledge of Linux, unchecked: a wait gives up after 3 s with `EBUSY`, and a CRTC
+    /// turned off during the wait ends it with success; both answer the vblank now.
+    pub(crate) fn wait_vblank(
+        &mut self,
+        c: &Caller,
+        arg: u64,
+        b: &mut [u8],
+    ) -> Result<Outcome, Errno> {
+        // The call run again after its wait (`Drm::ioctl` dropped any other note).
+        let give_up = match self.waiters.get(&c.tid) {
+            Some(w) => match w.kind {
+                WaitKind::Vblank { give_up } => Some(give_up),
+                WaitKind::Commit => None,
+            },
+            None => None,
+        };
+        if let Some(give_up) = give_up {
+            if !self.state.active {
+                self.vblank_reply(c.now, b);
+                return Ok(Outcome::Done(0));
+            }
+            if c.now >= give_up {
+                self.vblank_reply(c.now, b);
+                return Err(Errno::EBUSY);
+            }
+        }
         let ty = get32(b, 0);
         let allowed = vb::RELATIVE
             | vb::HIGH_CRTC_MASK
@@ -133,18 +161,38 @@ impl Drm {
             return Ok(Outcome::Done(0));
         }
         if ahead == 0 {
-            let at = self.vblank_time(k);
-            put32(b, 4, seq);
-            put64(b, 8, at / 1_000_000_000);
-            put64(b, 16, (at % 1_000_000_000) / 1000);
+            self.vblank_reply(c.now, b);
             return Ok(Outcome::Done(0));
         }
+        let give_up = give_up.unwrap_or(c.now.saturating_add(VBLANK_GIVE_UP));
+        self.waiters.insert(
+            c.tid,
+            Waiter {
+                file: c.file,
+                pc: c.pc,
+                arg,
+                until: give_up,
+                kind: WaitKind::Vblank { give_up },
+            },
+        );
         Ok(Outcome::Block {
-            until: self.vblank_time(at_k),
+            until: self.vblank_time(at_k).min(give_up),
             signal: OnSignal::Interrupt,
         })
     }
+
+    /// `WAIT_VBLANK`'s reply: the last vblank at `now`, its number and time.
+    fn vblank_reply(&self, now: u64, b: &mut [u8]) {
+        let k = self.vblank_count(now);
+        let at = self.vblank_time(k);
+        put32(b, 4, k as u32);
+        put64(b, 8, at / 1_000_000_000);
+        put64(b, 16, (at % 1_000_000_000) / 1000);
+    }
 }
+
+/// How long `WAIT_VBLANK` waits before it gives up (`EBUSY`): 3 s.
+const VBLANK_GIVE_UP: u64 = 3_000_000_000;
 
 /// Whether vblank `seq` is at or past `target` (Linux's `vblank_passed`, wrapping).
 fn passed(seq: u32, target: u32) -> bool {
