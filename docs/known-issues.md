@@ -39,6 +39,8 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   `ESPIPE`.
 - **`setsockopt` with a length above four bytes** for an integer option is accepted and not
   stored; **`getsockopt(SO_ERROR)`** clears the error before it checks the length.
+- **Pipes, sockets and message queues take no record lock** (`EBADF`; `flock` does nothing): on
+  Linux each has an inode of its own to lock.
 - **`SO_ATTACH_FILTER`** (a classic BPF filter on a socket) is accepted and ignored: the socket
   gets every packet the filter would have dropped. With the `bpf` feature, `SO_ATTACH_BPF` is
   refused instead ([design/bpf.md](design/bpf.md#attaching)).

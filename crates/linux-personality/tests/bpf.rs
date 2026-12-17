@@ -342,3 +342,27 @@ fn the_kernels_limit_bounds_the_objects() {
         g.exit(0);
     });
 }
+
+/// A map's descriptor takes record locks on the one anonymous inode: a loader that locks the
+/// range of a map's id through one descriptor meets another's lock on that range.
+#[cfg(feature = "bpf")]
+#[test]
+fn map_descriptors_take_locks_on_one_anonymous_inode() {
+    const F_OFD_SETLK: u64 = 37;
+    run(|g| {
+        let (m, n) = (array(g, 1), array(g, 1));
+        let mut l = [0u8; 32];
+        l[..2].copy_from_slice(&1u16.to_le_bytes());
+        l[8..16].copy_from_slice(&7u64.to_le_bytes());
+        l[16..24].copy_from_slice(&1u64.to_le_bytes());
+        let l = g.put(&l);
+        assert_eq!(g.syscall(Sysno::fcntl, &[m as u64, F_OFD_SETLK, l]), 0);
+        assert_eq!(
+            g.syscall(Sysno::fcntl, &[n as u64, F_OFD_SETLK, l]),
+            -EAGAIN
+        );
+        g.close(m);
+        assert_eq!(g.syscall(Sysno::fcntl, &[n as u64, F_OFD_SETLK, l]), 0);
+        g.exit(0);
+    });
+}

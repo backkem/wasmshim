@@ -26,10 +26,28 @@ pub(crate) fn description_id(file: &FileRef) -> usize {
     Rc::as_ptr(file) as *const u8 as usize
 }
 
+/// The one anonymous inode every descriptor without a file of its own shares (eventfd, timerfd,
+/// epoll, signalfd, pidfd, userfaultfd, inotify, a sync file, a bpf(2) object), as Linux's
+/// `anon_inode_getfd` gives them all one inode: a lock through one meets a lock through any other
+/// on the same range. No inode of the file system has this number.
+const ANON_INO: u64 = u64::MAX;
+
 impl Kernel {
+    /// The inode a lock on `file` is taken on: its own, or the anonymous one.
     fn lockable_ino(file: &FileRef) -> Option<u64> {
         match file.borrow().kind {
             FileKind::Inode { ino, .. } => Some(ino),
+            FileKind::EventFd(_)
+            | FileKind::TimerFd(_)
+            | FileKind::Epoll(_)
+            | FileKind::SignalFd(_)
+            | FileKind::PidFd { .. }
+            | FileKind::Userfaultfd(_)
+            | FileKind::Inotify(_) => Some(ANON_INO),
+            #[cfg(feature = "drm")]
+            FileKind::SyncFile { .. } => Some(ANON_INO),
+            #[cfg(feature = "bpf")]
+            FileKind::Bpf { .. } => Some(ANON_INO),
             _ => None,
         }
     }
@@ -73,6 +91,8 @@ impl Kernel {
         let base: i64 = match whence as u64 {
             seek::SEEK_SET => 0,
             seek::SEEK_CUR => file.borrow().offset as i64,
+            // The anonymous inode is empty.
+            seek::SEEK_END if ino == ANON_INO => 0,
             seek::SEEK_END => self.vfs.size(ino) as i64,
             _ => return Err(Errno::EINVAL),
         };

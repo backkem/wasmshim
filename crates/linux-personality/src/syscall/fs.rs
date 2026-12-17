@@ -2639,13 +2639,14 @@ impl Kernel {
         if std::rc::Rc::strong_count(file) != 1 {
             return;
         }
+        // Its OFD and `flock` locks go, on its inode or the anonymous one.
+        self.locks_description_closed(file);
         let kind = file.borrow().kind.clone();
         match kind {
             FileKind::Inode { ino, device, .. } => {
                 // Its mount is forgotten, if it was the last use, once the inode is released
                 // (`reap_dirs`).
                 self.unhold_mount(file);
-                self.locks_description_closed(file);
                 let wrote = file.borrow().flags & open::O_ACCMODE != open::O_RDONLY;
                 let path_only = file.borrow().flags & open::O_PATH != 0;
                 if !path_only {

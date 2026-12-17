@@ -499,3 +499,61 @@ fn the_mount_table_s_changes_are_polled() {
         assert_eq!(epoll_wait(g, ep, 0), (1, vec![(EPOLLPRI | EPOLLERR, 8)]));
     });
 }
+
+/// Descriptors without a file of their own share one anonymous inode, as Linux's do: a lock
+/// through one eventfd meets a lock through another on the same range, and `flock` likewise.
+#[test]
+fn anonymous_descriptors_share_one_inode_for_locks() {
+    const F_GETLK: u64 = 5;
+    const F_SETLK: u64 = 6;
+    const F_OFD_GETLK: u64 = 36;
+    const F_OFD_SETLK: u64 = 37;
+    const F_WRLCK: u16 = 1;
+    const F_UNLCK: u16 = 2;
+    const LOCK_EX: u64 = 2;
+    const LOCK_NB: u64 = 4;
+    const LOCK_UN: u64 = 8;
+    // A `struct flock`: type, whence SEEK_SET, start, len, pid 0.
+    fn flock_at(g: &mut Guest, ltype: u16, start: u64, len: u64) -> u64 {
+        let mut b = [0u8; 32];
+        b[..2].copy_from_slice(&ltype.to_le_bytes());
+        b[8..16].copy_from_slice(&start.to_le_bytes());
+        b[16..24].copy_from_slice(&len.to_le_bytes());
+        g.put(&b)
+    }
+    run(|g| {
+        let a = g.syscall(Sysno::eventfd2, &[0, 0]);
+        let b = g.syscall(Sysno::eventfd2, &[0, 0]);
+        let fcntl = |g: &mut Guest, fd: i64, cmd: u64, l: u64| {
+            g.syscall(Sysno::fcntl, &[fd as u64, cmd, l])
+        };
+        let five = flock_at(g, F_WRLCK, 5, 1);
+        assert_eq!(fcntl(g, a, F_OFD_SETLK, five), 0);
+        assert_eq!(fcntl(g, b, F_OFD_SETLK, five), -EAGAIN);
+        let six = flock_at(g, F_WRLCK, 6, 1);
+        assert_eq!(fcntl(g, b, F_OFD_SETLK, six), 0);
+        // F_OFD_GETLK through the other names the holder's range, pid -1.
+        let q = flock_at(g, F_WRLCK, 0, 0);
+        assert_eq!(fcntl(g, b, F_OFD_GETLK, q), 0);
+        assert_eq!(g.u64_at(q + 8), 5);
+        assert_eq!(g.u64_at(q + 24) as u32 as i32, -1);
+        // A process's own POSIX lock is the process's: it meets the OFD lock all the same.
+        assert_eq!(fcntl(g, a, F_SETLK, six), -EAGAIN);
+        let seven = flock_at(g, F_WRLCK, 7, 1);
+        assert_eq!(fcntl(g, a, F_GETLK, seven), 0);
+        let free = flock_at(g, F_UNLCK, 5, 1);
+        assert_eq!(fcntl(g, a, F_OFD_SETLK, free), 0);
+        assert_eq!(fcntl(g, b, F_OFD_SETLK, five), 0);
+        // flock: one inode, so the second description's exclusive lock waits.
+        let c = g.syscall(Sysno::eventfd2, &[0, 0]);
+        let d = g.syscall(Sysno::eventfd2, &[0, 0]);
+        assert_eq!(g.syscall(Sysno::flock, &[c as u64, LOCK_EX | LOCK_NB]), 0);
+        assert_eq!(
+            g.syscall(Sysno::flock, &[d as u64, LOCK_EX | LOCK_NB]),
+            -EAGAIN
+        );
+        assert_eq!(g.syscall(Sysno::flock, &[c as u64, LOCK_UN]), 0);
+        assert_eq!(g.syscall(Sysno::flock, &[d as u64, LOCK_EX | LOCK_NB]), 0);
+        g.exit(0);
+    });
+}

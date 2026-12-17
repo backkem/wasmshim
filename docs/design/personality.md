@@ -269,7 +269,11 @@ needs an execute bit: a process without `CAP_DAC_OVERRIDE` reads and writes what
 File locks (POSIX, open-file-description and `flock`), inotify (synthesised from VFS events, exact
 and delivered before the writing syscall returns), extended attributes in the `user.`, `trusted.`
 and `security.` namespaces, and `MAP_SHARED` file mappings with a page cache shared with
-`read`/`write` are implemented.
+`read`/`write` are implemented. Locks are taken on a file's inode; a descriptor without a file of its
+own (eventfd, timerfd, epoll, signalfd, pidfd, userfaultfd, inotify, a sync file, a bpf(2) object)
+takes them on the one anonymous inode they all share, as Linux's `anon_inode_getfd` gives them
+one, so a lock through one meets a lock through another on the same range. Pipes and sockets,
+which have inodes of their own on Linux, take none (`EBADF`; `flock` does nothing).
 
 ## The display (`drm`)
 
