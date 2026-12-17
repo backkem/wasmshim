@@ -232,6 +232,8 @@ impl Kernel {
                     _ => return Err(Errno::ENODEV),
                 });
             }
+            #[cfg(feature = "bpf")]
+            FileKind::Bpf { obj } => return Err(self.bpf.mmap(obj)),
             #[cfg(feature = "binder")]
             FileKind::Binder { id, .. } => {
                 self.binder_mmap_check(tid, &file, id, prot_)?;

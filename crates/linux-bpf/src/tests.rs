@@ -689,6 +689,22 @@ fn storage_maps_need_their_types() {
         .u32(52, 1)
         .u32(56, 1);
     w.call(cmd::MAP_CREATE, &a.0).unwrap();
+    let storage = |flags: u32| {
+        Attr8::new(72)
+            .u32(0, 24)
+            .u32(4, 4)
+            .u32(8, 4)
+            .u32(16, flags)
+            .u32(48, b)
+            .u32(52, 1)
+            .u32(56, 1)
+    };
+    // `BPF_F_CLONE` is taken (gk), `BPF_F_MMAPABLE` is not.
+    w.call(cmd::MAP_CREATE, &storage(1 | 512).0).unwrap();
+    assert_eq!(
+        w.call(cmd::MAP_CREATE, &storage(1 | 1024).0),
+        Err(Errno::EINVAL)
+    );
     let bad = a.u32(56, 2);
     assert_eq!(w.call(cmd::MAP_CREATE, &bad.0), Err(Errno::EINVAL));
 }
@@ -699,7 +715,7 @@ fn a_frozen_map_and_a_read_only_one_refuse_writes() {
     let fd = w.map(2, 4, 4, 1, 0).unwrap();
     let a = Attr8::new(4).u32(0, fd);
     w.call(cmd::MAP_FREEZE, &a.0).unwrap();
-    assert_eq!(w.call(cmd::MAP_FREEZE, &a.0), Err(Errno::EBUSY));
+    assert_eq!(w.call(cmd::MAP_FREEZE, &a.0), Err(Errno::EPERM));
     assert_eq!(w.update(fd, &[0; 4], &[1; 4], 0), Err(Errno::EPERM));
     let ro = w.map(2, 4, 4, 1, F_RDONLY).unwrap();
     assert_eq!(w.update(ro, &[0; 4], &[1; 4], 0), Err(Errno::EPERM));

@@ -138,6 +138,8 @@ const ZERO_SEED: u32 = 64;
 const RDONLY_PROG: u32 = 128;
 /// `BPF_F_WRONLY_PROG`.
 const WRONLY_PROG: u32 = 256;
+/// `BPF_F_CLONE`: a socket's storage is cloned with the socket.
+const CLONE: u32 = 512;
 /// `BPF_F_MMAPABLE`.
 pub(crate) const MMAPABLE: u32 = 1024;
 /// The access flags every type takes.
@@ -265,7 +267,7 @@ impl Map {
                     && v > 0
                     && n == 0
                     && f & NO_PREALLOC != 0
-                    && flags_ok(NO_PREALLOC)
+                    && flags_ok(NO_PREALLOC | CLONE)
                     && req.btf_key != 0
                     && req.btf_value != 0
             }

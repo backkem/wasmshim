@@ -80,7 +80,11 @@ end. One longer must be zero past it, or the call is `E2BIG`. So is one past a p
 - **Ring buffer:** made and held. Its element calls are `EINVAL`, as Linux's are for a ring buffer.
 - **Kernel log:** the first map of each held type made says so there, once: "bpf: a map of type N
   (name) was created; its elements can't be used here".
-- **`mmap` of any map:** `ENODEV`.
+- **`mmap`:** an array made without `BPF_F_MMAPABLE` `EINVAL`, as Linux; every other map (a ring
+  buffer, an mmapable array) and every program and BTF `ENODEV`. Linux maps a ring buffer's pages
+  and an mmapable array.
+- **`poll`:** a map other than a ring buffer reports `EPOLLERR`, as Linux; a ring buffer nothing,
+  since nothing ever writes one.
 - **Every other type:** `EINVAL`, as unknown.
 
 ### Programs
@@ -113,7 +117,8 @@ records of 16 bytes with jump targets and map references resolved. Its size is w
 - `net.core.bpf_jit_enable` reads 1 and refuses 0 (`EINVAL`), as a kernel that always
   translates does.
 - `jited_prog_insns` and `xlated_prog_insns` give their lengths and no bytes: Linux's answer to
-  a caller that may not see raw kernel addresses.
+  a caller that may not see raw kernel addresses. Linux 6.12 gives root the bytes of both at
+  `kernel.kptr_restrict` 0 and 1, and the instructions (`xlated`) at 2 as well.
 - A caller without `CAP_BPF` (or `CAP_SYS_ADMIN`) gets the lengths as 0 (gk).
 - The translation is not saved in a checkpoint. It is made again on restore, which also checks
   what was loaded.
@@ -137,7 +142,7 @@ yet: no program is attached anywhere.** So:
   sticky bit. `/proc/mounts` shows the option when it is not 0777. `statfs` gives
   `BPF_FS_MAGIC`.
 - It holds directories, symbolic links and pins. Making any other file there is refused:
-  `open(O_CREAT)` with `EACCES`, `mknod` with `EPERM`.
+  `open(O_CREAT)` and `mknod` with `EACCES`.
 - A pin is a regular file of mode 0600 less the umask. Opening it is `EIO`; `O_PATH` works.
   Renaming it keeps it.
 - `OBJ_PIN`:
@@ -168,8 +173,8 @@ A descriptor of an object:
   socket filters and cgroup skb programs.
 - Network program types also need `CAP_NET_ADMIN`, tracing ones `CAP_PERFMON`. BTF needs
   `CAP_BPF`, and the id commands `CAP_SYS_ADMIN`.
-- `net.core.bpf_jit_kallsyms` takes 0 and 1. No symbol is listed either way: there is no
-  `/proc/kallsyms`.
+- `net.core.bpf_jit_kallsyms` is 1 at boot and takes 0 and 1. No symbol is listed either way:
+  there is no `/proc/kallsyms`. `net.core.bpf_jit_harden` is not there.
 - With SELinux (both features), the class `bpf`:
   - `map_create` and `prog_load`: the caller against itself;
   - `map_read` and `map_write` (as asked) for a map, `prog_run` for a program: whenever a
@@ -211,9 +216,11 @@ not a fresh machine's.
 
 - No program runs, and no attach is taken (above). A program is checked for structure, not
   verified.
-- The held map types' elements, and `mmap` of a map.
-- `poll` of a descriptor answers as a file that is always ready (gk: Linux's for a map other than
-  a ring buffer is an error).
+- The held map types' elements, and `mmap` of a ring buffer or an mmapable array.
+- One possible CPU: a per-CPU value has one slot.
+- A pin's mode is kept and not enforced, as no file's is here: an ordinary user's `OBJ_GET` of a
+  pin of mode 0644 without `BPF_F_RDONLY` is given a descriptor, where Linux says `EACCES`.
+- A hash is walked in the order of its keys' bytes.
 - `/proc/<pid>/fdinfo` does not exist.
 - `BPF_F_PATH_FD`, `fd_array` and the index forms of a map reference, `syscall` programs, BPF
   tokens and links are not here (`EINVAL`).
@@ -233,7 +240,25 @@ the crate's documentation:
 - the creation rules of each map type;
 - the expected attach types;
 - the capability each command needs;
-- which commands `unprivileged_bpf_disabled` holds back;
 - the program tag's hash;
 - the id ranges;
 - the SELinux hooks.
+
+### Checked against Linux
+
+A probe of these calls, run as root and as an ordinary user on Linux 6.12 (Debian, arm64) and
+here, answers the same in all but the lines this note names as different:
+
+- the attribute's size rules;
+- each map command on arrays, per-CPU arrays and hashes, and the creation of a ring buffer;
+- the refusals of malformed programs and a map reference that names no map;
+- a program's description;
+- BTF;
+- the bpf file system: pins, `OBJ_GET`, `statfs`, the mount's mode, a rename and a symbolic link;
+- the descriptors' `read`, `write`, `lseek`, close-on-exec, name and `poll`;
+- `kernel.unprivileged_bpf_disabled`: which commands an ordinary user is refused at 2, 0 and 1,
+  the values it takes, and 1 kept once written;
+- record locks on two descriptors of maps and of eventfds, on the same range.
+
+What it could not check, because Linux runs or attaches the program, are the attaches, a test run
+and the raw tracepoint.

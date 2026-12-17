@@ -190,8 +190,8 @@ fn a_map_is_pinned_got_again_and_let_go() {
         );
         let p = g.cstr("/sys/fs/bpf/n");
         assert_eq!(
-            g.syscall(Sysno::mknodat, &[AT_FDCWD as u64, p, 0o10644, 0]),
-            -EPERM
+            g.syscall(Sysno::mknodat, &[AT_FDCWD as u64, p, 0o100644, 0]),
+            -EACCES
         );
         assert_eq!(g.symlink("net/m", "/sys/fs/bpf/l"), 0);
 
@@ -312,7 +312,7 @@ fn the_settings_under_proc_sys() {
         assert_eq!(read_text(g, k), "0\n");
         assert_eq!(write_text(g, k, "1\n"), 2);
         assert_eq!(write_text(g, k, "0\n"), -EPERM);
-        assert_eq!(read_text(g, "/proc/sys/net/core/bpf_jit_kallsyms"), "0\n");
+        assert_eq!(read_text(g, "/proc/sys/net/core/bpf_jit_kallsyms"), "1\n");
         assert!(read_text(g, "/proc/filesystems").contains("nodev\tbpf\n"));
         assert!(g.stat("/sys/fs/bpf").1.mode & 0o040000 != 0);
         g.exit(0);

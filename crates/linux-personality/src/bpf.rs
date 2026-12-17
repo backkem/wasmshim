@@ -235,14 +235,13 @@ impl Kernel {
     }
 
     /// A bpf file system takes directories, symbolic links and pins, and no other file: a
-    /// regular file made by `open(O_CREAT)` is `EACCES`, a node made by `mknod` `EPERM` (gk:
-    /// its directories have no `create` and no `mknod`). A name that exists is the caller's to
-    /// answer for.
-    pub(crate) fn bpffs_may_create(&self, dir: Ino, name: &[u8], open: bool) -> Result<(), Errno> {
+    /// regular file made by `open(O_CREAT)` or a node made by `mknod` is `EACCES` (as Linux 6.12
+    /// answers). A name that exists is the caller's to answer for.
+    pub(crate) fn bpffs_may_create(&self, dir: Ino, name: &[u8]) -> Result<(), Errno> {
         if !self.on_bpffs(dir) || self.vfs.lookup(dir, name).is_ok() {
             return Ok(());
         }
-        Err(if open { Errno::EACCES } else { Errno::EPERM })
+        Err(Errno::EACCES)
     }
 
     /// Lets go of the objects of pins whose last name went.

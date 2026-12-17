@@ -1184,7 +1184,7 @@ impl Kernel {
                 #[cfg(feature = "binder")]
                 self.binderfs_may_create(parent, &name, true)?;
                 #[cfg(feature = "bpf")]
-                self.bpffs_may_create(parent, &name, true)?;
+                self.bpffs_may_create(parent, &name)?;
                 let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
                 created = true;
                 #[cfg(feature = "selinux")]
@@ -2030,7 +2030,7 @@ impl Kernel {
         let rdev = crate::vfs::decode_dev(dev as u32);
         let dir = parent.ino;
         #[cfg(feature = "bpf")]
-        self.bpffs_may_create(dir, &name, false)?;
+        self.bpffs_may_create(dir, &name)?;
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
         let perm = (kind as u32) & !self.umask_of(tid) & 0o7777;

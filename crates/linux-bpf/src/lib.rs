@@ -346,7 +346,7 @@ impl Bpf {
             used: 0,
             cpus: cpus.clamp(1, 1024),
             unprivileged_disabled: 2,
-            jit_kallsyms: 0,
+            jit_kallsyms: 1,
             noted: 0,
             notes: Vec::new(),
         }
@@ -408,6 +408,32 @@ impl Bpf {
         match attach::admit(&attach::Point::Socket { reuseport }, ty) {
             Ok(()) => Errno::EOPNOTSUPP,
             Err(e) => e,
+        }
+    }
+
+    /// What `poll` reports for a descriptor of `obj`, as Linux's `EPOLL*` bits: a map that is
+    /// not a ring buffer `EPOLLERR` (it has no `poll`), a ring buffer nothing (nothing ever
+    /// writes it), a program or BTF what a file without `poll` reports.
+    pub fn poll(&self, obj: ObjId) -> u32 {
+        const EPOLLIN: u32 = 0x1;
+        const EPOLLOUT: u32 = 0x4;
+        const EPOLLERR: u32 = 0x8;
+        const EPOLLRDNORM: u32 = 0x40;
+        const EPOLLWRNORM: u32 = 0x100;
+        match self.map(obj) {
+            Some(m) if m.ty == map::MapType::Ringbuf => 0,
+            Some(_) => EPOLLERR,
+            None => EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM,
+        }
+    }
+
+    /// Why `mmap` of a descriptor of `obj` is refused: an array made without `BPF_F_MMAPABLE`
+    /// `EINVAL`, as Linux; every other map and object `ENODEV`, since no map's memory is
+    /// shared here (Linux maps a ring buffer and an mmapable array).
+    pub fn mmap(&self, obj: ObjId) -> Errno {
+        match self.map(obj) {
+            Some(m) if m.ty == map::MapType::Array && m.flags & map::MMAPABLE == 0 => Errno::EINVAL,
+            _ => Errno::ENODEV,
         }
     }
 
@@ -775,8 +801,10 @@ impl Bpf {
             return Err(Errno::EPERM);
         }
         let m = self.map_mut(h.obj).ok_or(Errno::EINVAL)?;
+        // A map frozen once refuses a second freeze as it refuses a write (`EPERM`, as Linux 6.12
+        // answers).
         if m.frozen {
-            return Err(Errno::EBUSY);
+            return Err(Errno::EPERM);
         }
         m.frozen = true;
         Ok(Outcome::Value(0))
@@ -825,10 +853,8 @@ impl Bpf {
         }
         let log = attr::Log::new(req.log_buf, req.log_size, req.log_level)?;
         let license = read_license(env, req.license)?;
-        if req.insn_cnt == 0 {
-            return Err(Errno::EINVAL);
-        }
-        if req.insn_cnt > prog::MAX_INSNS {
+        // No instructions is `E2BIG`, as Linux 6.12 answers.
+        if req.insn_cnt == 0 || req.insn_cnt > prog::MAX_INSNS {
             return Err(Errno::E2BIG);
         }
         let expected_attach = req.expected_attach(ty)?;
@@ -975,7 +1001,8 @@ impl Bpf {
         if a.u32(12) != 0 || a.u32(16) != 0 {
             return Err(Errno::EINVAL);
         }
-        let h = env.object(a.u32(8))?;
+        // A descriptor that is not open is `EINVAL` here, as Linux 6.12 answers.
+        let h = env.object(a.u32(8)).map_err(|_| Errno::EINVAL)?;
         self.kind_of(h.obj).ok_or(Errno::EINVAL)?;
         let path = env.read_path(a.u64(0))?;
         Ok(Outcome::Pin { obj: h.obj, path })
