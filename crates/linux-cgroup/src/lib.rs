@@ -27,10 +27,10 @@
 //!   ([`Hierarchy::set_meta`]); enforcing them is not this crate's.
 //! * Bytes for a checkpoint ([`Hierarchy::encode`]), read back as untrusted
 //!   ([`Hierarchy::decode`]).
-//!
 //! * Freezing: `cgroup.freeze` freezes a group and every group below it; `cgroup.events`
-//!   says `frozen` ([`Hierarchy::frozen`], [`Hierarchy::task_frozen`]). Stopping the frozen
-//!   threads is the personality's.
+//!   says `frozen` ([`Hierarchy::frozen`], [`Hierarchy::task_frozen`]). Each group keeps whether
+//!   it is frozen, so asking costs no walk; a write changes the groups below it as far as their
+//!   state changes. Stopping the frozen threads is the personality's.
 //!
 //! Not here: `cgroup.max.depth`, `cgroup.max.descendants`,
 //! renaming a group, threaded groups, every other controller and its files.
@@ -290,6 +290,9 @@ struct Group {
     pids_events_local_max: u64,
     /// `cgroup.freeze`: the group asks to be frozen.
     freeze: bool,
+    /// Whether the group is frozen: its own `freeze` or its parent's `frozen`. Kept, never
+    /// encoded: a write changes it down the subtree, `mkdir` takes the parent's.
+    frozen: bool,
     /// The group's processes.
     procs: BTreeSet<u32>,
     /// The number of threads in the group.
@@ -312,6 +315,7 @@ impl Group {
             pids_events_max: 0,
             pids_events_local_max: 0,
             freeze: false,
+            frozen: false,
             procs: BTreeSet::new(),
             threads: 0,
             subtree_tasks: 0,
@@ -485,17 +489,7 @@ impl Hierarchy {
 
     /// Whether `g` is frozen: by its own `cgroup.freeze` or an ancestor's.
     pub fn frozen(&self, g: GroupId) -> bool {
-        let mut at = Some(g);
-        while let Some(h) = at {
-            let Some(group) = self.groups.get(&h) else {
-                return false;
-            };
-            if group.freeze {
-                return true;
-            }
-            at = group.parent;
-        }
-        false
+        self.groups.get(&g).is_some_and(|group| group.frozen)
     }
 
     /// Whether any group is frozen: a test of one number, for a caller that asks often.
@@ -513,26 +507,34 @@ impl Hierarchy {
     /// `cgroup.freeze` of `g` set to `freeze`, noting each group of the subtree whose
     /// `frozen` changes.
     fn set_freeze(&mut self, g: GroupId, freeze: bool) {
-        let mut subtree = Vec::new();
+        let Some(group) = self.groups.get_mut(&g) else {
+            return;
+        };
+        match (group.freeze, freeze) {
+            (false, true) => self.freezing += 1,
+            (true, false) => self.freezing -= 1,
+            _ => {}
+        }
+        group.freeze = freeze;
+        // Down the subtree, as far as the state changes: below a group whose `frozen` stays,
+        // nothing changes. Each group is visited once.
         let mut stack = Vec::from([g]);
         while let Some(at) = stack.pop() {
-            if let Some(group) = self.groups.get(&at) {
-                subtree.push((at, self.frozen(at)));
-                stack.extend(group.children.values().copied());
+            let above = self
+                .groups
+                .get(&at)
+                .and_then(|group| group.parent)
+                .is_some_and(|p| self.frozen(p));
+            let Some(group) = self.groups.get_mut(&at) else {
+                continue;
+            };
+            let frozen = group.freeze || above;
+            if frozen == group.frozen {
+                continue;
             }
-        }
-        if let Some(group) = self.groups.get_mut(&g) {
-            match (group.freeze, freeze) {
-                (false, true) => self.freezing += 1,
-                (true, false) => self.freezing -= 1,
-                _ => {}
-            }
-            group.freeze = freeze;
-        }
-        for (at, before) in subtree {
-            if self.frozen(at) != before {
-                self.changes.insert((at, File::Events));
-            }
+            group.frozen = frozen;
+            stack.extend(group.children.values().copied());
+            self.changes.insert((at, File::Events));
         }
     }
 
@@ -566,8 +568,9 @@ impl Hierarchy {
         }
         let id = GroupId(self.next);
         self.next += 1;
-        self.groups
-            .insert(id, Group::new(Some(parent), name.to_vec()));
+        let mut group = Group::new(Some(parent), name.to_vec());
+        group.frozen = self.frozen(parent);
+        self.groups.insert(id, group);
         if let Some(p) = self.groups.get_mut(&parent) {
             p.children.insert(name.to_vec(), id);
         }
@@ -1213,6 +1216,8 @@ impl Hierarchy {
                 }
             }
             h.freezing += u32::from(g.freeze);
+            // The parent came first, so its state is known.
+            g.frozen = g.freeze || parent.is_some_and(|p| h.frozen(p));
             h.groups.insert(GroupId(id), g);
         }
         if !h.groups.contains_key(&GroupId::ROOT) {

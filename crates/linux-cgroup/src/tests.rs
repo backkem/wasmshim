@@ -60,6 +60,14 @@ fn check(h: &Hierarchy) {
     assert_eq!(h.any_frozen(), freezing != 0);
     for (&id, g) in &h.groups {
         assert!(id.0 < h.next);
+        // The kept state is the walk to the root.
+        let mut walk = false;
+        let mut at = Some(id);
+        while let Some(a) = at {
+            walk |= h.groups[&a].freeze;
+            at = h.groups[&a].parent;
+        }
+        assert_eq!(g.frozen, walk, "the frozen state of {id:?}");
         // The tree: a parent below the child's id, listing the child under its name.
         match g.parent {
             None => assert_eq!(id, GroupId::ROOT),
@@ -1010,4 +1018,29 @@ fn an_owner_on_every_file_round_trips() {
     let back = Hierarchy::decode(&bytes).unwrap();
     assert_eq!(back, h);
     assert_eq!(back.encode(), bytes);
+}
+
+/// A chain as deep as the hierarchy allows: a freeze at its top reaches its bottom, a group
+/// made below it is frozen at once, and a thaw reaches every group again.
+#[test]
+fn a_freeze_reaches_the_bottom_of_the_deepest_chain() {
+    let mut h = Hierarchy::new();
+    let mut chain = Vec::from([GroupId::ROOT]);
+    while let Ok(g) = h.mkdir(*chain.last().unwrap(), b"g") {
+        chain.push(g);
+    }
+    assert_eq!(chain.len(), MAX_GROUPS);
+    let top = chain[1];
+    assert_eq!(h.write(top, File::Freeze, b"1"), Ok(Command::Done));
+    assert!(chain[1..].iter().all(|&g| h.frozen(g)));
+    assert!(!h.frozen(GroupId::ROOT));
+    let changed = h.take_changes();
+    assert_eq!(changed.len(), MAX_GROUPS - 1, "each group's events, once");
+    h.rmdir(*chain.last().unwrap()).unwrap();
+    let again = h.mkdir(chain[chain.len() - 2], b"g").unwrap();
+    assert!(h.frozen(again));
+    assert_eq!(h.write(top, File::Freeze, b"0"), Ok(Command::Done));
+    assert!(chain.iter().all(|&g| !h.frozen(g)));
+    assert!(!h.frozen(again));
+    check(&h);
 }
