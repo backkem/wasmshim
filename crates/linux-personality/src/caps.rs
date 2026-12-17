@@ -110,12 +110,14 @@ impl Kernel {
     }
 
     /// What an `execve` of inode `ino` by thread `caller` of process `pid` runs with (the first
-    /// program, `caller` `None`, starts from the first thread's sets).
+    /// program, `caller` `None`, starts from the first thread's sets); `nosuid`: the file's
+    /// mount is `nosuid`.
     pub(crate) fn exec_creds(
         &self,
         caller: Option<Tid>,
         pid: Pid,
         ino: Ino,
+        nosuid: bool,
     ) -> Result<ExecCreds, Errno> {
         let (old_caps, nnp) = match caller.and_then(|t| self.core.tasks.get(&t)) {
             Some(t) => (t.caps, t.no_new_privs),
@@ -127,11 +129,21 @@ impl Kernel {
             .map(|p| p.creds.clone())
             .unwrap_or_default();
         let inode = self.vfs.inode(ino);
+        // On a `nosuid` mount neither the set-ID bits nor the file's capabilities count
+        // (`mnt_may_suid`).
         let file = ExecFile {
-            mode: inode.mode,
+            mode: if nosuid {
+                inode.mode & !(S_ISUID | S_ISGID)
+            } else {
+                inode.mode
+            },
             uid: inode.uid,
             gid: inode.gid,
-            caps: inode.xattrs.get(XATTR_NAME_CAPS).map(Vec::as_slice),
+            caps: if nosuid {
+                None
+            } else {
+                inode.xattrs.get(XATTR_NAME_CAPS).map(Vec::as_slice)
+            },
         };
         let e = wasmshim_linux_capability::exec(&old_caps, &ids(&old), nnp, &file)?;
         let [ruid, euid, suid, fsuid] = e.ids.uid;

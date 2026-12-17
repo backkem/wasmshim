@@ -773,3 +773,83 @@ fn a_write_takes_privileges_away() {
         });
     });
 }
+
+/// On a `nosuid` mount a program's set-user-ID and set-group-ID bits and its file capabilities
+/// count for nothing at `execve` (mount(2), `MS_NOSUID`); the same file elsewhere keeps them.
+#[test]
+fn a_nosuid_mount_gives_no_privileges() {
+    const O_WRONLY: u64 = 1;
+    const O_CREAT: u64 = 0o100;
+    const MS_NOSUID: u64 = 2;
+    run(|g| {
+        let program = {
+            let fd = g.open(PROGRAM, O_RDONLY);
+            let mut out = Vec::new();
+            loop {
+                let chunk = g.read_vec(fd, 65536);
+                if chunk.is_empty() {
+                    break;
+                }
+                out.extend(chunk);
+            }
+            g.close(fd);
+            out
+        };
+        let boot = bit(CAP_SYS_BOOT);
+        for (dir, flags) in [("/plain", 0), ("/nosuid", MS_NOSUID)] {
+            assert_eq!(g.mkdir(dir, 0o755), 0);
+            let (s, t, ty) = (g.cstr("x"), g.cstr(dir), g.cstr("tmpfs"));
+            assert_eq!(g.syscall(Sysno::mount, &[s, t, ty, flags, 0]), 0);
+            for (name, mode, xattr) in [("suid", 0o6755, false), ("fcaps", 0o755, true)] {
+                let path = format!("{dir}/{name}");
+                let fd = g.openat(-100, &path, O_WRONLY | O_CREAT, 0o755);
+                assert!(fd >= 0);
+                assert_eq!(g.write_all(fd, &program), program.len() as i64);
+                g.close(fd);
+                let p = g.cstr(&path);
+                assert_eq!(
+                    g.syscall(Sysno::fchmodat, &[AT_FDCWD as u64, p, mode, 0]),
+                    0
+                );
+                if xattr {
+                    let v = vfs_caps(true, boot, 0);
+                    assert_eq!(setxattr(g, &path, "security.capability", &v), 0);
+                }
+            }
+        }
+        for (dir, gains) in [("/plain", true), ("/nosuid", false)] {
+            let suid = format!("{dir}/suid");
+            in_child(g, move |g| {
+                assert_eq!(g.syscall(Sysno::setresgid, &[1000, 1000, 1000]), 0);
+                assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+                let path = suid.clone();
+                g.execve(&path, &[&path], move |g| {
+                    let ids = if gains {
+                        [1000, 0, 0]
+                    } else {
+                        [1000, 1000, 1000]
+                    };
+                    assert_eq!(resuid(g), ids, "{suid}");
+                    let (p, e, s) = (g.alloc(4), g.alloc(4), g.alloc(4));
+                    assert_eq!(g.syscall(Sysno::getresgid, &[p, e, s]), 0);
+                    assert_eq!(g.u32_at(e), if gains { 0 } else { 1000 });
+                    let want = if gains { FULL } else { 0 };
+                    assert_eq!(caps(g), [want, want, 0]);
+                    assert_eq!(auxv(g, AT_SECURE), u64::from(gains));
+                    g.exit(0);
+                });
+            });
+            let fcaps = format!("{dir}/fcaps");
+            in_child(g, move |g| {
+                assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+                let path = fcaps.clone();
+                g.execve(&path, &[&path], move |g| {
+                    let want = if gains { boot } else { 0 };
+                    assert_eq!(caps(g), [want, want, 0], "{fcaps}");
+                    assert_eq!(auxv(g, AT_SECURE), u64::from(gains));
+                    g.exit(0);
+                });
+            });
+        }
+    });
+}

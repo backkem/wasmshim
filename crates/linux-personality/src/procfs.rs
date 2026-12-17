@@ -714,8 +714,11 @@ impl Kernel {
                 let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
                 // The thread's sets, or for a process the first live thread's.
                 let caps_of = t.or_else(|| p.threads.first().and_then(|f| self.core.tasks.get(f)));
-                let (caps, nnp) = caps_of.map_or((crate::caps::Caps::NONE, false), |t| (t.caps, t.no_new_privs));
-                let (sc_mode, sc_filters) = caps_of.map_or((0, 0), |t| (t.seccomp.mode(), t.seccomp.filters()));
+                let (caps, nnp) = caps_of.map_or((crate::caps::Caps::NONE, false), |t| {
+                    (t.caps, t.no_new_privs)
+                });
+                let (sc_mode, sc_filters) =
+                    caps_of.map_or((0, 0), |t| (t.seccomp.mode(), t.seccomp.filters()));
                 let mut s = String::new();
                 let _ = write!(
                     s,

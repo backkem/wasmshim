@@ -119,10 +119,10 @@ for writing, as its superblock's is. `noexec`: a program, script or interpreter 
 is not run (execve(2): `EACCES`), `access(2)` asking `X_OK` of a regular file there is `EACCES`,
 and its files are not mapped executable (mmap(2): `EPERM`); `mprotect` adding `PROT_EXEC` to
 such a mapping is not refused, where Linux refuses it (`EACCES`): a mapping here does not keep
-whether it may become executable. `nodev`:
-a device on such a mount is not opened (`EACCES`). `nosuid`: no program here gains an owner by
-its set-user-ID bit, so it changes nothing but, with the `selinux` feature, a change of domain
-at `exec` ([selinux.md](selinux.md#exec)).
+whether it may become executable. `nodev`: a device on such a mount is not opened (`EACCES`).
+`nosuid`: a program here gains nothing at `exec` by its set-user-ID and set-group-ID bits or by
+its file capabilities ([capabilities.md](capabilities.md#exec)), and with the `selinux` feature
+a change of domain there is restricted ([selinux.md](selinux.md#exec)).
 
 Root makes device nodes (`mknod` of a character or block device; `EPERM` for others, and for
 a socket, which only `bind` makes). A character device opens its number's driver, whatever its

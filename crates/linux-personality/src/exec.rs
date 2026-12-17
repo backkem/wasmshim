@@ -93,6 +93,8 @@ impl Kernel {
         let mut looked_up;
         // The file that runs (not a script: its interpreter), whose mode and capabilities count.
         let mut exec_ino;
+        // Whether its mount is `nosuid`: then its set-ID bits and capabilities do not count.
+        let mut exec_nosuid;
         loop {
             let lookup = alias.take().unwrap_or_else(|| path.clone());
             looked_up = lookup.clone();
@@ -129,6 +131,10 @@ impl Kernel {
                 return Err(Errno::EACCES);
             }
             exec_ino = ino;
+            exec_nosuid = self
+                .vfs
+                .mounts
+                .has_flag(at.mnt, crate::vfs::mounts::flags::NOSUID);
             #[cfg(feature = "selinux")]
             first_ino.get_or_insert(ino);
             #[cfg(feature = "selinux")]
@@ -267,7 +273,7 @@ impl Kernel {
             .map_err(|_| Errno::ENOMEM)?;
 
         // The ids and capabilities the program runs with, and whether that is secure.
-        let creds = self.exec_creds(caller, pid, exec_ino)?;
+        let creds = self.exec_creds(caller, pid, exec_ino, exec_nosuid)?;
         let secure = secure | u64::from(creds.secure);
         let c = &creds.creds;
         let mut random = [0u8; 16];

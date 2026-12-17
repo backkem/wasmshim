@@ -61,6 +61,8 @@ execve(2) say:
 
 - the set-user-ID bit makes the owner the effective user id, the set-group-ID bit (with group
   execute) the group the effective group id; under `no_new_privs`, neither;
+- on a `nosuid` mount, the program's set-user-ID and set-group-ID bits and its file
+  capabilities count for nothing (mount(2), `MS_NOSUID`): it runs as a plain program;
 - the new permitted set is `(inheritable & file inheritable) | (file permitted & bounding) |
   ambient`; a real or effective user id of 0 counts the file's sets as full, unless
   `SECBIT_NOROOT`, or the program is set-user-ID root with file capabilities and the real user
@@ -146,7 +148,9 @@ setfsuid(2), setxattr(2) and xattr(7), and the headers `<linux/capability.h>`,
 `security.capability`, `capget`'s answer to an unknown version with no data, the rule that
 skips root's special case for a set-user-ID-root program with file capabilities) came from
 general knowledge of the kernel and was then checked against Linux 6.12 on arm64 (below).
-These came from general knowledge and were not checked: that `open` with `O_TRUNC`,
+These came from general knowledge and were not checked: that a `nosuid` mount takes the set-ID bits
+and the file capabilities away at `exec`,
+that `open` with `O_TRUNC`,
 `truncate`, `ftruncate` and `copy_file_range` take privileges away as a write does, that
 `fallocate` and `chown` do on Linux, `setfsgid` and `setgroups` beyond their capability check,
 and the capability each of `TIOCSCTTY`, POSIX message queues, `msgctl` and the binderfs and
