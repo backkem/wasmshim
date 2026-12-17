@@ -222,7 +222,7 @@ process without a thread, a thread with another process's id, a child named as a
 has, more local refusals than refusals, a peak below the count, more than 4096 groups, bytes left
 over. Changes not yet taken are not kept.
 
-A checkpoint of the machine (version 14) holds the hierarchy's bytes (each group's
+A checkpoint of the machine (since version 14) holds the hierarchy's bytes (each group's
 `cgroup.freeze` among them) and how many events each file has had, each open interface file's
 group, file and the events it had seen, and with each thread its park when a freeze stopped it.
 On load, the hierarchy must hold exactly the threads of the machine of each process it holds,

@@ -419,20 +419,29 @@ they are opened: `cpuinfo`, `meminfo`, `stat`, `uptime`, `version`, `loadavg`, `
 `cmdline` and `bootconfig` (the configuration's `cmdline` and `bootconfig`, as a boot loader gives
 them; empty unless set), `mounts`, `sys/fs/mount-max`, `sys/kernel/*`, `sys/vm/*`, and per process
 `cgroup`, `cmdline`, `comm`, `environ`, `auxv`, `maps`, `mounts`, `mountinfo`, `stat`, `statm`,
-`status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`; and `net/dev`, `net/route`, `net/if_inet6`
-from the interfaces netlink reports (`ifconfig`, `route`; the counters are zero, and `/proc/net` is
-a directory, where Linux has a link to `self/net`). A process's `mounts` and `mountinfo` report a
-change of the mount table (a mount, an unmount, a remount) to `poll` and `epoll` as Linux does
-(proc(5)): readable always, and `POLLPRI | POLLERR` once per description after each change; a call
-that waits for it wakes. Of /proc's files only those two are taken by `epoll` (the others are
-`EPERM`, as regular files are). That a remount counts as a change is from general knowledge, not
-checked. `sys/kernel/random/boot_id` is a version 4 UUID made from the host's entropy at its first
-read and the same for the life of the machine (a checkpoint keeps it); `sys/kernel/random/uuid` is a
-new one at each open. A machine that opens neither draws no entropy for them, so its runs are those
-it had before they existed. [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static
-skeleton: one CPU, one NUMA node, transparent huge page settings. With the `selinux` feature,
-selinuxfs (a generated type of its own, mounted at `/sys/fs/selinux`) and each process's `attr/` are
-SELinux's ([selinux.md](selinux.md)).
+`status`, `limits`, `oom_score_adj`, `exe`, `cwd`, `root`, `fd/`, `task/`; and `net/dev`,
+`net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`; the counters
+are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`). A process's
+`mounts` and `mountinfo` report a change of the mount table (a mount, an unmount, a remount) to
+`poll` and `epoll` as Linux does (proc(5)): readable always, and `POLLPRI | POLLERR` once per
+description after each change; a call that waits for it wakes. Of /proc's files only those two are
+taken by `epoll` (the others are `EPERM`, as regular files are). That a remount counts as a change
+is from general knowledge, not checked. `sys/kernel/random/boot_id` is a version 4 UUID made from
+the host's entropy at its first read and the same for the life of the machine (a checkpoint keeps
+it); `sys/kernel/random/uuid` is a new one at each open. A machine that opens neither draws no
+entropy for them, so its runs are those it had before they existed. Three settings are kept as
+written and read back, each refused (`EINVAL`) outside its bounds, and a checkpoint keeps them: a
+process's `oom_score_adj` (proc(5): -1000 to 1000; below the last value a writer holding
+`CAP_SYS_RESOURCE` set only with it, `EACCES`; `fork` keeps both; writable by root and the process's
+owner), `sys/vm/mmap_rnd_bits` (arm64's bounds with 4 KiB pages and 48-bit addresses, 18 to 33, the
+least at boot; root's only) and `sys/kernel/kptr_restrict` (0 to 2, a writer without `CAP_SYS_ADMIN`
+`EPERM`). None changes what the machine does: no process is chosen when memory runs out, mappings
+take no random offset and no kernel address is shown. The bounds of `mmap_rnd_bits`, the floor's
+start and `kptr_restrict`'s `EPERM` are from general knowledge, not checked.
+[`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA
+node, transparent huge page settings. With the `selinux` feature, selinuxfs (a generated type of its
+own, mounted at `/sys/fs/selinux`) and each process's `attr/` are SELinux's
+([selinux.md](selinux.md)).
 
 `/proc` and `/sys` are not in the VFS. One walk ([`walk.rs`](../../crates/linux-personality/src/walk.rs))
 goes through both: at a proc or sysfs mount it goes on in the generator, standing at that mount

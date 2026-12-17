@@ -61,9 +61,11 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// each thread's seccomp mode and filters; 14: after the seccomp filters the cgroup hierarchy and
 /// its files' event counts, and an open cgroup interface file's group, file and events seen; 15:
 /// after the mounts the mount namespaces but the first and the propagation state, and after the
-/// cgroup hierarchy the processes whose root or mount namespace is not the first's.
-/// One version for every build.
-pub const SNAPSHOT_VERSION: u64 = 15;
+/// cgroup hierarchy the processes whose root or mount namespace is not the first's. 16: after the
+/// boot's id the settings `vm.mmap_rnd_bits` and `kernel.kptr_restrict`, after each process's
+/// `SEM_UNDO` adjustments its `oom_score_adj` and that value's floor, and an open `oom_score_adj`
+/// file's process. One version for every build.
+pub const SNAPSHOT_VERSION: u64 = 16;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -1039,7 +1041,19 @@ impl Saver<'_> {
         p.itimers.save(w);
         p.timers.save(w);
         p.semundo.save(w);
+        p.oom_score_adj.save(w);
+        p.oom_score_adj_min.save(w);
         Ok(())
+    }
+}
+
+/// A process's `oom_score_adj` or its floor, which a checkpoint holds within Linux's range.
+fn oom_adj(r: &mut Reader<'_>) -> Result<i32, CkptError> {
+    let v = i32::load(r)?;
+    if crate::procfs::OOM_SCORE_ADJ.contains(&v) {
+        Ok(v)
+    } else {
+        Err(CkptError::new("an oom_score_adj out of range"))
     }
 }
 
@@ -1584,6 +1598,8 @@ impl Loader<'_> {
             itimers: Ckpt::load(r)?,
             timers: Ckpt::load(r)?,
             semundo: Ckpt::load(r)?,
+            oom_score_adj: oom_adj(r)?,
+            oom_score_adj_min: oom_adj(r)?,
         })
     }
 }
@@ -1625,6 +1641,7 @@ impl Kernel {
         let held = held | if self.drm.is_some() { BODY_DRM } else { 0 };
         held.save(&mut w);
         self.boot_id.save(&mut w);
+        self.sysctl.save(&mut w);
         // The kernel's log.
         (self.kmsg.id, self.kmsg.next).save(&mut w);
         (self.kmsg.records.len() as u64).save(&mut w);
@@ -2058,6 +2075,7 @@ impl Kernel {
             ));
         }
         k.boot_id = Ckpt::load(r)?;
+        k.sysctl = crate::procfs::Sysctl::load(r)?;
         let (id, next) = Ckpt::load(r)?;
         k.kmsg.id = id;
         k.kmsg.next = next;
@@ -2630,6 +2648,8 @@ pub(crate) mod tests {
             itimers: Default::default(),
             timers: Default::default(),
             semundo: Default::default(),
+            oom_score_adj: 0,
+            oom_score_adj_min: 0,
         }
     }
 
@@ -2831,6 +2851,32 @@ pub(crate) mod tests {
             let e = restored(&with_held(&plain, BODY_DRM)).err().unwrap();
             assert!(e.to_string().contains("holding a DRM display"), "{e}");
         }
+    }
+
+    /// The two settings and each process's `oom_score_adj` and its floor are kept; values out
+    /// of their bounds are refused.
+    #[test]
+    fn settings_round_trip() {
+        let mut k = machine();
+        k.sysctl = crate::procfs::Sysctl {
+            mmap_rnd_bits: 30,
+            kptr_restrict: 2,
+        };
+        k.procs.get_mut(&1).unwrap().oom_score_adj = -900;
+        k.procs.get_mut(&1).unwrap().oom_score_adj_min = -950;
+        let r = restored(&saved(&mut k)).unwrap();
+        assert_eq!(r.sysctl, k.sysctl);
+        assert_eq!(
+            (r.procs[&1].oom_score_adj, r.procs[&1].oom_score_adj_min),
+            (-900, -950)
+        );
+        k.procs.get_mut(&1).unwrap().oom_score_adj = 1001;
+        let e = restored(&saved(&mut k)).err().unwrap();
+        assert!(e.to_string().contains("oom_score_adj"), "{e}");
+        k.procs.get_mut(&1).unwrap().oom_score_adj = 0;
+        k.sysctl.kptr_restrict = 3;
+        let e = restored(&saved(&mut k)).err().unwrap();
+        assert!(e.to_string().contains("bounds"), "{e}");
     }
 
     /// The kernel's log is kept: its records, where it numbers the next and its object.

@@ -46,6 +46,15 @@ pub(crate) const SYS_DEV: u64 = 0x15;
 pub(crate) enum Ctl {
     /// `/proc/sys/fs/mount-max`: the most mounts the tree holds.
     MountMax,
+    /// `/proc/sys/vm/mmap_rnd_bits`.
+    MmapRndBits,
+    /// `/proc/sys/kernel/kptr_restrict`.
+    KptrRestrict,
+    /// `/proc/<pid>/oom_score_adj` (and the same file under each of its threads).
+    OomScoreAdj {
+        /// The process.
+        pid: Pid,
+    },
     /// An interface file of a cgroup, open: its group and file, and how many of the file's
     /// events it had seen at its last read.
     Cgroup {
@@ -67,7 +76,17 @@ impl Ctl {
     pub(crate) fn of(key: &[u8]) -> Option<Self> {
         match key {
             b"/proc/sys/fs/mount-max" => Some(Self::MountMax),
-            _ => None,
+            b"/proc/sys/vm/mmap_rnd_bits" => Some(Self::MmapRndBits),
+            b"/proc/sys/kernel/kptr_restrict" => Some(Self::KptrRestrict),
+            _ => {
+                let parts: Vec<&[u8]> = components(key.strip_prefix(b"/proc")?).collect();
+                match parts.as_slice() {
+                    [pid, b"oom_score_adj"] | [pid, b"task", _, b"oom_score_adj"] => {
+                        Some(Self::OomScoreAdj { pid: decimal(pid)? })
+                    }
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -78,6 +97,12 @@ impl Ctl {
             Self::Cgroup { group, file, seen } => {
                 1u8.save(w);
                 (group.raw(), file.code(), seen).save(w);
+            }
+            Self::MmapRndBits => 2u8.save(w),
+            Self::KptrRestrict => 3u8.save(w),
+            Self::OomScoreAdj { pid } => {
+                4u8.save(w);
+                pid.save(w);
             }
         }
     }
@@ -97,6 +122,11 @@ impl Ctl {
                     seen,
                 })
             }
+            2 => Ok(Self::MmapRndBits),
+            3 => Ok(Self::KptrRestrict),
+            4 => Ok(Self::OomScoreAdj {
+                pid: Ckpt::load(r)?,
+            }),
             _ => Err(CkptError::new("a bad setting")),
         }
     }
@@ -107,6 +137,65 @@ impl Ctl {
 fn written_int(data: &[u8]) -> Result<i64, Errno> {
     let text = std::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
     text.trim().parse::<i64>().map_err(|_| Errno::EINVAL)
+}
+
+/// What `oom_score_adj` may hold (proc(5)).
+pub(crate) const OOM_SCORE_ADJ: std::ops::RangeInclusive<i32> = -1000..=1000;
+
+/// `vm.mmap_rnd_bits`' bounds: the architecture's least and most bits of randomness in a
+/// mapping's base. These are arm64's with 4 KiB pages and 48-bit addresses
+/// (`ARCH_MMAP_RND_BITS_MIN` and `_MAX`; from knowledge, unchecked).
+const MMAP_RND_BITS: std::ops::RangeInclusive<u32> = 18..=33;
+
+/// `kernel.kptr_restrict`'s values: 0, 1 or 2 (Documentation/admin-guide/sysctl/kernel.rst).
+const KPTR_RESTRICT: std::ops::RangeInclusive<u32> = 0..=2;
+
+/// Two settings of `/proc/sys` that are kept as written and read back, each within its bounds.
+/// Neither changes what the machine does: it places mappings without a random offset and shows
+/// no kernel addresses whatever they say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Sysctl {
+    /// `vm.mmap_rnd_bits`: its least value at boot (Linux's default, `ARCH_MMAP_RND_BITS`,
+    /// is the minimum unless a build says otherwise; from knowledge, unchecked).
+    pub mmap_rnd_bits: u32,
+    /// `kernel.kptr_restrict`: 0 at boot.
+    pub kptr_restrict: u32,
+}
+
+impl Default for Sysctl {
+    fn default() -> Self {
+        Self {
+            mmap_rnd_bits: *MMAP_RND_BITS.start(),
+            kptr_restrict: 0,
+        }
+    }
+}
+
+impl Sysctl {
+    /// Writes them for a checkpoint.
+    pub(crate) fn save(&self, w: &mut Writer) {
+        (self.mmap_rnd_bits, self.kptr_restrict).save(w);
+    }
+
+    /// Reads what [`Sysctl::save`] wrote: values out of their bounds are refused.
+    pub(crate) fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
+        let (mmap_rnd_bits, kptr_restrict) = Ckpt::load(r)?;
+        if !MMAP_RND_BITS.contains(&mmap_rnd_bits) || !KPTR_RESTRICT.contains(&kptr_restrict) {
+            return Err(CkptError::new("a setting out of its bounds"));
+        }
+        Ok(Self {
+            mmap_rnd_bits,
+            kptr_restrict,
+        })
+    }
+}
+
+/// A written integer within `range`, as `proc_dointvec_minmax` takes one: `EINVAL` outside.
+fn written_in(data: &[u8], range: std::ops::RangeInclusive<u32>) -> Result<u32, Errno> {
+    u32::try_from(written_int(data)?)
+        .ok()
+        .filter(|n| range.contains(n))
+        .ok_or(Errno::EINVAL)
 }
 
 impl Kernel {
@@ -121,6 +210,43 @@ impl Kernel {
                 }
                 self.vfs.mount_max = n as u64;
             }
+            Ctl::MmapRndBits => self.sysctl.mmap_rnd_bits = written_in(data, MMAP_RND_BITS)?,
+            // Only a writer with `CAP_SYS_ADMIN` changes it (`proc_dointvec_minmax_sysadmin`;
+            // from knowledge, unchecked).
+            Ctl::KptrRestrict => {
+                if !self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_SYS_ADMIN) {
+                    return Err(Errno::EPERM);
+                }
+                self.sysctl.kptr_restrict = written_in(data, KPTR_RESTRICT)?;
+            }
+            Ctl::OomScoreAdj { pid } => self.oom_score_adj_write(tid, pid, data)?,
+        }
+        Ok(())
+    }
+
+    /// A write to `/proc/<pid>/oom_score_adj` (proc(5)): a decimal integer from -1000 to 1000
+    /// (`EINVAL` else). Without `CAP_SYS_RESOURCE` it may not go below the last value set by a
+    /// writer holding it (`EACCES`); a writer holding it sets that floor too (from knowledge,
+    /// unchecked: Linux's floor starts at 0 and `fork` copies it). A process that has gone is
+    /// `ESRCH`. Linux sets the same value on every process sharing the address space (a child
+    /// of `vfork` before its `execve`); here only the process the file names takes it.
+    fn oom_score_adj_write(&mut self, tid: Tid, pid: Pid, data: &[u8]) -> Result<(), Errno> {
+        let n = i32::try_from(written_int(data)?).map_err(|_| Errno::EINVAL)?;
+        if !OOM_SCORE_ADJ.contains(&n) {
+            return Err(Errno::EINVAL);
+        }
+        let floor = self.procs.get(&pid).ok_or(Errno::ESRCH)?.oom_score_adj_min;
+        let privileged = self.capable(
+            tid,
+            wasmshim_linux_abi::consts::capability::CAP_SYS_RESOURCE,
+        );
+        if n < floor && !privileged {
+            return Err(Errno::EACCES);
+        }
+        let p = self.procs.get_mut(&pid).ok_or(Errno::ESRCH)?;
+        p.oom_score_adj = n;
+        if privileged {
+            p.oom_score_adj_min = n;
         }
         Ok(())
     }
@@ -135,16 +261,25 @@ impl Kernel {
     }
 
     /// Whether `tid` may open generated file `ctl` with access `acc` (`O_ACCMODE`): any file
-    /// for reading, a setting for writing as root, a cgroup interface file for either. `EACCES` else.
+    /// for reading but `mmap_rnd_bits` (root's only, mode 0600), a setting for writing as root,
+    /// a process's `oom_score_adj` for writing as root or as its owner (its effective user), a
+    /// cgroup interface file for either. `EACCES` else.
     pub(crate) fn ctl_may_open(&self, tid: Tid, ctl: Option<Ctl>, acc: u64) -> Result<(), Errno> {
         use wasmshim_linux_abi::consts::open::O_RDONLY;
+        let euid = self.creds(tid).euid;
         match ctl {
             // cgroup gives every interface file a read and a write, which answer EINVAL for a
             // file without that use (Linux 6.12: cgroup.kill opened to read, cgroup.events to
             // write). Modes are not enforced here, as for every file.
             Some(Ctl::Cgroup { .. }) => Ok(()),
+            Some(Ctl::MmapRndBits) if euid != 0 => Err(Errno::EACCES),
             _ if acc == O_RDONLY => Ok(()),
-            Some(Ctl::MountMax) if self.creds(tid).euid == 0 => Ok(()),
+            Some(Ctl::MountMax | Ctl::MmapRndBits | Ctl::KptrRestrict) if euid == 0 => Ok(()),
+            Some(Ctl::OomScoreAdj { pid })
+                if euid == 0 || self.procs.get(&pid).is_some_and(|p| p.creds.euid == euid) =>
+            {
+                Ok(())
+            }
             _ => Err(Errno::EACCES),
         }
     }
@@ -152,8 +287,12 @@ impl Kernel {
     /// `stat` of generated file `ctl` from what the generator gave (`st`).
     pub(crate) fn ctl_stat(&self, ctl: Option<Ctl>, st: Stat) -> Stat {
         match ctl {
-            Some(Ctl::MountMax) => Stat {
+            Some(Ctl::MountMax | Ctl::KptrRestrict | Ctl::OomScoreAdj { .. }) => Stat {
                 mode: mode::S_IFREG | 0o644,
+                ..st
+            },
+            Some(Ctl::MmapRndBits) => Stat {
+                mode: mode::S_IFREG | 0o600,
                 ..st
             },
             Some(Ctl::Cgroup { group, file, .. }) => self.cgroup_stat(group, Some(file), st),
@@ -553,7 +692,7 @@ impl Kernel {
             ["sys", "user"] => Ok(dir(&["max_mnt_namespaces"])),
             ["sys", "user", "max_mnt_namespaces"] => file(format!("{}\n", self.mnt_ns_max)),
             ["sys", "kernel"] => Ok(ProcNode::Dir(
-                ["hostname", "osrelease", "ostype", "version", "pid_max", "ngroups_max", "cap_last_cap"]
+                ["hostname", "osrelease", "ostype", "version", "pid_max", "ngroups_max", "cap_last_cap", "kptr_restrict"]
                     .iter()
                     .map(|n| (n.as_bytes().to_vec(), dtype::DT_REG))
                     .chain([(b"random".to_vec(), dtype::DT_DIR)])
@@ -571,9 +710,11 @@ impl Kernel {
             ["sys", "kernel", "pid_max"] => file("4194304\n".to_owned()),
             ["sys", "kernel", "ngroups_max"] => file("65536\n".to_owned()),
             ["sys", "kernel", "cap_last_cap"] => file("40\n".to_owned()),
-            ["sys", "vm"] => Ok(dir(&["overcommit_memory", "max_map_count"])),
+            ["sys", "kernel", "kptr_restrict"] => file(format!("{}\n", self.sysctl.kptr_restrict)),
+            ["sys", "vm"] => Ok(dir(&["overcommit_memory", "max_map_count", "mmap_rnd_bits"])),
             ["sys", "vm", "overcommit_memory"] => file("0\n".to_owned()),
             ["sys", "vm", "max_map_count"] => file("65530\n".to_owned()),
+            ["sys", "vm", "mmap_rnd_bits"] => file(format!("{}\n", self.sysctl.mmap_rnd_bits)),
             [pid, rest @ ..] => {
                 let pid: Pid = pid.parse().map_err(|_| Errno::ENOENT)?;
                 if !self.procs.contains_key(&pid) {
@@ -626,6 +767,7 @@ impl Kernel {
                     "statm",
                     "status",
                     "limits",
+                    "oom_score_adj",
                 ] {
                     e.push((n.as_bytes().to_vec(), dtype::DT_REG));
                 }
@@ -648,6 +790,7 @@ impl Kernel {
             )),
             ["cmdline"] => Ok(ProcNode::File(p.cmdline.clone())),
             ["environ"] => Ok(ProcNode::File(p.environ.clone())),
+            ["oom_score_adj"] => file(format!("{}\n", p.oom_score_adj)),
             ["auxv"] => Ok(ProcNode::File(p.auxv.clone())),
             ["comm"] => {
                 let mut c = self.thread_name(tid.unwrap_or(pid));

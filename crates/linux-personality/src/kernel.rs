@@ -334,6 +334,12 @@ pub(crate) struct Process {
     pub timers: crate::syscall::PosixTimers,
     /// `SEM_UNDO` adjustments (applied at exit; not inherited by `fork`).
     pub semundo: crate::syscall::SemUndo,
+    /// `/proc/<pid>/oom_score_adj`: how much more or less the process is the one to go when
+    /// memory runs out, -1000 to 1000 (kept by `fork` and `execve`).
+    pub oom_score_adj: i32,
+    /// The least `oom_score_adj` may be set to without `CAP_SYS_RESOURCE`: the last value a
+    /// writer holding it set (kept by `fork` and `execve`).
+    pub oom_score_adj_min: i32,
 }
 
 /// A process that exited and has not been waited for.
@@ -428,6 +434,8 @@ pub struct Kernel {
     /// `/proc/sys/kernel/random/boot_id`: a version 4 UUID drawn from the host's entropy at
     /// its first read, the same for the life of the machine (and kept by a checkpoint).
     pub(crate) boot_id: Option<[u8; 16]>,
+    /// The settings `vm.mmap_rnd_bits` and `kernel.kptr_restrict`.
+    pub(crate) sysctl: crate::procfs::Sysctl,
     /// Some thread has ever been put under seccomp: until then a system call asks no filter.
     pub(crate) seccomp_on: bool,
     /// Some process's root has ever been other than the first namespace's `/`: until then a walk
@@ -521,6 +529,7 @@ impl Kernel {
             observer: wasmshim_kernel::observe::Observer::default(),
             programs: crate::symbols::Programs::default(),
             boot_id: None,
+            sysctl: crate::procfs::Sysctl::default(),
             seccomp_on: false,
             roots_moved: false,
             mnt_ns_max: crate::mntns::MNT_NS_MAX,
@@ -696,6 +705,8 @@ impl Kernel {
                 itimers: Default::default(),
                 timers: Default::default(),
                 semundo: Default::default(),
+                oom_score_adj: 0,
+                oom_score_adj_min: 0,
             },
         );
         let mut cpu = self.frontend.new_cpu();

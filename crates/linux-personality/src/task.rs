@@ -132,6 +132,8 @@ impl Kernel {
                 itimers: Default::default(),
                 timers: Default::default(),
                 semundo: Default::default(),
+                oom_score_adj: parent.oom_score_adj,
+                oom_score_adj_min: parent.oom_score_adj_min,
             };
             self.procs.insert(child, proc_);
             let ns = self.procs[&child].mnt_ns;
