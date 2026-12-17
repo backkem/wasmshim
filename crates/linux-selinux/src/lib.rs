@@ -52,8 +52,8 @@ mod services;
 
 pub use classes::Class;
 pub use read::Bad;
-#[cfg(test)]
-mod testing;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 #[cfg(test)]
 mod tests;
 

@@ -12,3 +12,7 @@ wasmshim-linux-abi.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# `testing`: a writer of small binary policies, for the tests of the crates that embed this one.
+testing = []

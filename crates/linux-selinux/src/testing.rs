@@ -1,5 +1,6 @@
-//! A writer of small binary policies, for the tests: the layout the reader reads, version 33,
-//! with MLS (one sensitivity `s0`, categories `c0`...).
+//! A writer of small binary policies, for tests (here and, through the feature `testing`, of
+//! the crates that embed this one): the layout the reader reads, version 33, with MLS (one
+//! sensitivity `s0`, categories `c0`...).
 
 #![allow(clippy::type_complexity)]
 
