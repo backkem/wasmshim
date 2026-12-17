@@ -224,21 +224,26 @@ impl Kernel {
         Ok(())
     }
 
-    /// What setting `ctl` reads now: a read from a description's start sees the value as it is
-    /// then, not as it was at open, so a program that writes and reads back through two
-    /// descriptions opened before sees its write. A process that has gone is `ESRCH` (from
-    /// knowledge, unchecked). A cgroup's file is read by [`Kernel::cgroup_reading`].
-    pub(crate) fn ctl_reading(&self, ctl: Ctl) -> Result<Option<Vec<u8>>, Errno> {
-        let n = match ctl {
-            Ctl::Cgroup { .. } => return Ok(None),
-            Ctl::MountMax => self.vfs.mount_max as i64,
-            Ctl::MmapRndBits => i64::from(self.sysctl.mmap_rnd_bits),
-            Ctl::KptrRestrict => i64::from(self.sysctl.kptr_restrict),
-            Ctl::OomScoreAdj { pid } => {
-                i64::from(self.procs.get(&pid).ok_or(Errno::ESRCH)?.oom_score_adj)
-            }
+    /// What the generated file at `key` reads now, made again by the generator that made it at
+    /// open: a read from a description's start sees the state as it is then, as Linux's handlers
+    /// make their text at each read from the start. `None` when the key is no longer a file. A
+    /// process that has gone reads as [`gone_reading`] says. A cgroup's file is read by
+    /// [`Kernel::cgroup_reading`].
+    pub(crate) fn proc_reading(
+        &mut self,
+        key: &[u8],
+        host: &mut dyn Host,
+    ) -> Result<Option<Vec<u8>>, Errno> {
+        let node = match self.proc_random(key, host) {
+            Some(node) => Ok(node),
+            None => self.proc_lookup(key, host.monotonic_ns(), host.realtime_ns()),
         };
-        Ok(Some(format!("{n}\n").into_bytes()))
+        match node {
+            Ok(ProcNode::File(data)) => Ok(Some(data)),
+            Ok(_) => Ok(None),
+            Err(Errno::ENOENT) => gone_reading(key),
+            Err(e) => Err(e),
+        }
     }
 
     /// A write to `/proc/<pid>/oom_score_adj` (proc(5)): a decimal integer from -1000 to 1000
@@ -364,6 +369,34 @@ pub(crate) fn uuid_v4(mut b: [u8; 16]) -> [u8; 16] {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     b
+}
+
+/// Whether the generated file at `key` is made again at every read, wherever it starts:
+/// `/proc/sys/kernel/random/uuid`, a new UUID at each (seen on Linux 6.12: two reads at offset 5
+/// through one description differ). Every other file is made again from its start only.
+pub(crate) fn made_at_every_read(key: &[u8]) -> bool {
+    key == b"/proc/sys/kernel/random/uuid"
+}
+
+/// What a file of a process that has gone reads from its start, as Linux 6.12 was seen to
+/// (a description opened while it lived, read again after it was reaped): `mounts` and
+/// `mountinfo` still read the table (Linux holds the namespace from the open; here, what the
+/// description read last, as the namespace is not kept), `auxv` the bytes it had, `environ`
+/// nothing, and every other file `ESRCH`. `Ok(None)` keeps what the description read last.
+fn gone_reading(key: &[u8]) -> Result<Option<Vec<u8>>, Errno> {
+    let parts: Vec<&[u8]> = components(key).collect();
+    let file = match parts.as_slice() {
+        [_, pid, rest @ ..] if decimal::<Pid>(pid).is_some() => match rest {
+            [b"task", _, file] | [file] => *file,
+            _ => return Err(Errno::ESRCH),
+        },
+        _ => return Err(Errno::ENOENT),
+    };
+    match file {
+        b"mounts" | b"mountinfo" | b"auxv" => Ok(None),
+        b"environ" => Ok(Some(Vec::new())),
+        _ => Err(Errno::ESRCH),
+    }
 }
 
 /// A UUID as `/proc/sys/kernel/random` shows it: `%pU`, lower case, and a newline.

@@ -577,6 +577,10 @@ mod tests {
         let file = open_file(
             FileKind::Proc {
                 mnt,
+                // A key under the mount it was found through, as an open gives it.
+                key: [k.vfs.mounts.generated(mnt).unwrap(), b"/a/cgroup.events"]
+                    .concat()
+                    .into(),
                 data: Rc::new(b"populated 1\nfrozen 0\n".to_vec()),
                 ctl: Some(ctl),
                 watch: None,

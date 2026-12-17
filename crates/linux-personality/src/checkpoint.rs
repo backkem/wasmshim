@@ -64,9 +64,10 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// cgroup hierarchy the processes whose root or mount namespace is not the first's. 16: after the
 /// boot's id the settings `vm.mmap_rnd_bits` and `kernel.kptr_restrict`, after each process's
 /// `SEM_UNDO` adjustments its `oom_score_adj` and that value's floor, and an open `oom_score_adj`
-/// file's process, and after each local socket's reset its label and its peer's. One version for
-/// every build.
-pub const SNAPSHOT_VERSION: u64 = 16;
+/// file's process, and after each local socket's reset its label and its peer's. 17: before an
+/// open generated file's bytes its key, which a read from its start makes again. One version
+/// for every build.
+pub const SNAPSHOT_VERSION: u64 = 17;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -678,9 +679,16 @@ impl Saver<'_> {
                 })?;
             }
             // A watch of the mount table is not saved: the loader starts it again.
-            FileKind::Proc { mnt, data, ctl, .. } => {
+            FileKind::Proc {
+                mnt,
+                key,
+                data,
+                ctl,
+                ..
+            } => {
                 3u8.save(w);
                 mnt.save(w);
+                w.bytes(key);
                 w.bytes(data);
                 ctl.is_some().save(w);
                 if let Some(c) = ctl {
@@ -1211,6 +1219,15 @@ impl Loader<'_> {
                 if self.vfs.mounts.generated(mnt).is_none() {
                     return Err(CkptError::new("an open generated file not of its mount"));
                 }
+                let key: Rc<[u8]> = Rc::from(r.bytes()?);
+                if !crate::vfs::mounts::key_is_normal(
+                    &key,
+                    self.vfs.mounts.generated(mnt).unwrap_or_default(),
+                ) {
+                    return Err(CkptError::new(
+                        "an open generated file's key not of its mount",
+                    ));
+                }
                 let data = Rc::new(r.bytes()?.to_vec());
                 let ctl = if bool::load(r)? {
                     Some(crate::procfs::Ctl::load(r)?)
@@ -1219,6 +1236,7 @@ impl Loader<'_> {
                 };
                 FileKind::Proc {
                     mnt,
+                    key,
                     data,
                     ctl,
                     watch: None,

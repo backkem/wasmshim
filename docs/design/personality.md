@@ -415,20 +415,31 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
 ## `/proc` and `/sys`
 
 [`procfs.rs`](../../crates/linux-personality/src/procfs.rs) generates files from live state when
-they are opened: `cpuinfo`, `meminfo`, `stat`, `uptime`, `version`, `loadavg`, `filesystems`,
+they are opened, and again at each read from a description's start: `cpuinfo`, `meminfo`, `stat`, `uptime`, `version`, `loadavg`, `filesystems`,
 `cmdline` and `bootconfig` (the configuration's `cmdline` and `bootconfig`, as a boot loader gives
 them; empty unless set), `mounts`, `sys/fs/mount-max`, `sys/kernel/*`, `sys/vm/*`, and per process
 `cgroup`, `cmdline`, `comm`, `environ`, `auxv`, `maps`, `mounts`, `mountinfo`, `stat`, `statm`,
 `status`, `limits`, `oom_score_adj`, `exe`, `cwd`, `root`, `fd/`, `task/`; and `net/dev`,
 `net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`; the counters
-are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`). A process's
+are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`). A description
+keeps its key, `self` and `thread-self` resolved at its open, and a read from its start (offset
+0, by `read` after a seek or by `pread`) makes the file again by the same generator, as Linux's
+handlers make their text at each read from the start: a setting written through another
+description, a mount table changed, a process's `stat` or `meminfo` read again show the state as
+it is then. A read past the start goes on in what the last read from the start made. The file is
+made at the open as well, which finds whether it is one; a description opened and read once makes
+it twice. A process that has gone (reaped) reads `ESRCH` from every file of its directory but
+`mounts` and `mountinfo` (the table its last read made: Linux holds the namespace from the open
+and shows it as it is), `auxv` (its bytes) and `environ` (nothing), as Linux 6.12 was seen to.
+A process's
 `mounts` and `mountinfo` report a change of the mount table (a mount, an unmount, a remount) to
 `poll` and `epoll` as Linux does (proc(5)): readable always, and `POLLPRI | POLLERR` once per
 description after each change; a call that waits for it wakes. Of /proc's files only those two are
 taken by `epoll` (the others are `EPERM`, as regular files are). That a remount counts as a change
 is from general knowledge, not checked. `sys/kernel/random/boot_id` is a version 4 UUID made from
 the host's entropy at its first read and the same for the life of the machine (a checkpoint keeps
-it); `sys/kernel/random/uuid` is a new one at each open. A machine that opens neither draws no
+it); `sys/kernel/random/uuid` is a new one at each read, wherever it starts (as Linux 6.12 was seen
+to). A machine that opens neither draws no
 entropy for them, so its runs are those it had before they existed. Three settings are kept as
 written and read back, each refused (`EINVAL`) outside its bounds, and a checkpoint keeps them: a
 process's `oom_score_adj` (proc(5): -1000 to 1000; below the last value a writer holding

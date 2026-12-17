@@ -39,11 +39,14 @@ pub enum FileKind {
         end: crate::pipe::End,
         fifo: Option<crate::vfs::Loc>,
     },
-    /// A generated file (proc, sysfs): contents generated at open, and for a setting, which.
+    /// A generated file (proc, sysfs): its key, what it read last, and for a setting, which.
     Proc {
         /// The mount it was opened through.
         mnt: crate::vfs::mounts::MntId,
-        /// What it read at open.
+        /// Its normalised key, `self` and `thread-self` resolved at open: what a read from the
+        /// start makes again.
+        key: std::rc::Rc<[u8]>,
+        /// What it read last from its start (at open, before any read).
         data: std::rc::Rc<Vec<u8>>,
         /// The setting a write changes, if it is one.
         ctl: Option<crate::procfs::Ctl>,

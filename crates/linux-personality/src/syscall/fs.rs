@@ -346,37 +346,39 @@ impl Kernel {
         match f.kind.clone() {
             FileKind::Proc {
                 mnt,
+                key,
                 mut data,
                 ctl,
                 watch,
             } => {
+                let at = at_offset.unwrap_or(f.offset);
                 // A cgroup interface file is read afresh at offset 0, as seq_file reads, and is
                 // `ENODEV` once gone.
                 if let Some(c @ crate::procfs::Ctl::Cgroup { .. }) = ctl {
-                    let at = at_offset.unwrap_or(f.offset);
                     let (fresh, seen) = self.cgroup_reading(c, at == 0)?;
                     if let Some(d) = fresh {
                         data = std::rc::Rc::new(d);
                     }
                     f.kind = FileKind::Proc {
                         mnt,
+                        key,
                         data: data.clone(),
                         ctl: Some(seen),
                         watch,
                     };
-                } else if let Some(c) = ctl
-                    && at_offset.unwrap_or(f.offset) == 0
-                {
-                    // A setting is read afresh from the start, as Linux's sysctl and
-                    // `oom_score_adj` handlers format the value at each read.
-                    if let Some(d) = self.ctl_reading(c)? {
+                } else if at == 0 || crate::procfs::made_at_every_read(&key) {
+                    // Any other file is made again from its start by the generator that made
+                    // it at open, as Linux's handlers make their text at each read from the
+                    // start (`uuid` at every read). The description is let go meanwhile: what
+                    // is made may read it.
+                    drop(f);
+                    let fresh = self.proc_reading(&key, host)?;
+                    f = file.borrow_mut();
+                    if let Some(d) = fresh {
                         data = std::rc::Rc::new(d);
-                        f.kind = FileKind::Proc {
-                            mnt,
-                            data: data.clone(),
-                            ctl,
-                            watch,
-                        };
+                        if let FileKind::Proc { data: held, .. } = &mut f.kind {
+                            *held = data.clone();
+                        }
                     }
                 }
                 let pos = at_offset.unwrap_or(f.offset).min(data.len() as u64) as usize;
@@ -2776,6 +2778,7 @@ impl Kernel {
                     .then(|| std::rc::Rc::new(std::cell::Cell::new(self.vfs.mounts.event)));
                 FileKind::Proc {
                     mnt: g.mnt,
+                    key: std::rc::Rc::from(&g.key[..]),
                     data: std::rc::Rc::new(data),
                     ctl,
                     watch,
@@ -2846,12 +2849,14 @@ impl Kernel {
             // A new description has seen the table as it is now.
             FileKind::Proc {
                 mnt,
+                key,
                 data,
                 ctl,
                 watch: Some(_),
             } => {
                 return FileKind::Proc {
                     mnt: *mnt,
+                    key: key.clone(),
                     data: data.clone(),
                     ctl: *ctl,
                     watch: Some(std::rc::Rc::new(std::cell::Cell::new(
