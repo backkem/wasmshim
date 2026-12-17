@@ -710,3 +710,35 @@ fn a_nosuid_mount_holds_back_a_transition() {
         unreachable!();
     });
 }
+
+/// statfs(2)'s `f_flags`, of the file system at `path`.
+fn statfs_flags(g: &mut Guest, path: &str) -> u64 {
+    let p = g.cstr(path);
+    let buf = g.alloc(120);
+    assert_eq!(g.syscall(Sysno::statfs, &[p, buf]), 0, "{path}");
+    g.u64_at(buf + 80)
+}
+
+/// selinuxfs mounted on a read-only `/sys` is a mount of its own: `statfs` there has no
+/// `ST_RDONLY` (libselinux takes no read-only selinuxfs as SELinux's), and `status` opens and
+/// maps.
+#[test]
+fn selinuxfs_on_a_read_only_sys_is_writable() {
+    const ST_RDONLY: u64 = 1;
+    run(|g| {
+        assert_ne!(
+            statfs_flags(g, "/sys") & ST_RDONLY,
+            0,
+            "/sys is read-only here"
+        );
+        assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), 0);
+        assert_eq!(magic(g, "/sys/fs/selinux"), SELINUX_MAGIC);
+        assert_eq!(statfs_flags(g, "/sys/fs/selinux") & ST_RDONLY, 0);
+        let status = g.open("/sys/fs/selinux/status", O_RDONLY);
+        assert!(status >= 0, "{status}");
+        let page = g.mmap(0, 4096, PROT_READ, MAP_SHARED, status, 0);
+        assert!(page > 0, "{page}");
+        assert_eq!(g.bytes(page as u64, 4), [1, 0, 0, 0], "version 1");
+        g.exit(0);
+    });
+}
