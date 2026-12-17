@@ -737,3 +737,176 @@ fn a_wait_a_signal_ends_waits_no_more() {
         assert_eq!(g.write_all(w, b"x"), 1);
     });
 }
+
+/// With SELinux, the policy answers binder's hooks: the context manager is
+/// `binder:set_context_mgr`, a call `binder:call`, an object passed `binder:transfer`, each
+/// between the domains of the processes that opened the device; a refusal is `EACCES` to the
+/// would-be manager and `BR_FAILED_REPLY` (`EPERM`) to a caller, with its audit line in the
+/// kernel's log; a manager that asks gets its caller's context.
+#[cfg(feature = "selinux")]
+#[test]
+fn the_policy_answers_binders_hooks() {
+    use wasmshim_linux_selinux::testing::{base, write};
+    const PROCESS: [&str; 24] = [
+        "fork",
+        "transition",
+        "sigchld",
+        "sigkill",
+        "sigstop",
+        "signull",
+        "signal",
+        "ptrace",
+        "getsched",
+        "setsched",
+        "getsession",
+        "getpgid",
+        "setpgid",
+        "getcap",
+        "setcap",
+        "share",
+        "getattr",
+        "setexec",
+        "setfscreate",
+        "noatsecure",
+        "siginh",
+        "setrlimit",
+        "rlimitinh",
+        "dyntransition",
+    ];
+    // The test policy's types: kernel 1, init 2, sm 4. init may call sm, and sm be the
+    // manager; init may not pass objects to sm. The kernel's domain may load the policy and
+    // move itself to init or sm.
+    let mut s = base();
+    s.classes[1].2 = [&PROCESS[..], &["setcurrent"]].concat();
+    let mut allow = |src: u16, tgt: u16, class: u16, perms: u32| match s
+        .rules
+        .iter_mut()
+        .find(|r| (r.0, r.1, r.2, r.3) == (src, tgt, class, 1))
+    {
+        Some(r) => r.4 |= perms,
+        None => s.rules.push((src, tgt, class, 1, perms)),
+    };
+    allow(1, 1, 1, 0b111); // security: all three
+    allow(1, 1, 2, 1 << 24); // process: setcurrent
+    allow(1, 2, 2, 1 << 23); // dyntransition to init
+    allow(1, 4, 2, 1 << 23); // and to sm
+    let policy = write(&s);
+
+    fn set_current(g: &mut Guest, ctx: &str) {
+        let fd = g.open("/proc/self/attr/current", O_RDWR);
+        assert_eq!(g.write_all(fd, ctx.as_bytes()), ctx.len() as i64);
+        g.close(fd);
+    }
+    fn kernel_log(g: &mut Guest) -> String {
+        let fd = g.open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+        let mut out = String::new();
+        loop {
+            let buf = g.alloc(2048);
+            let n = g.read(fd, buf, 2048);
+            if n < 0 {
+                break;
+            }
+            out.push_str(&String::from_utf8_lossy(&g.bytes(buf, n as usize)));
+        }
+        g.close(fd);
+        out
+    }
+
+    run(move |g| {
+        let src = g.cstr("selinuxfs");
+        let target = g.cstr("/sys/fs/selinux");
+        assert_eq!(g.syscall(Sysno::mount, &[src, target, src, 0, 0]), 0);
+        let fd = g.open("/sys/fs/selinux/load", O_RDWR);
+        assert_eq!(g.write_all(fd, &policy), policy.len() as i64);
+        g.close(fd);
+        let fd = g.open("/sys/fs/selinux/enforce", O_RDWR);
+        assert_eq!(g.write_all(fd, b"1"), 1);
+        g.close(fd);
+        binderfs(g);
+
+        // In the kernel's domain the policy does not let it be the manager.
+        let mgr = FlatObject {
+            flags: flat_flags::TXN_SECURITY_CTX,
+            ..FlatObject::default()
+        };
+        let (fd, _) = open_binder(g);
+        let set =
+            |g: &mut Guest, fd| ioctl_ptr(g, fd, ioctl::BINDER_SET_CONTEXT_MGR_EXT, &mgr.bytes()).0;
+        assert_eq!(set(g, fd), EACCES);
+        assert!(
+            kernel_log(g).contains(
+                "avc:  denied  { set_context_mgr } for  pid=1 comm=\"prog\" \
+                 scontext=u:r:kernel:s0 tcontext=u:r:kernel:s0 tclass=binder permissive=0"
+            ),
+            "{}",
+            kernel_log(g)
+        );
+        g.close(fd);
+
+        // As sm, opened again (the opener's domain is the process's at the open), it may.
+        let (_, r, w) = g.pipe2(0);
+        let child = g.fork(move |g| {
+            set_current(g, "u:r:init:s0");
+            g.read_vec(r, 1);
+            let (fd, _) = open_binder(g);
+            let call = txn(g, bc::TRANSACTION, 0, 7, tf::ONE_WAY, b"ping", &[]);
+            let (res, got) = wr(g, fd, &call);
+            assert_eq!(res, 0);
+            assert!(got.contains(&Ret::Complete), "{got:?}");
+            // Its own object: init may not pass it to sm.
+            let mut data = FlatObject {
+                kind: object::BINDER,
+                binder: 0xb0b,
+                cookie: 0xc00c,
+                ..FlatObject::default()
+            }
+            .bytes()
+            .to_vec();
+            data.extend(b"pong");
+            let call = txn(g, bc::TRANSACTION, 0, 8, tf::ONE_WAY, &data, &[0]);
+            let (res, got) = wr(g, fd, &call);
+            assert_eq!(res, 0);
+            assert!(got.contains(&Ret::Error(br::FAILED_REPLY)), "{got:?}");
+            let (r, at) = ioctl_ptr(g, fd, ioctl::BINDER_GET_EXTENDED_ERROR, &[0; 12]);
+            assert_eq!(r, 0);
+            assert_eq!(g.i32_at(at + 8), EPERM as i32);
+            g.exit(0);
+        });
+        set_current(g, "u:r:sm:s0");
+        let (fd, _) = open_binder(g);
+        assert_eq!(set(g, fd), 0);
+        send(g, fd, &cmd(bc::ENTER_LOOPER, &[], false));
+        assert_eq!(g.write_all(w, b"x"), 1);
+        // The call arrives with the caller's context.
+        let rbuf = g.alloc(256);
+        let ctx = loop {
+            let bwr = WriteRead {
+                read_size: 256,
+                read_buffer: rbuf,
+                ..WriteRead::default()
+            };
+            let at = g.put(&bwr.bytes());
+            let req = u64::from(ioctl::BINDER_WRITE_READ);
+            assert_eq!(g.syscall(Sysno::ioctl, &[fd as u64, req, at]), 0);
+            let back = WriteRead::parse(g.bytes(at, 48).as_slice().try_into().unwrap());
+            let got = g.bytes(rbuf, back.read_consumed);
+            if let Some(i) = got
+                .windows(4)
+                .position(|c| c == br::TRANSACTION_SEC_CTX.to_le_bytes())
+            {
+                let at = u64::from_le_bytes(got[i + 4 + 64..i + 4 + 72].try_into().unwrap());
+                break g.bytes(at, 12);
+            }
+        };
+        assert_eq!(ctx, b"u:r:init:s0\0");
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        let log = kernel_log(g);
+        assert!(
+            log.contains(
+                "avc:  denied  { transfer } for  pid=2 comm=\"prog\" scontext=u:r:init:s0 \
+                 tcontext=u:r:sm:s0 tclass=binder permissive=0"
+            ),
+            "{log}"
+        );
+    });
+}

@@ -230,7 +230,13 @@ impl Kernel {
             Sysno::dup => self.sys_dup(tid, a[0]),
             Sysno::dup3 => self.sys_dup3(tid, a[0], a[1], a[2]),
             Sysno::fcntl => self.sys_fcntl(tid, a[0], a[1], a[2]),
-            Sysno::ioctl => self.sys_ioctl(tid, a[0], a[1], a[2]),
+            Sysno::ioctl => {
+                let r = self.sys_ioctl(tid, a[0], a[1], a[2]);
+                // Audit records of binder's checks, made without a clock.
+                #[cfg(feature = "selinux")]
+                self.sel_flush(host);
+                r
+            }
             Sysno::getdents64 => self.sys_getdents64(tid, a[0], a[1], a[2]),
             Sysno::newfstatat => self.sys_newfstatat(tid, a[0], a[1], a[2], a[3]),
             Sysno::fstat => self.sys_fstat(tid, a[0], a[1]),

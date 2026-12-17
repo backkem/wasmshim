@@ -1383,6 +1383,7 @@ impl Kernel {
         let held = held
             | if self.selinux.mounted
                 || !self.selinux.tasks.is_empty()
+                || !self.selinux.binder.is_empty()
                 || self.selinux.server.initialized()
             {
                 BODY_SELINUX
@@ -1599,6 +1600,11 @@ impl Kernel {
             sel.status.is_some().save(&mut w);
             if let Some(m) = &sel.status {
                 s.mem_object(&mut w, m)?;
+            }
+            // The SIDs of binder's processes (none in a build without `binder`).
+            (sel.binder.len() as u64).save(&mut w);
+            for (id, sid) in &sel.binder {
+                (*id, *sid).save(&mut w);
             }
         }
         // The provider's own record, required once a provider socket was saved.
@@ -2102,12 +2108,19 @@ impl Kernel {
             } else {
                 None
             };
+            let mut binder = BTreeMap::new();
+            for _ in 0..u64::load(r)? {
+                let (id, sid): (u64, u32) = Ckpt::load(r)?;
+                binder.insert(id, sid);
+            }
             k.selinux = crate::selinux::Selinux {
                 server,
                 mounted,
                 tasks,
                 serial,
                 status,
+                binder,
+                pending: Vec::new(),
             };
         }
         if !l.pages.is_empty() {

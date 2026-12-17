@@ -22,9 +22,11 @@
 //! when it is woken; what it consumed was written back before it blocked, so the run again
 //! only reads (Linux's restarted `BINDER_WRITE_READ`).
 //!
-//! The security context a call carries to a node that asks for one is [`SECURITY_CONTEXT`],
-//! the same for every sender. It stands where a security module's label of the sender would
-//! be, until there is a security module.
+//! Linux's security hooks for binder are the driver's [`Env`]'s. With the feature `selinux`
+//! the policy answers them (`binder`'s `set_context_mgr`, `impersonate`, `call` and `transfer`,
+//! and `fd`'s `use` and the file's permissions for a passed descriptor), and the security
+//! context a call carries to a node that asks for one is its sender's. Without it they allow,
+//! and that context is [`SECURITY_CONTEXT`], the same for every sender.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,8 +46,8 @@ use crate::vfs::{Device, FileData, Ino, Node};
 /// stand-in.
 pub(crate) const MAJOR: u32 = 240;
 
-/// Every sender's security context: what stands where a security module would label the
-/// sender, until there is one.
+/// Every sender's security context without SELinux, where a security module would label the
+/// sender.
 pub(crate) const SECURITY_CONTEXT: &[u8] = b"kernel";
 
 /// The devices a new instance holds (`CONFIG_ANDROID_BINDER_DEVICES`'s default).
@@ -169,6 +171,28 @@ impl Env for KEnv<'_> {
 
     fn release(&mut self, file: FileRef) {
         self.released.push(file);
+    }
+
+    // With SELinux the policy decides; without it the driver's defaults allow.
+    #[cfg(feature = "selinux")]
+    fn may_set_context_mgr(&mut self, mgr: u64) -> Result<(), Errno> {
+        self.k.sel_binder_set_context_mgr(self.tid, mgr)
+    }
+    #[cfg(feature = "selinux")]
+    fn may_transact(&mut self, from: u64, to: u64) -> Result<(), Errno> {
+        self.k.sel_binder_transaction(self.tid, from, to)
+    }
+    #[cfg(feature = "selinux")]
+    fn may_transfer_binder(&mut self, from: u64, to: u64) -> Result<(), Errno> {
+        self.k.sel_binder_transfer_binder(self.tid, from, to)
+    }
+    #[cfg(feature = "selinux")]
+    fn may_transfer_file(&mut self, from: u64, to: u64, file: &FileRef) -> Result<(), Errno> {
+        self.k.sel_binder_transfer_file(self.tid, from, to, file)
+    }
+    #[cfg(feature = "selinux")]
+    fn security_context(&mut self, from: u64) -> Option<Vec<u8>> {
+        Some(self.k.sel_binder_context(from))
     }
 }
 
@@ -558,6 +582,8 @@ impl Kernel {
             .as_mut()
             .ok_or(Errno::EIO)?
             .open(id, minor, pid, euid)?;
+        #[cfg(feature = "selinux")]
+        self.sel_binder_open(tid, id);
         Ok(FileKind::Binder { id, ino })
     }
 
@@ -676,6 +702,8 @@ impl Kernel {
     /// `binder_release`: the last reference to process `id`'s file is gone.
     pub(crate) fn binder_release(&mut self, id: u64, ino: Ino) {
         self.with_driver(None, |d, env| d.release(id, env));
+        #[cfg(feature = "selinux")]
+        self.sel_binder_release(id);
         self.vfs.release(ino);
         self.reap_dirs();
     }
