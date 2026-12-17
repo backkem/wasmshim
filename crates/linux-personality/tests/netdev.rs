@@ -151,7 +151,7 @@ fn the_interface_ioctls_answer_as_linux_does() {
 
 /// A uevent socket (`NETLINK_KOBJECT_UEVENT`), as a hotplug listener opens one: made, bound to
 /// every group (the protocol has one, so `getsockname` shows group 1), its protocol read back,
-/// and nothing to read: no device comes or goes. A protocol the kernel has no family for is
+/// and nothing to read: no device is added and no `uevent` written. A protocol the kernel has no family for is
 /// `EPROTONOSUPPORT`.
 #[test]
 fn a_uevent_socket_binds_and_hears_nothing() {

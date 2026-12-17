@@ -11,17 +11,20 @@
 //! `NLMSG_ERROR` `EOPNOTSUPP`, or `EINVAL` for a malformed one. Nothing changes the interfaces,
 //! so there are no notifications (multicast groups are accepted and stay silent).
 //!
-//! A uevent socket (`NETLINK_KOBJECT_UEVENT`) binds to its one multicast group and never
-//! receives anything: no device comes or goes after the machine starts, and the devices an
-//! embedder attaches are there before the programs. What a program writes to it is taken and
-//! dropped (Linux passes a privileged sender's message on to the group's listeners).
+//! A uevent socket (`NETLINK_KOBJECT_UEVENT`) bound to its one multicast group receives the
+//! kernel's uevents ([`crate::sysdev`]): from port 0 and group 1, with the kernel's credentials
+//! when it asked for them (`SO_PASSCRED`). A message that comes while what is queued is past its
+//! receive buffer (`SO_RCVBUF`, `SO_RCVBUFFORCE`; see [`Netlink::multicast`]) is dropped, and a
+//! receive once the queue is empty says so once (`ENOBUFS`), as Linux 6.12 was seen to. What a
+//! program writes to it is taken and dropped (Linux passes a privileged sender's message on to
+//! the group's listeners).
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
 
 use wasmshim_linux_abi::Errno;
 
-use crate::objects::{EPOLLIN, EPOLLOUT, EPOLLRDNORM, EPOLLWRNORM};
+use crate::objects::{EPOLLERR, EPOLLIN, EPOLLOUT, EPOLLRDNORM, EPOLLWRNORM};
 
 pub const NETLINK_ROUTE: u64 = 0;
 /// `NETLINK_KOBJECT_UEVENT`.
@@ -256,6 +259,54 @@ pub struct Netlink {
     pub queue: VecDeque<Vec<u8>>,
     /// Bumped whenever an answer is queued (edge-triggered epoll).
     pub generation: u64,
+    /// `SO_PASSCRED`: each message received carries the sender's credentials.
+    pub passcred: bool,
+    /// The receive buffer as `SO_RCVBUF` reports it, when set (the default else).
+    pub rcvbuf: Option<u32>,
+    /// A message was dropped for want of room, not yet reported (`ENOBUFS`).
+    pub overrun: bool,
+}
+
+/// The receive buffer a socket has by default, as `SO_RCVBUF` reports it (Linux's
+/// `rmem_default`).
+pub const RCVBUF_DEFAULT: u32 = 212_992;
+
+/// What a queued uevent message is charged against the receive buffer beyond its own bytes:
+/// the buffer Linux builds one in (`UEVENT_BUFFER_SIZE`; from knowledge, unchecked). Linux
+/// charges its buffers' whole size, which is somewhat more.
+const UEVENT_BUFFER_SIZE: usize = 2048;
+
+impl Netlink {
+    /// What its queued messages are charged against its receive buffer.
+    fn charged(&self) -> usize {
+        self.queue
+            .iter()
+            .map(|m| m.len().saturating_add(UEVENT_BUFFER_SIZE))
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Whether its queue is within what [`Netlink::multicast`] lets it hold: all but its last
+    /// message within its receive buffer, which is within its bounds (a checkpoint's is checked).
+    pub(crate) fn within_its_buffer(&self) -> bool {
+        let buf = self.rcvbuf.unwrap_or(RCVBUF_DEFAULT);
+        let last = self
+            .queue
+            .back()
+            .map_or(0, |m| m.len().saturating_add(UEVENT_BUFFER_SIZE));
+        (2304..=i32::MAX as u32).contains(&buf) && self.charged() - last <= buf as usize
+    }
+
+    /// Queues a multicast message, as Linux does while what is queued is within the receive
+    /// buffer: else it is dropped and the drop remembered, for the next receive to say. Linux
+    /// 6.12 was seen to queue two messages at the least buffer and drop the rest.
+    pub(crate) fn multicast(&mut self, message: &[u8]) {
+        if self.charged() > self.rcvbuf.unwrap_or(RCVBUF_DEFAULT) as usize {
+            self.overrun = true;
+        } else {
+            self.queue.push_back(message.to_vec());
+        }
+        self.generation += 1;
+    }
 }
 
 fn align4(n: usize) -> usize {
@@ -485,6 +536,9 @@ impl Netlink {
         let mut ev = EPOLLOUT | EPOLLWRNORM;
         if !self.queue.is_empty() {
             ev |= EPOLLIN | EPOLLRDNORM;
+        }
+        if self.overrun {
+            ev |= EPOLLERR;
         }
         (ev, self.generation)
     }

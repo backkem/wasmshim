@@ -436,6 +436,8 @@ pub struct Kernel {
     pub(crate) boot_id: Option<[u8; 16]>,
     /// The settings `vm.mmap_rnd_bits` and `kernel.kptr_restrict`.
     pub(crate) sysctl: crate::procfs::Sysctl,
+    /// The last uevent's sequence number (`SEQNUM`).
+    pub(crate) uevent_seqnum: u64,
     /// Some thread has ever been put under seccomp: until then a system call asks no filter.
     pub(crate) seccomp_on: bool,
     /// Some process's root has ever been other than the first namespace's `/`: until then a walk
@@ -529,6 +531,7 @@ impl Kernel {
             observer: wasmshim_kernel::observe::Observer::default(),
             programs: crate::symbols::Programs::default(),
             boot_id: None,
+            uevent_seqnum: 0,
             sysctl: crate::procfs::Sysctl::default(),
             seccomp_on: false,
             roots_moved: false,

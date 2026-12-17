@@ -176,7 +176,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 
 | Call | Note |
 |---|---|
-| `socket` | `AF_UNIX` (stream, datagram, seqpacket); `AF_INET`/`AF_INET6` (stream, datagram, ICMP echo datagram); `AF_NETLINK` (`NETLINK_ROUTE`, and `NETLINK_KOBJECT_UEVENT`, which never hears an event). `SOCK_RAW` is `EPERM`; other families `EAFNOSUPPORT`. Non-loopback traffic needs a network provider, else `ENETUNREACH`. |
+| `socket` | `AF_UNIX` (stream, datagram, seqpacket); `AF_INET`/`AF_INET6` (stream, datagram, ICMP echo datagram); `AF_NETLINK` (`NETLINK_ROUTE`, and `NETLINK_KOBJECT_UEVENT`, which hears the uevents of the devices in `/sys` ([personality.md](design/personality.md#devices-in-sys-and-their-uevents))). `SOCK_RAW` is `EPERM`; other families `EAFNOSUPPORT`. Non-loopback traffic needs a network provider, else `ENETUNREACH`. |
 | `socketpair` | `AF_UNIX` only (`EOPNOTSUPP` otherwise). |
 | `bind`, `connect`, `accept`, `accept4` | A `connect` to a port of this host the provider serves (`Network::serves`; the node's DNS stub) goes to the provider. |
 | `listen` | `EOPNOTSUPP` on datagram sockets. |
@@ -186,7 +186,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `recvfrom` | |
 | `recvmsg`, `recvmmsg` | |
 | `shutdown`, `getsockopt` | |
-| `setsockopt` | `SO_RCVTIMEO`/`SO_SNDTIMEO` honoured, integer options remembered for `getsockopt`. A level the socket has no options at is refused (`EOPNOTSUPP` on `AF_UNIX`, `ENOPROTOOPT` otherwise); at the other levels every option is accepted, on local sockets without effect (multicast joins included). |
+| `setsockopt` | `SO_RCVTIMEO`/`SO_SNDTIMEO` honoured, integer options remembered for `getsockopt`. A level the socket has no options at is refused (`EOPNOTSUPP` on `AF_UNIX`, `ENOPROTOOPT` otherwise); at the other levels every option is accepted, on local sockets without effect (multicast joins included). On a uevent socket `SO_RCVBUF`, `SO_RCVBUFFORCE` (`CAP_NET_ADMIN`) and `SO_PASSCRED` are kept and acted on ([personality.md](design/personality.md#devices-in-sys-and-their-uevents)). |
 
 ## Polling and event objects
 

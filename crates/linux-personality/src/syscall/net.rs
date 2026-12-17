@@ -1341,7 +1341,11 @@ impl Kernel {
         let (n, from, full, family) = r?;
         write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &data[..n])?;
         if src != 0 {
-            self.put_sockaddr(tid, src, srclen, &encode(from.as_ref(), family))?;
+            let addr = match self.netlink_of(tid, fd)? {
+                Some((nl, _)) => Self::netlink_source(&nl),
+                None => encode(from.as_ref(), family),
+            };
+            self.put_sockaddr(tid, src, srclen, &addr)?;
         }
         Ok(received(n, full, flags))
     }
@@ -1583,6 +1587,38 @@ impl Kernel {
         Ok(if truncated { MSG_CTRUNC } else { 0 })
     }
 
+    /// `SO_PASSCRED` on a netlink socket: what it receives comes from the kernel, so an
+    /// `SCM_CREDENTIALS` control message of pid, user and group 0 goes to `msg`'s control buffer,
+    /// which held nothing else. Returns `MSG_CTRUNC` if it did not fit.
+    fn kernel_creds_out(
+        &mut self,
+        tid: Tid,
+        nl: &super::netlink::NetlinkRef,
+        msg: u64,
+        h: &[u8; MSGHDR_SIZE],
+    ) -> Result<u32, Errno> {
+        if !nl.borrow().passcred {
+            return Ok(0);
+        }
+        let get = |at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap_or_default());
+        let (control, cap) = (get(32), get(40) as usize);
+        let clen = CMSG_HDR + 12;
+        if control == 0 || cap < clen {
+            return Ok(MSG_CTRUNC);
+        }
+        let mut out = Vec::with_capacity(cmsg_align(clen));
+        out.extend_from_slice(&(clen as u64).to_le_bytes());
+        out.extend_from_slice(&(SOL_SOCKET as u32).to_le_bytes());
+        out.extend_from_slice(&SCM_CREDENTIALS.to_le_bytes());
+        out.extend_from_slice(&[0; 12]);
+        out.resize(cmsg_align(clen).min(cap), 0);
+        let mm = self.mm(tid);
+        let mut m = mm.borrow_mut();
+        write_bytes(m.mem.as_mut(), control, &out)?;
+        crate::uaccess::write_u64(m.mem.as_mut(), msg + 40, out.len() as u64)?;
+        Ok(0)
+    }
+
     /// `IP_RECVTTL` / `IPV6_RECVHOPLIMIT`: after a datagram whose
     /// TTL / hop limit is known, an `IP_TTL` / `IPV6_HOPLIMIT` control message (an `int`) goes to
     /// `msg`'s control buffer, which held nothing else (only AF_UNIX sockets pass descriptions).
@@ -1651,6 +1687,10 @@ impl Kernel {
         let trunc = full > n;
         let mut ctrunc = self.scm_rights_out(tid, msg, &h, fds, flags)?;
         ctrunc |= self.hop_limit_out(tid, fd, msg, &h)?;
+        let netlink = self.netlink_of(tid, fd)?.map(|(nl, _)| nl);
+        if let Some(nl) = &netlink {
+            ctrunc |= self.kernel_creds_out(tid, nl, msg, &h)?;
+        }
         let mut off = 0;
         for v in &iovs {
             if off >= n {
@@ -1668,7 +1708,10 @@ impl Kernel {
         let mm = self.mm(tid);
         let mut m = mm.borrow_mut();
         if name != 0 {
-            let addr = encode(from.as_ref(), family);
+            let addr = match &netlink {
+                Some(nl) => Self::netlink_source(nl),
+                None => encode(from.as_ref(), family),
+            };
             let cap = u32::from_le_bytes(h[8..12].try_into().unwrap_or_default()) as usize;
             write_bytes(m.mem.as_mut(), name, &addr[..addr.len().min(cap)])?;
             write_u32(m.mem.as_mut(), msg + 8, addr.len() as u32)?;
@@ -1880,14 +1923,27 @@ impl Kernel {
         const SOL_NETLINK: u64 = 270;
         const IPPROTO_UDP: u64 = 17;
         const IPPROTO_RAW: u64 = 255;
-        let netlink = self.netlink_of(tid, fd)?.is_some();
+        let netlink = self.netlink_of(tid, fd)?;
         // `optlen` is an int; a negative one is EINVAL (net/socket.c, `__sys_setsockopt`).
         let len = u32::try_from(len as i32).map_err(|_| Errno::EINVAL)?;
-        if netlink {
-            // Buffer sizes and the like: accepted, nothing to tune. A level the socket has no
-            // options at is ENOPROTOOPT (net/netlink/af_netlink.c, `netlink_setsockopt`).
+        if let Some((n, _)) = netlink {
+            // The receive buffer and `SO_PASSCRED` are kept; the rest is accepted and tunes
+            // nothing. A level the socket has no options at is ENOPROTOOPT
+            // (net/netlink/af_netlink.c, `netlink_setsockopt`).
             return match level {
-                SOL_SOCKET => sockopt_int_len(level, opt, len).map(|()| 0),
+                SOL_SOCKET => {
+                    sockopt_int_len(level, opt, len)?;
+                    if len >= 4 {
+                        let v = self
+                            .mm(tid)
+                            .borrow()
+                            .mem
+                            .read_u32(val)
+                            .map_err(|_| Errno::EFAULT)?;
+                        self.netlink_setsockopt(tid, &n, opt, v as i32)?;
+                    }
+                    Ok(0)
+                }
                 SOL_NETLINK => Ok(0),
                 _ => Err(Errno::ENOPROTOOPT),
             };

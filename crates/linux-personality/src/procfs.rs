@@ -62,6 +62,12 @@ pub(crate) enum Ctl {
         file: wasmshim_linux_cgroup::File,
         seen: u64,
     },
+    /// A device's `uevent` in `/sys` ([`crate::sysdev`]), by its kind and number.
+    Uevent { block: bool, rdev: (u32, u32) },
+    /// Loop device `n`'s `queue/scheduler`.
+    Scheduler { n: u32 },
+    /// Loop device `n`'s `queue/nr_requests`.
+    NrRequests { n: u32 },
 }
 
 impl Ctl {
@@ -104,6 +110,18 @@ impl Ctl {
                 4u8.save(w);
                 pid.save(w);
             }
+            Self::Uevent { block, rdev } => {
+                5u8.save(w);
+                (block, rdev).save(w);
+            }
+            Self::Scheduler { n } => {
+                6u8.save(w);
+                n.save(w);
+            }
+            Self::NrRequests { n } => {
+                7u8.save(w);
+                n.save(w);
+            }
         }
     }
 
@@ -127,6 +145,12 @@ impl Ctl {
             4 => Ok(Self::OomScoreAdj {
                 pid: Ckpt::load(r)?,
             }),
+            5 => {
+                let (block, rdev) = Ckpt::load(r)?;
+                Ok(Self::Uevent { block, rdev })
+            }
+            6 => Ok(Self::Scheduler { n: Ckpt::load(r)? }),
+            7 => Ok(Self::NrRequests { n: Ckpt::load(r)? }),
             _ => Err(CkptError::new("a bad setting")),
         }
     }
@@ -134,7 +158,7 @@ impl Ctl {
 
 /// A written decimal integer, as a `/proc/sys` setting takes it: blanks around it, a newline
 /// after it; anything else is `EINVAL`.
-fn written_int(data: &[u8]) -> Result<i64, Errno> {
+pub(crate) fn written_int(data: &[u8]) -> Result<i64, Errno> {
     let text = std::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
     text.trim().parse::<i64>().map_err(|_| Errno::EINVAL)
 }
@@ -220,6 +244,9 @@ impl Kernel {
                 self.sysctl.kptr_restrict = written_in(data, KPTR_RESTRICT)?;
             }
             Ctl::OomScoreAdj { pid } => self.oom_score_adj_write(tid, pid, data)?,
+            Ctl::Uevent { block, rdev } => self.uevent_write(block, rdev, data)?,
+            Ctl::Scheduler { n } => self.scheduler_write(n, data)?,
+            Ctl::NrRequests { n } => self.nr_requests_write(n, data)?,
         }
         Ok(())
     }
@@ -278,12 +305,14 @@ impl Kernel {
         match self.cgroup_node(key) {
             Some(Ok(crate::cgroupfs::Node::File(g, f))) => Some(self.cgroup_ctl(g, f)),
             Some(_) => None,
+            None if key.starts_with(b"/sys/") => self.sysdev_ctl(key),
             None => Ctl::of(key),
         }
     }
 
     /// Whether `tid` may open generated file `ctl` with access `acc` (`O_ACCMODE`): any file
-    /// for reading but `mmap_rnd_bits` (root's only, mode 0600), a setting for writing as root,
+    /// for reading but `mmap_rnd_bits` (root's only, mode 0600), a setting, a device's `uevent`
+    /// or a loop device's queue setting for writing as root (each mode 0644),
     /// a process's `oom_score_adj` for writing as root or as its owner (its effective user), a
     /// cgroup interface file for either. `EACCES` else.
     pub(crate) fn ctl_may_open(&self, tid: Tid, ctl: Option<Ctl>, acc: u64) -> Result<(), Errno> {
@@ -296,7 +325,14 @@ impl Kernel {
             Some(Ctl::Cgroup { .. }) => Ok(()),
             Some(Ctl::MmapRndBits) if euid != 0 => Err(Errno::EACCES),
             _ if acc == O_RDONLY => Ok(()),
-            Some(Ctl::MountMax | Ctl::MmapRndBits | Ctl::KptrRestrict) if euid == 0 => Ok(()),
+            Some(
+                Ctl::MountMax
+                | Ctl::MmapRndBits
+                | Ctl::KptrRestrict
+                | Ctl::Uevent { .. }
+                | Ctl::Scheduler { .. }
+                | Ctl::NrRequests { .. },
+            ) if euid == 0 => Ok(()),
             Some(Ctl::OomScoreAdj { pid })
                 if euid == 0 || self.procs.get(&pid).is_some_and(|p| p.creds.euid == euid) =>
             {
@@ -309,7 +345,14 @@ impl Kernel {
     /// `stat` of generated file `ctl` from what the generator gave (`st`).
     pub(crate) fn ctl_stat(&self, ctl: Option<Ctl>, st: Stat) -> Stat {
         match ctl {
-            Some(Ctl::MountMax | Ctl::KptrRestrict | Ctl::OomScoreAdj { .. }) => Stat {
+            Some(
+                Ctl::MountMax
+                | Ctl::KptrRestrict
+                | Ctl::OomScoreAdj { .. }
+                | Ctl::Uevent { .. }
+                | Ctl::Scheduler { .. }
+                | Ctl::NrRequests { .. },
+            ) => Stat {
                 mode: mode::S_IFREG | 0o644,
                 ..st
             },
@@ -680,7 +723,18 @@ impl Kernel {
                 ["fs", "selinux", ..] => return Err(Errno::ENOENT),
                 _ => {}
             }
-            return crate::sysfs::lookup(&parts);
+            // The devices, from their table; the root and `devices` gain their directories.
+            if let Some(node) = self.sysdev_lookup(&parts) {
+                return node;
+            }
+            let mut node = crate::sysfs::lookup(&parts)?;
+            if let ProcNode::Dir(e) = &mut node {
+                for name in Self::sysdev_entries(&parts) {
+                    e.push((name.as_bytes().to_vec(), dtype::DT_DIR));
+                }
+                e.sort();
+            }
+            return Ok(node);
         }
         let parts: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).skip(1).collect();
         let file = |s: String| Ok(ProcNode::File(s.into_bytes()));

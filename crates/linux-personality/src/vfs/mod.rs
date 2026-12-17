@@ -326,25 +326,17 @@ impl Vfs {
         debug_assert_eq!(root, ROOT);
         vfs.inode_mut(ROOT).nlink = 2;
         let dev = vfs.mkdir_at(ROOT, b"dev", 0o755, epoch).unwrap_or(ROOT);
-        for (name, d) in [
-            (&b"null"[..], Device::Null),
-            (b"zero", Device::Zero),
-            (b"full", Device::Full),
-            (b"random", Device::Random),
-            (b"urandom", Device::Random),
-            (b"tty", Device::Tty),
-            (b"console", Device::Console),
-            (b"ptmx", Device::Ptmx),
-            (b"kmsg", Device::Kmsg),
-        ] {
-            let perm = match d {
-                Device::Console => 0o600,
-                Device::Kmsg => 0o644,
-                _ => 0o666,
+        // The devices there are at boot, as devtmpfs makes their nodes: their names, numbers
+        // and modes from the one table ([`crate::sysdev`]).
+        for d in crate::sysdev::at_boot() {
+            let kind = if d.block() {
+                mode::S_IFBLK
+            } else {
+                mode::S_IFCHR
             };
-            let ino = vfs.alloc(mode::S_IFCHR | perm, dev, Node::Device(d), epoch);
-            vfs.inode_mut(ino).rdev = d.rdev();
-            vfs.link_into(dev, name, ino);
+            let ino = vfs.alloc(kind | d.perm(), dev, Node::Device(d.device), epoch);
+            vfs.inode_mut(ino).rdev = d.rdev;
+            vfs.link_into(dev, d.name.as_bytes(), ino);
         }
         // devpts: slaves appear here while their pty exists.
         let _ = vfs.mkdir_at(dev, b"pts", 0o755, epoch);

@@ -52,6 +52,7 @@ mod siginfo;
 mod signal;
 mod symbols;
 mod syscall;
+mod sysdev;
 mod sysfs;
 mod task;
 mod uaccess;

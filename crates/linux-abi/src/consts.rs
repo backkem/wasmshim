@@ -725,6 +725,7 @@ pub mod capability {
     pub const CAP_SETUID: u32 = 7;
     pub const CAP_SETPCAP: u32 = 8;
     pub const CAP_LINUX_IMMUTABLE: u32 = 9;
+    pub const CAP_NET_ADMIN: u32 = 12;
     pub const CAP_SYS_CHROOT: u32 = 18;
     pub const CAP_SYS_ADMIN: u32 = 21;
     pub const CAP_SYS_BOOT: u32 = 22;

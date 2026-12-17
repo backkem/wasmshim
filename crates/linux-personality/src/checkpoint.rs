@@ -65,9 +65,11 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// boot's id the settings `vm.mmap_rnd_bits` and `kernel.kptr_restrict`, after each process's
 /// `SEM_UNDO` adjustments its `oom_score_adj` and that value's floor, and an open `oom_score_adj`
 /// file's process, and after each local socket's reset its label and its peer's. 17: before an
-/// open generated file's bytes its key, which a read from its start makes again. One version
-/// for every build.
-pub const SNAPSHOT_VERSION: u64 = 17;
+/// open generated file's bytes its key, which a read from its start makes again. 18: after the
+/// settings the uevents' sequence number and the loop devices' `nr_requests`, after a uevent
+/// socket's queue its `SO_PASSCRED`, receive buffer and unreported drop. One version for every
+/// build.
+pub const SNAPSHOT_VERSION: u64 = 18;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -780,6 +782,7 @@ impl Saver<'_> {
                     ((n.id, n.port), (n.groups, n.protocol)).save(w);
                     n.queue.save(w);
                     n.generation.save(w);
+                    (n.passcred, n.rcvbuf, n.overrun).save(w);
                     Ok(())
                 })?;
             }
@@ -1330,6 +1333,7 @@ impl Loader<'_> {
                     protocol: crate::objects::netlink::NETLINK_ROUTE,
                     queue: Ckpt::load(r)?,
                     generation: Ckpt::load(r)?,
+                    ..Default::default()
                 })))
             })?),
             14 => FileKind::HidRaw(self.rc(r, |_, r| {
@@ -1380,14 +1384,21 @@ impl Loader<'_> {
                 if protocol != NETLINK_KOBJECT_UEVENT || groups > 1 {
                     return Err(CkptError::new("bad netlink socket"));
                 }
-                Ok(Rc::new(RefCell::new(Netlink {
+                let n = Netlink {
                     id,
                     port,
                     groups,
                     protocol,
                     queue: Ckpt::load(r)?,
                     generation: Ckpt::load(r)?,
-                })))
+                    passcred: Ckpt::load(r)?,
+                    rcvbuf: Ckpt::load(r)?,
+                    overrun: Ckpt::load(r)?,
+                };
+                if !n.within_its_buffer() {
+                    return Err(CkptError::new("a uevent socket past its receive buffer"));
+                }
+                Ok(Rc::new(RefCell::new(n)))
             })?),
             #[cfg(feature = "drm")]
             19 => {
@@ -1664,6 +1675,11 @@ impl Kernel {
         held.save(&mut w);
         self.boot_id.save(&mut w);
         self.sysctl.save(&mut w);
+        // The uevents' sequence number, and the loop devices' queue settings (the devices are
+        // the eight of boot: `loops.at_rest`).
+        self.uevent_seqnum.save(&mut w);
+        let requests: Vec<u32> = self.loops.0.values().map(|l| l.nr_requests).collect();
+        requests.save(&mut w);
         // The kernel's log.
         (self.kmsg.id, self.kmsg.next).save(&mut w);
         (self.kmsg.records.len() as u64).save(&mut w);
@@ -2098,6 +2114,20 @@ impl Kernel {
         }
         k.boot_id = Ckpt::load(r)?;
         k.sysctl = crate::procfs::Sysctl::load(r)?;
+        k.uevent_seqnum = Ckpt::load(r)?;
+        let requests: Vec<u32> = Ckpt::load(r)?;
+        if requests.len() != k.loops.0.len()
+            || requests
+                .iter()
+                .any(|n| !(4..=crate::sysdev::NR_REQUESTS).contains(n))
+        {
+            return Err(CkptError::new(
+                "loop devices' queue settings out of their bounds",
+            ));
+        }
+        for (l, n) in k.loops.0.values_mut().zip(requests) {
+            l.nr_requests = n;
+        }
         let (id, next) = Ckpt::load(r)?;
         k.kmsg.id = id;
         k.kmsg.next = next;
@@ -3236,6 +3266,7 @@ pub(crate) mod tests {
                 protocol: 0,
                 queue: VecDeque::from(vec![b"answer".to_vec()]),
                 generation: 2,
+                ..Default::default()
             }))),
             2,
             b"socket:[netlink]",
@@ -4052,6 +4083,7 @@ pub(crate) mod tests {
             protocol: NETLINK_KOBJECT_UEVENT,
             queue: Default::default(),
             generation: 0,
+            ..Default::default()
         };
         let sock = open_file(
             FileKind::Netlink(Rc::new(RefCell::new(sock))),

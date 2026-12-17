@@ -179,12 +179,14 @@ checked.
 
 ### Loop devices
 
-Loop devices are loop(4)'s ([`block.rs`](../../crates/linux-personality/src/block.rs)): no devtmpfs
-or uevent makes their nodes, so `mknod` does (`/dev/loop-control` 10:237, `/dev/loop<n>` 7:n,
-wherever they are). Eight exist at boot (Linux's default `CONFIG_BLK_DEV_LOOP_MIN_COUNT`);
-`LOOP_CTL_ADD`, `LOOP_CTL_REMOVE` (`EBUSY` bound or open) and `LOOP_CTL_GET_FREE` (the first
-unbound, else a new one) change them, and opening a node of a number not there makes it, as Linux
-does without `max_loop`. `LOOP_SET_FD` and `LOOP_CONFIGURE` bind a device to a regular file
+Loop devices are loop(4)'s ([`block.rs`](../../crates/linux-personality/src/block.rs)). Eight exist
+at boot (Linux's default `CONFIG_BLK_DEV_LOOP_MIN_COUNT`), with `/dev/loop-control` (10:237) and
+their nodes (`/dev/loop<n>`, 7:n) in the built-in `/dev`; `LOOP_CTL_ADD`, `LOOP_CTL_REMOVE`
+(`EBUSY` bound or open) and `LOOP_CTL_GET_FREE` (the first unbound, else a new one) change them,
+and opening a node of a number not there (made by `mknod`, anywhere) makes it, as Linux does
+without `max_loop`. A device made or removed sends its uevent ([`/sys` and
+uevents](#devices-in-sys-and-their-uevents)); its node is a device manager's to make, as there is
+no devtmpfs. `LOOP_SET_FD` and `LOOP_CONFIGURE` bind a device to a regular file
 (`EINVAL` for anything else, a block device included; `EBUSY` bound); it is read-only
 (`LO_FLAGS_READ_ONLY`, `EPERM` to write, `BLKROGET` 1) when the file or the device was opened
 without write access, or `LOOP_CONFIGURE` asks. Its size is the file's from `lo_offset`, at most
@@ -407,8 +409,8 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
   `getifaddrs`, `ip addr` and `ip route`/`route`. The routes are the main table's subnet routes of
   the configured addresses (no gateway is known, so no default route). The interfaces are
   `Config::interfaces`: the node's `--iface`, or its socket provider's (`SocketExt::interfaces`).
-  `NETLINK_KOBJECT_UEVENT` sockets are made and bound (to their one group) and never hear an
-  event: no device comes or goes once the machine runs. What is written to one is dropped.
+  `NETLINK_KOBJECT_UEVENT` sockets bound to their one group hear the uevents ([`/sys` and
+  uevents](#devices-in-sys-and-their-uevents)). What is written to one is dropped.
 
 `SOCK_RAW` is `EPERM`; other families are `EAFNOSUPPORT`.
 
@@ -450,9 +452,53 @@ least at boot; root's only) and `sys/kernel/kptr_restrict` (0 to 2, a writer wit
 take no random offset and no kernel address is shown. The bounds of `mmap_rnd_bits`, the floor's
 start and `kptr_restrict`'s `EPERM` are from general knowledge, not checked.
 [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA
-node, transparent huge page settings. With the `selinux` feature, selinuxfs (a generated type of its
-own, mounted at `/sys/fs/selinux`) and each process's `attr/` are SELinux's
-([selinux.md](selinux.md)).
+node, transparent huge page settings; the devices are added to it from their table (below). With
+the `selinux` feature, selinuxfs (a generated type of its own, mounted at `/sys/fs/selinux`) and
+each process's `attr/` are SELinux's ([selinux.md](selinux.md)).
+
+### Devices in `/sys` and their uevents
+
+The machine's devices are one table ([`sysdev.rs`](../../crates/linux-personality/src/sysdev.rs)):
+the memory devices (`null`, `zero`, `full`, `random`, `urandom`, `kmsg`), the terminals (`tty`,
+`console`, `ptmx`), `loop-control` and the loop devices there are. The built-in `/dev` is made
+from it at boot, names, numbers and modes, as devtmpfs makes its nodes. Each is a virtual device,
+as Linux has them: `/sys/devices/virtual/<subsystem>/<name>` holds `dev` (`major:minor`),
+`uevent` (`MAJOR`, `MINOR`, `DEVNAME`, then `DEVTYPE=disk` for a block device and `DEVMODE` where
+the driver names a mode) and the link `subsystem`; `/sys/class/<subsystem>/<name>`,
+`/sys/block/<name>` and `/sys/dev/{char,block}/<major>:<minor>` link to it. A walk follows these
+links as it does symlinks. A loop device's `queue/scheduler` reads `[none] ` and takes `none`
+alone (any other name `EINVAL`, as on a Linux without that scheduler); its `queue/nr_requests`
+(128) is kept and read back, raised to 4 and refused above 128, and changes nothing: a loop device
+here does its reads and writes as they are asked. A checkpoint keeps it.
+
+A write of an action (`add`, `remove`, `change`, `move`, `online`, `offline`, `bind`, `unbind`,
+then an optional UUID and `KEY=VALUE` arguments) to a device's `uevent` sends its message, as
+Linux's synthetic uevents: `<action>@<devpath>`, `ACTION`, `DEVPATH`, `SUBSYSTEM`, `SYNTH_UUID`
+(`0` without one), `SYNTH_ARG_<KEY>`, the `uevent` file's variables and `SEQNUM`, each ended by
+a NUL. Another word is `EINVAL`, an empty write sends nothing; the file is root's to write (mode
+0644, `EACCES` else). `LOOP_CTL_ADD` (and `LOOP_CTL_GET_FREE` or an open that makes a device) and
+`LOOP_CTL_REMOVE` send the device's `add` and `remove`, without `SYNTH_UUID`. Each message has
+the next sequence number, which a checkpoint keeps. It goes to every uevent socket bound to group
+1, from port 0 and group 1, with `SCM_CREDENTIALS` of pid, uid and gid 0 when the socket set
+`SO_PASSCRED`. A socket queues a message while what it holds is within its receive buffer
+(`SO_RCVBUF`, twice the value asked, 2304 to 425984; `SO_RCVBUFFORCE` with `CAP_NET_ADMIN`; 212992
+by default), each charged its bytes and 2048 (the buffer Linux builds one in), and else drops it;
+a receive once the queue is empty is `ENOBUFS`, once, and `poll` says `POLLERR` until then. A
+checkpoint keeps the queue, refusing one past its buffer. The messages, the `uevent` and `dev`
+files, the links, the words, `ENOBUFS` after two messages at the least buffer and the queue
+settings were compared with Linux 6.12 (the actions `move`, `offline`, `bind`, `unbind`, the
+UUID's and arguments' forms, the charge, `CAP_NET_ADMIN` and the most `nr_requests` are from
+general knowledge, not checked). The machine mounts `/sys` read-only; a device manager's system
+mounts its own, or remounts it.
+
+What Linux 6.12 has that the table does not: each device's `power/` and the console's `active`;
+a loop device's attributes but `dev`, `uevent` and the two queue settings; the disk sequence
+number (`DISKSEQ`, `BLKGETDISKSEQ`); the backing-device directories (`/sys/devices/virtual/bdi`)
+and their own `add` and `remove`, which Linux sends beside a loop device's; a loop device's
+`change` when it is bound or cleared; the devices of `/dev/pts`; and the devices the embedder
+attaches (framebuffers, HID and DRM devices), which have nodes in `/dev` and nothing in `/sys`.
+
+### The walk
 
 `/proc` and `/sys` are not in the VFS. One walk ([`walk.rs`](../../crates/linux-personality/src/walk.rs))
 goes through both: at a proc or sysfs mount it goes on in the generator, standing at that mount

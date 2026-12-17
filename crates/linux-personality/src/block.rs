@@ -2,10 +2,11 @@
 //!
 //! A loop device is a block device over a window of an open regular file: `loop<n>` (block
 //! major 7, minor `n`), bound with `LOOP_SET_FD` or `LOOP_CONFIGURE` and asked for by number
-//! through `/dev/loop-control` (10:237). Their nodes are made by `mknod`: there is no devtmpfs and
-//! no uevent here. Eight devices exist from the start (Linux's `CONFIG_BLK_DEV_LOOP_MIN_COUNT`
-//! by default) and opening another number's node makes that one, as Linux's loop driver does
-//! when no `max_loop` was given.
+//! through `/dev/loop-control` (10:237). The eight devices that exist from the start (Linux's
+//! `CONFIG_BLK_DEV_LOOP_MIN_COUNT` by default) have nodes in the built-in `/dev`; opening another
+//! number's node (made by `mknod`) makes that one, as Linux's loop driver does when no `max_loop`
+//! was given. A device made or removed sends its uevent ([`crate::sysdev`]), and its node is a
+//! device manager's to make or remove: there is no devtmpfs.
 //!
 //! A device's size is its file's, less the offset, at most the size limit, in whole 512-byte
 //! sectors; it reads and writes its file's bytes (`EPERM` writing a read-only one, `ENOSPC` at
@@ -101,6 +102,8 @@ pub(crate) struct Loop {
     pub(crate) ro_policy: bool,
     /// Read-ahead in 512-byte sectors (`BLKRASET`, `BLKFRASET`), kept and not acted on.
     pub(crate) read_ahead: u64,
+    /// `queue/nr_requests`, kept and not acted on.
+    pub(crate) nr_requests: u32,
 }
 
 impl Default for Loop {
@@ -110,6 +113,7 @@ impl Default for Loop {
             users: 0,
             ro_policy: false,
             read_ahead: READ_AHEAD,
+            nr_requests: crate::sysdev::NR_REQUESTS,
         }
     }
 }
@@ -203,7 +207,10 @@ impl Kernel {
     pub(crate) fn block_device(&mut self, (major, minor): (u32, u32)) -> Option<Device> {
         match major {
             LOOP_MAJOR if minor < MINORS => {
-                self.loops.0.entry(minor).or_default();
+                if let std::collections::btree_map::Entry::Vacant(e) = self.loops.0.entry(minor) {
+                    e.insert(Loop::default());
+                    self.loop_uevent(minor, "add");
+                }
                 Some(Device::Loop(minor))
             }
             _ => None,
@@ -574,6 +581,7 @@ impl Kernel {
                     return Err(Errno::EEXIST);
                 }
                 self.loops.0.insert(n, Loop::default());
+                self.loop_uevent(n, "add");
                 Ok(u64::from(n))
             }
             nr::LOOP_CTL_REMOVE => {
@@ -583,6 +591,7 @@ impl Kernel {
                     return Err(Errno::EBUSY);
                 }
                 self.loops.0.remove(&n);
+                self.loop_uevent(n, "remove");
                 Ok(0)
             }
             // The first device not bound, else a new one with the lowest free number.
@@ -594,6 +603,7 @@ impl Kernel {
                     .find(|n| !self.loops.0.contains_key(n))
                     .ok_or(Errno::ENOSPC)?;
                 self.loops.0.insert(n, Loop::default());
+                self.loop_uevent(n, "add");
                 Ok(u64::from(n))
             }
             _ => Err(Errno::ENOSYS),

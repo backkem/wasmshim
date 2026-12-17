@@ -438,6 +438,20 @@ impl Kernel {
                         continue;
                     }
                     let key = child_key(&g.key, &name);
+                    // A link of sysfs (`/sys/class/mem/null`) goes on from its directory, as a
+                    // symlink of the VFS does.
+                    if (!is_last || follow || trailing_slash)
+                        && let Some(target) = self.sys_link(&key)
+                    {
+                        link(&mut links, true, g.mnt)?;
+                        if target.first() == Some(&b'/') {
+                            restart(&mut stack, &mut cur, true)?;
+                        }
+                        for c in components(&target).rev() {
+                            todo.push_front(c.to_vec());
+                        }
+                        continue;
+                    }
                     if !is_last || trailing_slash {
                         match self.magic_link(&key) {
                             None => {}

@@ -23,9 +23,10 @@ const SO_TYPE: u64 = 3;
 const SO_ERROR: u64 = 4;
 const SO_SNDBUF: u64 = 7;
 const SO_RCVBUF: u64 = 8;
+const SO_PASSCRED: u64 = 16;
 const SO_PROTOCOL: u64 = 38;
 const SO_DOMAIN: u64 = 39;
-/// The buffer sizes reported (Linux's defaults).
+/// The send buffer's size reported (Linux's default).
 const BUF: u32 = 212_992;
 
 pub(super) type NetlinkRef = Rc<RefCell<Netlink>>;
@@ -168,6 +169,11 @@ impl Kernel {
         } else {
             s.queue.pop_front()
         }) else {
+            // A message dropped for want of room is said once, after those still queued.
+            if s.overrun {
+                s.overrun = false;
+                return Err(Errno::ENOBUFS);
+            }
             let id = s.id;
             drop(s);
             return Err(if nonblock {
@@ -197,12 +203,56 @@ impl Kernel {
         let v = match name {
             SO_TYPE => SOCK_RAW as u32,
             SO_ERROR => 0,
-            SO_SNDBUF | SO_RCVBUF => BUF,
+            SO_SNDBUF => BUF,
+            SO_RCVBUF => n
+                .borrow()
+                .rcvbuf
+                .unwrap_or(crate::objects::netlink::RCVBUF_DEFAULT),
+            SO_PASSCRED => u32::from(n.borrow().passcred),
             SO_PROTOCOL => n.borrow().protocol as u32,
             SO_DOMAIN => u32::from(AF_NETLINK),
             _ => return Err(Errno::ENOPROTOOPT),
         };
         self.put_sockopt(tid, level, val, lenp, &v.to_le_bytes())?;
         Ok(0)
+    }
+}
+
+impl Kernel {
+    /// `setsockopt` at `SOL_SOCKET` on a netlink socket: the receive buffer (`SO_RCVBUF`, twice
+    /// the value asked, from 2304 to twice `rmem_max`; `SO_RCVBUFFORCE` with `CAP_NET_ADMIN`
+    /// and no upper bound) and `SO_PASSCRED` are kept; the rest is taken and changes nothing.
+    /// The bounds are socket(7)'s, with Linux's defaults for `rmem_max`.
+    pub(super) fn netlink_setsockopt(
+        &mut self,
+        tid: Tid,
+        n: &NetlinkRef,
+        opt: u64,
+        value: i32,
+    ) -> Result<(), Errno> {
+        const SO_RCVBUFFORCE: u64 = 33;
+        const RMEM_MAX: u64 = 212_992;
+        const MIN_RCVBUF: u64 = 2304;
+        let twice =
+            |v: i32, max: u64| (u64::from(v.max(0) as u32) * 2).clamp(MIN_RCVBUF, max) as u32;
+        match opt {
+            SO_RCVBUF => n.borrow_mut().rcvbuf = Some(twice(value, RMEM_MAX * 2)),
+            SO_RCVBUFFORCE => {
+                if !self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_NET_ADMIN) {
+                    return Err(Errno::EPERM);
+                }
+                n.borrow_mut().rcvbuf = Some(twice(value, u64::from(i32::MAX as u32)));
+            }
+            SO_PASSCRED => n.borrow_mut().passcred = value != 0,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Where what a netlink socket receives comes from: the kernel (port 0), to the uevent
+    /// group when the socket is a uevent socket.
+    pub(super) fn netlink_source(n: &NetlinkRef) -> Vec<u8> {
+        let groups = u32::from(n.borrow().protocol == NETLINK_KOBJECT_UEVENT);
+        sockaddr_nl(0, groups)
     }
 }
