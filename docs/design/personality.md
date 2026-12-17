@@ -186,9 +186,12 @@ The console shows the records below its log level on the node's standard error a
 (`Kernel::set_console_loglevel`, Linux's `loglevel=`). Programs write it; the kernel does only with the `selinux`
 feature, whose denials it records there ([selinux.md](selinux.md#the-log)). A checkpoint keeps it.
 
-The guest runs as root. Permission bits, owners and credentials are recorded and reported
-(`stat`, `getuid`, `/proc/<pid>/status`) but not enforced, except that `execve` needs an
-execute bit. File locks (POSIX, open-file-description and `flock`), inotify (synthesised from
+The guest's first process runs as root with every capability. Calls that need a privilege ask
+for a capability as Linux does ([capabilities.md](capabilities.md)), and set-user-ID programs and
+file capabilities change ids and capabilities at `execve`. Permission bits and owners are
+recorded and reported (`stat`, `getuid`, `/proc/<pid>/status`) but not enforced on files,
+except that `execve` needs an execute bit: a process without `CAP_DAC_OVERRIDE` reads and
+writes what any other does. File locks (POSIX, open-file-description and `flock`), inotify (synthesised from
 VFS events, exact and delivered before the writing syscall returns), extended attributes in
 the `user.`, `trusted.` and `security.` namespaces, and `MAP_SHARED` file mappings with a page
 cache shared with `read`/`write` are implemented.
@@ -371,7 +374,7 @@ space, and `setrlimit` succeeds without effect: the limits are the embedder's, n
 
 ## Deliberately not modelled
 
-Mounts, namespaces, `chroot` (`EPERM`), `ptrace`, seccomp, io_uring, permission checks,
+Mounts, namespaces, `chroot` (`EPERM`), `ptrace`, io_uring, permission checks on files,
 guest-set resource limits (`setrlimit` succeeds without effect; see Limits), more than one CPU,
 real memory pressure (`sysinfo` and `meminfo` report fixed sizes), job control, `SIGIO`,
 core dumps, robust futex lists, priority-inheritance futexes, `ITIMER_VIRTUAL`/`ITIMER_PROF`

@@ -56,7 +56,8 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// driver), then the boot's id; 11: the kernel's log after the boot's id; 12: the mount table
 /// after the filesystem's counters, the mount each open file and working directory was reached
 /// through, and a reboot asked for after the status process 1 ended with; 13: each thread's
-/// capability sets, securebits and `no_new_privs`. One version for every build.
+/// capability sets, securebits and `no_new_privs`, and before the network provider's record
+/// each thread's seccomp mode and filters. One version for every build.
 pub const SNAPSHOT_VERSION: u64 = 13;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).

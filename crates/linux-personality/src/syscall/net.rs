@@ -616,9 +616,9 @@ impl Kernel {
             return self.netlink_socket(tid, ty, proto);
         }
         if matches!(family, AF_INET | AF_INET6) && ty & SOCK_TYPE_MASK == SOCK_RAW {
-            // Raw sockets need CAP_NET_RAW, which no guest has here. Like an unprivileged Linux
-            // process: EPERM, so ping falls back to an
-            // ICMP datagram socket.
+            // Raw sockets are refused to every process, whatever its capabilities, as Linux
+            // refuses one without CAP_NET_RAW: EPERM, so ping falls back to an ICMP datagram
+            // socket.
             return Err(Errno::EPERM);
         }
         let kind = sock_type(ty)?;

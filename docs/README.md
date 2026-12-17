@@ -13,6 +13,8 @@ right and the note is a bug.
 | [design/checkpoints.md](design/checkpoints.md) | The snapshot container, what a checkpoint saves, what blocks one, restoring, and the trust model. |
 | [design/binder.md](design/binder.md) | Linux's binder driver and binderfs behind the `binder` feature: turning it on, the driver as a state machine and the kernel around it, where it is not Linux's, checkpoints. |
 | [design/selinux.md](design/selinux.md) | SELinux behind the `selinux` feature: turning it on, the security server and the kernel around it (selinuxfs, processes' contexts, exec, labels, binder's hooks, the log), its bounds, where it is not Linux's, checkpoints, and what it was written from. |
+| [design/capabilities.md](design/capabilities.md) | Capabilities (`crates/linux-capability`): each thread's sets and securebits, `capget`, `capset` and `prctl`, what a change of user id and an `execve` do, which calls ask for which capability, and where it is not Linux's. |
+| [design/seccomp.md](design/seccomp.md) | seccomp (`crates/linux-seccomp`): strict mode, the filter machine and the programs it takes, the order of actions and what each does, `TSYNC`, checkpoints, and where it is not Linux's. |
 | [design/debug-hooks.md](design/debug-hooks.md) | Probes, stops and steps in the substrate, and the personality's typed debug API. |
 | [design/image-format.md](design/image-format.md) | The indexed tar image, recipes, the packer, and how a node reads its image. |
 | [design/node.md](design/node.md) | `components/linux-node`: imports, command line, features, the run loop, `NodeExt`, and `wasmshim-run`. |

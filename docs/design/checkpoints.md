@@ -58,7 +58,11 @@ binder driver; bit 1, added later with no new version as a body without it is un
 SELinux) and the boot's id (`/proc/sys/kernel/random/boot_id`, if it was read), and is
 the one version of every build: a build without a feature refuses a body that holds it, in
 words; a build with it loads a body without it, the feature's state empty. Version 11 keeps
-the kernel's log (`/dev/kmsg`'s records) after the boot's id. With the
+the kernel's log (`/dev/kmsg`'s records) after the boot's id. Version 13 keeps each thread's
+capability sets, securebits and `no_new_privs` with its other state, refusing sets no thread can
+hold, and before the network provider's record each thread's seccomp mode and filters: each
+filter once however many threads share it, every program checked again as `seccomp(2)` checks
+it and the chain held to its length ([capabilities.md](capabilities.md), [seccomp.md](seccomp.md)). With the
 `binder` feature the body holds, after the framebuffers, the binder driver's state, the descriptions it holds in
 flight, the processes' areas and the binderfs instances ([binder.md](binder.md)).
 With the `selinux` feature it holds SELinux's section after that ([selinux.md](selinux.md#checkpoints)).

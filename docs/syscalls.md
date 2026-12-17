@@ -39,7 +39,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 `pkey_free`, `pkey_mprotect`, `process_madvise`, `process_mrelease`, `process_vm_readv`,
 `process_vm_writev`, `ptrace`, `quotactl`, `quotactl_fd`, `remap_file_pages`,
 `request_key`, `restart_syscall`, `rseq`, `sched_getattr`, `sched_rr_get_interval`,
-`sched_setattr`, `seccomp`, `set_mempolicy`, `set_mempolicy_home_node`, `setdomainname`,
+`sched_setattr`, `set_mempolicy`, `set_mempolicy_home_node`, `setdomainname`,
 `sethostname`, `setns`, `statmount`, `swapoff`, `swapon`, `syslog`, `unshare`,
 `vhangup`.
 
@@ -76,9 +76,9 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `utimensat` | |
 | `truncate`, `ftruncate` | Files are at most 1 GiB and are allocated when grown. |
 | `fallocate` | Allocation (mode 0, `FALLOC_FL_KEEP_SIZE`) and hole punching; other modes are `EOPNOTSUPP`. |
-| `setxattr`, `lsetxattr`, `fsetxattr` | `user.`, `trusted.` and `security.` names, kept per inode. `EOPNOTSUPP` on `/proc` files and non-VFS objects. |
+| `setxattr`, `lsetxattr`, `fsetxattr` | `user.`, `trusted.` and `security.` names, kept per inode. `EOPNOTSUPP` on `/proc` files and non-VFS objects. `trusted.*` and `security.*` need `CAP_SYS_ADMIN`; `security.capability` needs a value of revision 2 or 3 of its size (`EINVAL`), then `CAP_SETFCAP` ([design/capabilities.md](design/capabilities.md#who-asks-for-what)). |
 | `getxattr`, `lgetxattr`, `fgetxattr` | As above. With the `selinux` feature and a policy loaded, `security.selinux` is the label's canonical context, and setting it is checked and refuses an unknown context ([design/selinux.md](design/selinux.md#labels)). |
-| `listxattr`, `llistxattr`, `flistxattr` | As above. |
+| `listxattr`, `llistxattr`, `flistxattr` | As above; `trusted.*` names only with `CAP_SYS_ADMIN`. |
 | `removexattr`, `lremovexattr`, `fremovexattr` | As above. |
 | `copy_file_range` | Regular files. |
 | `splice`, `tee`, `vmsplice` | |
@@ -115,9 +115,9 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | Call | Note |
 |---|---|
 | `clone` | Threads, `fork`, `vfork`. Namespace flags and `CLONE_PIDFD` are `EINVAL`. No process or thread limit. |
-| `execve`, `execveat` | ELF64 AArch64 (static, PIE, dynamic); `#!` up to four levels. With the `selinux` feature, the policy's transition and checks, and `AT_SECURE` when it says so ([design/selinux.md](design/selinux.md#exec)). |
+| `execve`, `execveat` | ELF64 AArch64 (static, PIE, dynamic); `#!` up to four levels. Set-user-ID and set-group-ID bits, file capabilities (`security.capability`) and `no_new_privs` give the new ids and capability sets, and `AT_SECURE`, `AT_UID` to `AT_EGID` ([design/capabilities.md](design/capabilities.md#exec)); filters and the seccomp mode are kept. With the `selinux` feature, the policy's transition and checks, and `AT_SECURE` when it says so ([design/selinux.md](design/selinux.md#exec)). |
 | `exit`, `exit_group` | When process 1 ends, the run ends with its status, after the line Linux panics with (`Kernel panic - not syncing: Attempted to kill init! exitcode=0x...`, level 0, on the console if one is asked for). |
-| `reboot` | `CAP_SYS_BOOT` (root) or `EPERM`, then the magic numbers or `EINVAL` (man 2 reboot). `LINUX_REBOOT_CMD_RESTART`, `RESTART2` (its command copied, at most 255 bytes), `HALT` and `POWER_OFF` end the run (`RunStatus::Rebooted`; the node exits 0 and says how) after Linux's line (`reboot: Power down`, ...); the caller never returns. `CAD_ON` and `CAD_OFF` return 0 and change nothing (nothing sends Ctrl-Alt-Del). `SW_SUSPEND` and `KEXEC` are `EINVAL`, as on a kernel built without them. |
+| `reboot` | `CAP_SYS_BOOT` or `EPERM`, then the magic numbers or `EINVAL` (man 2 reboot). `LINUX_REBOOT_CMD_RESTART`, `RESTART2` (its command copied, at most 255 bytes), `HALT` and `POWER_OFF` end the run (`RunStatus::Rebooted`; the node exits 0 and says how) after Linux's line (`reboot: Power down`, ...); the caller never returns. `CAD_ON` and `CAD_OFF` return 0 and change nothing (nothing sends Ctrl-Alt-Del). `SW_SUSPEND` and `KEXEC` are `EINVAL`, as on a kernel built without them. |
 | `wait4`, `waitid` | |
 | `set_tid_address` | |
 | `set_robust_list` | Returns 0; no robust list is walked at thread exit. |
@@ -125,11 +125,12 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `getpgid`, `setpgid`, `getsid`, `setsid` | |
 | `getuid`, `geteuid`, `getgid`, `getegid` | |
 | `getresuid`, `getresgid` | |
-| `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setfsuid`, `setfsgid` | Linux's rules for who may change what (`EPERM` included); never enforced on files. |
-| `getgroups`, `setgroups` | |
-| `capget` | Root's capabilities: effective while the effective uid is 0, permitted while any of the real, effective or saved uids is 0. |
-| `capset` | Returns 0 without effect. |
-| `prctl` | `PR_SET_NAME`, `PR_GET_NAME` (per thread; the first thread's is the process's `comm`), `PR_GET_DUMPABLE` (1); `PR_SET_TAGGED_ADDR_CTRL` and `PR_GET_TAGGED_ADDR_CTRL` with `PR_TAGGED_ADDR_ENABLE` alone (no MTE: its bits are `EINVAL`), per thread ([personality.md](design/personality.md#tagged-addresses)); `PR_SET_VMA` with `PR_SET_VMA_ANON_NAME`, private anonymous memory only; `PR_SET_PDEATHSIG` and `PR_SET_DUMPABLE` accepted without effect; `PR_CAPBSET_READ` 1 for every capability up to `CAP_LAST_CAP` (40), `EINVAL` past it; anything else is `EINVAL`. |
+| `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setfsuid`, `setfsgid` | Linux's rules for who may change what: beyond one's own ids, `CAP_SETUID` or `CAP_SETGID` (`EPERM`). A change of user ids moves the capability sets of every thread of the process as capabilities(7) says ([design/capabilities.md](design/capabilities.md)). Never enforced on files. |
+| `getgroups`, `setgroups` | `setgroups` needs `CAP_SETGID`. |
+| `capget` | Each thread's effective, permitted and inheritable sets; versions 1 to 3 ([design/capabilities.md](design/capabilities.md)). |
+| `capset` | The caller's own sets, by capset(2)'s rules. |
+| `seccomp` | `SECCOMP_SET_MODE_STRICT`, `SECCOMP_SET_MODE_FILTER` (flags `TSYNC`, `TSYNC_ESRCH`, `LOG`, `SPEC_ALLOW`; `NEW_LISTENER` is `EINVAL`), `SECCOMP_GET_ACTION_AVAIL`, `SECCOMP_GET_NOTIF_SIZES`. Filters are enforced on every system call; `TRACE` and `USER_NOTIF` answer `ENOSYS` ([design/seccomp.md](design/seccomp.md)). |
+| `prctl` | `PR_SET_NAME`, `PR_GET_NAME` (per thread; the first thread's is the process's `comm`), `PR_GET_DUMPABLE` (1); `PR_SET_TAGGED_ADDR_CTRL` and `PR_GET_TAGGED_ADDR_CTRL` with `PR_TAGGED_ADDR_ENABLE` alone (no MTE: its bits are `EINVAL`), per thread ([personality.md](design/personality.md#tagged-addresses)); `PR_SET_VMA` with `PR_SET_VMA_ANON_NAME`, private anonymous memory only; `PR_SET_PDEATHSIG` and `PR_SET_DUMPABLE` accepted without effect; the capability options `PR_CAPBSET_READ`, `PR_CAPBSET_DROP`, `PR_GET_KEEPCAPS`, `PR_SET_KEEPCAPS`, `PR_GET_SECUREBITS`, `PR_SET_SECUREBITS`, `PR_CAP_AMBIENT`, and `PR_SET_NO_NEW_PRIVS`, `PR_GET_NO_NEW_PRIVS` ([design/capabilities.md](design/capabilities.md)); `PR_SET_SECCOMP`, `PR_GET_SECCOMP` ([design/seccomp.md](design/seccomp.md)); anything else is `EINVAL`. |
 | `prlimit64`, `getrlimit` | Fixed values (`RLIMIT_NOFILE` 1024, `RLIMIT_NPROC` 4096, `RLIMIT_STACK` 8 MiB, `RLIMIT_CORE` 0, others unlimited); a new limit is ignored. |
 | `setrlimit` | Returns 0 without effect. |
 | `getrusage` | Only `ru_utime`, of the calling thread, whatever `who` says. |

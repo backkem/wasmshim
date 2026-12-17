@@ -215,7 +215,9 @@ The crate states these as laws:
 
   Linux checks much more: opening, reading, writing, mapping and creating files and
   directories, sockets, IPC, signals, `ptrace`, capabilities, mounts, keys. None of those is
-  checked here, and nothing is logged for them as if it were.
+  checked here, and nothing is logged for them as if it were. In particular the classes
+  `capability` and `capability2` are not asked: a capability is decided by the thread's sets
+  alone ([capabilities.md](capabilities.md)), and a policy that would deny one does not.
 - **Labels of new files**:
   - a new file's label is not checked against its directory (`dir:add_name`, `file:create`)
     or its file system (`filesystem:associate`), as no making of a file is checked;
