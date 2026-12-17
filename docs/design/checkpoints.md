@@ -22,7 +22,7 @@ snapshot::Snapshot            container: kind, version, meta, body, content-addr
 
 **The container** ([`wasmshim-snapshot`](../../crates/snapshot/src/lib.rs)) is one deterministic CBOR map
 ([`wasmshim-cbor`](../../crates/det-cbor/src/lib.rs)): `format`, `kind` (`"linux"`), `version` (the
-body's version, 22 for Linux, with or without a feature), `meta` (text keys, scalar values: what
+body's version, 23 for Linux, with or without a feature), `meta` (text keys, scalar values: what
 the state is valid for), `body`, `pages` (`[key, digest]` pairs in increasing key order) and
 `chunks` (digest to bytes).
 A chunk is named by the SHA-256 of its bytes, so equal pages are stored once.
@@ -109,6 +109,7 @@ that made it, its `SO_PASSCRED` after its labels, the credentials its queued str
 (runs of positions, each of one sender's) after those bytes, and the credentials each queued
 message carries after its sender; queued messages are saved whatever
 they carry, as long as no description is in flight with one.
+Version 23 keeps whether each process is dumpable, after its `oom_score_adj` floor.
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 

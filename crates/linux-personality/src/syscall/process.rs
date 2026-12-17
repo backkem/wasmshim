@@ -184,8 +184,21 @@ impl Kernel {
                 Ok(0)
             }
             prctl::PR_SET_VMA => self.set_vma_anon_name(tid, arg, args[1], args[2], args[3]),
-            prctl::PR_SET_PDEATHSIG | prctl::PR_SET_DUMPABLE => Ok(0),
-            prctl::PR_GET_DUMPABLE => Ok(1),
+            prctl::PR_SET_PDEATHSIG => Ok(0),
+            // 0 or 1 only: 2 (root's, a core dump the user cannot read) is the kernel's to set.
+            prctl::PR_SET_DUMPABLE => {
+                let on = match arg {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Errno::EINVAL),
+                };
+                let pid = self.pid_of(tid);
+                if let Some(p) = self.procs.get_mut(&pid) {
+                    p.dumpable = on;
+                }
+                Ok(0)
+            }
+            prctl::PR_GET_DUMPABLE => Ok(u64::from(self.procs[&self.pid_of(tid)].dumpable)),
             prctl::PR_CAPBSET_READ
             | prctl::PR_CAPBSET_DROP
             | prctl::PR_GET_KEEPCAPS

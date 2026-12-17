@@ -54,6 +54,20 @@ compares the two can tell ([cpu.md](design/cpu.md)).
 - **XFRM keeps no security association or policy:** a message that would add one is
   `EOPNOTSUPP` ([personality.md](design/personality.md#sockets)), even one too short, which
   Linux refuses `EINVAL`.
+- **Another process's `/proc` entries are readable by everyone.** Linux lets a process read
+  another's `environ`, `auxv`, `maps`, `mem`, descriptors (`fd/`, `fd/<n>`) and `cwd`, `root` and
+  `exe` only when `ptrace` would let it look (the same user and a dumpable process, or
+  `CAP_SYS_PTRACE`), and its own non-dumpable `environ`, `auxv` and `mem` only as root, by their
+  owner and mode: here every process reads every other's. The owners and modes are Linux's and
+  reported ([personality.md](design/personality.md#proc-and-sys)); like every file's they are not
+  enforced.
+- **A zombie has no `/proc/<pid>`:** a process that exited and was not waited for is `ENOENT`
+  there and not listed, where Linux keeps its directory (its effective user's, the entries in it
+  root's) until it is reaped.
+- **Credentials are per process, not per thread:** a thread's `setresuid` through the raw system
+  call (C libraries change every thread anyway) changes the whole process here, and
+  `/proc/<pid>/task/<tid>` is the process's user's; on Linux it is that thread's alone, its
+  `task/<tid>` its own (and the process, which shares its memory, no longer dumpable).
 - **`/proc` is found only by a path that names it from the root** (or from an open `/proc`
   directory). A relative path that reaches it from the VFS (`proc/self/status` with the working
   directory at `/`, or `..` back up out of a directory reached through `/proc/self/fd/<n>/`) is

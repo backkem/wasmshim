@@ -484,6 +484,18 @@ made at the open as well, which finds whether it is one; a description opened an
 it twice. A process that has gone (reaped) reads `ESRCH` from every file of its directory but
 `mounts` and `mountinfo` (the table its last read made: Linux holds the namespace from the open
 and shows it as it is), `auxv` (its bytes) and `environ` (nothing), as Linux 6.12 was seen to.
+A process's directory, `task`, `task/<tid>` and its other directories of mode 0555 belong to its
+effective user and group; every other entry of it belongs to them while the process is dumpable
+(`PR_GET_DUMPABLE`) and to root while it is not, as `stat` shows at once after a change (`ps`
+reads a process's user there). A change of the effective or file system ids makes a process not
+dumpable, a change of the real or saved ids alone does not, `PR_SET_DUMPABLE` sets it (0 or 1),
+`fork` keeps it, and `execve` makes it dumpable when the program runs with its real ids and
+gained no permitted capability, not dumpable otherwise (prctl(2); each measured on Linux 6.18). So
+a service that a manager forks, gives its own ids and runs keeps its entries as its own. Their
+modes are Linux's: `fd` 0500, `ns` 0511, `environ` and `auxv` 0400, `comm` and `oom_score_adj` 0644,
+the other files 0444, links 0777 but a descriptor's, which has its file's access (0500 read, 0300
+write, 0700 both, none for `O_PATH`). Owners and modes are reported only
+([known-issues.md](../known-issues.md)).
 A process's
 `mounts` and `mountinfo` report a change of the mount table (a mount, an unmount, a remount) to
 `poll` and `epoll` as Linux does (proc(5)): readable always, and `POLLPRI | POLLERR` once per

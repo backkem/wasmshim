@@ -77,7 +77,7 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// credentials they carry, and after each queued message's sender the credentials it carries.
 /// A local socket's peer's credentials replace the process that made it. 22: after bpf(2)'s
 /// objects the memory of each ring buffer mapped. One version for every build.
-pub const SNAPSHOT_VERSION: u64 = 22;
+pub const SNAPSHOT_VERSION: u64 = 23;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -1087,6 +1087,7 @@ impl Saver<'_> {
         p.semundo.save(w);
         p.oom_score_adj.save(w);
         p.oom_score_adj_min.save(w);
+        p.dumpable.save(w);
         Ok(())
     }
 }
@@ -1703,6 +1704,7 @@ impl Loader<'_> {
             semundo: Ckpt::load(r)?,
             oom_score_adj: oom_adj(r)?,
             oom_score_adj_min: oom_adj(r)?,
+            dumpable: Ckpt::load(r)?,
         })
     }
 }
@@ -2880,6 +2882,7 @@ pub(crate) mod tests {
             semundo: Default::default(),
             oom_score_adj: 0,
             oom_score_adj_min: 0,
+            dumpable: true,
         }
     }
 
@@ -3087,8 +3090,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The three settings and each process's `oom_score_adj` and its floor are kept; values out
-    /// of their bounds are refused.
+    /// The three settings and each process's `oom_score_adj`, its floor and whether it is
+    /// dumpable are kept; values out of their bounds are refused.
     #[test]
     fn settings_round_trip() {
         let mut k = machine();
@@ -3099,6 +3102,13 @@ pub(crate) mod tests {
         };
         k.procs.get_mut(&1).unwrap().oom_score_adj = -900;
         k.procs.get_mut(&1).unwrap().oom_score_adj_min = -950;
+        for dumpable in [false, true] {
+            k.procs.get_mut(&1).unwrap().dumpable = dumpable;
+            assert_eq!(
+                restored(&saved(&mut k)).unwrap().procs[&1].dumpable,
+                dumpable
+            );
+        }
         let r = restored(&saved(&mut k)).unwrap();
         assert_eq!(r.sysctl, k.sysctl);
         assert_eq!(

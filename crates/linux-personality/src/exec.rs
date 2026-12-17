@@ -330,7 +330,12 @@ impl Kernel {
         fresh.set_sp(sp);
         *cpu = fresh;
         let exe = canonical;
-        let crate::caps::ExecCreds { creds, caps, .. } = creds;
+        let crate::caps::ExecCreds {
+            creds,
+            caps,
+            dumpable,
+            ..
+        } = creds;
         let mut closed = Vec::new();
         let mut vfork_parent = None;
         let mut others = Vec::new();
@@ -349,6 +354,7 @@ impl Kernel {
             p.auxv = aux_bytes.clone();
             p.timers = Default::default();
             p.creds = creds;
+            p.dumpable = dumpable;
             // Handlers are reset to default on exec; ignored signals stay ignored.
             let mut actions = *p.sigactions.borrow();
             for a in actions.iter_mut() {

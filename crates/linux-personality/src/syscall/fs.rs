@@ -305,25 +305,32 @@ impl Kernel {
                 }
             }
             FileKind::Proc {
-                mnt, ref data, ctl, ..
+                mnt,
+                ref key,
+                ref data,
+                ctl,
+                ..
             } => {
                 let st = crate::procfs::ProcNode::File(data.to_vec()).stat(&file.borrow().path);
                 let st = Stat {
                     dev: self.gen_dev(mnt),
                     ..st
                 };
-                self.ctl_stat(ctl, st)
+                self.pid_stat(key, self.ctl_stat(ctl, st))
             }
             #[cfg(feature = "selinux")]
             FileKind::Selinux(ref s) => {
                 crate::procfs::ProcNode::File(s.data.clone()).stat(&file.borrow().path)
             }
-            FileKind::ProcDir { mnt, ref path } => self.gen_dir_stat(
+            FileKind::ProcDir { mnt, ref path } => self.pid_stat(
                 path,
-                Stat {
-                    dev: self.gen_dev(mnt),
-                    ..crate::procfs::ProcNode::Dir(Vec::new()).stat(path)
-                },
+                self.gen_dir_stat(
+                    path,
+                    Stat {
+                        dev: self.gen_dev(mnt),
+                        ..crate::procfs::ProcNode::Dir(Vec::new()).stat(path)
+                    },
+                ),
             ),
             FileKind::Inode { ino, .. } => self.vfs.stat(ino),
             // A named FIFO is its inode.
@@ -2931,16 +2938,20 @@ impl Kernel {
                     dev,
                     ..node.stat(&g.key)
                 };
-                return Ok(match node {
+                let st = match node {
                     ProcNode::Dir(_) => self.gen_dir_stat(&g.key, st),
                     _ => self.ctl_stat(self.ctl_of(&g.key), st),
-                });
+                };
+                return Ok(self.pid_stat(&g.key, st));
             };
             if !follow {
-                return Ok(Stat {
-                    dev,
-                    ..node.stat(&g.key)
-                });
+                return Ok(self.pid_stat(
+                    &g.key,
+                    Stat {
+                        dev,
+                        ..node.stat(&g.key)
+                    },
+                ));
             }
             if self
                 .vfs

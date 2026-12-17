@@ -345,6 +345,11 @@ pub(crate) struct Process {
     /// The least `oom_score_adj` may be set to without `CAP_SYS_RESOURCE`: the last value a
     /// writer holding it set (kept by `fork` and `execve`).
     pub oom_score_adj_min: i32,
+    /// Whether the process is dumpable (`PR_GET_DUMPABLE`): its `/proc/<pid>` entries are its
+    /// effective user's while it is, root's while not. Cleared when its effective or file system
+    /// ids change, set again by an `execve` that leaves the effective ids the real ones and gains
+    /// no permitted capability (the clearing otherwise), kept by `fork`.
+    pub dumpable: bool,
 }
 
 /// A process that exited and has not been waited for.
@@ -729,6 +734,7 @@ impl Kernel {
                 semundo: Default::default(),
                 oom_score_adj: 0,
                 oom_score_adj_min: 0,
+                dumpable: true,
             },
         );
         let mut cpu = self.frontend.new_cpu();

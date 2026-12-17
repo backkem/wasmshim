@@ -432,6 +432,89 @@ impl Kernel {
         }
     }
 
+    /// `stat` of `key` from what the generator gave (`st`) when it lies in a process's directory
+    /// (`/proc/<pid>/...`, also under `task/<tid>/`): the entry's permission bits, and its owner.
+    /// A directory of mode 0555 (the process's own, `task`, `fdinfo`, `attr`) belongs to the
+    /// process's effective user and group; every other entry to them while the process is
+    /// dumpable, to root while it is not. A descriptor's link has its file's access: 0500 read,
+    /// 0300 write, 0700 both, none for `O_PATH`. Measured on Linux 6.18.
+    pub(crate) fn pid_stat(&self, key: &[u8], st: Stat) -> Stat {
+        let parts: Vec<&[u8]> = components(key).collect();
+        let [proc, pid, rest @ ..] = parts.as_slice() else {
+            return st;
+        };
+        if *proc != b"proc" {
+            return st;
+        }
+        let Some(p) = decimal::<Pid>(pid).and_then(|pid| self.procs.get(&pid)) else {
+            return st;
+        };
+        let rest = match rest {
+            [task, _, more @ ..] if *task == b"task" => more,
+            _ => rest,
+        };
+        let kind = st.mode & mode::S_IFMT;
+        let bits = if kind == mode::S_IFDIR {
+            match rest {
+                [name] if *name == b"fd" => 0o500,
+                [name] if *name == b"ns" => 0o511,
+                _ => 0o555,
+            }
+        } else if kind == mode::S_IFLNK {
+            match rest {
+                [fd, n] if *fd == b"fd" => {
+                    use wasmshim_linux_abi::consts::open::{O_ACCMODE, O_PATH, O_RDWR, O_WRONLY};
+                    let flags = decimal::<i32>(n)
+                        .and_then(|n| p.fds.borrow().get(n).ok())
+                        .map_or(0, |f| f.borrow().flags);
+                    if flags & O_PATH != 0 {
+                        0
+                    } else {
+                        match flags & O_ACCMODE {
+                            O_WRONLY => 0o300,
+                            O_RDWR => 0o700,
+                            _ => 0o500,
+                        }
+                    }
+                }
+                _ => 0o777,
+            }
+        } else {
+            match rest {
+                [name]
+                    if [
+                        &b"environ"[..],
+                        b"auxv",
+                        b"io",
+                        b"pagemap",
+                        b"syscall",
+                        b"stack",
+                    ]
+                    .contains(name) =>
+                {
+                    0o400
+                }
+                [name] if *name == b"mem" => 0o600,
+                [name] if *name == b"comm" || *name == b"oom_score_adj" => 0o644,
+                [name] if *name == b"timerslack_ns" => 0o666,
+                [attr, name] if *attr == b"attr" && *name == b"prev" => 0o444,
+                [attr, _] if *attr == b"attr" => 0o666,
+                _ => 0o444,
+            }
+        };
+        let (uid, gid) = if (kind == mode::S_IFDIR && bits == 0o555) || p.dumpable {
+            (p.creds.euid, p.creds.egid)
+        } else {
+            (0, 0)
+        };
+        Stat {
+            mode: kind | bits,
+            uid,
+            gid,
+            ..st
+        }
+    }
+
     /// `stat` of generated directory `key` from what the generator gave (`st`): a group's
     /// directory has its own mode and owner.
     pub(crate) fn gen_dir_stat(&self, key: &[u8], st: Stat) -> Stat {

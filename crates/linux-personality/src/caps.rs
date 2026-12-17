@@ -50,6 +50,10 @@ pub(crate) struct ExecCreds {
     pub creds: Creds,
     pub caps: Caps,
     pub secure: bool,
+    /// Whether the process is dumpable after the `execve`: its effective ids are its real ones
+    /// and it gained no permitted capability (prctl(2); measured on Linux 6.18 for set-user-ID
+    /// programs and for root's own capabilities given back).
+    pub dumpable: bool,
 }
 
 impl Kernel {
@@ -148,7 +152,9 @@ impl Kernel {
         let e = wasmshim_linux_capability::exec(&old_caps, &ids(&old), nnp, &file)?;
         let [ruid, euid, suid, fsuid] = e.ids.uid;
         let [rgid, egid, sgid, fsgid] = e.ids.gid;
+        let gained = e.caps.permitted() & !old_caps.permitted() != 0;
         Ok(ExecCreds {
+            dumpable: euid == ruid && egid == rgid && !gained,
             creds: Creds {
                 ruid,
                 euid,

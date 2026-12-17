@@ -53,9 +53,24 @@ impl Kernel {
     /// After the caller's process changed its ids from `old`: a change of user ids moves its
     /// threads' capability sets.
     fn after_setid(&mut self, tid: Tid, old: &Creds, group: bool) {
+        self.undump_on_change(tid, old);
         if !group {
             let pid = self.pid_of(tid);
             self.caps_after_setuid(pid, old);
+        }
+    }
+
+    /// A change of the effective or file system ids from `old` makes the caller's process no
+    /// longer dumpable; a change of the real or saved ids alone does not (prctl(2), measured on
+    /// Linux 6.18).
+    fn undump_on_change(&mut self, tid: Tid, old: &Creds) {
+        let new = self.creds(tid);
+        if (new.euid, new.egid, new.fsuid, new.fsgid) != (old.euid, old.egid, old.fsuid, old.fsgid)
+        {
+            let pid = self.pid_of(tid);
+            if let Some(p) = self.procs.get_mut(&pid) {
+                p.dumpable = false;
+            }
         }
     }
 
@@ -211,6 +226,7 @@ impl Kernel {
         {
             return Ok(u64::from(old));
         }
+        let before = self.creds(tid).clone();
         let c = self.creds_mut(tid);
         if group {
             c.fsgid = id;
@@ -219,6 +235,7 @@ impl Kernel {
             let pid = self.pid_of(tid);
             self.caps_after_setfsuid(pid, old);
         }
+        self.undump_on_change(tid, &before);
         Ok(u64::from(old))
     }
 
