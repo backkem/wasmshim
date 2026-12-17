@@ -853,6 +853,48 @@ fn a_forked_process_shares_with_its_threads() {
     });
 }
 
+/// A pidfd joined with other namespaces than the mount namespace takes a process whose other
+/// threads share its root and working directory, as Linux 6.18 was seen to (it works on a
+/// copy of them); with `CLONE_NEWNS` alone, as with the namespace's file, such a process is
+/// refused, even into the namespace it is in.
+#[test]
+fn a_pidfd_with_other_flags_takes_a_process_with_threads() {
+    run(|g| {
+        let (_, r, w) = g.pipe2(0);
+        let (_, back_r, back_w) = g.pipe2(0);
+        let child = g.fork(move |g| {
+            assert_eq!(unshare(g, CLONE_NEWNS), 0);
+            assert_eq!(g.mkdir("/data/p", 0o755), 0);
+            assert_eq!(mount(g, "p", "/data/p", "tmpfs", 0), 0);
+            g.write_all(back_w, b"1");
+            assert_eq!(g.read_vec(r, 1), b"2");
+            g.exit(0);
+        });
+        assert_eq!(g.read_vec(back_r, 1), b"1");
+        let pidfd = g.syscall(Sysno::pidfd_open, &[child as u64, 0]);
+        assert!(pidfd >= 0);
+        let joiner = g.fork(move |g| {
+            let own = g.open("/proc/self/ns/mnt", O_RDONLY);
+            let (_, tr, tw) = g.pipe2(0);
+            g.spawn_thread(move |g| {
+                assert_eq!(g.read_vec(tr, 1), b"x");
+                g.exit(0);
+            });
+            assert_eq!(setns(g, own, CLONE_NEWNS), -EINVAL);
+            assert_eq!(setns(g, pidfd, CLONE_NEWNS), -EINVAL);
+            assert!(!points(g).contains(&"/data/p".to_owned()));
+            assert_eq!(setns(g, pidfd, CLONE_NEWNS | CLONE_NEWNET), 0);
+            assert!(points(g).contains(&"/data/p".to_owned()));
+            g.write_all(tw, b"x");
+            g.exit(0);
+        });
+        assert_eq!(reap(g, joiner), 0);
+        g.write_all(w, b"2");
+        assert_eq!(reap(g, child), 0);
+        g.exit(0);
+    });
+}
+
 /// A mount on `/` while something is mounted over `/` goes on the topmost mount, and is
 /// propagated as that one is: to its peer in another namespace.
 #[test]

@@ -330,7 +330,9 @@ impl Kernel {
     /// setns(2) with a namespace's file (`nstype` 0 or `CLONE_NEWNS`) or a pidfd (`nstype` the
     /// namespaces to join). Joining a mount namespace needs `CAP_SYS_ADMIN` and
     /// `CAP_SYS_CHROOT` (`EPERM`) and a caller whose root and working directory no other thread
-    /// shares ([`Kernel::shares_fs`]; `EINVAL`), and puts the caller's root and working
+    /// shares ([`Kernel::shares_fs`]; `EINVAL`) when it is the one namespace asked for (a pidfd
+    /// with other flags works on a copy of them, which no thread shares: Linux 6.18 was seen to
+    /// take it so), and puts the caller's root and working
     /// directory, and its whole process's, at the namespace's root. Every other namespace is
     /// one the whole machine shares here, so a pidfd's other flags join what the caller is in
     /// already (`CAP_SYS_ADMIN` all the same); `CLONE_NEWUSER` is `EINVAL`, as joining one's
@@ -338,6 +340,9 @@ impl Kernel {
     pub(crate) fn sys_setns(&mut self, tid: Tid, fd: u64, nstype: u64) -> SysResult {
         let file = self.file(tid, fd)?;
         let kind = file.borrow().kind.clone();
+        // Linux works on the caller's own root and working directory when the mount namespace
+        // is all it joins, and on a copy of them when it joins others with it.
+        let alone = nstype == 0 || nstype == clone::CLONE_NEWNS;
         let ns = match kind {
             crate::fd::FileKind::MntNs { ns } => {
                 if nstype != 0 && nstype != clone::CLONE_NEWNS {
@@ -365,7 +370,7 @@ impl Kernel {
             return Err(Errno::EPERM);
         }
         let pid = self.pid_of(tid);
-        if self.shares_fs(tid, pid) {
+        if alone && self.shares_fs(tid, pid) {
             return Err(Errno::EINVAL);
         }
         let m = &self.vfs.mounts;

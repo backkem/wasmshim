@@ -183,7 +183,9 @@ On load, everything is checked as untrusted bytes:
     process moves, as for `unshare`. A program that unshares in one thread and joins the first
     namespace again from it (a process manager does, with three threads) ends where it would
     on Linux, every thread in the first namespace; only in between were its other threads in
-    the new one with it.
+    the new one with it. The refusal holds for the namespace the caller is in already. A pidfd
+    with flags besides `CLONE_NEWNS` is not refused for threads: Linux works on a copy of the
+    root and working directory then, which no other thread shares (measured on Linux 6.18).
   - `clone` with `CLONE_NEWNS` and `CLONE_THREAD` is `EINVAL`.
 - A bind mount of anything but a directory is `EINVAL`, a namespace's file among them, so no
   bind holds a namespace. Linux binds a namespace's file onto a file (measured), if that
