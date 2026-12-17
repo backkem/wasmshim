@@ -148,7 +148,7 @@ written, `0444` for those only read, `0200` for `cgroup.kill`), the order of a d
 entries, `pids.max`'s upper bound and that a move is never refused by it came from general
 knowledge of the kernel. None of this page has been checked against Linux yet.
 
-To check against Linux, with a probe in a group of its own (the reference machine): every
+To check against Linux, with a probe in a group of its own: every
 `mkdir` and `rmdir` refusal above; each file's contents, mode and owner; every write in the
 table, with its error; `cgroup.subtree_control`'s whole-or-nothing and `EBUSY`s;
 `pids.max` refusing `fork` and a thread, `pids.events`, a move over the limit; `cgroup.kill`;
