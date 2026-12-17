@@ -607,8 +607,8 @@ fn mounts_and_mountinfo_follow_the_table() {
         assert_eq!(
             lines[3..],
             [
-                "my\\040src /data/a\\040b tmpfs rw,nosuid,relatime,size=1024k,mode=755 0 0",
-                "none /proc/sys tmpfs ro,relatime 0 0",
+                "my\\040src /data/a\\040b tmpfs rw,nosuid,relatime,size=1024k,mode=755,inode64 0 0",
+                "none /proc/sys tmpfs ro,relatime,inode64 0 0",
             ]
         );
         assert_eq!(read(g, -100, "/proc/mounts"), Ok(mounts.clone()));
@@ -631,7 +631,7 @@ fn mounts_and_mountinfo_follow_the_table() {
                 "-",
                 "tmpfs",
                 "my\\040src",
-                "rw,size=1024k,mode=755"
+                "rw,size=1024k,mode=755,inode64"
             ]
         );
         assert_eq!(
@@ -648,7 +648,7 @@ fn mounts_and_mountinfo_follow_the_table() {
         );
         assert_eq!(rows[4][5], "ro,relatime");
         assert_eq!(
-            rows[4][9], "ro",
+            rows[4][9], "ro,inode64",
             "a new read-only mount's superblock is read-only too"
         );
         assert_eq!(umount(g, "/data/a b", MNT_DETACH), 0);
@@ -710,7 +710,10 @@ fn a_second_proc_s_links_stay_in_it() {
         assert_eq!(mount(g, "x", "/proc", "tmpfs", 0, ""), 0);
         let now = read(g, -100, "/data/p/mounts").unwrap();
         assert!(now.starts_with(&mounts), "{now}");
-        assert!(now.ends_with("x /proc tmpfs rw,relatime 0 0\n"), "{now}");
+        assert!(
+            now.ends_with("x /proc tmpfs rw,relatime,inode64 0 0\n"),
+            "{now}"
+        );
         assert_eq!(
             read(g, -100, "/data/p/self/cwd/etc/hostname"),
             Ok("testhost\n".to_owned())
@@ -1040,22 +1043,22 @@ fn a_remount_keeps_the_whole_access_time_mode() {
             mount(g, "x", "/data/m", "tmpfs", MS_NOATIME | MS_STRICTATIME, ""),
             0
         );
-        assert_eq!(opts(g), "rw");
+        assert_eq!(opts(g), "rw,inode64");
         assert_eq!(
             mount(g, "x", "/data/m", "tmpfs", MS_REMOUNT | MS_NODIRATIME, ""),
             0
         );
-        assert_eq!(opts(g), "rw,nodiratime,relatime");
+        assert_eq!(opts(g), "rw,nodiratime,relatime,inode64");
         assert_eq!(
             mount(g, "x", "/data/m", "tmpfs", MS_REMOUNT | MS_NOSUID, ""),
             0
         );
-        assert_eq!(opts(g), "rw,nosuid,nodiratime,relatime");
+        assert_eq!(opts(g), "rw,nosuid,nodiratime,relatime,inode64");
         assert_eq!(
             mount(g, "x", "/data/m", "tmpfs", MS_REMOUNT | MS_NOATIME, ""),
             0
         );
-        assert_eq!(opts(g), "rw,noatime");
+        assert_eq!(opts(g), "rw,noatime,inode64");
         g.exit(0);
     });
 }
@@ -1230,7 +1233,7 @@ fn answers_on_read_only_mounts_and_in_proc() {
         assert_eq!(access(g, "/data/r/f", 4), 0);
         assert_eq!(g.unlinkat(-100, "/data/r/none", 0x200), -EROFS);
         assert_eq!(g.unlinkat(-100, "/data/r/none", 0), -EROFS);
-        assert_eq!(mount(g, "x", "/data/x", "tmpfs", MS_NOEXEC, ""), 0);
+        assert_eq!(mount(g, "x", "/data/x", "tmpfs", MS_NOEXEC, "inode64"), 0);
         let fd = g.openat(-100, "/data/x/f", O_WRONLY | O_CREAT, 0o755);
         g.close(fd);
         assert_eq!(access(g, "/data/x/f", 1), -EACCES);

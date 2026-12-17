@@ -1079,7 +1079,7 @@ fn mount_opts(out: &mut Vec<u8>, mnt_flags: u32, ro: bool) {
 }
 
 /// A superblock's options of its type, each after a comma; a tmpfs's only where they are
-/// not the defaults.
+/// not the defaults, and `inode64`.
 fn type_opts(out: &mut Vec<u8>, opts: &SbOpts) {
     let s = match *opts {
         SbOpts::None => String::new(),
@@ -1106,6 +1106,8 @@ fn type_opts(out: &mut Vec<u8>, opts: &SbOpts) {
             if gid != 0 {
                 s += &format!(",gid={gid}");
             }
+            // Inode numbers are 64 bits wide (Linux 6.12 lists it always).
+            s += ",inode64";
             s
         }
         SbOpts::Proc { hidepid, gid } => {

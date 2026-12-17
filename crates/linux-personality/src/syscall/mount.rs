@@ -132,6 +132,8 @@ fn parse_options(opts: &mut SbOpts, data: &[u8], fresh: bool) -> Result<(), Errn
                 }
             }
             (SbOpts::Tmpfs { nr_inodes, .. }, b"nr_inodes", Some(v)) => *nr_inodes = sized(v)?,
+            // Inode numbers are 64 bits wide here, as tmpfs(5)'s `inode64` asks.
+            (SbOpts::Tmpfs { .. }, b"inode64", None) => {}
             (SbOpts::Tmpfs { mode, .. }, b"mode", Some(v)) => {
                 let m = number(v, 8)?;
                 if fresh {
