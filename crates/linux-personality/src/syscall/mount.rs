@@ -467,6 +467,8 @@ impl Kernel {
                     self.vfs
                         .new_superblock(kind, None, ro, opts.clone(), (mode, uid, gid), now);
                 self.fill_superblock(kind, made, &opts, now)?;
+                #[cfg(feature = "selinux")]
+                self.sel_new_superblock(tid, kind, made.1);
                 made
             }
         };

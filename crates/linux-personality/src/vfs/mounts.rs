@@ -493,6 +493,11 @@ impl Mounts {
         self.mounts.get(&mnt)
     }
 
+    /// Superblock `sb`.
+    pub fn superblock(&self, sb: SbId) -> Option<&Superblock> {
+        self.sbs.get(&sb)
+    }
+
     /// The superblock a mount shows.
     pub fn sb_of(&self, mnt: MntId) -> Option<&Superblock> {
         self.sbs.get(&self.mounts.get(&mnt)?.sb)

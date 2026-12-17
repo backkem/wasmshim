@@ -2423,6 +2423,23 @@ pub struct Restrict {
 }
 
 impl Vfs {
+    /// The inodes without extended attribute `name`, each with its superblock's kind.
+    #[cfg(feature = "selinux")]
+    pub(crate) fn without_xattr(&self, name: &[u8]) -> Vec<(Ino, mounts::FsKind)> {
+        self.inodes
+            .values()
+            .filter(|i| !i.xattrs.contains_key(name))
+            .filter_map(|i| Some((i.ino, self.mounts.superblock(i.sb)?.kind)))
+            .collect()
+    }
+
+    /// Sets extended attribute `name` of `ino` as the kernel itself gives it: its change time
+    /// stays and no watch hears of it.
+    #[cfg(feature = "selinux")]
+    pub(crate) fn put_xattr(&mut self, ino: Ino, name: &[u8], value: Vec<u8>) {
+        self.inode_mut(ino).xattrs.insert(name.to_vec(), value);
+    }
+
     /// The value of extended attribute `name` of `ino`.
     pub fn get_xattr(&self, ino: Ino, name: &[u8]) -> Option<&[u8]> {
         self.inode(ino).xattrs.get(name).map(Vec::as_slice)

@@ -39,6 +39,7 @@ use crate::Host;
 use crate::kernel::{Kernel, Pid, Tid};
 use crate::shm::MemRef;
 use crate::vfs::Ino;
+use crate::vfs::mounts::FsKind;
 
 /// The binary policy version this kernel reads at most (`POLICYDB_VERSION_MAX`).
 const POLICYVERS: u32 = 33;
@@ -806,7 +807,11 @@ impl Kernel {
                     return Err(Errno::ENOMEM);
                 }
                 self.sel_check_security(tid, "load_policy", host)?;
+                let first = !self.selinux.server.initialized();
                 self.selinux.server.load_policy(data)?;
+                if first {
+                    self.sel_label_early_inodes();
+                }
                 self.sel_status_update();
                 Ok(data.len())
             }
@@ -1309,6 +1314,53 @@ impl Kernel {
             _ => self.sel_inode_sid(dir),
         };
         self.sel_new_label_in(tid, dir_sid, name, Class::ChrFile)
+    }
+
+    /// The label a file system labelled by transition (`fs_use_trans`, from context `fs`) gives
+    /// an inode of `class` that has none of its own and was made by `creator`: the policy's
+    /// transition from the creator's context to the file system's (the file system's own
+    /// context when the policy names none).
+    fn sel_trans_label(&mut self, creator: Sid, fs: Sid, class: Class) -> Vec<u8> {
+        let sid = self
+            .selinux
+            .server
+            .compute_sid(creator, fs, class, Kind::Transition, None)
+            .unwrap_or(fs);
+        with_nul(self.selinux.server.sid_to_context(sid))
+    }
+
+    /// At the first load of a policy: every inode without a label of its own on a file system
+    /// the policy labels by transition (`fs_use_trans`) takes one, as made by the kernel's
+    /// context, which every process had before. Linux sets up a superblock mounted before the
+    /// policy, and labels the inodes it already holds, when the policy loads; files kept in
+    /// extended attributes (`fs_use_xattr`) keep the `file` initial SID's context.
+    fn sel_label_early_inodes(&mut self) {
+        let mut uses = BTreeMap::new();
+        for (ino, kind) in self.vfs.without_xattr(XATTR_NAME) {
+            let fs_use = *uses
+                .entry(kind.name())
+                .or_insert_with(|| self.selinux.server.fs_use(kind.name().as_bytes()));
+            if let Some(wasmshim_linux_selinux::FsUse::Trans(fs)) = fs_use {
+                let class = self.sel_inode_class(ino);
+                let label = self.sel_trans_label(isid::KERNEL, fs, class);
+                self.vfs.put_xattr(ino, XATTR_NAME, label);
+            }
+        }
+    }
+
+    /// A new superblock of `kind` mounted by `tid` once a policy is loaded: on a file system
+    /// labelled by transition its root takes the transition from the mounter's context.
+    pub(crate) fn sel_new_superblock(&mut self, tid: Tid, kind: FsKind, root: Ino) {
+        if !self.selinux.server.initialized() || self.vfs.get_xattr(root, XATTR_NAME).is_some() {
+            return;
+        }
+        if let Some(wasmshim_linux_selinux::FsUse::Trans(fs)) =
+            self.selinux.server.fs_use(kind.name().as_bytes())
+        {
+            let creator = self.sel_task(self.pid_of(tid)).sid;
+            let label = self.sel_trans_label(creator, fs, Class::Dir);
+            self.vfs.put_xattr(root, XATTR_NAME, label);
+        }
     }
 
     /// `removexattr(security.selinux)`: no one may remove a label once a policy is loaded.

@@ -618,6 +618,58 @@ fn new_files_are_labelled_as_the_policy_says() {
     });
 }
 
+/// A file system labelled by transition (the test policy's tmpfs, `fs_use_trans` to `file_t`):
+/// what it held before the policy, its root among them, is labelled when the policy loads, as
+/// the kernel's context made it (the kernel's rules from `file_t`: `other` for a directory,
+/// `sm_exec` for a file); a tmpfs mounted after the policy has its root labelled at once, from
+/// its mounter's context. A file of the root's image keeps the `file` initial SID's context.
+#[test]
+fn a_tmpfs_made_before_the_policy_is_labelled_when_it_loads() {
+    let mount_tmpfs = |g: &mut Guest, target: &str| {
+        let (src, target, fstype) = (g.cstr("tmpfs"), g.cstr(target), g.cstr("tmpfs"));
+        g.syscall(Sysno::mount, &[src, target, fstype, 0, 0])
+    };
+    run(move |g| {
+        assert_eq!(g.mkdir("/data/t", 0o755), 0);
+        assert_eq!(g.mkdir("/data/u", 0o755), 0);
+        assert_eq!(mount_tmpfs(g, "/data/t"), 0);
+        assert_eq!(g.mkdir("/data/t/d", 0o755), 0);
+        let fd = g.open("/data/t/f", O_WRONLY | O_CREAT);
+        assert!(fd >= 0);
+        g.close(fd);
+        let ctime = |g: &mut Guest| {
+            let (p, buf) = (g.cstr("/data/t/f"), g.alloc(128));
+            assert_eq!(
+                g.syscall(Sysno::newfstatat, &[(-100i64) as u64, p, buf, 0]),
+                0
+            );
+            g.bytes(buf + 104, 16)
+        };
+        let before = ctime(g);
+        assert_eq!(get_label(g, "/data/t/f"), Err(ENODATA));
+        loaded(g);
+        for (path, context) in [
+            ("/data/t", "u:object_r:other:s0\0"),
+            ("/data/t/d", "u:object_r:other:s0\0"),
+            ("/data/t/f", "u:object_r:sm_exec:s0\0"),
+            ("/data/u", "u:object_r:file_t:s0\0"),
+        ] {
+            assert_eq!(
+                get_label(g, path),
+                Ok(context.as_bytes().to_vec()),
+                "{path}"
+            );
+        }
+        assert_eq!(ctime(g), before, "a label the kernel gives changes no time");
+        assert_eq!(mount_tmpfs(g, "/data/u"), 0);
+        assert_eq!(
+            get_label(g, "/data/u"),
+            Ok(b"u:object_r:other:s0\0".to_vec())
+        );
+        g.exit(0);
+    });
+}
+
 #[test]
 fn generated_files_are_labelled_by_genfscon() {
     run(|g| {

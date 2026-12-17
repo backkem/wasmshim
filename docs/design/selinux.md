@@ -124,6 +124,13 @@ Once a policy is loaded:
   maker's `fscreate` attribute, or else the policy's transition from the maker's context and its
   directory's label, with its name. A pseudo-terminal's transition is from devpts's `fs_use`
   context. A label the policy cannot give refuses the making.
+- A file system the policy labels by transition (an `fs_use_trans` line for its type: tmpfs and
+  devpts in the policies in use) labels a file that has no label of its own by the policy's
+  transition from its maker's context to the file system's context (that context when the
+  policy names no transition). At the policy's first load this gives a label to every such
+  file made before it, as made by the kernel's context (every process's until then), the roots
+  of those file systems among them; a tmpfs or devpts mounted after it has its root labelled as
+  made by its mounter. These labels change no time of the file and no watch hears of them.
 - The files of `/proc`, `/sys` and selinuxfs, and those of a binderfs instance, have the label
   the policy's `genfscon` gives their path (`proc`, `sysfs`, `selinuxfs`, `binder`), or
   `unlabeled` when no line covers it; a process's `/proc/<pid>` has the process's context.
@@ -222,9 +229,9 @@ The crate states these as laws:
 - **Labels of new files**:
   - a new file's label is not checked against its directory (`dir:add_name`, `file:create`)
     or its file system (`filesystem:associate`), as no making of a file is checked;
-  - the tree is one file system: its labels are its files' attributes (`fs_use_xattr`), and
-    the policy's `fs_use` lines for other file systems are not consulted, but devpts's;
-  - tmpfs mounts and the `context=` mount options are not modelled;
+  - the policy's `fs_use` lines are consulted only for labelling by transition (above); a file
+    system of another behaviour keeps its labels in its files' attributes (`fs_use_xattr`);
+  - the `context=` mount options are not modelled;
   - a binderfs file's label is looked up by its path each time it is asked, not given once
     at its making.
 - **Generated files**: every file under `/proc/<pid>` is labelled with the process's context,
@@ -305,6 +312,10 @@ document or a running kernel:
   are audited (from a policy's own `dontaudit` lines for them);
 - the labels of new files: `fscreate` before the transition, devpts's transition from its
   `fs_use` context, a `/proc/<pid>` labelled by its process;
+- that a file system set up before the policy is labelled when it loads (the SELinux Notebook
+  says what a file system's labelling behaviour is; the order of the work, the kernel's context
+  as the maker of what was there before, and a root mounted after taking its mounter's
+  transition are from knowledge);
 - `EPERM` for writing `current` in a process of more than one thread, and `EACCES` for
   `removexattr` of a label.
 - at `exec` under `no_new_privs`: `process2:nnp_transition` asked with `nosuid_transition` as
