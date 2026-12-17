@@ -2597,6 +2597,18 @@ impl Kernel {
                 k.bpf.hold(obj);
             }
             k.bpf.settle();
+            // An object's label is a SID of the restored security server: one past the SIDs it
+            // holds would name whatever context the server interns next, so it is refused.
+            #[cfg(feature = "selinux")]
+            {
+                let held = k.selinux.server.sids_held() as u64;
+                let last = u64::from(wasmshim_linux_selinux::isid::MAX) + held;
+                if k.bpf.labels().any(|sid| u64::from(sid) > last) {
+                    return Err(CkptError::new(
+                        "a bpf(2) object's label the security server does not hold",
+                    ));
+                }
+            }
         }
         if !l.pages.is_empty() {
             return Err(CkptError::new(
@@ -4320,5 +4332,20 @@ pub(crate) mod tests {
             .unwrap();
         let e = restored(&saved(&mut k)).err().unwrap();
         assert!(e.to_string().contains("of no object"), "{e}");
+
+        // An object labelled with a SID the security server does not hold: refused, since the
+        // server would give that SID to the next context it interns.
+        #[cfg(feature = "selinux")]
+        {
+            let mut k = machine();
+            let sids = crate::selinux::TaskSids {
+                sid: 5000,
+                ..Default::default()
+            };
+            k.selinux.tasks.insert(1, sids);
+            bpf(&mut k, 0, &a).unwrap();
+            let e = restored(&saved(&mut k)).err().unwrap();
+            assert!(e.to_string().contains("does not hold"), "{e}");
+        }
     }
 }

@@ -498,6 +498,12 @@ impl Bpf {
         self.objs.get(&obj).map(|o| o.label)
     }
 
+    /// Every object's label, in the order of the objects (a restore checks them against the
+    /// labels it knows).
+    pub fn labels(&self) -> impl Iterator<Item = u32> + '_ {
+        self.objs.values().map(|o| o.label)
+    }
+
     /// How many holders `obj` has.
     pub fn refs_of(&self, obj: ObjId) -> Option<u32> {
         self.objs.get(&obj).map(|o| o.refs)
