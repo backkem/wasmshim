@@ -42,10 +42,13 @@ pub enum Class {
     MemfdFile,
     /// binder (`binder`).
     Binder,
+    /// A bpf(2) map or program (`bpf`).
+    Bpf,
 }
 
-/// Every class, in this order; a class's index is its place here.
-pub const CLASSES: [Class; 15] = [
+/// Every class, in this order; a class's index is its place here. New classes go at the end: a saved
+/// cache of decisions names classes by index.
+pub const CLASSES: [Class; 16] = [
     Class::Security,
     Class::Process,
     Class::Process2,
@@ -61,6 +64,7 @@ pub const CLASSES: [Class; 15] = [
     Class::AnonInode,
     Class::MemfdFile,
     Class::Binder,
+    Class::Bpf,
 ];
 
 /// The permissions every file-like class shares (the policy's `common file`), bit `i` the
@@ -112,6 +116,7 @@ impl Class {
             Self::AnonInode => "anon_inode",
             Self::MemfdFile => "memfd_file",
             Self::Binder => "binder",
+            Self::Bpf => "bpf",
         }
     }
 
@@ -203,6 +208,13 @@ impl Class {
                 "watch",
             ],
             Self::Binder => &["impersonate", "call", "set_context_mgr", "transfer"],
+            Self::Bpf => &[
+                "map_create",
+                "map_read",
+                "map_write",
+                "prog_load",
+                "prog_run",
+            ],
             Self::File | Self::ChrFile | Self::MemfdFile => &["execute_no_trans", "entrypoint"],
             Self::Dir => &["add_name", "remove_name", "reparent", "search", "rmdir"],
             Self::LnkFile | Self::BlkFile | Self::SockFile | Self::FifoFile | Self::AnonInode => {

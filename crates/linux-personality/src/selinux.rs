@@ -1214,6 +1214,15 @@ impl Kernel {
             let perm = bit(Class::Fd, "use");
             self.sel_check_later(tid, (to, fsid), Class::Fd, perm, extra.clone())?;
         }
+        // A bpf(2) object's descriptor: its class's check (`bpf_fd_pass`, gk); its inode is
+        // the kernel's own, and not checked as a file.
+        #[cfg(feature = "bpf")]
+        if let FileKind::Bpf { obj } = kind {
+            use wasmshim_linux_abi::consts::open;
+            let acc = flags & open::O_ACCMODE;
+            let access = (acc != open::O_WRONLY, acc != open::O_RDONLY);
+            return self.sel_bpf_fd(tid, to, obj, access);
+        }
         if !matches!(
             kind,
             crate::fd::FileKind::Inode { .. } | crate::fd::FileKind::Pipe { .. }
@@ -1405,6 +1414,68 @@ impl Kernel {
         let class = if dir { Class::Dir } else { Class::File };
         let sid = self.sel_generated_sid(Some(tid), path, class);
         Some(with_nul(self.selinux.server.sid_to_context(sid)))
+    }
+}
+
+/// bpf(2)'s checks (class `bpf`): a map made and a program loaded, each checked of the caller
+/// against itself; a descriptor of an object made or received, checked of its holder against
+/// the object's label, which is its maker's (gk: the hooks `bpf`, `bpf_map`, `bpf_prog` and
+/// the passing of a descriptor).
+#[cfg(feature = "bpf")]
+impl Kernel {
+    /// The caller's SID, the label of what it makes.
+    pub(crate) fn sel_bpf_label(&self, tid: Tid) -> u32 {
+        self.sel_task(self.pid_of(tid)).sid
+    }
+
+    /// `BPF_MAP_CREATE` (`map_create`) and `BPF_PROG_LOAD` (`prog_load`) by `tid`; other
+    /// commands are not checked here.
+    pub(crate) fn sel_bpf_command(
+        &mut self,
+        tid: Tid,
+        cmd: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Errno> {
+        let perm = match cmd {
+            wasmshim_linux_bpf::cmd::MAP_CREATE => "map_create",
+            wasmshim_linux_bpf::cmd::PROG_LOAD => "prog_load",
+            _ => return Ok(()),
+        };
+        let sid = self.sel_bpf_label(tid);
+        let perms = bit(Class::Bpf, perm);
+        self.sel_check(Some(tid), (sid, sid), Class::Bpf, perms, "", host)
+    }
+
+    /// What a holder of `sid` may be given a descriptor of `obj` with access `read`, `write`:
+    /// a map's `map_read` and `map_write` as asked, a program's `prog_run`, a BTF's nothing.
+    /// Checked later, its audit kept until a clock is at hand.
+    pub(crate) fn sel_bpf_fd(
+        &mut self,
+        tid: Option<Tid>,
+        sid: u32,
+        obj: wasmshim_linux_bpf::ObjId,
+        (read, write): (bool, bool),
+    ) -> Result<(), Errno> {
+        use wasmshim_linux_bpf::Kind;
+        let Some(target) = self.bpf.label_of(obj) else {
+            return Ok(());
+        };
+        let perms = match self.bpf.kind_of(obj) {
+            Some(Kind::Map) => {
+                let r = if read { bit(Class::Bpf, "map_read") } else { 0 };
+                r | if write {
+                    bit(Class::Bpf, "map_write")
+                } else {
+                    0
+                }
+            }
+            Some(Kind::Prog) => bit(Class::Bpf, "prog_run"),
+            _ => 0,
+        };
+        if perms == 0 {
+            return Ok(());
+        }
+        self.sel_check_later(tid, (sid, target), Class::Bpf, perms, String::new())
     }
 }
 

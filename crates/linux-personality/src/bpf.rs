@@ -109,6 +109,8 @@ impl Kernel {
     ) -> SysResult {
         let cmd = u32::try_from(cmd).map_err(|_| Errno::EINVAL)?;
         let size = u32::try_from(size).map_err(|_| Errno::E2BIG)?;
+        #[cfg(feature = "selinux")]
+        self.sel_bpf_command(tid, cmd, host)?;
         let who = self.bpf_caller(tid);
         let now = host.monotonic_ns();
         let mut bpf = std::mem::replace(&mut self.bpf, Bpf::new(Default::default(), 1));
@@ -143,6 +145,9 @@ impl Kernel {
             net_admin: self.capable_noaudit(tid, CAP_NET_ADMIN),
             perfmon: admin || self.capable_noaudit(tid, CAP_PERFMON),
             sys_admin: admin,
+            #[cfg(feature = "selinux")]
+            label: self.sel_bpf_label(tid),
+            #[cfg(not(feature = "selinux"))]
             label: 0,
         }
     }
@@ -154,6 +159,15 @@ impl Kernel {
             (false, true) => open::O_WRONLY,
             _ => open::O_RDWR,
         };
+        // Who is given it may hold it (SELinux's `bpf_map` and `bpf_prog`).
+        #[cfg(feature = "selinux")]
+        {
+            let sid = self.sel_bpf_label(tid);
+            if let Err(e) = self.sel_bpf_fd(Some(tid), sid, obj, (read, write)) {
+                self.bpf.release(obj);
+                return Err(e);
+            }
+        }
         let name = self.bpf.kind_of(obj).map_or("bpf", Kind::anon_name);
         let path = format!("anon_inode:{name}");
         let file = open_file(FileKind::Bpf { obj }, acc, path.as_bytes());

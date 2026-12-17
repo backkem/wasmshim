@@ -927,3 +927,58 @@ fn no_new_privs_holds_back_a_transition() {
         unreachable!();
     });
 }
+
+/// bpf(2)'s class: a map made and a program loaded are checked of the caller against itself, a
+/// descriptor of a map made or got of its holder against the map's label (its maker's). The
+/// test policy grants the kernel's domain `map_create`, `map_read` and `map_write` on itself,
+/// and not `prog_load`.
+#[cfg(feature = "bpf")]
+#[test]
+fn bpf_maps_and_programs_are_checked() {
+    let mut s = spec();
+    s.classes.push((
+        "bpf",
+        0,
+        vec![
+            "map_create",
+            "map_read",
+            "map_write",
+            "prog_load",
+            "prog_run",
+        ],
+        vec![],
+    ));
+    let bpf = s.classes.len() as u16;
+    s.rules.push((1, 1, bpf, 1, 0b111));
+    let policy = write(&s);
+    run(move |g| {
+        assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), 0);
+        load_policy(g, &policy);
+        let mut a = [0u8; 72];
+        for (at, v) in [(0, 2u32), (4, 4), (8, 8), (12, 1)] {
+            a[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let at = g.put(&a);
+        let m = g.syscall(Sysno::bpf, &[0, at, 72]);
+        assert!(m >= 0, "a map: {m}");
+        let insns: Vec<u8> = [0xb7u64, 0x95]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let (p, lic) = (g.put(&insns), g.cstr("GPL"));
+        let mut l = [0u8; 144];
+        l[0..4].copy_from_slice(&1u32.to_le_bytes());
+        l[4..8].copy_from_slice(&2u32.to_le_bytes());
+        l[8..16].copy_from_slice(&p.to_le_bytes());
+        l[16..24].copy_from_slice(&lic.to_le_bytes());
+        let at = g.put(&l);
+        assert_eq!(g.syscall(Sysno::bpf, &[5, at, 144]), EACCES);
+        let log = kernel_log(g);
+        assert!(
+            log.iter()
+                .any(|l| l.contains("avc:  denied  { prog_load }")),
+            "{log:?}"
+        );
+        g.exit(0);
+    });
+}
