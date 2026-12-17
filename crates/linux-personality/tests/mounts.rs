@@ -265,6 +265,28 @@ fn mounting_takes_root() {
     });
 }
 
+/// The target is looked up first: a missing one is `ENOENT` before `EPERM` and before an
+/// unknown type's `ENODEV`; no type at all is `EINVAL` (as Linux 6.12 answers).
+#[test]
+fn the_target_is_looked_up_first() {
+    run(|g| {
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(mount(g, "x", "/data/none", "nosuchfs", 0, ""), -ENOENT);
+        assert_eq!(mount(g, "x", "/data/m", "nosuchfs", 0, ""), -ENODEV);
+        assert_eq!(mount(g, "x", "/data/m", "", 0, ""), -ENODEV);
+        let (s, t) = (g.cstr("x"), g.cstr("/data/m"));
+        assert_eq!(g.syscall(Sysno::mount, &[s, t, 0, 0, 0]), -EINVAL);
+        assert_eq!(umount(g, "/data/none", 0), -ENOENT);
+        assert_eq!(umount(g, "/data/none", 0x8000_0000), -EINVAL);
+        assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+        assert_eq!(mount(g, "x", "/data/none", "tmpfs", 0, ""), -ENOENT);
+        assert_eq!(mount(g, "x", "/data/m", "nosuchfs", 0, ""), -EPERM);
+        assert_eq!(umount(g, "/data/none", 0), -ENOENT);
+        assert_eq!(umount(g, "/data/m", 0), -EPERM);
+        g.exit(0);
+    });
+}
+
 fn openat2(g: &mut Guest, dirfd: i64, path: &str, resolve: u64) -> i64 {
     let how = g.put(&[O_RDONLY, 0, resolve].map(u64::to_le_bytes).concat());
     let p = g.cstr(path);
@@ -966,8 +988,8 @@ fn a_detached_mount_takes_no_mount() {
         assert_eq!(g.syscall(Sysno::chdir, &[p]), 0);
         assert_eq!(umount(g, "/data/m", MNT_DETACH), 0);
         assert_eq!(umount(g, ".", 0), -EINVAL);
-        assert_eq!(mount(g, "x", ".", "tmpfs", 0, ""), -EINVAL);
-        assert_eq!(mount(g, "x", "sub", "tmpfs", 0, ""), -EINVAL);
+        assert_eq!(mount(g, "x", ".", "tmpfs", 0, ""), -ENOENT);
+        assert_eq!(mount(g, "x", "sub", "tmpfs", 0, ""), -ENOENT);
         assert_eq!(mount(g, "x", ".", "tmpfs", MS_REMOUNT, ""), -EINVAL);
         g.exit(0);
     });

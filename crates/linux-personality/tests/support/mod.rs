@@ -1308,6 +1308,7 @@ errnos!(
     EBUSY,
     EEXIST,
     EXDEV,
+    ENODEV,
     ENOTDIR,
     EISDIR,
     EINVAL,

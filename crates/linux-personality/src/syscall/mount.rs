@@ -260,9 +260,9 @@ impl Kernel {
     fn mount_target(&self, tid: Tid, target: u64) -> Result<Target, Errno> {
         let path = self.read_path_arg(tid, target)?;
         let place = self.find_at(tid, at::AT_FDCWD as u64, &path, true)?;
-        // A mount out of the tree takes no mount (EINVAL).
+        // A mount out of the tree takes no mount (ENOENT, as Linux 6.12 answers).
         if !self.vfs.mounts.attached(place.mnt()) {
-            return Err(Errno::EINVAL);
+            return Err(Errno::ENOENT);
         }
         if let Some(at) = self.loc_of(&place) {
             if !self.vfs.inode(at.ino).is_dir() {
@@ -328,6 +328,9 @@ impl Kernel {
             let mm = mm.borrow();
             read_cstr_max(mm.mem.as_ref(), addr, 4096)
         };
+        // The target is looked up first: its errors come before EPERM, and before a type's.
+        let path = self.read_path_arg(tid, target)?;
+        self.find_at(tid, at::AT_FDCWD as u64, &path, true)?;
         if self.creds(tid).euid != 0 {
             return Err(Errno::EPERM);
         }
@@ -337,6 +340,10 @@ impl Kernel {
         }
         if flags & (MS_BIND | MS_MOVE | MS_PROPAGATION) != 0 {
             // Bind and move mounts and propagation: not yet (one mount namespace, no peers).
+            return Err(Errno::EINVAL);
+        }
+        // A new mount names its type (EINVAL); an unknown one is ENODEV below.
+        if fstype == 0 {
             return Err(Errno::EINVAL);
         }
         let ty = read(self, fstype)?;
@@ -476,6 +483,14 @@ impl Kernel {
         {
             return Err(Errno::EINVAL);
         }
+        // The target is looked up before EPERM.
+        let path = self.read_path_arg(tid, target)?;
+        self.find_at(
+            tid,
+            at::AT_FDCWD as u64,
+            &path,
+            flags & UMOUNT_NOFOLLOW == 0,
+        )?;
         if self.creds(tid).euid != 0 {
             return Err(Errno::EPERM);
         }
