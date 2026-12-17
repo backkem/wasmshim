@@ -166,20 +166,23 @@ impl Kernel {
     }
 
     /// Makes the tree of `fs` under `root`. Each directory is read once (a directory reached
-    /// twice is a damaged file system), and the directories' sizes together are at most the
-    /// device's: work and memory are bounded by the device's size.
+    /// twice is a damaged file system). What the VFS keeps of the tree is charged to a budget
+    /// of the device's size, with the directories read: each directory's size, each name, each
+    /// attribute's name and value and each link's target (`EINVAL` past it). Many inodes may
+    /// name one attribute block or one block as their target, and each gets its own copy here:
+    /// the budget, not the image's blocks, bounds them. Work and memory are bounded by the
+    /// device's size.
     fn ext4_tree(&mut self, fs: &ext4::Ext4<Window>, disk: &Disk, root: Ino) -> Result<(), Errno> {
         let mut made: BTreeMap<u32, Ino> = BTreeMap::new();
-        let mut budget = fs.source().size;
-        let top = self.ext4_inode(fs, ext4::ROOT)?;
+        let mut budget = Budget(fs.source().size);
+        let top = self.ext4_inode(fs, ext4::ROOT, &mut budget)?;
         self.vfs.disk_inode(root, None, top, disk);
         made.insert(ext4::ROOT, root);
         let mut todo = vec![(ext4::ROOT, root)];
         while let Some((dir, at)) = todo.pop() {
-            budget = budget
-                .checked_sub(fs.inode(dir).map_err(errno)?.size)
-                .ok_or(Errno::EINVAL)?;
+            budget.take(fs.inode(dir).map_err(errno)?.size)?;
             for e in fs.read_dir(dir).map_err(errno)? {
+                budget.take(e.name.len() as u64)?;
                 if let Some(&ino) = made.get(&e.ino) {
                     if self.vfs.inode(ino).is_dir() {
                         return Err(Errno::EINVAL);
@@ -187,7 +190,7 @@ impl Kernel {
                     self.vfs.disk_link(at, &e.name, ino);
                     continue;
                 }
-                let inode = self.ext4_inode(fs, e.ino)?;
+                let inode = self.ext4_inode(fs, e.ino, &mut budget)?;
                 let is_dir = matches!(inode.node, DiskNode::Dir);
                 let ino = self.vfs.disk_inode(at, Some(&e.name), inode, disk);
                 made.insert(e.ino, ino);
@@ -199,8 +202,14 @@ impl Kernel {
         Ok(())
     }
 
-    /// Inode `ino` of `fs` as the VFS makes it.
-    fn ext4_inode(&self, fs: &ext4::Ext4<Window>, ino: u32) -> Result<DiskInode, Errno> {
+    /// Inode `ino` of `fs` as the VFS makes it, its link's target and its attributes charged
+    /// to `budget`.
+    fn ext4_inode(
+        &self,
+        fs: &ext4::Ext4<Window>,
+        ino: u32,
+        budget: &mut Budget,
+    ) -> Result<DiskInode, Errno> {
         let i = fs.inode(ino).map_err(errno)?;
         let node = match i.kind {
             ext4::Kind::Directory => DiskNode::Dir,
@@ -208,9 +217,17 @@ impl Kernel {
                 file: ino,
                 len: i.size,
             },
-            ext4::Kind::Symlink => DiskNode::Symlink(fs.read_link(ino).map_err(errno)?),
+            ext4::Kind::Symlink => {
+                let target = fs.read_link(ino).map_err(errno)?;
+                budget.take(target.len() as u64)?;
+                DiskNode::Symlink(target)
+            }
             _ => DiskNode::Special,
         };
+        let xattrs = fs.xattrs(ino).map_err(errno)?;
+        for (name, value) in &xattrs {
+            budget.take(name.len() as u64 + value.len() as u64)?;
+        }
         Ok(DiskInode {
             mode: u32::from(i.mode),
             uid: i.uid,
@@ -219,8 +236,19 @@ impl Kernel {
             atime: time(i.atime),
             mtime: time(i.mtime),
             ctime: time(i.ctime),
-            xattrs: fs.xattrs(ino).map_err(errno)?.into_iter().collect(),
+            xattrs: xattrs.into_iter().collect(),
             node,
         })
+    }
+}
+
+/// What a mount may still keep of its tree, in bytes.
+struct Budget(u64);
+
+impl Budget {
+    /// Takes `n` bytes: `EINVAL` if fewer are left (ours: Linux keeps no such bound).
+    fn take(&mut self, n: u64) -> Result<(), Errno> {
+        self.0 = self.0.checked_sub(n).ok_or(Errno::EINVAL)?;
+        Ok(())
     }
 }

@@ -318,3 +318,146 @@ fn images_within_images_are_bounded() {
         g.exit(0);
     });
 }
+
+/// What every file of a [`crafted`] image is.
+#[derive(Clone, Copy)]
+enum Shared {
+    /// A regular file naming the shared block as its attribute block (`user.v`, 3900 bytes).
+    Attribute,
+    /// A symbolic link whose target is the shared block (4000 bytes).
+    Target,
+}
+
+/// A small ext2 image of 4 KiB blocks, made by hand, whose root holds `files` files that all
+/// name one block: block 0 the superblock, 1 the group descriptor, 2 the shared block, 3 the
+/// root directory, 4 and 5 the inode table (64 inodes of 128 bytes). 24 KiB in all.
+fn crafted(files: u32, shared: Shared) -> Vec<u8> {
+    const BS: usize = 4096;
+    let mut image = vec![0u8; 6 * BS];
+    let put = |image: &mut Vec<u8>, at: usize, b: &[u8]| image[at..at + b.len()].copy_from_slice(b);
+    let put32 = |image: &mut Vec<u8>, at: usize, v: u32| put(image, at, &v.to_le_bytes());
+    let put16 = |image: &mut Vec<u8>, at: usize, v: u16| put(image, at, &v.to_le_bytes());
+    // The superblock: 64 inodes, 6 blocks, one group, 4 KiB blocks, revision 1, 128-byte
+    // inodes, no feature.
+    let sb = 1024;
+    put32(&mut image, sb, 64);
+    put32(&mut image, sb + 0x4, 6);
+    put32(&mut image, sb + 0x18, 2);
+    put32(&mut image, sb + 0x20, 32768);
+    put32(&mut image, sb + 0x28, 64);
+    put16(&mut image, sb + 0x38, 0xef53);
+    put32(&mut image, sb + 0x4c, 1);
+    put32(&mut image, sb + 0x54, 11);
+    put16(&mut image, sb + 0x58, 128);
+    // The group's inode table.
+    put32(&mut image, BS + 0x8, 4);
+    // The shared block.
+    match shared {
+        Shared::Attribute => {
+            // The header (magic, one reference, one block), then `user.v`'s entry: its name's
+            // length and index, the value's offset, no value inode, the value's length.
+            put32(&mut image, 2 * BS, 0xea02_0000);
+            put32(&mut image, 2 * BS + 4, files);
+            put32(&mut image, 2 * BS + 8, 1);
+            let e = 2 * BS + 32;
+            image[e] = 1;
+            image[e + 1] = 1;
+            put16(&mut image, e + 2, 100);
+            put32(&mut image, e + 8, 3900);
+            image[e + 16] = b'v';
+            image[2 * BS + 100..2 * BS + 4000].fill(b'a');
+        }
+        Shared::Target => image[2 * BS..2 * BS + 4000].fill(b'x'),
+    }
+    // The root directory: `.`, `..`, then `f<i>` for inode 12 + i, the last to the block's end.
+    let mut at = 3 * BS;
+    let mut entry = |image: &mut Vec<u8>, ino: u32, name: &[u8], last: bool| {
+        let len = if last {
+            4 * BS - at
+        } else {
+            (8 + name.len()).next_multiple_of(4)
+        };
+        put32(image, at, ino);
+        put16(image, at + 4, len as u16);
+        put16(image, at + 6, name.len() as u16);
+        put(image, at + 8, name);
+        at += len;
+    };
+    entry(&mut image, 2, b".", false);
+    entry(&mut image, 2, b"..", files == 0);
+    for i in 0..files {
+        entry(
+            &mut image,
+            12 + i,
+            format!("f{i}").as_bytes(),
+            i + 1 == files,
+        );
+    }
+    // The inodes: the root, then the files.
+    let inode = |n: u32| 4 * BS + (n as usize - 1) * 128;
+    put16(&mut image, inode(2), 0o40755);
+    put32(&mut image, inode(2) + 0x4, BS as u32);
+    put16(&mut image, inode(2) + 0x1a, 2);
+    put32(&mut image, inode(2) + 0x28, 3);
+    for i in 0..files {
+        let at = inode(12 + i);
+        put16(&mut image, at + 0x1a, 1);
+        match shared {
+            Shared::Attribute => {
+                put16(&mut image, at, 0o100644);
+                put32(&mut image, at + 0x68, 2);
+            }
+            Shared::Target => {
+                put16(&mut image, at, 0o120777);
+                put32(&mut image, at + 0x4, 4000);
+                put32(&mut image, at + 0x28, 2);
+            }
+        }
+    }
+    image
+}
+
+/// Files that all name one attribute block, or one block as their link's target, each get a
+/// copy of it in the VFS: what the mount keeps is charged to a budget of the device's size,
+/// so a few such files mount, and 52 of them (some 200 KiB kept, from 24 KiB) are `EINVAL`.
+#[test]
+fn what_a_mount_keeps_is_bounded_by_the_device() {
+    run(move |g| {
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        let mut first = true;
+        for shared in [Shared::Attribute, Shared::Target] {
+            for (files, ok) in [(3, true), (52, false)] {
+                let image = crafted(files, shared);
+                let dev = if first {
+                    first = false;
+                    image_on_loop(g, &image)
+                } else {
+                    let file = format!("/data/c{}", files * 10 + shared as u32);
+                    let fd = g.openat(AT_FDCWD, &file, O_CREAT | O_RDWR, 0o644);
+                    assert_eq!(g.write_all(fd, &image), image.len() as i64);
+                    g.close(fd);
+                    loop_on(g, &file)
+                };
+                let r = mount(g, &dev, "/data/m", "ext4", MS_RDONLY, "");
+                if !ok {
+                    assert_eq!(r, -EINVAL, "{files}");
+                    continue;
+                }
+                assert_eq!(r, 0, "{files}");
+                for i in 0..files {
+                    let f = format!("/data/m/f{i}");
+                    match shared {
+                        Shared::Attribute => {
+                            let (p, n, buf) = (g.cstr(&f), g.cstr("user.v"), g.alloc(4096));
+                            let r = g.syscall(Sysno::getxattr, &[p, n, buf, 4096]);
+                            assert_eq!(r, 3900);
+                        }
+                        Shared::Target => assert_eq!(g.stat_at(AT_FDCWD, &f, 0x100).1.size, 4000),
+                    }
+                }
+                assert_eq!(umount(g, "/data/m", 0), 0);
+            }
+        }
+        g.exit(0);
+    });
+}
