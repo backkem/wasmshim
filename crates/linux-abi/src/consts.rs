@@ -668,6 +668,24 @@ pub mod prctl {
     pub const PR_CAPBSET_READ: u64 = 23;
     /// The highest capability number (`CAP_CHECKPOINT_RESTORE`).
     pub const CAP_LAST_CAP: u64 = 40;
+    /// Capabilities (`capabilities(7)`): the keep-capabilities flag, the bounding set, the
+    /// securebits and the ambient set.
+    pub const PR_GET_KEEPCAPS: u64 = 7;
+    pub const PR_SET_KEEPCAPS: u64 = 8;
+    pub const PR_CAPBSET_DROP: u64 = 24;
+    pub const PR_GET_SECUREBITS: u64 = 27;
+    pub const PR_SET_SECUREBITS: u64 = 28;
+    pub const PR_CAP_AMBIENT: u64 = 47;
+    pub const PR_CAP_AMBIENT_IS_SET: u64 = 1;
+    pub const PR_CAP_AMBIENT_RAISE: u64 = 2;
+    pub const PR_CAP_AMBIENT_LOWER: u64 = 3;
+    pub const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
+    /// The `no_new_privs` bit.
+    pub const PR_SET_NO_NEW_PRIVS: u64 = 38;
+    pub const PR_GET_NO_NEW_PRIVS: u64 = 39;
+    /// Seccomp's mode (`seccomp(2)`).
+    pub const PR_GET_SECCOMP: u64 = 21;
+    pub const PR_SET_SECCOMP: u64 = 22;
     /// The tagged-address ABI (`Documentation/arch/arm64/tagged-address-abi.rst`).
     pub const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
     pub const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
@@ -689,4 +707,95 @@ pub mod rwf {
     pub const RWF_NOWAIT: u64 = 0x08;
     pub const RWF_APPEND: u64 = 0x10;
     pub const RWF_NOAPPEND: u64 = 0x20;
+}
+
+/// Capabilities (`<linux/capability.h>`, `<linux/securebits.h>`, `capabilities(7)`).
+pub mod capability {
+    /// `capget`/`capset` header versions: one 32-bit word per set, then two.
+    pub const VERSION_1: u32 = 0x1998_0330;
+    pub const VERSION_2: u32 = 0x2007_1026;
+    pub const VERSION_3: u32 = 0x2008_0522;
+    pub const CAP_CHOWN: u32 = 0;
+    pub const CAP_DAC_OVERRIDE: u32 = 1;
+    pub const CAP_DAC_READ_SEARCH: u32 = 2;
+    pub const CAP_FOWNER: u32 = 3;
+    pub const CAP_FSETID: u32 = 4;
+    pub const CAP_KILL: u32 = 5;
+    pub const CAP_SETGID: u32 = 6;
+    pub const CAP_SETUID: u32 = 7;
+    pub const CAP_SETPCAP: u32 = 8;
+    pub const CAP_LINUX_IMMUTABLE: u32 = 9;
+    pub const CAP_SYS_ADMIN: u32 = 21;
+    pub const CAP_SYS_BOOT: u32 = 22;
+    pub const CAP_SYS_RESOURCE: u32 = 24;
+    pub const CAP_MKNOD: u32 = 27;
+    pub const CAP_SETFCAP: u32 = 31;
+    pub const CAP_MAC_OVERRIDE: u32 = 32;
+    /// The highest capability number (`CAP_CHECKPOINT_RESTORE`).
+    pub const CAP_LAST_CAP: u32 = 40;
+    /// The securebits (`<linux/securebits.h>`): each flag, and above it the bit that locks it.
+    pub const SECBIT_NOROOT: u32 = 1 << 0;
+    pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
+    pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
+    pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
+    pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
+    /// The flags a kernel of this release has, and their locks.
+    pub const SECURE_ALL_BITS: u32 =
+        SECBIT_NOROOT | SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS | SECBIT_NO_CAP_AMBIENT_RAISE;
+    pub const SECURE_ALL_LOCKS: u32 = SECURE_ALL_BITS << 1;
+    /// The extended attribute that holds a file's capabilities, and its forms
+    /// (`struct vfs_cap_data`, `struct vfs_ns_cap_data`): a word of revision and flags, then
+    /// a permitted and an inheritable word per 32 capabilities, then (revision 3) the root id.
+    pub const XATTR_NAME_CAPS: &[u8] = b"security.capability";
+    pub const VFS_CAP_REVISION_MASK: u32 = 0xff00_0000;
+    pub const VFS_CAP_FLAGS_EFFECTIVE: u32 = 0x0000_0001;
+    pub const VFS_CAP_REVISION_1: u32 = 0x0100_0000;
+    pub const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
+    pub const VFS_CAP_REVISION_3: u32 = 0x0300_0000;
+}
+
+/// Seccomp (`seccomp(2)`, `<linux/seccomp.h>`, `<linux/filter.h>`, `<linux/audit.h>`).
+pub mod seccomp {
+    /// Modes, as `PR_GET_SECCOMP` and `/proc/<pid>/status` give them.
+    pub const SECCOMP_MODE_DISABLED: u64 = 0;
+    pub const SECCOMP_MODE_STRICT: u64 = 1;
+    pub const SECCOMP_MODE_FILTER: u64 = 2;
+    /// `seccomp(2)`'s operations.
+    pub const SECCOMP_SET_MODE_STRICT: u64 = 0;
+    pub const SECCOMP_SET_MODE_FILTER: u64 = 1;
+    pub const SECCOMP_GET_ACTION_AVAIL: u64 = 2;
+    pub const SECCOMP_GET_NOTIF_SIZES: u64 = 3;
+    /// `SECCOMP_SET_MODE_FILTER`'s flags.
+    pub const SECCOMP_FILTER_FLAG_TSYNC: u64 = 1 << 0;
+    pub const SECCOMP_FILTER_FLAG_LOG: u64 = 1 << 1;
+    pub const SECCOMP_FILTER_FLAG_SPEC_ALLOW: u64 = 1 << 2;
+    pub const SECCOMP_FILTER_FLAG_NEW_LISTENER: u64 = 1 << 3;
+    pub const SECCOMP_FILTER_FLAG_TSYNC_ESRCH: u64 = 1 << 4;
+    pub const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: u64 = 1 << 5;
+    /// A filter's return values: the action in the high 16 bits (`SECCOMP_RET_ACTION_FULL`),
+    /// data in the low 16 (`SECCOMP_RET_DATA`).
+    pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+    pub const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
+    pub const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+    pub const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    pub const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+    pub const SECCOMP_RET_TRACE: u32 = 0x7ff0_0000;
+    pub const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
+    pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    pub const SECCOMP_RET_ACTION_FULL: u32 = 0xffff_0000;
+    pub const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
+    /// `AUDIT_ARCH_AARCH64`: `EM_AARCH64` with the 64-bit and little-endian flags.
+    pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+    /// `SIGSYS`'s `si_code` for a filter's `SECCOMP_RET_TRAP` and its kills.
+    pub const SYS_SECCOMP: i32 = 1;
+    /// `struct seccomp_data`'s size, and the sizes `SECCOMP_GET_NOTIF_SIZES` gives.
+    pub const SECCOMP_DATA_SIZE: u32 = 64;
+    pub const SECCOMP_NOTIF_SIZE: u16 = 80;
+    pub const SECCOMP_NOTIF_RESP_SIZE: u16 = 24;
+    /// Classic BPF's limits: instructions in one program, and words of scratch memory.
+    pub const BPF_MAXINSNS: usize = 4096;
+    pub const BPF_MEMWORDS: usize = 16;
+    /// Instructions of every filter a task runs, each counted with four more
+    /// (`MAX_INSNS_PER_PATH`).
+    pub const MAX_INSNS_PER_PATH: usize = 32768;
 }
