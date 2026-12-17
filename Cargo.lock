@@ -1605,6 +1605,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmshim-linux-drm"
+version = "0.0.0"
+dependencies = [
+ "wasmshim-linux-abi",
+]
+
+[[package]]
 name = "wasmshim-linux-elf"
 version = "0.0.0"
 dependencies = [
