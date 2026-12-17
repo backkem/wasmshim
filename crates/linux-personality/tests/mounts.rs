@@ -1165,3 +1165,17 @@ fn an_unmount_ends_a_watch() {
         g.exit(0);
     });
 }
+
+/// A directory renamed within a mounted file system moves (its root ends the check that it
+/// does not move into itself), and out of it is `EXDEV` (rename(2)).
+#[test]
+fn a_directory_moves_within_a_mount() {
+    run(|g| {
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, ""), 0);
+        assert_eq!(g.mkdir("/data/m/in", 0o755), 0);
+        assert_eq!(g.rename("/data/m/in", "/data/m/in2"), 0);
+        assert_eq!(g.rename("/data/m/in2", "/data/in"), -EXDEV);
+        g.exit(0);
+    });
+}

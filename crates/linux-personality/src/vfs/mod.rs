@@ -1173,10 +1173,13 @@ impl Vfs {
                 if d == ino {
                     return Err(Errno::EINVAL);
                 }
-                if d == ROOT {
+                // Up to a file system's root, which is its own parent (the image's, or a
+                // mounted one's).
+                let up = self.inode(d).parent;
+                if d == ROOT || up == d {
                     break;
                 }
-                d = self.inode(d).parent;
+                d = up;
             }
         }
         if let Ok(existing) = self.lookup(ndir, nname) {
