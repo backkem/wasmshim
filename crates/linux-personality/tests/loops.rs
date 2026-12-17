@@ -19,6 +19,8 @@ const LOOP_CTL_ADD: u64 = 0x4c80;
 const LOOP_CTL_REMOVE: u64 = 0x4c81;
 const LOOP_CTL_GET_FREE: u64 = 0x4c82;
 const BLKROGET: u64 = 0x125e;
+const BLKRASET: u64 = 0x1262;
+const BLKRAGET: u64 = 0x1263;
 const BLKGETSIZE: u64 = 0x1260;
 const BLKSSZGET: u64 = 0x1268;
 const BLKBSZGET: u64 = 0x8008_1270;
@@ -115,6 +117,10 @@ fn a_configured_device_is_a_window_of_its_file() {
         assert_eq!(ioctl_out(g, dev, BLKSSZGET), (0, 512));
         assert_eq!(ioctl_out(g, dev, BLKBSZGET), (0, 4096));
         assert_eq!(ioctl_out(g, dev, BLKROGET), (0, 0));
+        // Read-ahead: 128 KiB in sectors at first, set by its value.
+        assert_eq!(ioctl_out(g, dev, BLKRAGET), (0, 256));
+        assert_eq!(ioctl(g, dev, BLKRASET, 512), 0);
+        assert_eq!(ioctl_out(g, dev, BLKRAGET), (0, 512));
         assert_eq!(g.lseek(dev, 0, 2), 4096);
         assert_eq!(g.lseek(dev, 0, 0), 0);
         assert_eq!(g.read_vec(dev, 600), pattern(5000)[512..1112]);

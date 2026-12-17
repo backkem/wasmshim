@@ -170,32 +170,32 @@ Linux 6.12, not checked.
 
 ### Loop devices
 
-Loop devices are loop(4)'s ([`block.rs`](../../crates/linux-personality/src/block.rs)): no
-devtmpfs or uevent makes their nodes, so `mknod` does (`/dev/loop-control` 10:237,
-`/dev/loop<n>` 7:n, wherever they are). Eight exist at boot (Linux's default
-`CONFIG_BLK_DEV_LOOP_MIN_COUNT`); `LOOP_CTL_ADD`, `LOOP_CTL_REMOVE` (`EBUSY` bound or open) and
-`LOOP_CTL_GET_FREE` (the first unbound, else a new one) change them, and opening a node of a
-number not there makes it, as Linux does without `max_loop`. `LOOP_SET_FD` and
-`LOOP_CONFIGURE` bind a device to a regular file (`EINVAL` for anything else, a block device
-included; `EBUSY` bound); it is read-only (`LO_FLAGS_READ_ONLY`, `EPERM` to write, `BLKROGET`
-1) when the file or the device was opened without write access, or `LOOP_CONFIGURE` asks. Its
-size is the file's from `lo_offset`, at most `lo_sizelimit`, in whole 512-byte sectors, taken at
-each use (`LOOP_SET_CAPACITY` has nothing to do); `read`, `write` (`ENOSPC` at the end) and
-`lseek` go to those bytes. `LOOP_SET_STATUS64` sets the window, the names and
-`LO_FLAGS_AUTOCLEAR`/`LO_FLAGS_PARTSCAN`; `LOOP_GET_STATUS64` gives them back with the file's
-device, inode and the device's number. `LOOP_SET_BLOCK_SIZE` takes a power of two from 512
-to 4096 (`BLKSSZGET`, `BLKPBSZGET`, `BLKIOMIN` say it), `LOOP_SET_DIRECT_IO` 0 or 1 (kept, not
-acted on); `LOOP_CHANGE_FD` swaps a read-only device's file for one of the same size. A bound
-device holds its file's description; one marked autoclear (by its flag, or by `LOOP_CLR_FD`,
-which Linux also defers to the last close) lets it go at the last close of the device, a file
-system mounted from it counting as open. The block layer's `BLKGETSIZE64`, `BLKGETSIZE`,
-`BLKBSZGET` (the largest power of two to 4096 that divides the size), `BLKIOOPT`,
-`BLKALIGNOFF`, `BLKDISCARDZEROES` (0), `BLKROSET` (a read-only policy, `CAP_SYS_ADMIN`),
-`BLKFLSBUF` (`CAP_SYS_ADMIN`, nothing to flush) and `BLKRRPART` (`EINVAL`: no partitions) are answered.
-Not modelled: partitions, direct I/O, encryption (the old `LOOP_SET_STATUS` and
-`LOOP_GET_STATUS` are `ENOTTY`), `O_EXCL` opens, and a checkpoint while a device is bound, open,
-added or removed (refused). The numbers, layouts and error numbers are from general knowledge
-of Linux 6.12, not checked.
+Loop devices are loop(4)'s ([`block.rs`](../../crates/linux-personality/src/block.rs)): no devtmpfs
+or uevent makes their nodes, so `mknod` does (`/dev/loop-control` 10:237, `/dev/loop<n>` 7:n,
+wherever they are). Eight exist at boot (Linux's default `CONFIG_BLK_DEV_LOOP_MIN_COUNT`);
+`LOOP_CTL_ADD`, `LOOP_CTL_REMOVE` (`EBUSY` bound or open) and `LOOP_CTL_GET_FREE` (the first
+unbound, else a new one) change them, and opening a node of a number not there makes it, as Linux
+does without `max_loop`. `LOOP_SET_FD` and `LOOP_CONFIGURE` bind a device to a regular file
+(`EINVAL` for anything else, a block device included; `EBUSY` bound); it is read-only
+(`LO_FLAGS_READ_ONLY`, `EPERM` to write, `BLKROGET` 1) when the file or the device was opened
+without write access, or `LOOP_CONFIGURE` asks. Its size is the file's from `lo_offset`, at most
+`lo_sizelimit`, in whole 512-byte sectors, taken at each use (`LOOP_SET_CAPACITY` has nothing to
+do); `read`, `write` (`ENOSPC` at the end) and `lseek` go to those bytes. `LOOP_SET_STATUS64` sets
+the window, the names and `LO_FLAGS_AUTOCLEAR`/`LO_FLAGS_PARTSCAN`; `LOOP_GET_STATUS64` gives them
+back with the file's device, inode and the device's number. `LOOP_SET_BLOCK_SIZE` takes a power of
+two from 512 to 4096 (`BLKSSZGET`, `BLKPBSZGET`, `BLKIOMIN` say it), `LOOP_SET_DIRECT_IO` 0 or 1
+(kept, not acted on); `LOOP_CHANGE_FD` swaps a read-only device's file for one of the same size. A
+bound device holds its file's description; one marked autoclear (by its flag, or by `LOOP_CLR_FD`,
+which Linux also defers to the last close) lets it go at the last close of the device, a file system
+mounted from it counting as open. The block layer's `BLKGETSIZE64`, `BLKGETSIZE`, `BLKBSZGET` (the
+largest power of two to 4096 that divides the size), `BLKIOOPT`, `BLKALIGNOFF`, `BLKDISCARDZEROES`
+(0), `BLKROSET` (a read-only policy, `CAP_SYS_ADMIN`), `BLKFLSBUF` (`CAP_SYS_ADMIN`, nothing to
+flush), `BLKRAGET` and `BLKFRAGET` (128 KiB in sectors at first), `BLKRASET` and `BLKFRASET`
+(`CAP_SYS_ADMIN`; kept, not acted on) and `BLKRRPART` (`EINVAL`: no partitions) are answered. Not
+modelled: partitions, direct I/O, encryption (the old `LOOP_SET_STATUS` and `LOOP_GET_STATUS` are
+`ENOTTY`), `O_EXCL` opens, and a checkpoint while a device is bound, open, added or removed
+(refused). The numbers, layouts and error numbers are from general knowledge of Linux 6.12, not
+checked.
 
 A FIFO (`mknod`, `mkfifo`, or one of the image) is a pipe between the opens of its name
 (fifo(7)): an open for reading waits for a writer and one for writing for a reader, `O_RDWR`

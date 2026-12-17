@@ -40,6 +40,8 @@ pub(crate) const LOOP_CONTROL: (u32, u32) = (10, 237);
 const MIN_COUNT: u32 = 8;
 /// A device number's minor part has 20 bits.
 const MINORS: u32 = 1 << 20;
+/// A device's read-ahead at first: 128 KiB, in 512-byte sectors.
+const READ_AHEAD: u64 = 256;
 
 mod nr {
     pub const LOOP_SET_FD: u64 = 0x4c00;
@@ -59,6 +61,10 @@ mod nr {
     pub const BLKRRPART: u64 = 0x125f;
     pub const BLKGETSIZE: u64 = 0x1260;
     pub const BLKFLSBUF: u64 = 0x1261;
+    pub const BLKRASET: u64 = 0x1262;
+    pub const BLKRAGET: u64 = 0x1263;
+    pub const BLKFRASET: u64 = 0x1264;
+    pub const BLKFRAGET: u64 = 0x1265;
     pub const BLKSSZGET: u64 = 0x1268;
     pub const BLKIOMIN: u64 = 0x1278;
     pub const BLKIOOPT: u64 = 0x1279;
@@ -86,13 +92,26 @@ const INFO_SIZE: usize = 232;
 const CONFIG_SIZE: usize = 304;
 
 /// One loop device.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Loop {
     pub(crate) bound: Option<Bound>,
     /// Open descriptions of the device, and file systems mounted from it.
     pub(crate) users: u32,
     /// `BLKROSET`'s read-only policy.
     pub(crate) ro_policy: bool,
+    /// Read-ahead in 512-byte sectors (`BLKRASET`, `BLKFRASET`), kept and not acted on.
+    pub(crate) read_ahead: u64,
+}
+
+impl Default for Loop {
+    fn default() -> Self {
+        Self {
+            bound: None,
+            users: 0,
+            ro_policy: false,
+            read_ahead: READ_AHEAD,
+        }
+    }
 }
 
 /// A bound device's file and window.
@@ -126,7 +145,11 @@ impl Loops {
     pub(crate) fn at_rest(&self) -> bool {
         self.0.len() == MIN_COUNT as usize
             && self.0.iter().enumerate().all(|(i, (&n, l))| {
-                n == i as u32 && l.bound.is_none() && l.users == 0 && !l.ro_policy
+                n == i as u32
+                    && l.bound.is_none()
+                    && l.users == 0
+                    && !l.ro_policy
+                    && l.read_ahead == READ_AHEAD
             })
     }
 }
@@ -507,6 +530,21 @@ impl Kernel {
                 let v = crate::uaccess::read_array::<4>(mm.borrow_mut().mem.as_mut(), arg)?;
                 if let Some(l) = self.loops.0.get_mut(&n) {
                     l.ro_policy = u32::from_le_bytes(v) != 0;
+                }
+                Ok(0)
+            }
+            nr::BLKRAGET | nr::BLKFRAGET => {
+                let ra = self.loops.0.get(&n).map_or(READ_AHEAD, |l| l.read_ahead);
+                crate::uaccess::write_u64(mem, arg, ra).map(|()| 0)
+            }
+            // The value is the argument itself.
+            nr::BLKRASET | nr::BLKFRASET => {
+                drop(mm);
+                if !self.capable(tid, CAP_SYS_ADMIN) {
+                    return Err(Errno::EACCES);
+                }
+                if let Some(l) = self.loops.0.get_mut(&n) {
+                    l.read_ahead = arg;
                 }
                 Ok(0)
             }
