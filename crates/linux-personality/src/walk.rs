@@ -154,41 +154,47 @@ impl Kernel {
     /// Where `..` of `p` leads: the parent directory, out of a mount's root through its
     /// mountpoint (back into a generator for a mount on a generated directory).
     fn up(&self, p: Place) -> Result<Place, Errno> {
-        let mut at = match p {
-            Place::Gen(g) => {
-                if self.vfs.mounts.generated(g.mnt) != Some(&g.key[..]) {
-                    return Ok(self.enter_gen(GenLoc {
+        let mut p = p;
+        // Out of each generated mount and mount in turn, until a directory of the VFS whose
+        // parent is in the same mount: a loop, so that no chain of mounts deepens the stack.
+        'out: loop {
+            let mut at = match p {
+                Place::Gen(g) => {
+                    if self.vfs.mounts.generated(g.mnt) != Some(&g.key[..]) {
+                        return Ok(self.enter_gen(GenLoc {
+                            mnt: g.mnt,
+                            key: parent_key(&g.key),
+                        }));
+                    }
+                    let root = self.vfs.mounts.get(g.mnt).ok_or(Errno::ENOENT)?.root;
+                    Loc {
                         mnt: g.mnt,
-                        key: parent_key(&g.key),
-                    }));
+                        ino: root,
+                    }
                 }
-                let root = self.vfs.mounts.get(g.mnt).ok_or(Errno::ENOENT)?.root;
-                Loc {
-                    mnt: g.mnt,
-                    ino: root,
+                Place::Vfs(l) => l,
+            };
+            // Out through every mount whose root this is.
+            loop {
+                let left = self.vfs.mounts.leave(at);
+                if let Some((parent, key)) = self.vfs.mounts.key_point(left) {
+                    p = Place::Gen(GenLoc {
+                        mnt: parent,
+                        key: key.to_vec(),
+                    });
+                    continue 'out;
                 }
+                if left == at {
+                    break;
+                }
+                at = left;
             }
-            Place::Vfs(l) => l,
-        };
-        // Out through every mount whose root this is.
-        loop {
-            let left = self.vfs.mounts.leave(at);
-            if let Some((parent, key)) = self.vfs.mounts.key_point(left) {
-                return self.up(Place::Gen(GenLoc {
-                    mnt: parent,
-                    key: key.to_vec(),
-                }));
-            }
-            if left == at {
-                break;
-            }
-            at = left;
+            let parent = self.vfs.lookup(at.ino, b"..")?;
+            return Ok(self.place(self.vfs.mounts.enter(Loc {
+                mnt: at.mnt,
+                ino: parent,
+            })));
         }
-        let parent = self.vfs.lookup(at.ino, b"..")?;
-        Ok(self.place(self.vfs.mounts.enter(Loc {
-            mnt: at.mnt,
-            ino: parent,
-        })))
     }
 
     /// Where a `*at` call starts: the root for an absolute path (the descriptor not even

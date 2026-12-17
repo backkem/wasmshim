@@ -1028,7 +1028,9 @@ impl Mounts {
                     .get(&m.parent)
                     .and_then(|p| sbs.get(&p.sb))
                     .and_then(|s| s.kind.generated());
-                if !prefix.is_some_and(|p| key_is_normal(key, p)) {
+                // The generator's top is a mount's root, which a mount on it is attached at
+                // by its inode: no walk makes it a key.
+                if !prefix.is_some_and(|p| key_is_normal(key, p) && key != p) {
                     return bad("a mountpoint's key is not one of a generated mount");
                 }
             }
@@ -1310,9 +1312,9 @@ mod tests {
             saved(&m)
         };
         assert!(load(&gen_table(b"/proc/sys/fs", FsKind::Proc), &known).is_ok());
-        assert!(load(&gen_table(b"/proc", FsKind::Proc), &known).is_ok());
         for key in [
-            &b"/proc/sys/../fs"[..],
+            &b"/proc"[..],
+            b"/proc/sys/../fs",
             b"/proc/./sys",
             b"/proc//sys",
             b"/proc/sys/",
