@@ -109,6 +109,11 @@ pub struct ConfigOpts {
     pub kernel_release: String,
     pub kernel_version: String,
     pub kernel_builder: String,
+    /// `--cmdline TEXT`: `/proc/cmdline`.
+    pub cmdline: String,
+    /// `--bootconfig KEY=VALUE` (repeatable; a key given again gets one more value):
+    /// `/proc/bootconfig`.
+    pub bootconfig: Vec<(String, Vec<String>)>,
 }
 
 impl ConfigOpts {
@@ -124,9 +129,56 @@ impl ConfigOpts {
             kernel_release: self.kernel_release.clone(),
             kernel_version: self.kernel_version.clone(),
             kernel_builder: self.kernel_builder.clone(),
+            cmdline: self.cmdline.clone(),
+            bootconfig: self.bootconfig.clone(),
             ..Config::default()
         }
     }
+}
+
+/// `--cmdline`: at most 2047 bytes (`COMMAND_LINE_SIZE`, 2048 on arm64, with its NUL), one line.
+pub fn parse_cmdline(s: &str) -> Result<String, String> {
+    if s.len() > 2047 {
+        return Err("--cmdline: longer than 2047 bytes".into());
+    }
+    if s.contains(['\n', '\0']) {
+        return Err("--cmdline: one line, no NUL".into());
+    }
+    Ok(s.to_owned())
+}
+
+/// `--bootconfig KEY=VALUE`: a key of words of letters, digits, `_` and `-` joined by dots, and a
+/// value of one line that does not hold both kinds of quote (bootconfig's syntax could not say
+/// it); a key given again gets one more value. At most 32 KiB in all (`XBC_DATA_MAX`).
+pub fn add_bootconfig(keys: &mut Vec<(String, Vec<String>)>, s: &str) -> Result<(), String> {
+    let (key, val) = s
+        .split_once('=')
+        .ok_or(format!("--bootconfig: expected KEY=VALUE, got {s}"))?;
+    let word = |w: &str| {
+        !w.is_empty()
+            && w.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    if !key.split('.').all(word) {
+        return Err(format!("--bootconfig: {key} is not a key"));
+    }
+    if val.contains(['\n', '\0']) || (val.contains('"') && val.contains('\'')) {
+        return Err(format!(
+            "--bootconfig: the value of {key} cannot be written"
+        ));
+    }
+    match keys.iter_mut().find(|(k, _)| k == key) {
+        Some((_, values)) => values.push(val.to_owned()),
+        None => keys.push((key.to_owned(), vec![val.to_owned()])),
+    }
+    let total: usize = keys
+        .iter()
+        .map(|(k, v)| k.len() + v.iter().map(|x| x.len() + 4).sum::<usize>() + 4)
+        .sum();
+    if total > 32 * 1024 {
+        return Err("--bootconfig: more than 32 KiB".into());
+    }
+    Ok(())
 }
 
 /// `--dns-stub`: `ADDR` (port 53), `ADDR:PORT` or `[ADDR6]:PORT`.
@@ -174,6 +226,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             kernel_release: d.kernel_release,
             kernel_version: d.kernel_version,
             kernel_builder: d.kernel_builder,
+            cmdline: d.cmdline,
+            bootconfig: d.bootconfig,
         },
         image: "rootfs".into(),
         stats: false,
@@ -226,6 +280,8 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--kernel-release" => o.config.kernel_release = value("--kernel-release")?,
             "--kernel-version" => o.config.kernel_version = value("--kernel-version")?,
             "--kernel-builder" => o.config.kernel_builder = value("--kernel-builder")?,
+            "--cmdline" => o.config.cmdline = parse_cmdline(&value("--cmdline")?)?,
+            "--bootconfig" => add_bootconfig(&mut o.config.bootconfig, &value("--bootconfig")?)?,
             "--iface" => o
                 .config
                 .interfaces
@@ -1190,6 +1246,35 @@ mod tests {
         let o = parse_args(&s(&["--console-loglevel", "8", "/init"])).unwrap();
         assert_eq!(o.console_loglevel, 8);
         assert!(parse_args(&s(&["--console-loglevel", "9", "/init"])).is_err());
+        let o = parse_args(&s(&[
+            "--cmdline",
+            "console=hvc0 quiet",
+            "--bootconfig",
+            "a.b=1",
+            "--bootconfig",
+            "a.b=2",
+            "--bootconfig",
+            "c=",
+            "/init",
+        ]))
+        .unwrap();
+        assert_eq!(o.config.cmdline, "console=hvc0 quiet");
+        let c = o.config.to_config();
+        assert_eq!(
+            c.bootconfig,
+            [
+                ("a.b".to_owned(), vec!["1".to_owned(), "2".to_owned()]),
+                ("c".to_owned(), vec![String::new()]),
+            ]
+        );
+        for bad in ["a..b=1", "=1", "a b=1", "nokey", "a=\"'"] {
+            assert!(
+                parse_args(&s(&["--bootconfig", bad, "/init"])).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse_args(&s(&["--cmdline", &"x".repeat(2048), "/init"])).is_err());
+        assert!(parse_args(&s(&["--cmdline", "a\nb", "/init"])).is_err());
         let o = parse_args(&s(&[
             "--jit-max-records",
             "64",

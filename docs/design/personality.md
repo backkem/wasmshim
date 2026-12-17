@@ -27,9 +27,11 @@ loop {
 
 `Config` holds what changes guest-visible behaviour: `hostname`, `quantum` (0 runs as 1),
 `ns_per_insn`, `trace`, `host_loopback`, the netlink `interfaces`, `kernel_release`/
-`kernel_version`/`kernel_builder` (`uname`, `/proc/version`), `fb_id` and `snapshot_format`.
-The run is over when
-pid 1 exits; other processes still alive then simply stop. `Kernel::thread_report` lists what
+`kernel_version`/`kernel_builder` (`uname`, `/proc/version`), `fb_id`, `snapshot_format`, and
+the boot loader's `cmdline` and `bootconfig` (`/proc/cmdline`, `/proc/bootconfig`). The run is
+over when pid 1 exits (after the line Linux panics with, in the kernel's log) or when a process
+calls `reboot(2)` to restart, halt or power off (`RunStatus::Rebooted`); other processes still
+alive then simply stop. `Kernel::thread_report` lists what
 every thread waits on, for a run that stalls.
 
 ## Files and the VFS
@@ -160,7 +162,8 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
 
 [`procfs.rs`](../../crates/linux-personality/src/procfs.rs) generates files from live state when
 they are opened: `cpuinfo`, `meminfo`, `stat`, `uptime`, `version`, `loadavg`, `filesystems`,
-`mounts`, `sys/kernel/*`, `sys/vm/*`, and per process `cmdline`, `comm`, `environ`, `auxv`,
+`cmdline` and `bootconfig` (the configuration's `cmdline` and `bootconfig`, as a boot loader gives
+them; empty unless set), `mounts`, `sys/kernel/*`, `sys/vm/*`, and per process `cmdline`, `comm`, `environ`, `auxv`,
 `maps`, `mounts`, `stat`, `statm`, `status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`; and
 `net/dev`, `net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`;
 the counters are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`).

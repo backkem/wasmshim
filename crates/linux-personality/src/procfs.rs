@@ -502,7 +502,10 @@ impl Kernel {
         match parts.as_slice() {
             [] => {
                 let mut entries: Vec<(Vec<u8>, u8)> = ["self", "thread-self", "mounts"].iter().map(|n| (n.as_bytes().to_vec(), dtype::DT_LNK)).collect();
-                for n in ["cpuinfo", "meminfo", "stat", "uptime", "version", "loadavg", "filesystems"] {
+                for n in [
+                    "cpuinfo", "meminfo", "stat", "uptime", "version", "loadavg", "filesystems", "cmdline",
+                    "bootconfig",
+                ] {
                     entries.push((n.as_bytes().to_vec(), dtype::DT_REG));
                 }
                 entries.push((b"sys".to_vec(), dtype::DT_DIR));
@@ -532,6 +535,8 @@ impl Kernel {
                 self.procs.len()
             )),
             ["uptime"] => file(format!("{}.{:02} 0.00\n", now_ns / 1_000_000_000, (now_ns / 10_000_000) % 100)),
+            ["cmdline"] => file(format!("{}\n", self.cfg.cmdline)),
+            ["bootconfig"] => file(bootconfig_text(&self.cfg.bootconfig)),
             ["version"] => file(format!("Linux version {} ({}) {}\n", self.cfg.kernel_release, self.cfg.kernel_builder, self.cfg.kernel_version)),
             ["loadavg"] => file(format!("0.00 0.00 0.00 1/{} {}\n", self.core.tasks.len(), self.procs.keys().max().copied().unwrap_or(1))),
             ["filesystems"] => {
@@ -752,4 +757,28 @@ impl Kernel {
             _ => Err(Errno::ENOENT),
         }
     }
+}
+
+/// `/proc/bootconfig`: each key and its values, `key = "v1", "v2"` (a value with a double quote
+/// in it between single quotes), in the order given.
+fn bootconfig_text(keys: &[(String, Vec<String>)]) -> String {
+    let mut out = String::new();
+    for (key, values) in keys {
+        out.push_str(key);
+        out.push_str(" = ");
+        let quoted: Vec<String> = if values.is_empty() {
+            vec!["\"\"".to_owned()]
+        } else {
+            values
+                .iter()
+                .map(|v| {
+                    let q = if v.contains('"') { '\'' } else { '"' };
+                    format!("{q}{v}{q}")
+                })
+                .collect()
+        };
+        out.push_str(&quoted.join(", "));
+        out.push('\n');
+    }
+    out
 }

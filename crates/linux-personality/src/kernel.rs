@@ -128,6 +128,12 @@ pub struct Config {
     pub fb_id: String,
     /// The snapshot container format checkpoints are written in ([`wasmshim_snapshot::Snapshot::new_in`]).
     pub snapshot_format: String,
+    /// The kernel's command line, as the boot loader gave it: `/proc/cmdline` (without its
+    /// newline). Empty by default.
+    pub cmdline: String,
+    /// The boot configuration (`bootconfig`), as the boot loader appended it: each key with its
+    /// values, in order, as `/proc/bootconfig` lists them. Empty by default.
+    pub bootconfig: Vec<(String, Vec<String>)>,
     /// What the guest may make the node hold.
     pub limits: Limits,
 }
@@ -176,6 +182,8 @@ impl Default for Config {
             kernel_builder: "linux".into(),
             fb_id: "fb".into(),
             snapshot_format: wasmshim_snapshot::DEFAULT_FORMAT.into(),
+            cmdline: String::new(),
+            bootconfig: Vec::new(),
             limits: Limits::default(),
         }
     }
