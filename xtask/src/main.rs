@@ -1,7 +1,8 @@
 //! `cargo xtask` for this workspace (run from its root).
 //!
 //! ```text
-//! cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm] [--ext4]]
+//! cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm] [--ext4]
+//!                   [--bpf]]
 //!                              build the plain node (components/linux-node, wasm32-wasip2,
 //!                              release) and `wasm-tools validate` it; --jit the node with the
 //!                              run-time tier (feature `jit`) into target/jit/ and prints what
@@ -11,8 +12,9 @@
 //!                              node (feature `profile-out`), --binder with Linux's binder
 //!                              driver (feature `binder`), --selinux with SELinux (feature
 //!                              `selinux`), --drm with a DRM/KMS display (feature `drm`), --ext4
-//!                              with ext4 from loop devices (feature `ext4`), in any combination
-//!                              and order, into target/<profiler-binder-selinux-drm-ext4>/, the
+//!                              with ext4 from loop devices (feature `ext4`), --bpf with bpf(2)
+//!                              (feature `bpf`), in any combination and order, into
+//!                              target/<profiler-binder-selinux-drm-ext4-bpf>/, the
 //!                              names in that order
 //!                              (target/binder/, target/profiler-selinux/, ...)
 //! cargo xtask image <recipe>   fetch, verify and assemble images/<recipe>.tar from
@@ -173,20 +175,21 @@ fn build_node_with(root: &Path, aot: Option<&Path>, features: &[&str]) -> Result
 
 /// The usage of `cargo xtask build`.
 const BUILD_USAGE: &str = "usage: cargo xtask build [--jit | --jit-model | [--profiler] \
-     [--binder] [--selinux] [--drm] [--ext4]]";
+     [--binder] [--selinux] [--drm] [--ext4] [--bpf]]";
 
-/// The flavour of node `--profiler`, `--binder`, `--selinux`, `--drm` and `--ext4` ask for, each
+/// The flavour of node `--profiler`, `--binder`, `--selinux`, `--drm`, `--ext4` and `--bpf` ask for, each
 /// at most once and in any order: its directory under `target/` (the names in that order, joined
 /// by `-`) and its features. `None` for anything else, or for none of them.
 fn node_flavour(flags: &[String]) -> Option<(String, Vec<&'static str>)> {
-    const FLAVOURS: [(&str, &str); 5] = [
+    const FLAVOURS: [(&str, &str); 6] = [
         ("profiler", "profile-out"),
         ("binder", "binder"),
         ("selinux", "selinux"),
         ("drm", "drm"),
         ("ext4", "ext4"),
+        ("bpf", "bpf"),
     ];
-    let mut given = [false; 5];
+    let mut given = [false; 6];
     for f in flags {
         let i = FLAVOURS
             .iter()
@@ -376,7 +379,7 @@ fn main() -> ExitCode {
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
             "usage: cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm] \
-             [--ext4]] | \
+             [--ext4] [--bpf]] | \
              cargo xtask image <recipe> | \
              cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] [--binder] \
              [--selinux] [--ext4] | \

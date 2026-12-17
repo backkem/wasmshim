@@ -39,8 +39,8 @@ use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entri
 
 /// The usage of `cargo xtask aot`.
 pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] [--selinux] \
-     [--ext4] [--drm] | cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] \
-     [--binder] [--selinux] [--ext4] [--drm]";
+     [--ext4] [--drm] [--bpf] | cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] \
+     [--binder] [--selinux] [--ext4] [--drm] [--bpf]";
 
 /// Where the pages to translate come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +62,7 @@ pub struct Request {
     /// `--out DIR`; otherwise [`Request::dir`]'s default.
     pub out: Option<PathBuf>,
     /// Features of the node to build (`jit`: with the run-time tier; `binder`: with Linux's
-    /// binder driver; `selinux`: with SELinux; `ext4`: with ext4; `drm`: with the DRM display).
+    /// binder driver; `selinux`: with SELinux; `ext4`: with ext4; `drm`: with the DRM display; `bpf`: with bpf(2)).
     pub features: Vec<String>,
 }
 
@@ -86,6 +86,7 @@ impl Request {
                 "--selinux" => features.push("selinux".to_owned()),
                 "--ext4" => features.push("ext4".to_owned()),
                 "--drm" => features.push("drm".to_owned()),
+                "--bpf" => features.push("bpf".to_owned()),
                 "--max-pages" => {
                     let n = it.next().context("--max-pages needs a number")?;
                     let n: usize = n.parse().with_context(|| format!("--max-pages {n}"))?;
@@ -535,7 +536,7 @@ mod tests {
                 max_pages: Some(8),
             }
         );
-        // `--binder`, `--selinux`, `--ext4`, `--drm`: the node's features, wherever the options stand.
+        // `--binder`, `--selinux`, `--ext4`, `--drm`, `--bpf`: the node's features, wherever the options stand.
         let features = |v: &[&str]| Request::parse(&args(v)).unwrap().features;
         assert_eq!(features(&["toybox"]), Vec::<String>::new());
         assert_eq!(
@@ -547,8 +548,15 @@ mod tests {
             ["selinux", "binder"]
         );
         assert_eq!(
-            features(&["toybox", "--binder", "--selinux", "--drm", "--ext4"]),
-            ["binder", "selinux", "drm", "ext4"]
+            features(&[
+                "toybox",
+                "--binder",
+                "--selinux",
+                "--drm",
+                "--ext4",
+                "--bpf"
+            ]),
+            ["binder", "selinux", "drm", "ext4", "bpf"]
         );
         assert_eq!(
             parse(&["toybox", "--binder", "--profile", "p"]).unwrap().1,
