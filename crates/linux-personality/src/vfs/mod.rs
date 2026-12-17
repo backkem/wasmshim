@@ -1410,6 +1410,7 @@ impl Vfs {
             .checked_add(bytes)
             .ok_or(Errno::ENOSPC)?;
         if let Some(mounts::SbOpts::Tmpfs { size, .. }) = self.mounts.sbs.get(&sb).map(|s| &s.opts)
+            && *size != 0
             && held > *size
         {
             return Err(Errno::ENOSPC);
@@ -1439,6 +1440,7 @@ impl Vfs {
         let sb = self.inode(dir).sb;
         if let Some(mounts::SbOpts::Tmpfs { nr_inodes, .. }) =
             self.mounts.sbs.get(&sb).map(|s| &s.opts)
+            && *nr_inodes != 0
             && self.sb_use(sb).inodes >= *nr_inodes
         {
             return Err(Errno::ENOSPC);

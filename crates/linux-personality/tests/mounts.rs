@@ -899,3 +899,24 @@ fn a_noexec_mount_runs_nothing() {
         g.exit(0);
     });
 }
+
+/// tmpfs's `size=0` and `nr_inodes=0` are no bound (tmpfs(5)).
+#[test]
+fn a_tmpfs_of_size_zero_is_unbounded() {
+    use wasmshim_linux_abi::consts::open::{O_CREAT, O_RDWR};
+    run(|g| {
+        assert_eq!(g.mkdir("/data/z", 0o755), 0);
+        assert_eq!(
+            mount(g, "x", "/data/z", "tmpfs", 0, "size=0,nr_inodes=0"),
+            0
+        );
+        let fd = g.open("/data/z/a", O_RDWR | O_CREAT);
+        let buf = g.alloc(64 * 1024);
+        assert_eq!(g.write(fd, buf, 64 * 1024), 64 * 1024);
+        g.close(fd);
+        for k in 0..20 {
+            assert_eq!(write_file(g, &format!("/data/z/f{k}"), ""), 0, "{k}");
+        }
+        g.exit(0);
+    });
+}
