@@ -608,3 +608,200 @@ fn law_a_decision_is_the_same_after_save_and_load() {
         assert!(Security::load(&saved[..saved.len() - 1]).is_err());
     }
 }
+
+// ---- a measure ----
+
+/// Reads the policies named in `SELINUX_POLICY_FILES` (separated by `;`) and prints what
+/// they hold, and of the types and classes named in `SELINUX_POLICY_NAMES` their attributes
+/// and permissions. A measure, not a check.
+#[test]
+#[ignore]
+fn count() {
+    let Ok(files) = std::env::var("SELINUX_POLICY_FILES") else {
+        return;
+    };
+    for f in files.split(';') {
+        let bytes = std::fs::read(f).unwrap();
+        let t = std::time::Instant::now();
+        let (p, n) = policy::read_counting(&bytes).unwrap();
+        let el = t.elapsed();
+        let attrs = p.types.iter().filter(|t| t.attribute).count();
+        let xperm_rules: usize = p.te.xperms().values().map(Vec::len).sum();
+        let by_spec = |m: u16| {
+            p.te.rules()
+                .iter()
+                .filter(|r| r.0.specified & m != 0)
+                .count()
+                + p.te
+                    .xperms()
+                    .keys()
+                    .filter(|k| k.specified & m != 0)
+                    .count()
+        };
+        let ft: usize = p.filename_trans.values().map(Vec::len).sum();
+        let attr_sizes: Vec<u32> = p.type_attr.iter().map(|e| e.len()).collect();
+        let max_attrs = attr_sizes.iter().max().copied().unwrap_or(0);
+        let mean_attrs = attr_sizes.iter().map(|&x| u64::from(x)).sum::<u64>() as f64
+            / attr_sizes.len().max(1) as f64;
+        println!(
+            "{f}: {} bytes, read {n} in {el:?}; version {} config {:#x} mls {} unknown {:?}",
+            bytes.len(),
+            p.version,
+            p.config,
+            p.mls,
+            p.unknown
+        );
+        println!(
+            "  polcaps {:?} permissive {}",
+            p.polcaps.iter().collect::<Vec<_>>(),
+            p.permissive.len()
+        );
+        println!(
+            "  commons {} classes {} roles {} types {} (attributes {attrs}, aliases {}) users {} bools {} sens {} cats {}",
+            p.commons.len(),
+            p.classes.len(),
+            p.roles.len(),
+            p.types.len(),
+            p.type_names.len() - p.types.len(),
+            p.users.len(),
+            p.bools.len(),
+            p.sens.len(),
+            p.cats.len()
+        );
+        let cons: usize = p.classes.iter().map(|c| c.constraints.len()).sum();
+        let vt: usize = p.classes.iter().map(|c| c.validatetrans.len()).sum();
+        println!(
+            "  avtab {} keys: allow {} auditallow {} auditdeny {} transition {} member {} change {} xperms keys {} xperm rules {xperm_rules}",
+            p.te.len(),
+            by_spec(policy::AVTAB_ALLOWED),
+            by_spec(policy::AVTAB_AUDITALLOW),
+            by_spec(policy::AVTAB_AUDITDENY),
+            by_spec(policy::AVTAB_TRANSITION),
+            by_spec(policy::AVTAB_MEMBER),
+            by_spec(policy::AVTAB_CHANGE),
+            by_spec(policy::AVTAB_XPERMS),
+        );
+        println!(
+            "  conds {} constraints {cons} validatetrans {vt} role_trans {} role_allow {} filename_trans keys {} rules {ft} range_trans {} genfs {} ({} paths)",
+            p.conds.len(),
+            p.role_trans.len(),
+            p.role_allow.len(),
+            p.filename_trans.len(),
+            p.range_trans.len(),
+            p.genfs.len(),
+            p.genfs.iter().map(|g| g.paths.len()).sum::<usize>()
+        );
+        println!(
+            "  ocons {:?}",
+            p.ocons.iter().map(Vec::len).collect::<Vec<_>>()
+        );
+        let longest = p
+            .classes
+            .iter()
+            .flat_map(|c| c.constraints.iter().chain(&c.validatetrans))
+            .map(|c| c.expr.len())
+            .max();
+        println!(
+            "  permissive bits {:?}, su = {:?}",
+            p.permissive.iter().collect::<Vec<_>>(),
+            p.type_names.get(b"su".as_slice())
+        );
+        println!("  longest constraint expression {longest:?}");
+        println!("  attributes per type: max {max_attrs} mean {mean_attrs:.1}");
+        // The types and classes named in `SELINUX_POLICY_NAMES` (separated by `;`).
+        let names = std::env::var("SELINUX_POLICY_NAMES").unwrap_or_default();
+        for name in names.split(';').filter(|n| !n.is_empty()) {
+            if let Some(&v) = p.type_names.get(name.as_bytes()) {
+                println!("  {name}: {} attributes", p.type_attr[v as usize - 1].len());
+            }
+            if let Some(&v) = p.class_names.get(name.as_bytes()) {
+                let c = &p.classes[v as usize - 1];
+                println!(
+                    "  class {name} = {v}: {} own perms, common {:?}, {} constraints",
+                    c.perms.by_name.len(),
+                    c.common,
+                    c.constraints.len()
+                );
+            }
+        }
+    }
+}
+
+// ---- the review's cases ----
+
+/// A check of no permission is refused, before a policy and after: a permission the kernel
+/// names wrongly must never be a silent yes.
+#[test]
+fn a_check_of_no_permission_is_refused() {
+    let mut s = Security::new();
+    assert!(
+        !s.has_perm(isid::KERNEL, isid::KERNEL, Class::File, 0)
+            .allowed
+    );
+    s.load_policy(&write(&base())).unwrap();
+    let init = sid(&mut s, "u:r:init:s0");
+    let d = s.has_perm(init, init, Class::Process, 0);
+    assert!(!d.allowed && d.audit.is_none());
+}
+
+/// `create` for a socket class gives the maker's type and role (Linux's socket classes take
+/// them), where any other class takes the target's type under `object_r`.
+#[test]
+fn a_socket_takes_its_makers_type_and_role() {
+    // `dir` (5) has no rule here; `tcp_socket` is 6.
+    let mut spec = base();
+    spec.classes.push(("tcp_socket", 0, vec!["create"], vec![]));
+    let s = loaded(&spec);
+    let make = |class| {
+        s.compute_user(
+            b"u:r:init:s0",
+            b"u:object_r:file_t:s0",
+            class,
+            Kind::Transition,
+            None,
+        )
+        .unwrap()
+    };
+    assert_eq!(make(6), b"u:r:init:s0");
+    assert_eq!(make(5), b"u:object_r:file_t:s0");
+}
+
+/// The table is bounded by bytes too: contexts of many categories reach `ENOMEM` long before
+/// the count does.
+#[test]
+fn the_table_is_bounded_in_bytes() {
+    let mut spec = base();
+    spec.cats = 20_000;
+    let mut s = loaded(&spec);
+    let mut made = 0usize;
+    let err = loop {
+        // Every category but one: each context near 2,500 bytes of words.
+        let k = made + 2;
+        let c = format!("u:r:init:s0-s0:c0.c{},c{}.c19999", k - 1, k + 1);
+        match s.context_to_sid(c.as_bytes()) {
+            Ok(_) => made += 1,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(err, Errno::ENOMEM);
+    assert!((1_000..crate::SIDS_MAX).contains(&made), "{made}");
+    // What is held still answers, and a label past the bound is unlabeled.
+    let init = sid(&mut s, "u:r:init:s0");
+    assert_eq!(s.sid_to_context(init), b"u:r:init:s0");
+    assert_eq!(
+        s.label_to_sid(b"u:object_r:file_t:s0-s0:c0.c19000", isid::FILE),
+        isid::UNLABELED
+    );
+}
+
+/// A genfs path or file system given twice is refused, found once the paths are sorted.
+#[test]
+fn a_genfs_path_given_twice_is_refused() {
+    let mut spec = base();
+    spec.genfs.push(("proc", "/sys", 0, 1, 1, 6));
+    assert!(Security::new().load_policy(&write(&spec)).is_err());
+    let mut spec = base();
+    spec.genfs.push(("proc", "/x", 0, 1, 1, 6));
+    spec.genfs.push(("proc", "/x", 3, 1, 1, 6));
+    assert!(Security::new().load_policy(&write(&spec)).is_ok());
+}

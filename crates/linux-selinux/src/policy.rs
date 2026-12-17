@@ -1367,9 +1367,6 @@ fn read_policy(r: &mut Reader<'_>) -> Result<Policy, Bad> {
     for _ in 0..n {
         let len = r.u32()?;
         let fstype = r.name(len)?;
-        if p.genfs.iter().any(|g| g.fstype == fstype) {
-            return Err(Bad("genfs: a file system given twice"));
-        }
         let m = r.u32()?;
         r.room(m, 12)?;
         let mut paths: Vec<(Vec<u8>, u32, Context)> = Vec::with_capacity(m as usize);
@@ -1378,21 +1375,28 @@ fn read_policy(r: &mut Reader<'_>) -> Result<Policy, Bad> {
             let path = r.name(len)?;
             let class = r.u32()?;
             let ctx = context(r, mls)?;
-            if paths.iter().any(|(q, c, _)| *q == path && *c == class) {
-                return Err(Bad("genfs: a path given twice"));
-            }
             paths.push((path, class, ctx));
         }
-        // Longest path first, as Linux orders them, so a lookup takes the first prefix.
+        // Longest path first, as Linux orders them, so a lookup takes the first prefix. A path
+        // given twice for one class is found next to itself once sorted.
         paths.sort_by(|a, b| {
             b.0.len()
                 .cmp(&a.0.len())
                 .then(a.0.cmp(&b.0))
                 .then(a.1.cmp(&b.1))
         });
+        if paths
+            .windows(2)
+            .any(|w| w[0].0 == w[1].0 && w[0].1 == w[1].1)
+        {
+            return Err(Bad("genfs: a path given twice"));
+        }
         p.genfs.push(Genfs { fstype, paths });
     }
     p.genfs.sort_by(|a, b| a.fstype.cmp(&b.fstype));
+    if p.genfs.windows(2).any(|w| w[0].fstype == w[1].fstype) {
+        return Err(Bad("genfs: a file system given twice"));
+    }
 
     // Range transitions.
     if mls {

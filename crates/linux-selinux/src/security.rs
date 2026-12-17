@@ -56,6 +56,24 @@ pub mod isid {
 /// refuses a new context past this many with `ENOMEM`, the error Linux gives then.
 pub const SIDS_MAX: usize = 65_536;
 
+/// The most bytes the contexts beyond the initial ones may take, as [`Security`] counts them (a
+/// fixed part and each word of 64 categories): a policy may give a context any number of
+/// categories. Past it, as past [`SIDS_MAX`], `ENOMEM`.
+pub const SIDS_BYTES_MAX: usize = 64 << 20;
+
+/// What a context costs the table.
+fn context_bytes(c: &Context) -> usize {
+    64 + 16 * (c.range.low.cats.words() + c.range.high.cats.words())
+}
+
+/// What an entry costs the table.
+fn entry_bytes(e: &Entry) -> usize {
+    match e {
+        Entry::Mapped(c) => context_bytes(c),
+        Entry::Unmapped(s) => 64 + s.len(),
+    }
+}
+
 /// The most decisions the cache holds; it starts again empty when full.
 pub const AVC_MAX: usize = 512;
 
@@ -194,6 +212,8 @@ pub struct Security {
     /// The AVC's sequence, handed out with decisions.
     seqno: u32,
     sids: Vec<Entry>,
+    /// What `sids` costs, by [`entry_bytes`].
+    sid_bytes: usize,
     by_context: BTreeMap<Context, Sid>,
     avc: BTreeMap<(Sid, Sid, Class), AvcEntry>,
 }
@@ -222,6 +242,7 @@ impl Security {
             policyload: 0,
             seqno: 0,
             sids: Vec::new(),
+            sid_bytes: 0,
             by_context: BTreeMap::new(),
             avc: BTreeMap::new(),
         }
@@ -324,14 +345,18 @@ impl Security {
         };
         let old = self.loaded.take();
         let mut by_context = BTreeMap::new();
+        let mut bytes = 0usize;
         for (i, e) in self.sids.iter_mut().enumerate() {
             let text = match (&*e, &old) {
                 (Entry::Mapped(c), Some(o)) => context::format(&o.policy, c),
                 (Entry::Mapped(_), None) => continue,
                 (Entry::Unmapped(s), _) => s.clone(),
             };
+            // A context the new policy gives more categories than the bound leaves room for
+            // stays a string, as one it lacks does.
+            let room = |c: &Context| bytes.saturating_add(context_bytes(c)) <= SIDS_BYTES_MAX;
             *e = match context::parse(&new.policy, &text, None) {
-                Ok(c) if context::valid(&new.policy, &c) => {
+                Ok(c) if context::valid(&new.policy, &c) && room(&c) => {
                     by_context
                         .entry(c.clone())
                         .or_insert(isid::MAX + 1 + i as u32);
@@ -339,8 +364,10 @@ impl Security {
                 }
                 _ => Entry::Unmapped(text),
             };
+            bytes = bytes.saturating_add(entry_bytes(e));
         }
         self.by_context = by_context;
+        self.sid_bytes = bytes;
         self.loaded = Some(new);
         self.policyload = self.policyload.wrapping_add(1);
         self.sequence = self.sequence.wrapping_add(2);
@@ -423,9 +450,11 @@ impl Security {
         if let Some(&sid) = self.by_context.get(&c) {
             return Ok(sid);
         }
-        if self.sids.len() >= SIDS_MAX {
+        let cost = context_bytes(&c);
+        if self.sids.len() >= SIDS_MAX || self.sid_bytes.saturating_add(cost) > SIDS_BYTES_MAX {
             return Err(Errno::ENOMEM);
         }
+        self.sid_bytes += cost;
         let sid = isid::MAX + 1 + self.sids.len() as u32;
         self.by_context.insert(c.clone(), sid);
         self.sids.push(Entry::Mapped(c));
@@ -515,7 +544,8 @@ impl Security {
         if !context::valid(p, &sc) || !context::valid(p, &tc) {
             return Err(Errno::EINVAL);
         }
-        let n = services::compute_sid(p, &sc, &tc, u32::from(tclass), kind.spec(), name, false)
+        let sock = services::is_socket_class(p, u32::from(tclass));
+        let n = services::compute_sid(p, &sc, &tc, u32::from(tclass), kind.spec(), name, sock)
             .map_err(|()| Errno::EACCES)?;
         if !context::valid(p, &n) && self.enforcing {
             return Err(Errno::EACCES);
@@ -560,7 +590,8 @@ impl Security {
             }
             n
         } else {
-            services::compute_sid(p, s, t, m.value, kind.spec(), name, false)
+            let sock = services::is_socket_class(p, m.value);
+            services::compute_sid(p, s, t, m.value, kind.spec(), name, sock)
                 .map_err(|()| Errno::EACCES)?
         };
         if !context::valid(p, &n) && self.enforcing {
@@ -573,7 +604,15 @@ impl Security {
     /// the cache. A refusal with `enforce` off or by a permissive domain is let through and
     /// remembered, so it is audited once until the cache is emptied.
     pub fn has_perm(&mut self, source: Sid, target: Sid, class: Class, perms: u32) -> Decision {
-        if self.loaded.is_none() || perms == 0 {
+        // A check of no permission is a mistake of the kernel's (Linux's `avc_has_perm` stops
+        // on it): it is refused, never allowed.
+        if perms == 0 {
+            return Decision {
+                allowed: false,
+                audit: None,
+            };
+        }
+        if self.loaded.is_none() {
             return Decision {
                 allowed: true,
                 audit: None,
@@ -988,6 +1027,10 @@ impl Security {
                 (None, true) => return Err(LoadError::Malformed("a SID without a policy")),
                 (_, false) => Entry::Unmapped(text),
             };
+            s.sid_bytes = s.sid_bytes.saturating_add(entry_bytes(&entry));
+            if s.sid_bytes > SIDS_BYTES_MAX {
+                return Err(LoadError::Malformed("SIDs past their bound"));
+            }
             s.sids.push(entry);
         }
         let n = r.u32()? as usize;

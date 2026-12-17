@@ -458,3 +458,12 @@ fn glblub(a: &Range, b: &Range) -> Result<Range, ()> {
         Err(())
     }
 }
+
+/// Whether class `value` of the policy is a socket's (Linux's `security_is_socket_class`):
+/// every socket class the kernel knows is named `socket` or `<kind>_socket`.
+pub(crate) fn is_socket_class(p: &Policy, value: u32) -> bool {
+    let Some(c) = value.checked_sub(1).and_then(|i| p.classes.get(i as usize)) else {
+        return false;
+    };
+    c.name == b"socket" || c.name.ends_with(b"_socket")
+}

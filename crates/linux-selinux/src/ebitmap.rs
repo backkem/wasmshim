@@ -59,6 +59,11 @@ impl Ebitmap {
         })
     }
 
+    /// How many words of 64 bits it keeps (what it costs to hold).
+    pub fn words(&self) -> usize {
+        self.words.len()
+    }
+
     /// How many bits are set.
     pub fn len(&self) -> u32 {
         self.words.iter().map(|w| w.1.count_ones()).sum()
