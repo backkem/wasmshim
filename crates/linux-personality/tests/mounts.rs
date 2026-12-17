@@ -31,8 +31,8 @@ fn proc_and_sys_are_there_from_boot() {
         assert_eq!(st.kind(), 0o040000);
         assert_eq!(
             read(g, -100, "/proc/mounts").unwrap(),
-            "rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\n\
-             sysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\n"
+            "rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n\
+             sysfs /sys sysfs ro,nosuid,nodev,noexec,relatime 0 0\n"
         );
         g.exit(0);
     });
@@ -71,25 +71,13 @@ fn relative_walks_reach_proc_and_leave_it() {
     });
 }
 
-#[test]
-fn statfs_answers_as_before() {
-    run(|g| {
-        let buf = g.alloc(120);
-        for path in ["/", "/tmp", "/dev/shm", "/data"] {
-            let p = g.cstr(path);
-            assert_eq!(g.syscall(Sysno::statfs, &[p, buf]), 0, "{path}");
-            assert_eq!(g.u64_at(buf), 0x0102_1994, "{path}: TMPFS_MAGIC");
-        }
-        g.exit(0);
-    });
-}
-
 const MS_RDONLY: u64 = 1;
 const MS_REMOUNT: u64 = 32;
 const MS_BIND: u64 = 4096;
 const MNT_FORCE: u64 = 1;
 const MNT_DETACH: u64 = 2;
 const MNT_EXPIRE: u64 = 4;
+const MS_NOSUID: u64 = 2;
 
 fn mount(g: &mut Guest, source: &str, target: &str, ty: &str, flags: u64, data: &str) -> i64 {
     let (s, t, ty) = (g.cstr(source), g.cstr(target), g.cstr(ty));
@@ -523,6 +511,191 @@ fn forty_links_in_all() {
         assert_eq!(g.symlink("/proc/self/comm", "/data/l40"), 0);
         assert_eq!(read(g, -100, "/data/l2"), Ok(comm));
         assert_eq!(read(g, -100, "/data/l1"), Err(-ELOOP));
+        g.exit(0);
+    });
+}
+
+/// statfs(2) answers for the file system a path is on: the image's as before (`TMPFS_MAGIC`),
+/// proc's and sysfs's own magic numbers, and a tmpfs's size and use; `f_flags` holds the
+/// mount's flags and `ST_VALID`.
+#[test]
+fn statfs_answers_for_the_path_s_file_system() {
+    run(|g| {
+        let buf = g.alloc(120);
+        let statfs = |g: &mut Guest, path: &str| {
+            let p = g.cstr(path);
+            assert_eq!(g.syscall(Sysno::statfs, &[p, buf]), 0, "{path}");
+            let at = |g: &mut Guest, i: u64| g.u64_at(buf + 8 * i);
+            // f_type, f_blocks, f_bfree, f_files, f_ffree, f_flags.
+            [at(g, 0), at(g, 2), at(g, 3), at(g, 5), at(g, 6), at(g, 10)]
+        };
+        for path in ["/", "/tmp", "/dev/shm", "/data"] {
+            assert_eq!(statfs(g, path)[0], 0x0102_1994, "{path}: TMPFS_MAGIC");
+        }
+        // ST_VALID 0x20, ST_RDONLY 1, ST_NOSUID 2, ST_NODEV 4, ST_NOEXEC 8, ST_RELATIME 0x1000.
+        assert_eq!(statfs(g, "/proc/self"), [0x9fa0, 0, 0, 0, 0, 0x102e]);
+        assert_eq!(statfs(g, "/sys/kernel"), [0x6265_6572, 0, 0, 0, 0, 0x102f]);
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(
+            mount(
+                g,
+                "x",
+                "/data/m",
+                "tmpfs",
+                MS_NOSUID,
+                "size=1m,nr_inodes=10"
+            ),
+            0
+        );
+        assert_eq!(statfs(g, "/data/m"), [0x0102_1994, 256, 256, 10, 9, 0x1022]);
+        assert_eq!(write_file(g, "/data/m/f", &"x".repeat(5000)), 0);
+        assert_eq!(
+            statfs(g, "/data/m/f"),
+            [0x0102_1994, 256, 254, 10, 8, 0x1022]
+        );
+        let fd = g.open("/data/m", O_RDONLY | O_DIRECTORY);
+        assert_eq!(g.syscall(Sysno::fstatfs, &[fd as u64, buf]), 0);
+        assert_eq!(g.u64_at(buf + 16), 256);
+        g.exit(0);
+    });
+}
+
+/// `/proc/<pid>/mounts` and `mountinfo` (proc(5)) list the mounts in the tree in the order
+/// they were attached, with each mount's source, place, type and options (a tmpfs's where
+/// they are not its defaults), and the names' blanks escaped; a mount taken out of the tree
+/// is gone from both.
+#[test]
+fn mounts_and_mountinfo_follow_the_table() {
+    run(|g| {
+        assert_eq!(g.mkdir("/data/a b", 0o755), 0);
+        assert_eq!(
+            mount(
+                g,
+                "my src",
+                "/data/a b",
+                "tmpfs",
+                MS_NOSUID,
+                "size=1m,mode=0755"
+            ),
+            0
+        );
+        assert_eq!(mount(g, "none", "/proc/sys", "tmpfs", MS_RDONLY, ""), 0);
+        let mounts = read(g, -100, "/proc/self/mounts").unwrap();
+        let lines: Vec<&str> = mounts.lines().collect();
+        assert_eq!(
+            lines[3..],
+            [
+                "my\\040src /data/a\\040b tmpfs rw,nosuid,relatime,size=1024k,mode=755 0 0",
+                "none /proc/sys tmpfs ro,relatime 0 0",
+            ]
+        );
+        assert_eq!(read(g, -100, "/proc/mounts"), Ok(mounts.clone()));
+        let info = read(g, -100, "/proc/self/mountinfo").unwrap();
+        let rows: Vec<Vec<&str>> = info.lines().map(|l| l.split(' ').collect()).collect();
+        assert_eq!(rows.len(), 5, "{info}");
+        // The root is its own parent; every other's parent is listed before it.
+        assert_eq!(rows[0][0], rows[0][1]);
+        assert_eq!(rows[0][4], "/");
+        assert_eq!(rows[4][1], rows[1][0], "/proc/sys is in proc");
+        assert_eq!(rows[3][1], rows[0][0]);
+        let dev = g.stat("/data/a b").1.dev;
+        assert_eq!(rows[3][2], format!("{}:{}", (dev >> 8) & 0xfff, dev & 0xff));
+        assert_eq!(
+            rows[3][3..],
+            [
+                "/",
+                "/data/a\\040b",
+                "rw,nosuid,relatime",
+                "-",
+                "tmpfs",
+                "my\\040src",
+                "rw,size=1024k,mode=755"
+            ]
+        );
+        assert_eq!(
+            rows[1][3..],
+            [
+                "/",
+                "/proc",
+                "rw,nosuid,nodev,noexec,relatime",
+                "-",
+                "proc",
+                "proc",
+                "rw"
+            ]
+        );
+        assert_eq!(rows[4][5], "ro,relatime");
+        assert_eq!(
+            rows[4][9], "ro",
+            "a new read-only mount's superblock is read-only too"
+        );
+        assert_eq!(umount(g, "/data/a b", MNT_DETACH), 0);
+        assert_eq!(
+            read(g, -100, "/proc/self/mounts").unwrap().lines().count(),
+            4
+        );
+        g.exit(0);
+    });
+}
+
+/// `/proc/sys/fs/mount-max` bounds the mounts in the tree (`ENOSPC` past it); root sets it
+/// with a decimal number of at least 1.
+#[test]
+fn mount_max_bounds_the_tree() {
+    use wasmshim_linux_abi::consts::open::O_WRONLY;
+    run(|g| {
+        assert_eq!(
+            read(g, -100, "/proc/sys/fs/mount-max"),
+            Ok("100000\n".to_owned())
+        );
+        assert_eq!(g.stat("/proc/sys/fs/mount-max").1.mode, 0o100644);
+        let set = |g: &mut Guest, text: &str| {
+            let fd = g.openat(-100, "/proc/sys/fs/mount-max", O_WRONLY, 0);
+            assert!(fd >= 0, "{fd}");
+            let r = g.write_all(fd, text.as_bytes());
+            g.close(fd);
+            r
+        };
+        assert_eq!(set(g, "0\n"), -EINVAL);
+        assert_eq!(set(g, "many\n"), -EINVAL);
+        assert_eq!(set(g, "-1"), -EINVAL);
+        assert_eq!(set(g, "4\n"), 2);
+        assert_eq!(
+            read(g, -100, "/proc/sys/fs/mount-max"),
+            Ok("4\n".to_owned())
+        );
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, ""), 0);
+        assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, ""), -ENOSPC);
+        assert_eq!(umount(g, "/data/m", 0), 0);
+        assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, ""), 0);
+        assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+        assert_eq!(
+            g.openat(-100, "/proc/sys/fs/mount-max", O_WRONLY, 0),
+            -EACCES
+        );
+        g.exit(0);
+    });
+}
+
+/// A link of a proc mounted elsewhere goes on in that proc, whatever covers `/proc`.
+#[test]
+fn a_second_proc_s_links_stay_in_it() {
+    run(|g| {
+        assert_eq!(g.mkdir("/data/p", 0o555), 0);
+        assert_eq!(mount(g, "proc", "/data/p", "proc", 0, ""), 0);
+        let mounts = read(g, -100, "/proc/mounts").unwrap();
+        assert_eq!(mount(g, "x", "/proc", "tmpfs", 0, ""), 0);
+        let now = read(g, -100, "/data/p/mounts").unwrap();
+        assert!(now.starts_with(&mounts), "{now}");
+        assert!(now.ends_with("x /proc tmpfs rw,relatime 0 0\n"), "{now}");
+        assert_eq!(
+            read(g, -100, "/data/p/self/cwd/etc/hostname"),
+            Ok("testhost\n".to_owned())
+        );
+        let cwd = g.open("/data/p/self/cwd", O_RDONLY | O_DIRECTORY);
+        assert!(cwd >= 0, "{cwd}");
+        assert_eq!(g.fstat(cwd).1.ino, g.stat("/").1.ino);
         g.exit(0);
     });
 }

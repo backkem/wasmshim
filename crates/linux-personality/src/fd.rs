@@ -34,8 +34,15 @@ pub enum FileKind {
     },
     /// One end of a pipe.
     Pipe { pipe: PipeRef, write: bool },
-    /// A `/proc` file: contents generated at open.
-    Proc { data: std::rc::Rc<Vec<u8>> },
+    /// A generated file (proc, sysfs): contents generated at open, and for a setting, which.
+    Proc {
+        /// The mount it was opened through.
+        mnt: crate::vfs::mounts::MntId,
+        /// What it read at open.
+        data: std::rc::Rc<Vec<u8>>,
+        /// The setting a write changes, if it is one.
+        ctl: Option<crate::procfs::Ctl>,
+    },
     /// A `/proc` directory (by normalised path).
     ProcDir {
         mnt: crate::vfs::mounts::MntId,

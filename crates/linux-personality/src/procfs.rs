@@ -39,6 +39,61 @@ pub(crate) const PROC_DEV: u64 = 0x16;
 /// `st_dev` of sysfs.
 pub(crate) const SYS_DEV: u64 = 0x15;
 
+/// A generated file that is a setting: a write changes it (proc(5), `/proc/sys`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ctl {
+    /// `/proc/sys/fs/mount-max`: the most mounts the tree holds.
+    MountMax,
+}
+
+impl Ctl {
+    /// The setting generated file `key` is, if it is one.
+    pub(crate) fn of(key: &[u8]) -> Option<Self> {
+        match key {
+            b"/proc/sys/fs/mount-max" => Some(Self::MountMax),
+            _ => None,
+        }
+    }
+
+    /// Its code in a checkpoint.
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            Self::MountMax => 0,
+        }
+    }
+
+    /// The setting of a checkpoint's code.
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::MountMax),
+            _ => None,
+        }
+    }
+}
+
+/// A written decimal integer, as a `/proc/sys` setting takes it: blanks around it, a newline
+/// after it; anything else is `EINVAL`.
+fn written_int(data: &[u8]) -> Result<i64, Errno> {
+    let text = std::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
+    text.trim().parse::<i64>().map_err(|_| Errno::EINVAL)
+}
+
+impl Kernel {
+    /// A write of `data` to setting `ctl`.
+    pub(crate) fn ctl_write(&mut self, ctl: Ctl, data: &[u8]) -> Result<(), Errno> {
+        match ctl {
+            Ctl::MountMax => {
+                let n = written_int(data)?;
+                if !(1..=i64::from(i32::MAX)).contains(&n) {
+                    return Err(Errno::EINVAL);
+                }
+                self.vfs.mount_max = n as u64;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The magic links of a process directory.
 enum LinkName {
     Fd,
@@ -399,7 +454,9 @@ impl Kernel {
                 }
                 file(s)
             }
-            ["sys"] => Ok(ProcNode::Dir(vec![(b"kernel".to_vec(), dtype::DT_DIR), (b"vm".to_vec(), dtype::DT_DIR)])),
+            ["sys"] => Ok(ProcNode::Dir(vec![(b"fs".to_vec(), dtype::DT_DIR), (b"kernel".to_vec(), dtype::DT_DIR), (b"vm".to_vec(), dtype::DT_DIR)])),
+            ["sys", "fs"] => Ok(dir(&["mount-max"])),
+            ["sys", "fs", "mount-max"] => file(format!("{}\n", self.vfs.mount_max)),
             ["sys", "kernel"] => Ok(ProcNode::Dir(
                 ["hostname", "osrelease", "ostype", "version", "pid_max", "ngroups_max", "cap_last_cap"]
                     .iter()
@@ -457,8 +514,23 @@ impl Kernel {
         let file = |s: String| Ok(ProcNode::File(s.into_bytes()));
         match rest {
             [] => {
-                let mut e: Vec<(Vec<u8>, u8)> = ["exe", "cwd", "root"].iter().map(|n| (n.as_bytes().to_vec(), dtype::DT_LNK)).collect();
-                for n in ["cmdline", "comm", "environ", "auxv", "maps", "mounts", "stat", "statm", "status", "limits"] {
+                let mut e: Vec<(Vec<u8>, u8)> = ["exe", "cwd", "root"]
+                    .iter()
+                    .map(|n| (n.as_bytes().to_vec(), dtype::DT_LNK))
+                    .collect();
+                for n in [
+                    "cmdline",
+                    "comm",
+                    "environ",
+                    "auxv",
+                    "maps",
+                    "mounts",
+                    "mountinfo",
+                    "stat",
+                    "statm",
+                    "status",
+                    "limits",
+                ] {
                     e.push((n.as_bytes().to_vec(), dtype::DT_REG));
                 }
                 for n in ["fd", "task"] {
@@ -481,7 +553,8 @@ impl Kernel {
                 c.push(b'\n');
                 Ok(ProcNode::File(c))
             }
-            ["mounts"] => file("rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\nsysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\n".to_owned()),
+            ["mounts"] => Ok(ProcNode::File(self.vfs.mounts_text(false))),
+            ["mountinfo"] => Ok(ProcNode::File(self.vfs.mounts_text(true))),
             ["limits"] => file(format!(
                 "Limit                     Soft Limit           Hard Limit           Units     \nMax stack size            {:<21}unlimited            bytes     \nMax open files            {:<21}{:<21}files     \n",
                 crate::mm::STACK_SIZE,
@@ -490,17 +563,33 @@ impl Kernel {
             )),
             ["fd"] => {
                 let fds = p.fds.borrow();
-                Ok(ProcNode::Dir(fds.iter().map(|(fd, _)| (fd.to_string().into_bytes(), dtype::DT_LNK)).collect()))
+                Ok(ProcNode::Dir(
+                    fds.iter()
+                        .map(|(fd, _)| (fd.to_string().into_bytes(), dtype::DT_LNK))
+                        .collect(),
+                ))
             }
             ["fd", n] => {
                 let fd: i32 = n.parse().map_err(|_| Errno::ENOENT)?;
                 let file = p.fds.borrow().get(fd).map_err(|_| Errno::ENOENT)?;
                 let f = file.borrow();
                 Ok(ProcNode::Link(match &f.kind {
-                    FileKind::Pipe { pipe, .. } => format!("pipe:[{}]", pipe.borrow().id).into_bytes(),
+                    FileKind::Pipe { pipe, .. } => {
+                        format!("pipe:[{}]", pipe.borrow().id).into_bytes()
+                    }
                     FileKind::Stdio(_) => b"/dev/console".to_vec(),
-                    FileKind::Inode { mnt, ino, .. } if self.vfs.exists(*ino) && self.vfs.inode(*ino).is_dir() => self.vfs.path_of(Loc { mnt: *mnt, ino: *ino }),
-                    FileKind::ProcDir { mnt, path } => self.gen_path(&GenLoc { mnt: *mnt, key: path.clone() }),
+                    FileKind::Inode { mnt, ino, .. }
+                        if self.vfs.exists(*ino) && self.vfs.inode(*ino).is_dir() =>
+                    {
+                        self.vfs.path_of(Loc {
+                            mnt: *mnt,
+                            ino: *ino,
+                        })
+                    }
+                    FileKind::ProcDir { mnt, path } => self.gen_path(&GenLoc {
+                        mnt: *mnt,
+                        key: path.clone(),
+                    }),
                     _ => f.path.clone(),
                 }))
             }
@@ -510,15 +599,23 @@ impl Kernel {
                 for v in mm.vmas() {
                     let perms = |on: bool, c: char| if on { c } else { '-' };
                     let (offset, name) = match &v.kind {
-                        VmaKind::File { path, offset } => (*offset, String::from_utf8_lossy(path).into_owned()),
+                        VmaKind::File { path, offset } => {
+                            (*offset, String::from_utf8_lossy(path).into_owned())
+                        }
                         VmaKind::Heap => (0, "[heap]".to_owned()),
                         VmaKind::Stack => (0, "[stack]".to_owned()),
                         VmaKind::Anon => (0, String::new()),
-                        VmaKind::AnonNamed { name } => (0, format!("[anon:{}]", String::from_utf8_lossy(name))),
+                        VmaKind::AnonNamed { name } => {
+                            (0, format!("[anon:{}]", String::from_utf8_lossy(name)))
+                        }
                         VmaKind::UserFault { name: None, .. } => (0, String::new()),
-                        VmaKind::UserFault { name: Some(name), .. } => (0, format!("[anon:{}]", String::from_utf8_lossy(name))),
+                        VmaKind::UserFault {
+                            name: Some(name), ..
+                        } => (0, format!("[anon:{}]", String::from_utf8_lossy(name))),
                         VmaKind::Vdso => (0, "[vdso]".to_owned()),
-                        VmaKind::Shared { offset, name, .. } => (*offset, String::from_utf8_lossy(name).into_owned()),
+                        VmaKind::Shared { offset, name, .. } => {
+                            (*offset, String::from_utf8_lossy(name).into_owned())
+                        }
                     };
                     let mut line = format!(
                         "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 0",
@@ -527,7 +624,11 @@ impl Kernel {
                         perms(v.perms.contains(Perms::R), 'r'),
                         perms(v.perms.contains(Perms::W), 'w'),
                         perms(v.perms.contains(Perms::X), 'x'),
-                        if matches!(v.kind, VmaKind::Shared { .. }) { 's' } else { 'p' },
+                        if matches!(v.kind, VmaKind::Shared { .. }) {
+                            's'
+                        } else {
+                            'p'
+                        },
                         offset
                     );
                     if !name.is_empty() {
@@ -542,11 +643,16 @@ impl Kernel {
                 file(out)
             }
             ["statm"] => {
-                let pages = p.mm.borrow().vmas().map(|v| (v.end - v.start) / 4096).sum::<u64>();
+                let pages =
+                    p.mm.borrow()
+                        .vmas()
+                        .map(|v| (v.end - v.start) / 4096)
+                        .sum::<u64>();
                 file(format!("{pages} {pages} 0 0 0 {pages} 0\n"))
             }
             ["stat"] => {
-                let comm = String::from_utf8_lossy(&self.thread_name(tid.unwrap_or(pid))).into_owned();
+                let comm =
+                    String::from_utf8_lossy(&self.thread_name(tid.unwrap_or(pid))).into_owned();
                 let threads = p.threads.len();
                 let vsize: u64 = p.mm.borrow().vmas().map(|v| v.end - v.start).sum();
                 let id = tid.unwrap_or(pid);
@@ -559,11 +665,21 @@ impl Kernel {
                     }
                     None => (0, -1),
                 };
-                let mut s = format!("{id} ({comm}) R {} {} {} {tty_nr} {tpgid} 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 {start} {vsize} {} 18446744073709551615", p.ppid, p.pgid, p.sid, vsize / 4096);
+                let mut s = format!(
+                    "{id} ({comm}) R {} {} {} {tty_nr} {tpgid} 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 {start} {vsize} {} 18446744073709551615",
+                    p.ppid,
+                    p.pgid,
+                    p.sid,
+                    vsize / 4096
+                );
                 // Fields 26 to 52: 0, but for `startstack` (28), an address in the `[stack]`
                 // mapping. A C library finds its first thread's stack in `maps` by it.
                 for field in 26..=52 {
-                    let value = if field == 28 { crate::mm::STACK_TOP - 16 } else { 0 };
+                    let value = if field == 28 {
+                        crate::mm::STACK_TOP - 16
+                    } else {
+                        0
+                    };
                     let _ = write!(s, " {value}");
                 }
                 s.push('\n');
@@ -580,7 +696,13 @@ impl Kernel {
                 let vsize: u64 = p.mm.borrow().vmas().map(|v| v.end - v.start).sum::<u64>() / 1024;
                 let c = &p.creds;
                 let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
-                let cap = |on: bool| if on { "000001ffffffffff" } else { "0000000000000000" };
+                let cap = |on: bool| {
+                    if on {
+                        "000001ffffffffff"
+                    } else {
+                        "0000000000000000"
+                    }
+                };
                 let cap_eff = cap(c.euid == 0);
                 let cap_prm = cap([c.ruid, c.euid, c.suid].contains(&0));
                 let mut s = String::new();

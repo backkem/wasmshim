@@ -325,6 +325,7 @@ impl Vfs {
         self.next_ino.save(w);
         self.events.save(w);
         self.next_cookie.save(w);
+        self.mount_max.save(w);
         self.mounts.save(w);
         Ok(())
     }
@@ -348,7 +349,12 @@ impl Vfs {
         let next_ino = Ckpt::load(r)?;
         let events = Ckpt::load(r)?;
         let next_cookie = Ckpt::load(r)?;
-        let mounts = super::Mounts::load(r, self.mount_max, |ino| inodes.contains_key(&ino))?;
+        // `/proc/sys/fs/mount-max`, as a write could set it.
+        let mount_max: u64 = Ckpt::load(r)?;
+        if !(1..=i32::MAX as u64).contains(&mount_max) {
+            return Err(CkptError::new("a bad mount-max"));
+        }
+        let mounts = super::Mounts::load(r, mount_max, |ino| inodes.contains_key(&ino))?;
         // Every name and parent must point at an inode.
         let known = |ino| inodes.contains_key(&ino);
         for i in inodes.values() {
@@ -371,6 +377,7 @@ impl Vfs {
         self.events = events;
         self.next_cookie = next_cookie;
         self.mounts = mounts;
+        self.mount_max = mount_max;
         self.sb_use = self.recount_sb_use();
         self.find_dead_dirs();
         Ok(())
@@ -413,12 +420,14 @@ mod tests {
         v.watch_events();
         let hello = v.ino_at(b"/bin/hello", true).unwrap();
         v.note(hello, 2);
+        v.mount_max = 7;
         let bytes = saved(&v);
 
         let mut d = Vfs::new();
         d.mount_image(Box::new(MemBlob(image()))).unwrap();
         d.load_saved(&mut Reader::new(&bytes)).unwrap();
         assert_eq!(saved(&d), bytes);
+        assert_eq!(d.mount_max, 7);
         assert_eq!(d.read_all(f).unwrap(), b"\0\0\0abc");
         assert_eq!(d.read_all(hello).unwrap(), b"hello from the image");
         assert_eq!(

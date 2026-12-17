@@ -28,7 +28,7 @@ use wasmshim_linux_abi::consts::prot::{PROT_READ, PROT_WRITE};
 use wasmshim_linux_selinux::testing::{base, write};
 
 const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
-const TMPFS_MAGIC: u64 = 0x0102_1994;
+const SYSFS_MAGIC: u64 = 0x6265_6572;
 const EACCES: i64 = -13;
 const EBUSY: i64 = -16;
 const EINVAL: i64 = -22;
@@ -218,14 +218,18 @@ fn selinuxfs_is_found_by_its_magic_once_mounted() {
     run(|g| {
         let (r, st) = g.stat("/sys/fs/selinux");
         assert_eq!((r, st.mode & 0o170_000), (0, 0o040_000));
-        assert_eq!(magic(g, "/sys/fs/selinux"), TMPFS_MAGIC);
+        assert_eq!(
+            magic(g, "/sys/fs/selinux"),
+            SYSFS_MAGIC,
+            "sysfs's, until mounted"
+        );
         assert!(g.open("/sys/fs/selinux/enforce", O_RDONLY) < 0);
         assert_eq!(mount_selinuxfs(g, "/proc"), EINVAL);
         assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), 0);
         assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), EBUSY);
         assert_eq!(magic(g, "/sys/fs/selinux"), SELINUX_MAGIC);
         assert_eq!(magic(g, "/sys/fs/selinux/enforce"), SELINUX_MAGIC);
-        assert_eq!(magic(g, "/sys"), TMPFS_MAGIC);
+        assert_eq!(magic(g, "/sys"), SYSFS_MAGIC);
         // Before a policy: `enforce` 0, the version this kernel reads, MLS, no classes.
         assert_eq!(read_all(g, "/sys/fs/selinux/enforce"), b"0");
         assert_eq!(read_all(g, "/sys/fs/selinux/policyvers"), b"33");

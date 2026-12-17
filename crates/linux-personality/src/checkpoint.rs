@@ -633,9 +633,11 @@ impl Saver<'_> {
                     Ok(())
                 })?;
             }
-            FileKind::Proc { data } => {
+            FileKind::Proc { mnt, data, ctl } => {
                 3u8.save(w);
+                mnt.save(w);
                 w.bytes(data);
+                ctl.map(crate::procfs::Ctl::code).save(w);
             }
             FileKind::ProcDir { mnt, path } => {
                 4u8.save(w);
@@ -1068,9 +1070,21 @@ impl Loader<'_> {
                 })?;
                 FileKind::Pipe { pipe, write }
             }
-            3 => FileKind::Proc {
-                data: Rc::new(r.bytes()?.to_vec()),
-            },
+            3 => {
+                let mnt = Ckpt::load(r)?;
+                if self.vfs.mounts.generated(mnt).is_none() {
+                    return Err(CkptError::new("an open generated file not of its mount"));
+                }
+                let data = Rc::new(r.bytes()?.to_vec());
+                let ctl = match Option::<u8>::load(r)? {
+                    None => None,
+                    Some(c) => Some(
+                        crate::procfs::Ctl::from_code(c)
+                            .ok_or_else(|| CkptError::new("a bad setting"))?,
+                    ),
+                };
+                FileKind::Proc { mnt, data, ctl }
+            }
             4 => {
                 let mnt = Ckpt::load(r)?;
                 let path: Vec<u8> = Ckpt::load(r)?;

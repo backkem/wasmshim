@@ -48,8 +48,19 @@ mount on top of a mountpoint, which is keyed by its parent mount and its inode, 
 mount's root through the mountpoint by `..`. Open files and working directories keep the mount
 they were reached through, and `getcwd` and `/proc/<pid>/cwd` name a directory through it. The
 table holds the image's file system on `/`, proc on `/proc` and sysfs on `/sys`, mounted at boot
-where Linux's init mounts them (the directories made, mode 0555, where the image has none);
-`/proc/mounts` lists these three.
+where Linux's init mounts them (the directories made, mode 0555, where the image has none).
+`/proc/<pid>/mounts` and `mountinfo` (proc(5)) list the mounts in the tree in the order they
+were attached: each one's source, place, type and options (`ro` or `rw`, the flags set, a
+tmpfs's options where they are not the defaults, proc's `hidepid` and `gid`, devpts's `gid`,
+`mode` and `ptmxmode`), names' blanks and backslashes as octal escapes; `mountinfo` adds the
+mount's number (from 1, the root's), its parent's (the root its own), the device as
+`major:minor` and the superblock's own `ro` or `rw`. No mount has peers, so no optional fields
+precede the `-`. `statfs` answers for the file system a path is on: proc, sysfs and devpts
+with their magic numbers (statfs(2)) and no blocks, a tmpfs with its size and what it holds in
+4096-byte blocks and inodes, the image's file system with `TMPFS_MAGIC` and fixed amounts as
+before; `f_flags` holds the mount's flags and `ST_VALID`. `/proc/sys/fs/mount-max` (100000)
+bounds the mounts in the tree: a mount past it is `ENOSPC`; root writes it as a decimal number
+of at least 1 (`EINVAL` otherwise), and a checkpoint keeps it.
 
 `mount(2)` ([`syscall/mount.rs`](../../crates/linux-personality/src/syscall/mount.rs)) mounts
 `tmpfs`, `proc`, `sysfs` and `devpts` on a directory, as root (`EPERM` otherwise; a type there
@@ -197,8 +208,8 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
 [`procfs.rs`](../../crates/linux-personality/src/procfs.rs) generates files from live state when
 they are opened: `cpuinfo`, `meminfo`, `stat`, `uptime`, `version`, `loadavg`, `filesystems`,
 `cmdline` and `bootconfig` (the configuration's `cmdline` and `bootconfig`, as a boot loader gives
-them; empty unless set), `mounts`, `sys/kernel/*`, `sys/vm/*`, and per process `cmdline`, `comm`, `environ`, `auxv`,
-`maps`, `mounts`, `stat`, `statm`, `status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`; and
+them; empty unless set), `mounts`, `sys/fs/mount-max`, `sys/kernel/*`, `sys/vm/*`, and per process
+`cmdline`, `comm`, `environ`, `auxv`, `maps`, `mounts`, `mountinfo`, `stat`, `statm`, `status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`; and
 `net/dev`, `net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`;
 the counters are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`).
 `sys/kernel/random/boot_id` is a version 4 UUID made from the host's entropy at its first read

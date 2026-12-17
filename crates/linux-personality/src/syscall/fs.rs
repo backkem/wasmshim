@@ -11,7 +11,7 @@ use crate::kernel::{Kernel, Tid};
 use crate::objects::ObjectWait;
 use crate::uaccess::{MAX_IO, io_len, read_array, read_bytes, read_path, write_bytes, write_u64};
 use crate::vfs::{Device, Ino, Loc, Node, ROOT_LOC};
-use crate::walk::{Change, Found, GenLoc, OpenWalk, Place, Rules};
+use crate::walk::{Change, Found, GenLoc, MagicLink, OpenWalk, Place, Rules};
 #[cfg(feature = "selinux")]
 use wasmshim_linux_selinux::Class as SelClass;
 
@@ -19,6 +19,23 @@ const UTIME_NOW: i64 = (1 << 30) - 1;
 const UTIME_OMIT: i64 = (1 << 30) - 2;
 const RENAME_NOREPLACE: u64 = 1;
 const TMPFS_MAGIC: u64 = 0x0102_1994;
+/// statfs(2)'s `f_type` of proc, sysfs and devpts.
+const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+const SYSFS_MAGIC: u64 = 0x6265_6572;
+const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
+/// `ST_VALID`: `f_flags` holds the mount's flags (statfs(2)).
+const ST_VALID: u64 = 0x20;
+
+/// What `statfs(2)` says of a file system.
+#[derive(Clone, Copy, Debug, Default)]
+struct FsStat {
+    magic: u64,
+    blocks: u64,
+    bfree: u64,
+    files: u64,
+    ffree: u64,
+    flags: u64,
+}
 const POLLIN: u16 = 0x1;
 const POLLOUT: u16 = 0x4;
 const POLLERR: u16 = 0x8;
@@ -245,8 +262,17 @@ impl Kernel {
                     }
                 }
             }
-            FileKind::Proc { ref data } => {
-                crate::procfs::ProcNode::File(data.to_vec()).stat(&file.borrow().path)
+            FileKind::Proc { mnt, ref data, ctl } => {
+                let st = crate::procfs::ProcNode::File(data.to_vec()).stat(&file.borrow().path);
+                Stat {
+                    dev: self.gen_dev(mnt),
+                    mode: if ctl.is_some() {
+                        mode::S_IFREG | 0o644
+                    } else {
+                        st.mode
+                    },
+                    ..st
+                }
             }
             #[cfg(feature = "selinux")]
             FileKind::Selinux(ref s) => {
@@ -282,7 +308,7 @@ impl Kernel {
             return Err(Errno::EBADF);
         }
         match f.kind.clone() {
-            FileKind::Proc { data } => {
+            FileKind::Proc { data, .. } => {
                 let pos = at_offset.unwrap_or(f.offset).min(data.len() as u64) as usize;
                 let n = buf.len().min(data.len() - pos);
                 buf[..n].copy_from_slice(&data[pos..pos + n]);
@@ -478,6 +504,11 @@ impl Kernel {
             return Err(Errno::EBADF);
         }
         match f.kind.clone() {
+            FileKind::Proc { ctl: Some(ctl), .. } => {
+                drop(f);
+                self.ctl_write(ctl, data)?;
+                Ok(data.len())
+            }
             FileKind::Proc { .. } | FileKind::ProcDir { .. } => Err(Errno::EACCES),
             // Linux's selinuxfs and attribute writes leave the offset where it was: a
             // transaction's answer is read from its start.
@@ -839,7 +870,7 @@ impl Kernel {
             | FileKind::Tty { .. } => return Err(Errno::ESPIPE),
             #[cfg(feature = "binder")]
             FileKind::Binder { .. } => return Err(Errno::ESPIPE),
-            FileKind::Proc { ref data } => data.len() as u64,
+            FileKind::Proc { ref data, .. } => data.len() as u64,
             #[cfg(feature = "selinux")]
             FileKind::Selinux(ref s) => s.data.len() as u64,
             FileKind::ProcDir { .. } => 0,
@@ -1469,54 +1500,117 @@ impl Kernel {
         Ok(0)
     }
 
-    fn put_statfs(&self, tid: Tid, buf: u64, magic: u64) -> SysResult {
+    /// `struct statfs` of `fs` into `buf`.
+    fn put_statfs(&self, tid: Tid, buf: u64, fs: &FsStat) -> SysResult {
         let mut b = [0u8; 120];
-        let fields: [u64; 7] = [magic, 4096, 1 << 20, 1 << 19, 1 << 19, 1 << 16, 1 << 15];
+        let fields: [u64; 7] = [
+            fs.magic, 4096, fs.blocks, fs.bfree, fs.bfree, fs.files, fs.ffree,
+        ];
         for (i, v) in fields.iter().enumerate() {
             b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
         }
         b[64..72].copy_from_slice(&255u64.to_le_bytes()); // f_namelen
         b[72..80].copy_from_slice(&4096u64.to_le_bytes()); // f_frsize
+        b[80..88].copy_from_slice(&fs.flags.to_le_bytes()); // f_flags
         write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &b)?;
         Ok(0)
     }
 
-    /// `statfs(path, buf)`: one filesystem answers for every file, but the path must resolve
-    /// (statfs(2): ENOENT, ENOTDIR, ELOOP, EFAULT...). `/proc` and `/sys` paths are generated
-    /// outside the VFS and taken as they are.
+    /// What `statfs` says of the file system mount `mnt` shows: its type's magic number
+    /// (statfs(2)), a tmpfs's size and what it holds in blocks of 4096 bytes and inodes, the
+    /// image's file system fixed amounts, the others none; and the mount's flags.
+    fn fs_stat(&self, mnt: crate::vfs::mounts::MntId) -> FsStat {
+        use crate::vfs::mounts::{FsKind, SbOpts, flags};
+        let mounts = &self.vfs.mounts;
+        let (Some(m), Some(sb)) = (mounts.get(mnt), mounts.sb_of(mnt)) else {
+            return FsStat::default();
+        };
+        let mut f = u64::from(m.flags) | ST_VALID;
+        if sb.ro {
+            f |= u64::from(flags::RDONLY);
+        }
+        let none = |magic| FsStat {
+            magic,
+            flags: f,
+            ..FsStat::default()
+        };
+        match (sb.kind, &sb.opts) {
+            (
+                FsKind::Tmpfs,
+                &SbOpts::Tmpfs {
+                    size, nr_inodes, ..
+                },
+            ) => {
+                let id = m.sb;
+                let blocks = size / 4096;
+                FsStat {
+                    magic: TMPFS_MAGIC,
+                    blocks,
+                    bfree: blocks.saturating_sub(self.vfs.sb_bytes(id).div_ceil(4096)),
+                    files: nr_inodes,
+                    ffree: nr_inodes.saturating_sub(self.vfs.sb_use(id).inodes),
+                    flags: f,
+                }
+            }
+            (FsKind::Proc, _) => none(PROC_SUPER_MAGIC),
+            (FsKind::Sysfs, _) => none(SYSFS_MAGIC),
+            (FsKind::Devpts, _) => none(DEVPTS_SUPER_MAGIC),
+            _ => FsStat {
+                magic: TMPFS_MAGIC,
+                blocks: 1 << 20,
+                bfree: 1 << 19,
+                files: 1 << 16,
+                ffree: 1 << 15,
+                flags: f,
+            },
+        }
+    }
+
+    /// `statfs(path, buf)`: the file system the path is on (statfs(2): ENOENT, ENOTDIR,
+    /// ELOOP, EFAULT...).
     pub(super) fn sys_statfs(&mut self, tid: Tid, path: u64, buf: u64) -> SysResult {
-        let magic = match self.found_at(tid, at::AT_FDCWD as u64, path, 0)? {
+        let fs = match self.found_at(tid, at::AT_FDCWD as u64, path, 0)? {
             Found::Gen(g) => {
                 self.proc_stat(tid, &g, true)?;
-                self.statfs_magic_of(&g.key)
+                self.gen_fs_stat(&g)
             }
-            _ => TMPFS_MAGIC,
+            Found::Loc(at) => self.fs_stat(at.mnt),
+            Found::Desc => self.fs_stat(crate::vfs::mounts::ROOT_MNT),
         };
-        self.put_statfs(tid, buf, magic)
+        self.put_statfs(tid, buf, &fs)
     }
 
     pub(super) fn sys_fstatfs(&mut self, tid: Tid, fd: u64, buf: u64) -> SysResult {
         let file = self.file(tid, fd)?;
-        let magic = match &file.borrow().kind {
-            FileKind::ProcDir { path, .. } => self.statfs_magic_of(path),
+        let fs = match &file.borrow().kind {
+            FileKind::ProcDir { mnt, path } => self.gen_fs_stat(&GenLoc {
+                mnt: *mnt,
+                key: path.clone(),
+            }),
+            FileKind::Proc { mnt, .. } | FileKind::Inode { mnt, .. } => self.fs_stat(*mnt),
             #[cfg(feature = "selinux")]
             FileKind::Selinux(s) if !matches!(s.node, crate::selinux::SelNode::Attr { .. }) => {
-                crate::selinux::SELINUX_MAGIC
+                FsStat {
+                    magic: crate::selinux::SELINUX_MAGIC,
+                    ..FsStat::default()
+                }
             }
-            _ => TMPFS_MAGIC,
+            _ => self.fs_stat(crate::vfs::mounts::ROOT_MNT),
         };
-        self.put_statfs(tid, buf, magic)
+        self.put_statfs(tid, buf, &fs)
     }
 
-    /// What `statfs` says of a generated path: selinuxfs's magic under it (libselinux finds
-    /// selinuxfs so), otherwise the one file system's.
-    fn statfs_magic_of(&self, path: &[u8]) -> u64 {
+    /// What `statfs` says of a generated directory: selinuxfs's magic under it (libselinux
+    /// finds selinuxfs so), otherwise its mount's file system's.
+    fn gen_fs_stat(&self, g: &GenLoc) -> FsStat {
         #[cfg(feature = "selinux")]
-        if self.sel_is_fs(path) {
-            return crate::selinux::SELINUX_MAGIC;
+        if self.sel_is_fs(&g.key) {
+            return FsStat {
+                magic: crate::selinux::SELINUX_MAGIC,
+                ..self.fs_stat(g.mnt)
+            };
         }
-        let _ = path;
-        TMPFS_MAGIC
+        self.fs_stat(g.mnt)
     }
 
     pub(super) fn sys_readlinkat(
@@ -2262,26 +2356,40 @@ impl Kernel {
                         0,
                     )? as u64);
                 }
-                let target = if target.starts_with(b"/") {
-                    target
-                } else {
-                    let mut t = path[..path.iter().rposition(|&b| b == b'/').unwrap_or(0)].to_vec();
-                    t.push(b'/');
-                    t.extend_from_slice(&target);
-                    t
+                // A magic link to a directory opens that directory; any other link goes on from
+                // its own directory, in the mount it was reached through.
+                let (start, target) = match self.magic_link(&g.key) {
+                    Some(Ok(MagicLink::Dir(at))) => (self.place(at), b".".to_vec()),
+                    Some(Ok(MagicLink::Root)) => (self.place(ROOT_LOC), b".".to_vec()),
+                    Some(Ok(MagicLink::Gen(t))) => (Place::Gen(t), b".".to_vec()),
+                    _ => (
+                        Place::Gen(GenLoc {
+                            mnt: g.mnt,
+                            key: crate::walk::parent_key(&g.key),
+                        }),
+                        target,
+                    ),
                 };
-                return self.open_path(tid, at::AT_FDCWD as u64, target, flags, 0, host, depth + 1);
+                let how = OpenWalk {
+                    start,
+                    rules: Rules::default(),
+                };
+                return self.open_walked(tid, how, target, flags, 0, host, depth + 1);
             }
             ProcNode::Link(_) => return Err(Errno::ELOOP),
             ProcNode::File(data) => {
-                if acc != open::O_RDONLY {
+                // A setting (`/proc/sys/...`) takes root's writes; nothing else does.
+                let ctl = crate::procfs::Ctl::of(&g.key);
+                if acc != open::O_RDONLY && (ctl.is_none() || self.creds(tid).euid != 0) {
                     return Err(Errno::EACCES);
                 }
                 if flags & open::O_DIRECTORY != 0 {
                     return Err(Errno::ENOTDIR);
                 }
                 FileKind::Proc {
+                    mnt: g.mnt,
                     data: std::rc::Rc::new(data),
+                    ctl,
                 }
             }
             ProcNode::Dir(_) => {
@@ -2343,9 +2451,12 @@ impl Kernel {
             let node = self.proc_lookup(&g.key, 0, 0)?;
             let dev = self.gen_dev(g.mnt);
             let ProcNode::Link(target) = &node else {
+                let st = node.stat(&g.key);
+                let ctl = crate::procfs::Ctl::of(&g.key).is_some();
                 return Ok(Stat {
                     dev,
-                    ..node.stat(&g.key)
+                    mode: if ctl { mode::S_IFREG | 0o644 } else { st.mode },
+                    ..st
                 });
             };
             if !follow {

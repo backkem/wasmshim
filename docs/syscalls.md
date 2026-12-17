@@ -63,7 +63,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `pipe2` | A blocking write larger than `PIPE_BUF` (4096) returns a short count instead of blocking. |
 | `getdents64` | |
 | `newfstatat`, `fstat`, `statx` | |
-| `statfs`, `fstatfs` | Fixed tmpfs-like values for every file; the path must resolve. With the `selinux` feature, `SELINUX_MAGIC` under a mounted `/sys/fs/selinux` ([design/selinux.md](design/selinux.md)). |
+| `statfs`, `fstatfs` | The file system the path is on: its type's magic number, a tmpfs's size and use, the mount's flags; fixed tmpfs-like values for the image's file system ([personality.md](design/personality.md#files-and-the-vfs)). With the `selinux` feature, `SELINUX_MAGIC` under a mounted `/sys/fs/selinux` ([design/selinux.md](design/selinux.md)). |
 | `readlinkat` | |
 | `faccessat`, `faccessat2` | The caller is root; only the execute bit is checked. |
 | `mkdirat` | |

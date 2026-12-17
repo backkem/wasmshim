@@ -42,10 +42,7 @@ const MNT_DETACH: u64 = 2;
 const MNT_EXPIRE: u64 = 4;
 const UMOUNT_NOFOLLOW: u64 = 8;
 
-/// tmpfs's defaults, as Linux derives them for a machine of `MemTotal` 4 GiB (tmpfs(5): half
-/// of the RAM, and half of its pages as inodes).
-const TMPFS_SIZE: u64 = 2 << 30;
-const TMPFS_INODES: u64 = 524_288;
+use crate::vfs::mounts::{TMPFS_INODES, TMPFS_SIZE};
 /// The RAM `size=<n>%` is a share of.
 const MEM_TOTAL: u64 = 4 << 30;
 
@@ -346,7 +343,7 @@ impl Kernel {
         if ty == b"binder" {
             return self.binderfs_mount(tid, source, target, fstype, flags, data, now);
         }
-        let _ = source;
+        let source = read(self, source)?;
         let kind = FsKind::by_name(&ty).ok_or(Errno::ENODEV)?;
         let data = read(self, data)?;
         let at = self.mount_target(tid, target)?;
@@ -402,7 +399,7 @@ impl Kernel {
                     .new_superblock(kind, None, ro, opts, (mode, uid, gid), now)
             }
         };
-        match at {
+        let mnt = match at {
             Target::Loc(at) => self.vfs.mounts.attach(at, sb, root, mount_flags(flags)),
             Target::Key(g) => {
                 self.vfs
@@ -410,6 +407,7 @@ impl Kernel {
                     .attach_key(g.mnt, &g.key, sb, root, mount_flags(flags))
             }
         };
+        self.vfs.mounts.set_source(mnt, &source);
         Ok(0)
     }
 

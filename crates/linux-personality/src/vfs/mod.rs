@@ -468,7 +468,8 @@ impl Vfs {
             },
         };
         let (sb, root) = self.new_superblock(kind, Some(dev), false, opts, (0o555, 0, 0), epoch);
-        self.mounts.attach(Loc::root_fs(point), sb, root, flags);
+        let mnt = self.mounts.attach(Loc::root_fs(point), sb, root, flags);
+        self.mounts.set_source(mnt, kind.name().as_bytes());
     }
 
     /// One step of a walk from directory `cur`: `.`, `..` (from a mount's root, through the

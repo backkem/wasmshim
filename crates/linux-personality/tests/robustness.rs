@@ -283,7 +283,7 @@ fn kill_checks_the_signal_against_every_target() {
 
 #[test]
 fn statfs_needs_a_path_that_resolves() {
-    // statfs(2): ENOENT, ENOTDIR... like any lookup; one filesystem answers for the rest.
+    // statfs(2): ENOENT, ENOTDIR... like any lookup; the path's file system answers.
     run(|g| {
         let buf = g.alloc(120);
         for (path, want) in [

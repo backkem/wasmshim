@@ -262,6 +262,10 @@ pub struct Mount {
     pub root: Ino,
     /// Its flags ([`flags`]; `RDONLY` here is the mount's, the superblock has its own).
     pub flags: u32,
+    /// When it was attached, in the table's order: `/proc/<pid>/mounts` lists in that order.
+    pub seq: u64,
+    /// The source `mount(2)` was given (`/proc/<pid>/mounts`'s first field).
+    pub source: Vec<u8>,
 }
 
 /// The mount table.
@@ -280,6 +284,8 @@ pub struct Mounts {
     devs: Ids,
     /// Mounts `umount2(MNT_EXPIRE)` marked (not saved: a restored machine marks again).
     expiring: BTreeSet<MntId>,
+    /// The next mount's [`Mount::seq`].
+    next_seq: u64,
 }
 
 impl Default for Mounts {
@@ -313,6 +319,8 @@ impl Mounts {
                 sb: ROOT_SB,
                 root: ROOT,
                 flags: 0,
+                seq: 0,
+                source: b"rootfs".to_vec(),
             },
         );
         Self::indexed(sbs, mounts)
@@ -334,7 +342,14 @@ impl Mounts {
             over_key: BTreeMap::new(),
             children: BTreeMap::new(),
             expiring: BTreeSet::new(),
+            next_seq: 0,
         };
+        t.next_seq = t
+            .mounts
+            .values()
+            .map(|m| m.seq.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         let attached: Vec<(MntId, MntId, Point)> = t
             .mounts
             .iter()
@@ -545,10 +560,32 @@ impl Mounts {
                 sb,
                 root,
                 flags,
+                seq: self.next_seq,
+                source: Vec::new(),
             },
         );
+        self.next_seq = self.next_seq.saturating_add(1);
         self.index(id, parent, point);
         id
+    }
+
+    /// Sets the source mount `mnt` was given.
+    pub(crate) fn set_source(&mut self, mnt: MntId, source: &[u8]) {
+        if let Some(m) = self.mounts.get_mut(&mnt) {
+            m.source = source.to_vec();
+        }
+    }
+
+    /// The mounts in the tree, in the order they were attached.
+    pub fn in_order(&self) -> Vec<MntId> {
+        let mut out: Vec<(u64, MntId)> = self
+            .mounts
+            .iter()
+            .filter(|&(&id, _)| self.attached(id))
+            .map(|(&id, m)| (m.seq, id))
+            .collect();
+        out.sort_unstable();
+        out.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Sets mount `mnt`'s flags.
@@ -729,6 +766,19 @@ pub(crate) fn key_is_normal(key: &[u8], prefix: &[u8]) -> bool {
             .all(|c| !c.is_empty() && c != b"." && c != b"..")
 }
 
+/// Bytes of at most [`MAX_KEY`], as saved.
+fn load_bytes(r: &mut Reader<'_>, too_long: &'static str) -> Result<Vec<u8>, CkptError> {
+    let len = u64::load(r)?;
+    if len > MAX_KEY as u64 {
+        return Err(CkptError::new(too_long));
+    }
+    let mut out = Vec::with_capacity(len as usize);
+    for _ in 0..len {
+        out.push(u8::load(r)?);
+    }
+    Ok(out)
+}
+
 impl Mounts {
     /// Saves the superblocks and the mounts; which mount is on which mountpoint follows from
     /// them.
@@ -759,6 +809,8 @@ impl Mounts {
             m.sb.save(w);
             m.root.save(w);
             m.flags.save(w);
+            m.seq.save(w);
+            m.source.save(w);
         }
     }
 
@@ -805,17 +857,7 @@ impl Mounts {
             let parent = Ckpt::load(r)?;
             let point = match u8::load(r)? {
                 0 => Point::Ino(Ckpt::load(r)?),
-                1 => {
-                    let len = u64::load(r)?;
-                    if len > MAX_KEY as u64 {
-                        return bad("a mountpoint's key is too long");
-                    }
-                    let mut key = Vec::with_capacity(len as usize);
-                    for _ in 0..len {
-                        key.push(u8::load(r)?);
-                    }
-                    Point::Key(key)
-                }
+                1 => Point::Key(load_bytes(r, "a mountpoint's key is too long")?),
                 _ => return bad("bad mountpoint"),
             };
             let m = Mount {
@@ -824,6 +866,8 @@ impl Mounts {
                 sb: Ckpt::load(r)?,
                 root: Ckpt::load(r)?,
                 flags: Ckpt::load(r)?,
+                seq: Ckpt::load(r)?,
+                source: load_bytes(r, "a mount's source is too long")?,
             };
             let point_ok = match &m.point {
                 Point::Ino(ino) => exists(*ino),
@@ -893,6 +937,154 @@ impl Mounts {
     }
 }
 
+/// tmpfs's defaults, as Linux derives them for a machine of `MemTotal` 4 GiB (tmpfs(5): half
+/// of the RAM, and half of its pages as inodes).
+pub(crate) const TMPFS_SIZE: u64 = 2 << 30;
+/// See [`TMPFS_SIZE`].
+pub(crate) const TMPFS_INODES: u64 = 524_288;
+
+/// Bytes of a field of `/proc/<pid>/mounts` and `mountinfo`, with space, tab, newline and
+/// backslash written as octal escapes (`\040`), as proc(5) has them.
+fn escaped(out: &mut Vec<u8>, field: &[u8]) {
+    for &b in field {
+        match b {
+            b' ' | b'\t' | b'\n' | b'\\' => out.extend_from_slice(format!("\\{b:03o}").as_bytes()),
+            _ => out.push(b),
+        }
+    }
+}
+
+/// A mount's own options: `ro` or `rw`, then the flags set.
+fn mount_opts(out: &mut Vec<u8>, mnt_flags: u32, ro: bool) {
+    out.extend_from_slice(if ro { b"ro" } else { b"rw" });
+    for (flag, name) in [
+        (flags::NOSUID, "nosuid"),
+        (flags::NODEV, "nodev"),
+        (flags::NOEXEC, "noexec"),
+        (flags::NOATIME, "noatime"),
+        (flags::NODIRATIME, "nodiratime"),
+        (flags::RELATIME, "relatime"),
+        (flags::NOSYMFOLLOW, "nosymfollow"),
+    ] {
+        if mnt_flags & flag != 0 {
+            out.push(b',');
+            out.extend_from_slice(name.as_bytes());
+        }
+    }
+}
+
+/// A superblock's options of its type, each after a comma; a tmpfs's only where they are
+/// not the defaults.
+fn type_opts(out: &mut Vec<u8>, opts: &SbOpts) {
+    let s = match *opts {
+        SbOpts::None => String::new(),
+        SbOpts::Tmpfs {
+            size,
+            nr_inodes,
+            mode,
+            uid,
+            gid,
+        } => {
+            let mut s = String::new();
+            if size != TMPFS_SIZE {
+                s += &format!(",size={}k", size / 1024);
+            }
+            if nr_inodes != TMPFS_INODES {
+                s += &format!(",nr_inodes={nr_inodes}");
+            }
+            if mode != 0o1777 {
+                s += &format!(",mode={mode:03o}");
+            }
+            if uid != 0 {
+                s += &format!(",uid={uid}");
+            }
+            if gid != 0 {
+                s += &format!(",gid={gid}");
+            }
+            s
+        }
+        SbOpts::Proc { hidepid, gid } => {
+            let mut s = String::new();
+            if hidepid != 0 {
+                s += &format!(",hidepid={hidepid}");
+            }
+            if let Some(gid) = gid {
+                s += &format!(",gid={gid}");
+            }
+            s
+        }
+        SbOpts::Devpts {
+            mode,
+            ptmxmode,
+            gid,
+        } => {
+            let mut s = String::new();
+            if let Some(gid) = gid {
+                s += &format!(",gid={gid}");
+            }
+            s + &format!(",mode={mode:03o},ptmxmode={ptmxmode:03o}")
+        }
+    };
+    out.extend_from_slice(s.as_bytes());
+}
+
+impl super::Vfs {
+    /// `/proc/<pid>/mounts` (`info` false) or `/proc/<pid>/mountinfo` (proc(5)): the mounts in
+    /// the tree, in the order they were attached. Every process's root is `/`.
+    pub fn mounts_text(&self, info: bool) -> Vec<u8> {
+        let t = &self.mounts;
+        let mut out = Vec::new();
+        for id in t.in_order() {
+            let (Some(m), Some(sb)) = (t.get(id), t.sb_of(id)) else {
+                continue;
+            };
+            let point = if id == ROOT_MNT {
+                b"/".to_vec()
+            } else {
+                self.path_of(super::Loc {
+                    mnt: id,
+                    ino: m.root,
+                })
+            };
+            let source: &[u8] = if m.source.is_empty() {
+                b"none"
+            } else {
+                &m.source
+            };
+            if info {
+                let parent = if id == ROOT_MNT { id } else { m.parent };
+                let (major, minor) = (
+                    ((sb.dev >> 8) & 0xfff) | ((sb.dev >> 32) & !0xfff),
+                    (sb.dev & 0xff) | ((sb.dev >> 12) & !0xff),
+                );
+                out.extend_from_slice(format!("{id} {parent} {major}:{minor} / ").as_bytes());
+                escaped(&mut out, &point);
+                out.push(b' ');
+                mount_opts(&mut out, m.flags, m.flags & flags::RDONLY != 0);
+                out.extend_from_slice(b" - ");
+                out.extend_from_slice(sb.kind.name().as_bytes());
+                out.push(b' ');
+                escaped(&mut out, source);
+                out.push(b' ');
+                mount_opts(&mut out, 0, sb.ro);
+                type_opts(&mut out, &sb.opts);
+            } else {
+                escaped(&mut out, source);
+                out.push(b' ');
+                escaped(&mut out, &point);
+                out.push(b' ');
+                out.extend_from_slice(sb.kind.name().as_bytes());
+                out.push(b' ');
+                mount_opts(&mut out, m.flags, sb.ro || m.flags & flags::RDONLY != 0);
+                type_opts(&mut out, &sb.opts);
+                out.extend_from_slice(b" 0 0");
+            }
+            out.push(b'\n');
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -942,9 +1134,12 @@ mod tests {
         let mut m = Mounts::new();
         let sb = m.add_superblock(tmp_sb(100));
         let a = m.attach(Loc::root_fs(5), sb, 100, 0);
+        m.set_source(a, b"a source");
         m.attach(Loc { mnt: a, ino: 101 }, sb, 100, 0);
         let bytes = saved(&m);
-        assert_eq!(load(&bytes, &[ROOT, 5, 100, 101]), Ok(m));
+        let back = load(&bytes, &[ROOT, 5, 100, 101]).unwrap();
+        assert_eq!(back.in_order(), m.in_order());
+        assert_eq!(back, m);
         assert_eq!(
             saved(&Mounts::new()),
             saved(&load(&saved(&Mounts::new()), &[ROOT]).unwrap())
@@ -953,6 +1148,12 @@ mod tests {
 
     #[test]
     fn a_saved_table_is_checked() {
+        // A source longer than any saved key.
+        let mut m = Mounts::new();
+        let sb = m.add_superblock(tmp_sb(100));
+        let a = m.attach(Loc::root_fs(5), sb, 100, 0);
+        m.set_source(a, &[b's'; MAX_KEY + 1]);
+        assert!(load(&saved(&m), &[ROOT, 5, 100]).is_err());
         let fine = || {
             let mut m = Mounts::new();
             let sb = m.add_superblock(tmp_sb(100));
