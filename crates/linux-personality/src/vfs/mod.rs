@@ -557,14 +557,20 @@ impl Vfs {
     /// (generated, not in the VFS) ends in `ENOENT` here: the kernel's walk goes on in the
     /// generator (`walk.rs`).
     pub fn resolve(&self, cwd: Loc, path: &[u8], follow: bool) -> Result<Loc, Errno> {
-        match self.walk(cwd, path, follow)? {
+        self.resolve_in(ROOT_LOC, cwd, path, follow)
+    }
+
+    /// [`Vfs::resolve`] for a process whose root is `root`: an absolute path or link starts
+    /// there, and `..` at it stays.
+    pub fn resolve_in(&self, root: Loc, cwd: Loc, path: &[u8], follow: bool) -> Result<Loc, Errno> {
+        match self.walk(root, cwd, path, follow)? {
             Resolved::Loc(at) => Ok(at),
             Resolved::Escape(_) => Err(Errno::ENOENT),
         }
     }
 
     /// [`Vfs::resolve`]'s walk, which ends at a generated mount's root when the path does.
-    fn walk(&self, cwd: Loc, path: &[u8], follow: bool) -> Result<Resolved, Errno> {
+    fn walk(&self, root: Loc, cwd: Loc, path: &[u8], follow: bool) -> Result<Resolved, Errno> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -572,12 +578,17 @@ impl Vfs {
             return Err(Errno::ENAMETOOLONG);
         }
         let trailing_slash = path.ends_with(b"/");
-        let mut cur = if path[0] == b'/' { ROOT_LOC } else { cwd };
+        let mut cur = if path[0] == b'/' { root } else { cwd };
         let mut todo: VecDeque<Vec<u8>> = components(path).map(<[u8]>::to_vec).collect();
         let mut links = 0;
         while let Some(name) = todo.pop_front() {
             if name.len() > NAME_MAX {
                 return Err(Errno::ENAMETOOLONG);
+            }
+            // `..` at a process's own root stays (the first root's goes through `step`, as
+            // before roots were added).
+            if cur == root && root != ROOT_LOC && name == b".." {
+                continue;
             }
             if let Some(rest) = self.generated_rest(cur, &name, &todo, trailing_slash) {
                 return Ok(Resolved::Escape(rest));
@@ -592,7 +603,7 @@ impl Vfs {
                     return Err(Errno::ELOOP);
                 }
                 if target.first() == Some(&b'/') {
-                    cur = ROOT_LOC;
+                    cur = root;
                 }
                 for c in components(target).rev() {
                     todo.push_front(c.to_vec());
@@ -610,6 +621,16 @@ impl Vfs {
     /// Resolves everything but the last component: returns the parent directory and the final
     /// name (which may not exist). `ENOENT` for `/` itself or an empty path.
     pub fn resolve_parent(&self, cwd: Loc, path: &[u8]) -> Result<(Loc, Vec<u8>), Errno> {
+        self.resolve_parent_in(ROOT_LOC, cwd, path)
+    }
+
+    /// [`Vfs::resolve_parent`] from root `root` ([`Vfs::resolve_in`]).
+    pub fn resolve_parent_in(
+        &self,
+        root: Loc,
+        cwd: Loc,
+        path: &[u8],
+    ) -> Result<(Loc, Vec<u8>), Errno> {
         let trimmed = {
             let mut p = path;
             while p.len() > 1 && p.ends_with(b"/") {
@@ -628,9 +649,9 @@ impl Vfs {
             return Err(Errno::ENAMETOOLONG);
         }
         let dir = if trimmed.starts_with(b"/") && dir_path == b"/" {
-            ROOT_LOC
+            root
         } else {
-            self.resolve(cwd, dir_path, true)?
+            self.resolve_in(root, cwd, dir_path, true)?
         };
         if !self.inode(dir.ino).is_dir() {
             return Err(Errno::ENOTDIR);
@@ -1828,10 +1849,16 @@ impl Vfs {
 
     /// The canonical absolute path of `path` (all symlinks resolved), like `realpath(3)`.
     pub fn realpath(&self, cwd: Loc, path: &[u8]) -> Result<Vec<u8>, Errno> {
+        self.realpath_in(ROOT_LOC, cwd, path)
+    }
+
+    /// [`Vfs::realpath`] of a path walked from root `root` ([`Vfs::resolve_in`]); the path
+    /// given is the machine's own, from the first root.
+    pub fn realpath_in(&self, root: Loc, cwd: Loc, path: &[u8]) -> Result<Vec<u8>, Errno> {
         let mut path = path.to_vec();
         let mut base = cwd;
         for _ in 0..MAX_SYMLINKS {
-            let (dir, name) = self.resolve_parent(base, &path)?;
+            let (dir, name) = self.resolve_parent_in(root, base, &path)?;
             let ino = self.lookup(dir.ino, &name)?;
             if let Node::Symlink(target) = &self.inode(ino).node {
                 path = target.clone();

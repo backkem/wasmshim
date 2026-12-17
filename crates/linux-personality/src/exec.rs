@@ -68,6 +68,11 @@ impl Kernel {
         host: &mut dyn Host,
     ) -> Result<crate::caps::Caps, Errno> {
         let cwd = self.procs.get(&pid).map_or(ROOT_LOC, |p| p.cwd);
+        // Absolute paths, the interpreter's among them, from the process's root.
+        let root = match self.procs.get(&pid) {
+            Some(p) if self.roots_moved => p.root,
+            _ => ROOT_LOC,
+        };
         let mut start = start;
         let mut exe_name = None;
         let mut start_dir = cwd;
@@ -108,7 +113,7 @@ impl Kernel {
                 }
                 Some(ExecStart { dir, follow, .. }) => {
                     (start_dir, looked_up) = self.exec_walk(caller, dir, lookup)?;
-                    let at = self.vfs.resolve(start_dir, &looked_up, follow)?;
+                    let at = self.vfs.resolve_in(root, start_dir, &looked_up, follow)?;
                     if !follow && matches!(self.vfs.inode(at.ino).node, Node::Symlink(_)) {
                         return Err(Errno::ELOOP);
                     }
@@ -117,7 +122,7 @@ impl Kernel {
                 None => {
                     (start_dir, looked_up) = self.exec_walk(caller, cwd, lookup)?;
                     exe_name = None;
-                    self.vfs.resolve(start_dir, &looked_up, true)?
+                    self.vfs.resolve_in(root, start_dir, &looked_up, true)?
                 }
             };
             let ino = at.ino;
@@ -201,7 +206,7 @@ impl Kernel {
             Some(ipath) => {
                 let at = self
                     .vfs
-                    .resolve(ROOT_LOC, ipath, true)
+                    .resolve_in(root, root, ipath, true)
                     .map_err(|_| Errno::ENOENT)?;
                 if self
                     .vfs
@@ -230,7 +235,7 @@ impl Kernel {
             Some(name) => name,
             None => self
                 .vfs
-                .realpath(start_dir, &looked_up)
+                .realpath_in(root, start_dir, &looked_up)
                 .unwrap_or(looked_up),
         };
         record_segments(&mut mm, &image.mappings, &canonical);
@@ -253,7 +258,7 @@ impl Kernel {
                 .map_err(|_| Errno::ELIBBAD)?;
                 let ipath = self
                     .vfs
-                    .realpath(ROOT_LOC, ipath)
+                    .realpath_in(root, root, ipath)
                     .unwrap_or_else(|_| ipath.clone());
                 record_segments(&mut mm, &loaded.mappings, &ipath);
                 (loaded.entry, loaded.bias)

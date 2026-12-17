@@ -669,3 +669,33 @@ fn a_namespace_goes_with_its_last_descriptor() {
         g.exit(0);
     });
 }
+
+/// A program exec'd in a chroot is found from the root, an absolute link to it as well.
+#[test]
+fn exec_in_a_chroot_finds_the_program_from_the_root() {
+    run(|g| {
+        for d in ["/data/c", "/data/c/bin"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        let fd = g.open(PROGRAM, O_RDONLY);
+        let out = g.openat(AT_FDCWD, "/data/c/bin/only-here", O_WRONLY | O_CREAT, 0o755);
+        loop {
+            let chunk = g.read_vec(fd, 1 << 16);
+            if chunk.is_empty() {
+                break;
+            }
+            g.write_all(out, &chunk);
+        }
+        g.close(fd);
+        g.close(out);
+        assert_eq!(g.symlink("/bin/only-here", "/data/c/bin/link"), 0);
+        let child = g.fork(|g| {
+            assert_eq!(chroot(g, "/data/c"), 0);
+            assert_eq!(g.chdir("/"), 0);
+            g.execve("/bin/link", &["link"], |g| g.exit(7));
+            g.exit(1);
+        });
+        assert_eq!(reap(g, child), 7 << 8);
+        g.exit(0);
+    });
+}
