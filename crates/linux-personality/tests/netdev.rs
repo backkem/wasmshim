@@ -148,3 +148,47 @@ fn the_interface_ioctls_answer_as_linux_does() {
     });
     assert_eq!(out.status.shell_code(), 0);
 }
+
+/// A uevent socket (`NETLINK_KOBJECT_UEVENT`), as a hotplug listener opens one: made, bound to
+/// every group (the protocol has one, so `getsockname` shows group 1), its protocol read back,
+/// and nothing to read: no device comes or goes. A protocol the kernel has no family for is
+/// `EPROTONOSUPPORT`.
+#[test]
+fn a_uevent_socket_binds_and_hears_nothing() {
+    const AF_NETLINK: u64 = 16;
+    const NETLINK_KOBJECT_UEVENT: u64 = 15;
+    const SOCK_NONBLOCK: u64 = 0o4000;
+    run(|g| {
+        let s = g.syscall(
+            Sysno::socket,
+            &[
+                AF_NETLINK,
+                SOCK_DGRAM | SOCK_NONBLOCK,
+                NETLINK_KOBJECT_UEVENT,
+            ],
+        );
+        assert!(s >= 0, "{s}");
+        let mut addr = 16u16.to_le_bytes().to_vec();
+        addr.extend([0, 0]);
+        addr.extend(0u32.to_le_bytes());
+        addr.extend(u32::MAX.to_le_bytes());
+        let a = g.put(&addr);
+        assert_eq!(g.syscall(Sysno::bind, &[s as u64, a, 12]), 0);
+        let name = g.alloc(12);
+        let len = g.put(&12u32.to_le_bytes());
+        assert_eq!(g.syscall(Sysno::getsockname, &[s as u64, name, len]), 0);
+        assert_eq!(g.u32_at(name + 8), 1);
+        let val = g.alloc(4);
+        let vlen = g.put(&4u32.to_le_bytes());
+        assert_eq!(
+            g.syscall(Sysno::getsockopt, &[s as u64, 1, 38, val, vlen]),
+            0
+        );
+        assert_eq!(g.u32_at(val), 15);
+        let buf = g.alloc(256);
+        assert_eq!(g.read(s, buf, 256), -11);
+        assert_eq!(g.write(s, buf, 32), 32);
+        assert_eq!(g.read(s, buf, 256), -11);
+        assert_eq!(g.syscall(Sysno::socket, &[AF_NETLINK, SOCK_DGRAM, 16]), -93);
+    });
+}

@@ -1,4 +1,4 @@
-//! `AF_NETLINK` sockets, `NETLINK_ROUTE` only: enough of rtnetlink for programs to list the
+//! `AF_NETLINK` sockets, `NETLINK_ROUTE` and `NETLINK_KOBJECT_UEVENT`. Route sockets: enough of rtnetlink for programs to list the
 //! node's network interfaces and addresses (glibc's `getifaddrs`, so libuv's
 //! `uv_interface_addresses`, Node's `os.networkInterfaces()`, Python's `socket.if_nameindex`,
 //! `ip link`/`ip addr`).
@@ -10,6 +10,11 @@
 //! the main table, [`routes`]) and then `NLMSG_DONE`. Any other request is answered with
 //! `NLMSG_ERROR` `EOPNOTSUPP`, or `EINVAL` for a malformed one. Nothing changes the interfaces,
 //! so there are no notifications (multicast groups are accepted and stay silent).
+//!
+//! A uevent socket (`NETLINK_KOBJECT_UEVENT`) binds to its one multicast group and never
+//! receives anything: no device comes or goes after the machine starts, and the devices an
+//! embedder attaches are there before the programs. What a program writes to it is taken and
+//! dropped (Linux passes a privileged sender's message on to the group's listeners).
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
@@ -19,6 +24,8 @@ use wasmshim_linux_abi::Errno;
 use crate::objects::{EPOLLIN, EPOLLOUT, EPOLLRDNORM, EPOLLWRNORM};
 
 pub const NETLINK_ROUTE: u64 = 0;
+/// `NETLINK_KOBJECT_UEVENT`.
+pub const NETLINK_KOBJECT_UEVENT: u64 = 15;
 
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -244,6 +251,8 @@ pub struct Netlink {
     /// The port id (`nl_pid`): set by `bind`, or the process id on first use.
     pub port: u32,
     pub groups: u32,
+    /// The protocol: [`NETLINK_ROUTE`] or [`NETLINK_KOBJECT_UEVENT`].
+    pub protocol: u64,
     pub queue: VecDeque<Vec<u8>>,
     /// Bumped whenever an answer is queued (edge-triggered epoll).
     pub generation: u64,

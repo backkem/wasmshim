@@ -746,6 +746,11 @@ impl Saver<'_> {
                 11u8.save(w);
                 self.unix_socket(w, u)?;
             }
+            FileKind::Netlink(n)
+                if n.borrow().protocol != crate::objects::netlink::NETLINK_ROUTE =>
+            {
+                return Err(unsupported("a uevent socket"));
+            }
             FileKind::Netlink(n) => {
                 12u8.save(w);
                 self.rc(w, n, |_, w| {
@@ -1245,6 +1250,8 @@ impl Loader<'_> {
                     id,
                     port,
                     groups,
+                    // Only route sockets are saved.
+                    protocol: crate::objects::netlink::NETLINK_ROUTE,
                     queue: Ckpt::load(r)?,
                     generation: Ckpt::load(r)?,
                 })))
@@ -2901,6 +2908,7 @@ pub(crate) mod tests {
                 id: k.new_object_id(),
                 port: 77,
                 groups: 1,
+                protocol: 0,
                 queue: VecDeque::from(vec![b"answer".to_vec()]),
                 generation: 2,
             }))),

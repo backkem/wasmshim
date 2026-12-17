@@ -1702,8 +1702,8 @@ impl Kernel {
         len: u64,
     ) -> SysResult {
         let int = |v: u32| v.to_le_bytes().to_vec();
-        if self.netlink_of(tid, fd)?.is_some() {
-            return self.netlink_getsockopt(tid, level, opt, val, len);
+        if let Some((n, _)) = self.netlink_of(tid, fd)? {
+            return self.netlink_getsockopt(tid, &n, level, opt, val, len);
         }
         let (sock, _) = self.any_sock(tid, fd)?;
         let bytes: Vec<u8> = match sock {

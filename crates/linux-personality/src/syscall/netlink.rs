@@ -11,7 +11,7 @@ use wasmshim_linux_abi::consts::open;
 use super::SysResult;
 use crate::fd::{FileKind, open_file};
 use crate::kernel::{Kernel, Tid};
-use crate::objects::netlink::{NETLINK_ROUTE, Netlink};
+use crate::objects::netlink::{NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, Netlink};
 use crate::uaccess::read_bytes;
 
 pub(super) const AF_NETLINK: u16 = 16;
@@ -45,11 +45,12 @@ impl Kernel {
         if !matches!(ty & SOCK_TYPE_MASK, SOCK_DGRAM | SOCK_RAW) {
             return Err(Errno::ESOCKTNOSUPPORT);
         }
-        if proto != NETLINK_ROUTE {
+        if proto != NETLINK_ROUTE && proto != NETLINK_KOBJECT_UEVENT {
             return Err(Errno::EPROTONOSUPPORT);
         }
         let s = Rc::new(RefCell::new(Netlink {
             id: self.new_object_id(),
+            protocol: proto,
             ..Netlink::default()
         }));
         let file = open_file(
@@ -98,6 +99,13 @@ impl Kernel {
         let groups = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
         {
             let mut s = n.borrow_mut();
+            // The uevent protocol has one group: the rest of the mask is dropped (`netlink_bind`
+            // keeps the groups the protocol has; from knowledge, unchecked).
+            let groups = if s.protocol == NETLINK_KOBJECT_UEVENT {
+                groups & 1
+            } else {
+                groups
+            };
             s.port = pid;
             s.groups = groups;
         }
@@ -136,6 +144,9 @@ impl Kernel {
         self.netlink_autobind(tid, n);
         let id = {
             let mut s = n.borrow_mut();
+            if s.protocol == NETLINK_KOBJECT_UEVENT {
+                return Ok(data.len());
+            }
             s.request(data, &self.cfg.interfaces)?;
             s.id
         };
@@ -174,6 +185,7 @@ impl Kernel {
     pub(super) fn netlink_getsockopt(
         &self,
         tid: Tid,
+        n: &NetlinkRef,
         level: u64,
         name: u64,
         val: u64,
@@ -186,7 +198,7 @@ impl Kernel {
             SO_TYPE => SOCK_RAW as u32,
             SO_ERROR => 0,
             SO_SNDBUF | SO_RCVBUF => BUF,
-            SO_PROTOCOL => NETLINK_ROUTE as u32,
+            SO_PROTOCOL => n.borrow().protocol as u32,
             SO_DOMAIN => u32::from(AF_NETLINK),
             _ => return Err(Errno::ENOPROTOOPT),
         };
