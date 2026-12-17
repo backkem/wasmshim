@@ -2824,9 +2824,13 @@ impl Kernel {
                     return Err(Errno::EROFS);
                 }
                 let ctl = self.ctl_of(&g.key);
-                self.ctl_may_open(tid, ctl, acc)?;
-                if ctl == Some(crate::procfs::Ctl::Kmsg) {
-                    self.syslog_check(tid, crate::kmsg::action::OPEN, false, host)?;
+                // An `O_PATH` descriptor names the file and opens nothing of it: neither its
+                // owner's permission nor the log's is asked (open(2); Linux 6.18 seen).
+                if flags & open::O_PATH == 0 {
+                    self.ctl_may_open(tid, ctl, acc)?;
+                    if ctl == Some(crate::procfs::Ctl::Kmsg) {
+                        self.syslog_check(tid, crate::kmsg::action::OPEN, false, host)?;
+                    }
                 }
                 if flags & open::O_DIRECTORY != 0 {
                     return Err(Errno::ENOTDIR);

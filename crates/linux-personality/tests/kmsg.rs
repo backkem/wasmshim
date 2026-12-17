@@ -391,6 +391,39 @@ fn reading_the_log_needs_cap_syslog() {
     });
 }
 
+/// An `O_PATH` open asks nothing of the file (open(2); Linux 6.18 seen): `/proc/kmsg` and a
+/// setting that is root's alone are opened so by another user and without `CAP_SYSLOG`, the
+/// descriptor is the file `stat` names (as a program checks a descriptor it was handed against
+/// its path), and a read through it is `EBADF`.
+#[test]
+fn an_o_path_open_of_a_file_of_root_s_asks_nothing() {
+    use wasmshim_linux_abi::consts::open::O_PATH;
+    run(|g| {
+        let child = g.fork(|g| {
+            lower(g, &[CAP_SYSLOG]);
+            assert!(g.open("/proc/kmsg", O_PATH) >= 0);
+            g.exit(0);
+        });
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        let child = g.fork(|g| {
+            assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+            for path in ["/proc/kmsg", "/proc/sys/vm/mmap_rnd_bits"] {
+                assert_eq!(g.open(path, O_RDONLY), -EACCES, "{path}");
+                let fd = g.open(path, O_PATH);
+                assert!(fd >= 0, "{path}: {fd}");
+                let (r, by_fd) = g.fstat(fd);
+                assert_eq!(r, 0);
+                let (_, by_path) = g.stat(path);
+                assert_eq!((by_fd.dev, by_fd.ino), (by_path.dev, by_path.ino), "{path}");
+                let buf = g.alloc(16);
+                assert_eq!(g.read(fd, buf, 16), -EBADF, "{path}");
+            }
+            g.exit(0);
+        });
+        assert_eq!(g.wait4(child, 0), (child, 0));
+    });
+}
+
 /// syslog(2)'s actions: a read takes from the position `/proc/kmsg` shares; a whole-log read
 /// gives the newest records that fit and takes nothing, and after a clear only what came since;
 /// the unread size in bytes; unknown actions, a read into no buffer and a console level outside 1
