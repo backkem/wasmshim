@@ -444,3 +444,211 @@ fn a_process_with_threads_takes_a_namespace() {
         g.exit(0);
     });
 }
+
+/// Lowers capability `cap` from the effective and permitted sets.
+fn lower_cap(g: &mut Guest, cap: u32) {
+    let hdr = g.put(&[0x22, 0x05, 0x08, 0x20, 0, 0, 0, 0]);
+    let keep: u64 = ((1 << 41) - 1) & !(1u64 << cap);
+    let mut data = Vec::new();
+    for word in [
+        keep as u32,
+        keep as u32,
+        0,
+        (keep >> 32) as u32,
+        (keep >> 32) as u32,
+        0,
+    ] {
+        data.extend_from_slice(&word.to_le_bytes());
+    }
+    let d = g.put(&data);
+    assert_eq!(g.syscall(Sysno::capset, &[hdr, d]), 0);
+}
+
+fn chroot(g: &mut Guest, path: &str) -> i64 {
+    let p = g.cstr(path);
+    g.syscall(Sysno::chroot, &[p])
+}
+
+const CAP_SYS_CHROOT: u32 = 18;
+const CAP_SYS_ADMIN: u32 = 21;
+
+/// chroot(2): the caller's root is the directory named, which needs CAP_SYS_CHROOT; `..` at it
+/// stays; a working directory outside it is `(unreachable)` to getcwd; mountinfo lists the
+/// mounts under it; it keeps its mount busy.
+#[test]
+fn chroot_changes_the_root() {
+    run(|g| {
+        for d in [
+            "/data/r",
+            "/data/r/in",
+            "/data/r/proc",
+            "/data/out",
+            "/data/r2",
+        ] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(write_file(g, "/data/r/f", "in the root"), 0);
+        assert_eq!(chroot(g, "/data/r/f"), -ENOTDIR);
+        assert_eq!(chroot(g, "/data/nonesuch"), -ENOENT);
+        let child = g.fork(|g| {
+            lower_cap(g, CAP_SYS_CHROOT);
+            assert_eq!(chroot(g, "/data/r"), -EPERM);
+            g.exit(0);
+        });
+        assert_eq!(reap(g, child), 0);
+        let child = g.fork(|g| {
+            assert_eq!(mount(g, "in", "/data/r/in", "tmpfs", 0), 0);
+            assert_eq!(mount(g, "proc", "/data/r/proc", "proc", 0), 0);
+            assert_eq!(g.chdir("/data/out"), 0);
+            assert_eq!(chroot(g, "/data/r"), 0);
+            assert_eq!(g.getcwd().1, b"(unreachable)/data/out");
+            assert_eq!(read(g, "/f"), Ok("in the root".to_owned()));
+            assert_eq!(g.chdir("/"), 0);
+            assert_eq!(g.chdir(".."), 0);
+            assert_eq!(g.getcwd().1, b"/");
+            assert_eq!(read(g, "/f"), Ok("in the root".to_owned()));
+            assert_eq!(read(g, "../../f"), Ok("in the root".to_owned()));
+            assert_eq!(g.readlink("/proc/self/root").1, b"/");
+            assert_eq!(g.readlink("/proc/self/cwd").1, b"/");
+            let pts = points(g);
+            assert!(
+                pts.contains(&"/in".to_owned()) && pts.contains(&"/proc".to_owned()),
+                "{pts:?}"
+            );
+            g.exit(0);
+        });
+        assert_eq!(reap(g, child), 0);
+        // A root keeps its mount busy.
+        assert_eq!(mount(g, "r2", "/data/r2", "tmpfs", 0), 0);
+        let (_, r, w) = g.pipe2(0);
+        let (_, back_r, back_w) = g.pipe2(0);
+        let child = g.fork(move |g| {
+            assert_eq!(chroot(g, "/data/r2"), 0);
+            assert_eq!(g.chdir("/"), 0);
+            g.write_all(back_w, b"1");
+            assert_eq!(g.read_vec(r, 1), b"2");
+            g.exit(0);
+        });
+        assert_eq!(g.read_vec(back_r, 1), b"1");
+        assert_eq!(g.readlink(&format!("/proc/{child}/root")).1, b"/data/r2");
+        assert_eq!(g.readlink(&format!("/proc/{child}/cwd")).1, b"/data/r2");
+        assert_eq!(umount(g, "/data/r2", 0), -EBUSY);
+        g.write_all(w, b"2");
+        assert_eq!(reap(g, child), 0);
+        assert_eq!(umount(g, "/data/r2", 0), 0);
+        g.exit(0);
+    });
+}
+
+const CLONE_NEWNET: u64 = 0x4000_0000;
+
+fn setns(g: &mut Guest, fd: i64, nstype: u64) -> i64 {
+    g.syscall(Sysno::setns, &[fd as u64, nstype])
+}
+
+/// `/proc/<pid>/ns/mnt` names a process's namespace (`mnt:[inode]`); open, it holds the
+/// namespace and setns(2) joins it, as does a pidfd of a process in it: the caller's root and
+/// working directory go to the namespace's root. Both need CAP_SYS_ADMIN and CAP_SYS_CHROOT.
+#[test]
+fn setns_joins_a_namespace() {
+    run(|g| {
+        let (_, l) = g.readlink("/proc/self/ns/mnt");
+        assert_eq!(l, b"mnt:[4026531840]");
+        let first = g.open("/proc/self/ns/mnt", O_RDONLY);
+        assert!(first >= 0);
+        let (_, st) = g.fstat(first);
+        assert_eq!(st.ino, 4026531840);
+        let (_, r, w) = g.pipe2(0);
+        let (_, back_r, back_w) = g.pipe2(0);
+        let child = g.fork(move |g| {
+            assert_eq!(unshare(g, CLONE_NEWNS), 0);
+            assert_eq!(g.mkdir("/data/n", 0o755), 0);
+            assert_eq!(mount(g, "n", "/data/n", "tmpfs", 0), 0);
+            g.write_all(back_w, b"1");
+            assert_eq!(g.read_vec(r, 1), b"2");
+            g.exit(0);
+        });
+        assert_eq!(g.read_vec(back_r, 1), b"1");
+        let theirs_path = format!("/proc/{child}/ns/mnt");
+        let theirs = g.open(&theirs_path, O_RDONLY);
+        assert!(theirs >= 0);
+        assert_ne!(g.readlink(&theirs_path).1, l);
+        let pidfd = g.syscall(Sysno::pidfd_open, &[child as u64, 0]);
+        assert!(pidfd >= 0);
+        let dir = g.open("/data", O_RDONLY);
+        let joiner = g.fork(move |g| {
+            assert_eq!(setns(g, theirs, CLONE_NEWNET), -EINVAL);
+            assert_eq!(setns(g, dir, CLONE_NEWNS), -EINVAL);
+            assert_eq!(setns(g, pidfd, 0), -EINVAL);
+            assert_eq!(g.chdir("/data"), 0);
+            assert_eq!(setns(g, theirs, 0), 0);
+            assert_eq!(g.getcwd().1, b"/");
+            assert!(points(g).contains(&"/data/n".to_owned()));
+            assert_eq!(setns(g, first, CLONE_NEWNS), 0);
+            assert!(!points(g).contains(&"/data/n".to_owned()));
+            assert_eq!(setns(g, pidfd, CLONE_NEWNS), 0);
+            assert!(points(g).contains(&"/data/n".to_owned()));
+            g.exit(0);
+        });
+        assert_eq!(reap(g, joiner), 0);
+        let refused = g.fork(move |g| {
+            lower_cap(g, CAP_SYS_ADMIN);
+            assert_eq!(setns(g, theirs, CLONE_NEWNS), -EPERM);
+            g.exit(0);
+        });
+        assert_eq!(reap(g, refused), 0);
+        let refused = g.fork(move |g| {
+            lower_cap(g, CAP_SYS_CHROOT);
+            assert_eq!(setns(g, theirs, CLONE_NEWNS), -EPERM);
+            g.exit(0);
+        });
+        assert_eq!(reap(g, refused), 0);
+        // The namespace outlives its process while the descriptor is open.
+        g.write_all(w, b"2");
+        assert_eq!(reap(g, child), 0);
+        assert_eq!(setns(g, pidfd, CLONE_NEWNS), -ESRCH);
+        let joiner = g.fork(move |g| {
+            assert_eq!(setns(g, theirs, CLONE_NEWNS), 0);
+            assert!(points(g).contains(&"/data/n".to_owned()));
+            g.exit(0);
+        });
+        assert_eq!(reap(g, joiner), 0);
+        g.exit(0);
+    });
+}
+
+/// A namespace held only by a descriptor goes when the descriptor closes: the ids of its
+/// mounts are free for the next copy.
+#[test]
+fn a_namespace_goes_with_its_last_descriptor() {
+    run(|g| {
+        let copy = |g: &mut Guest, keep: bool| -> (String, i64) {
+            let (_, r, w) = g.pipe2(0);
+            let (_, back_r, back_w) = g.pipe2(0);
+            let child = g.fork(move |g| {
+                assert_eq!(unshare(g, CLONE_NEWNS), 0);
+                let id = mountinfo(g)[0][0].clone();
+                g.write_all(back_w, id.as_bytes());
+                assert_eq!(g.read_vec(r, 1), b"x");
+                g.exit(0);
+            });
+            let id = String::from_utf8(g.read_vec(back_r, 64)).unwrap();
+            let fd = if keep {
+                g.open(&format!("/proc/{child}/ns/mnt"), O_RDONLY)
+            } else {
+                -1
+            };
+            g.write_all(w, b"x");
+            assert_eq!(reap(g, child), 0);
+            (id, fd)
+        };
+        let (a, held) = copy(g, true);
+        assert!(held >= 0);
+        let (b, _) = copy(g, false);
+        assert_ne!(a, b, "the held namespace's mounts are still there");
+        assert_eq!(g.close(held), 0);
+        let (c, _) = copy(g, false);
+        assert_eq!(a, c, "freed with its descriptor");
+        g.exit(0);
+    });
+}

@@ -736,6 +736,10 @@ impl Saver<'_> {
                 9u8.save(w);
                 pid.save(w);
             }
+            FileKind::MntNs { ns } => {
+                22u8.save(w);
+                ns.save(w);
+            }
             FileKind::Inotify(i) => {
                 13u8.save(w);
                 self.rc(w, i, |_, w| {
@@ -1271,6 +1275,13 @@ impl Loader<'_> {
             9 => FileKind::PidFd {
                 pid: Ckpt::load(r)?,
             },
+            22 => {
+                let ns = Ckpt::load(r)?;
+                if !self.vfs.mounts.ns_exists(ns) {
+                    return Err(CkptError::new("a namespace descriptor of no namespace"));
+                }
+                FileKind::MntNs { ns }
+            }
             10 => FileKind::Inet(self.net_socket(r)?),
             11 => FileKind::Unix(self.unix_socket(r)?),
             12 => FileKind::Netlink(self.rc(r, |_, r| {
@@ -3113,6 +3124,27 @@ pub(crate) mod tests {
         k.procs.get_mut(&pid).unwrap().mnt_ns = INIT_NS;
         let bytes = saved(&mut k);
         assert!(restored(&bytes).is_err(), "a namespace nothing holds");
+        // Held by an open file of it instead: kept, and its descriptor with it.
+        let file = open_file(FileKind::MntNs { ns }, 0, b"mnt:[4026531841]");
+        let fd = k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert(file, false, 0)
+            .unwrap();
+        let bytes = saved(&mut k);
+        let r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut { r }), bytes);
+        let r = restored(&bytes).unwrap();
+        assert_eq!(r.vfs.mounts.ns_refs(ns), 1);
+        let kind = r.procs[&pid]
+            .fds
+            .borrow()
+            .get(fd)
+            .unwrap()
+            .borrow()
+            .kind
+            .clone();
+        assert!(matches!(kind, FileKind::MntNs { ns: n } if n == ns));
     }
 
     /// A netlink socket, an inotify instance with a watch (and the kernel's

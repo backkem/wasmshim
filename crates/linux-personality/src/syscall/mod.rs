@@ -144,6 +144,7 @@ impl Kernel {
             Sysno::signalfd4 => self.sys_signalfd4(tid, a[0], a[1], a[2], a[3]),
             Sysno::pidfd_open => self.sys_pidfd_open(tid, a[0], a[1]),
             Sysno::unshare => self.sys_unshare(tid, a[0]),
+            Sysno::setns => self.sys_setns(tid, a[0], a[1]),
             Sysno::userfaultfd => self.sys_userfaultfd(tid, a[0]),
             Sysno::pidfd_send_signal => self.sys_pidfd_send_signal(tid, a[0], a[1], a[2], a[3]),
             Sysno::pidfd_getfd => self.sys_pidfd_getfd(tid, a[0], a[1], a[2]),
@@ -292,7 +293,7 @@ impl Kernel {
             Sysno::getcwd => self.sys_getcwd(tid, a[0], a[1]),
             Sysno::chdir => self.sys_chdir(tid, a[0]),
             Sysno::fchdir => self.sys_fchdir(tid, a[0]),
-            Sysno::chroot => Err(Errno::EPERM),
+            Sysno::chroot => self.sys_chroot(tid, a[0]),
             Sysno::umask => self.sys_umask(tid, a[0]),
             Sysno::ppoll => self.with_call_mask(tid, a[3], a[4], |k| {
                 k.sys_ppoll(tid, a[0], a[1], a[2], host)

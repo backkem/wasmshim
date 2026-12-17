@@ -177,6 +177,7 @@ enum LinkName {
     Cwd,
     Root,
     Exe,
+    NsMnt,
 }
 
 fn components(path: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -410,6 +411,7 @@ impl Kernel {
             [name] if *name == b"cwd" => LinkName::Cwd,
             [name] if *name == b"root" => LinkName::Root,
             [name] if *name == b"exe" => LinkName::Exe,
+            [ns, name] if *ns == b"ns" && *name == b"mnt" => LinkName::NsMnt,
             _ => return None,
         };
         let Some(p) = self.procs.get(&pid) else {
@@ -426,6 +428,7 @@ impl Kernel {
             LinkName::Root => Ok(MagicLink::Root),
             // The program is a regular file.
             LinkName::Exe => Err(Errno::ENOTDIR),
+            LinkName::NsMnt => Ok(MagicLink::Ns(p.mnt_ns)),
             LinkName::Fd => {
                 let Some(file) = rest
                     .get(1)
@@ -623,7 +626,7 @@ impl Kernel {
                 ] {
                     e.push((n.as_bytes().to_vec(), dtype::DT_REG));
                 }
-                for n in ["fd", "task"] {
+                for n in ["fd", "ns", "task"] {
                     e.push((n.as_bytes().to_vec(), dtype::DT_DIR));
                 }
                 #[cfg(feature = "selinux")]
@@ -636,6 +639,10 @@ impl Kernel {
             ["cwd"] => Ok(ProcNode::Link(self.vfs.path_of(p.cwd))),
             ["root"] => Ok(ProcNode::Link(b"/".to_vec())),
             ["cgroup"] => Ok(ProcNode::File(self.cgroup_of_proc(pid))),
+            ["ns"] => Ok(ProcNode::Dir(vec![(b"mnt".to_vec(), dtype::DT_LNK)])),
+            ["ns", "mnt"] => Ok(ProcNode::Link(
+                format!("mnt:[{}]", crate::vfs::mounts::Mounts::ns_inum(p.mnt_ns)).into_bytes(),
+            )),
             ["cmdline"] => Ok(ProcNode::File(p.cmdline.clone())),
             ["environ"] => Ok(ProcNode::File(p.environ.clone())),
             ["auxv"] => Ok(ProcNode::File(p.auxv.clone())),

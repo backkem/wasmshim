@@ -88,7 +88,7 @@ fn stdio_stat(s: Stdio) -> Stat {
 }
 
 impl Kernel {
-    fn cwd(&self, tid: Tid) -> Loc {
+    pub(crate) fn cwd(&self, tid: Tid) -> Loc {
         self.procs[&self.pid_of(tid)].cwd
     }
 
@@ -229,6 +229,15 @@ impl Kernel {
 
     fn file_stat(&self, file: &FileRef) -> Stat {
         match file.borrow().kind {
+            // nsfs: a read-only regular file whose inode number is the namespace's.
+            FileKind::MntNs { ns } => Stat {
+                dev: crate::mntns::NSFS_DEV,
+                ino: u64::from(crate::vfs::mounts::Mounts::ns_inum(ns)),
+                mode: mode::S_IFREG | 0o444,
+                nlink: 1,
+                blksize: 4096,
+                ..Stat::default()
+            },
             FileKind::Unix(_) | FileKind::Inet(_) | FileKind::Netlink(_) => Stat {
                 dev: 0x8,
                 ino: 1,
@@ -420,7 +429,7 @@ impl Kernel {
             }
             #[cfg(feature = "drm")]
             FileKind::DmaBuf(_) | FileKind::SyncFile { .. } => Err(Errno::EINVAL),
-            FileKind::PidFd { .. } => Err(Errno::EINVAL),
+            FileKind::PidFd { .. } | FileKind::MntNs { .. } => Err(Errno::EINVAL),
             FileKind::MQueue(q) => {
                 let data = q.borrow().status();
                 let pos = at_offset.unwrap_or(f.offset).min(data.len() as u64) as usize;
@@ -612,7 +621,8 @@ impl Kernel {
             | FileKind::SignalFd(_)
             | FileKind::MQueue(_)
             | FileKind::Userfaultfd(_)
-            | FileKind::PidFd { .. } => Err(Errno::EINVAL),
+            | FileKind::PidFd { .. }
+            | FileKind::MntNs { .. } => Err(Errno::EINVAL),
             #[cfg(feature = "binder")]
             FileKind::Binder { .. } => Err(Errno::EINVAL),
             #[cfg(feature = "drm")]
@@ -953,6 +963,7 @@ impl Kernel {
         let mut f = file.borrow_mut();
         let size = match f.kind {
             FileKind::Stdio(_)
+            | FileKind::MntNs { .. }
             | FileKind::Pipe { .. }
             | FileKind::Unix(_)
             | FileKind::Inet(_)
@@ -1846,8 +1857,26 @@ impl Kernel {
         let flags = at::AT_SYMLINK_NOFOLLOW | at::AT_EMPTY_PATH;
         let ino = match self.found_at(tid, dirfd, path, flags)? {
             Found::Gen(g) => {
-                let crate::procfs::ProcNode::Link(target) = self.proc_lookup(&g.key, 0, 0)? else {
-                    return Err(Errno::EINVAL);
+                // A link to a directory, from the caller's root (d_path).
+                let rooted = match self.magic_link(&g.key) {
+                    Some(Ok(crate::walk::MagicLink::Dir(at))) if self.roots_moved => {
+                        Some(self.rooted_path(tid, at).0)
+                    }
+                    Some(Ok(crate::walk::MagicLink::Root)) if self.roots_moved => {
+                        Some(self.rooted_path(tid, crate::vfs::ROOT_LOC).0)
+                    }
+                    _ => None,
+                };
+                let target = match rooted {
+                    Some(t) => t,
+                    None => {
+                        let crate::procfs::ProcNode::Link(target) =
+                            self.proc_lookup(&g.key, 0, 0)?
+                        else {
+                            return Err(Errno::EINVAL);
+                        };
+                        target
+                    }
                 };
                 let n = target.len().min(size as usize);
                 write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &target[..n])?;
@@ -2354,7 +2383,7 @@ impl Kernel {
         if self.vfs.is_dead_dir(self.cwd(tid).ino) {
             return Err(Errno::ENOENT);
         }
-        let mut path = self.vfs.path_of(self.cwd(tid));
+        let mut path = self.cwd_path(tid);
         path.push(0);
         if (size as usize) < path.len() {
             return Err(Errno::ERANGE);
@@ -2613,6 +2642,7 @@ impl Kernel {
             FileKind::Unix(s) => self.unix_closed(&s),
             FileKind::Inet(s) => self.inet_closed(&s),
             FileKind::Userfaultfd(u) => self.userfaultfd_closed(&u),
+            FileKind::MntNs { ns } => self.release_ns(ns),
             #[cfg(feature = "binder")]
             FileKind::Binder { id, ino } => self.binder_release(id, ino),
             #[cfg(feature = "drm")]
@@ -2694,6 +2724,17 @@ impl Kernel {
                 }
                 // A magic link to a directory opens that directory; any other link goes on from
                 // its own directory, in the mount it was reached through.
+                // A namespace's file opens the namespace (nsfs), and holds it.
+                if let Some(Ok(MagicLink::Ns(ns))) = self.magic_link(&g.key) {
+                    self.vfs.mounts.hold_ns(ns);
+                    let name = format!("mnt:[{}]", crate::vfs::mounts::Mounts::ns_inum(ns));
+                    let new = open_file(
+                        FileKind::MntNs { ns },
+                        flags & !(open::O_CREAT | open::O_EXCL | open::O_TRUNC | open::O_CLOEXEC),
+                        name.as_bytes(),
+                    );
+                    return self.install(tid, new, flags & open::O_CLOEXEC != 0);
+                }
                 let (start, target) = match self.magic_link(&g.key) {
                     Some(Ok(MagicLink::Dir(at))) => (self.place(at), b".".to_vec()),
                     Some(Ok(MagicLink::Root)) => (self.place(ROOT_LOC), b".".to_vec()),
@@ -2780,6 +2821,7 @@ impl Kernel {
     /// A fresh description of the same object (Linux "reopen" through /proc/<pid>/fd).
     fn reopen_kind(&mut self, kind: &FileKind) -> FileKind {
         match kind {
+            FileKind::MntNs { ns } => self.vfs.mounts.hold_ns(*ns),
             FileKind::Inode { ino, .. } => self.vfs.retain(*ino),
             FileKind::Tty { tty, master, ino } => self.tty_reopened(tty, *master, *ino),
             FileKind::Pipe { pipe, end, fifo } => {

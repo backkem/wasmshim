@@ -8,7 +8,7 @@
 //! namespace's `/` (`roots_moved`), not even that.
 
 use wasmshim_linux_abi::Errno;
-use wasmshim_linux_abi::consts::capability::CAP_SYS_ADMIN;
+use wasmshim_linux_abi::consts::capability::{CAP_SYS_ADMIN, CAP_SYS_CHROOT};
 use wasmshim_linux_abi::consts::clone;
 
 use crate::kernel::{Kernel, Pid, Tid};
@@ -18,11 +18,17 @@ use wasmshim_kernel::checkpoint::{Ckpt, CkptError, Reader, Writer};
 use crate::vfs::mounts::{INIT_NS, MAX_NAMESPACES, MAX_SAVED_MOUNTS, MntId, NsId};
 use crate::vfs::{Loc, ROOT_LOC};
 
+/// `st_dev` of nsfs, the file system of `/proc/<pid>/ns/`'s files.
+pub(crate) const NSFS_DEV: u64 = 4;
+
 /// `/proc/sys/user/max_mnt_namespaces` at boot.
 pub(crate) const MNT_NS_MAX: u64 = 15_525;
 
 /// Namespaces besides the mount namespace, which `unshare` and `clone` do not make here.
 const OTHER_NAMESPACES: u64 = 0x7e00_0000 | 0x80;
+
+/// `CLONE_NEWUSER`, one of them.
+const CLONE_NEWUSER: u64 = 0x1000_0000;
 
 impl Kernel {
     /// `/` of `tid`'s walks: its process's root.
@@ -226,12 +232,221 @@ impl Kernel {
         Ok(())
     }
 
-    /// What holds each namespace, counted from scratch: the processes in it.
+    /// What holds each namespace, counted from scratch: the processes in it, and each open
+    /// description of its file (once, however many descriptors and tables share it).
     pub(crate) fn count_ns_holders(&self) -> std::collections::BTreeMap<NsId, u64> {
         let mut out = std::collections::BTreeMap::new();
+        let mut tables = std::collections::BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         for p in self.procs.values() {
             *out.entry(p.mnt_ns).or_default() += 1;
+            if !tables.insert(std::rc::Rc::as_ptr(&p.fds) as usize) {
+                continue;
+            }
+            for (_, file) in p.fds.borrow().iter() {
+                if let crate::fd::FileKind::MntNs { ns } = file.file.borrow().kind
+                    && seen.insert(std::rc::Rc::as_ptr(&file.file) as usize)
+                {
+                    *out.entry(ns).or_default() += 1;
+                }
+            }
         }
         out
+    }
+}
+
+impl Kernel {
+    /// The path of directory `at` from `tid`'s root, and whether the root was met on the way
+    /// up (a directory outside it is not).
+    pub(crate) fn rooted_path(&self, tid: Tid, at: Loc) -> (Vec<u8>, bool) {
+        if !self.roots_moved {
+            return (self.vfs.path_of(at), true);
+        }
+        let root = self.root_of(tid);
+        self.vfs
+            .path_rooted(at, Some(root), &mut crate::vfs::Names::default())
+    }
+
+    /// getcwd(2)'s path: from the caller's root, `(unreachable)` before it when the working
+    /// directory is outside that root.
+    pub(crate) fn cwd_path(&self, tid: Tid) -> Vec<u8> {
+        let (path, reached) = self.rooted_path(tid, self.cwd(tid));
+        if reached {
+            return path;
+        }
+        let mut out = b"(unreachable)".to_vec();
+        out.extend_from_slice(&path);
+        out
+    }
+
+    /// chroot(2): the caller's root is the directory `path` names (`ENOTDIR` for another file),
+    /// with `CAP_SYS_CHROOT` (`EPERM`). Its working directory stays where it is.
+    pub(crate) fn sys_chroot(&mut self, tid: Tid, path: u64) -> SysResult {
+        let to = self
+            .lookup_at(
+                tid,
+                wasmshim_linux_abi::consts::at::AT_FDCWD as u64,
+                path,
+                0,
+            )?
+            .ok_or(Errno::ENOTDIR)?;
+        if !self.vfs.inode(to.ino).is_dir() {
+            return Err(Errno::ENOTDIR);
+        }
+        if !self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_SYS_CHROOT) {
+            return Err(Errno::EPERM);
+        }
+        let pid = self.pid_of(tid);
+        let p = self.procs.get_mut(&pid).ok_or(Errno::ESRCH)?;
+        p.root = to;
+        if to != ROOT_LOC {
+            self.roots_moved = true;
+        }
+        Ok(0)
+    }
+}
+
+impl Kernel {
+    /// setns(2) with a namespace's file (`nstype` 0 or `CLONE_NEWNS`) or a pidfd (`nstype` the
+    /// namespaces to join). Joining a mount namespace needs `CAP_SYS_ADMIN` and
+    /// `CAP_SYS_CHROOT` (`EPERM`) and a process of one thread (`EINVAL`), and puts the caller's
+    /// root and working directory at the namespace's root. Every other namespace is one the
+    /// whole machine shares here, so a pidfd's other flags join what the caller is in already
+    /// (`CAP_SYS_ADMIN` all the same); `CLONE_NEWUSER` is `EINVAL`, as joining one's own user
+    /// namespace is.
+    pub(crate) fn sys_setns(&mut self, tid: Tid, fd: u64, nstype: u64) -> SysResult {
+        let file = self.file(tid, fd)?;
+        let kind = file.borrow().kind.clone();
+        let ns = match kind {
+            crate::fd::FileKind::MntNs { ns } => {
+                if nstype != 0 && nstype != clone::CLONE_NEWNS {
+                    return Err(Errno::EINVAL);
+                }
+                Some(ns)
+            }
+            crate::fd::FileKind::PidFd { pid } => {
+                let all = clone::CLONE_NEWNS | OTHER_NAMESPACES;
+                if nstype == 0 || nstype & !all != 0 || nstype & CLONE_NEWUSER != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let target = self.procs.get(&pid).ok_or(Errno::ESRCH)?.mnt_ns;
+                (nstype & clone::CLONE_NEWNS != 0).then_some(target)
+            }
+            _ => return Err(Errno::EINVAL),
+        };
+        if !self.capable(tid, CAP_SYS_ADMIN) {
+            return Err(Errno::EPERM);
+        }
+        let Some(ns) = ns else {
+            return Ok(0);
+        };
+        if !self.capable(tid, CAP_SYS_CHROOT) {
+            return Err(Errno::EPERM);
+        }
+        let pid = self.pid_of(tid);
+        if self.procs.get(&pid).map_or(0, |p| p.threads.len()) > 1 {
+            return Err(Errno::EINVAL);
+        }
+        let m = &self.vfs.mounts;
+        let root = m
+            .ns_root(ns)
+            .and_then(|mnt| m.get(mnt).map(|r| Loc { mnt, ino: r.root }))
+            .ok_or(Errno::EINVAL)?;
+        self.move_to_ns(pid, ns, |_| root);
+        self.roots_moved = true;
+        self.reap_dirs();
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::checkpoint::tests::{machine, restored, saved};
+    use crate::fd::{FileKind, open_file};
+    use crate::vfs::mounts::INIT_NS;
+    use crate::vfs::{Loc, ROOT_LOC};
+
+    /// A small deterministic generator (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % n.max(1)
+        }
+    }
+
+    /// The law of a namespace's life: from any state reached by copies, opened namespace files,
+    /// joins and closes, a checkpoint keeps every namespace with what holds it, and letting go
+    /// of every descriptor and returning every process to the first namespace frees every
+    /// other namespace and every mount it held.
+    #[test]
+    fn dropping_every_holder_frees_every_namespace_but_the_first() {
+        for seed in 1..=60u64 {
+            let mut k = machine();
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let pid = *k.procs.keys().next().unwrap();
+            let mounts = k.vfs.mounts.count();
+            let mut held: Vec<i32> = Vec::new();
+            for step in 0..40 {
+                match rng.below(5) {
+                    0 | 1 => k.unshare_mnt_ns(pid).unwrap(),
+                    2 => {
+                        let ns = k.procs[&pid].mnt_ns;
+                        k.vfs.mounts.hold_ns(ns);
+                        let f = open_file(FileKind::MntNs { ns }, 0, b"mnt");
+                        held.push(k.procs[&pid].fds.borrow_mut().insert(f, false, 0).unwrap());
+                    }
+                    3 if !held.is_empty() => {
+                        let fd = held.swap_remove(rng.below(held.len() as u64) as usize);
+                        let f = k.procs[&pid].fds.borrow_mut().remove(fd).unwrap();
+                        k.release_file(&f.file);
+                    }
+                    _ if !held.is_empty() => {
+                        // setns by one of the open files.
+                        let fd = held[rng.below(held.len() as u64) as usize];
+                        let file = k.procs[&pid].fds.borrow().get(fd).unwrap();
+                        let FileKind::MntNs { ns } = file.borrow().kind else {
+                            unreachable!()
+                        };
+                        let mnt = k.vfs.mounts.ns_root(ns).unwrap();
+                        let root = Loc {
+                            mnt,
+                            ino: k.vfs.mounts.get(mnt).unwrap().root,
+                        };
+                        k.move_to_ns(pid, ns, |_| root);
+                    }
+                    _ => {}
+                }
+                if step % 13 == 12 {
+                    let bytes = saved(&mut k);
+                    let r = restored(&bytes).expect("restore");
+                    // The first namespace's count is not kept: it is never freed.
+                    for ns in k
+                        .vfs
+                        .mounts
+                        .ns_ids()
+                        .filter(|&n| n != INIT_NS)
+                        .collect::<Vec<_>>()
+                    {
+                        assert_eq!(r.vfs.mounts.ns_refs(ns), k.vfs.mounts.ns_refs(ns));
+                    }
+                    assert_eq!(r.vfs.mounts.namespaces(), k.vfs.mounts.namespaces());
+                }
+            }
+            for fd in held {
+                let f = k.procs[&pid].fds.borrow_mut().remove(fd).unwrap();
+                k.release_file(&f.file);
+            }
+            k.move_to_ns(pid, INIT_NS, |_| ROOT_LOC);
+            assert_eq!(k.vfs.mounts.namespaces(), 1, "seed {seed}");
+            assert_eq!(
+                k.vfs.mounts.count(),
+                mounts,
+                "seed {seed}: every copy's mounts freed"
+            );
+        }
     }
 }

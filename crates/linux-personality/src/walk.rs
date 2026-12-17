@@ -74,6 +74,8 @@ pub(crate) enum MagicLink {
     Root,
     /// An open directory of a generated file system.
     Gen(GenLoc),
+    /// A namespace (`/proc/<pid>/ns/mnt`): no directory.
+    Ns(crate::vfs::mounts::NsId),
 }
 
 fn components(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
@@ -452,6 +454,7 @@ impl Kernel {
                                     MagicLink::Dir(at) => self.place(at),
                                     MagicLink::Root => self.place(ROOT_LOC),
                                     MagicLink::Gen(g) => Place::Gen(g),
+                                    MagicLink::Ns(_) => return Err(Errno::ENOTDIR),
                                 };
                                 cur = crossing(&cur, to)?;
                                 stack.clear();
