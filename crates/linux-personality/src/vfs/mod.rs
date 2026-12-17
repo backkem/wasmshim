@@ -449,7 +449,7 @@ impl Vfs {
 
     /// Mounts a generated file system of `kind` on `/<name>` at boot, making the directory
     /// (mode 0555) where the image has none. Its root is a directory of its own that nothing
-    /// names: a walk never stands anywhere else in it ([`Vfs::resolve_escape`]).
+    /// names: a walk goes on in the generator from there.
     pub(crate) fn mount_generated(
         &mut self,
         name: &[u8],
@@ -469,19 +469,6 @@ impl Vfs {
         };
         let (sb, root) = self.new_superblock(kind, Some(dev), false, opts, (0o555, 0, 0), epoch);
         self.mounts.attach(Loc::root_fs(point), sb, root, flags);
-    }
-
-    /// Whether `/<name>` shows a generated file system of path `/<name>` (`proc`, `sys`)
-    /// as the root mount's walk enters it: then an absolute path under it can be taken to the
-    /// generator as it is.
-    pub fn shows_generated(&self, name: &[u8]) -> bool {
-        let Ok(ino) = self.lookup(ROOT, name) else {
-            return false;
-        };
-        let at = self.mounts.enter(Loc::root_fs(ino));
-        self.mounts
-            .generated(at.mnt)
-            .is_some_and(|p| p.strip_prefix(b"/") == Some(name))
     }
 
     /// One step of a walk from directory `cur`: `.`, `..` (from a mount's root, through the
@@ -522,26 +509,13 @@ impl Vfs {
 
     /// Resolves `path` relative to `cwd`. Symlinks in the middle are always followed; the
     /// last component's symlink only if `follow`. A path that goes on inside `/proc` or `/sys`
-    /// (generated, not in the VFS) ends in `ENOENT` here; see [`Vfs::resolve_escape`].
+    /// (generated, not in the VFS) ends in `ENOENT` here: the kernel's walk goes on in the
+    /// generator (`walk.rs`).
     pub fn resolve(&self, cwd: Loc, path: &[u8], follow: bool) -> Result<Loc, Errno> {
         match self.walk(cwd, path, follow)? {
             Resolved::Loc(at) => Ok(at),
             Resolved::Escape(_) => Err(Errno::ENOENT),
         }
-    }
-
-    /// [`Vfs::resolve`], but a walk that goes on inside a generated file system (`proc` or
-    /// `sysfs`, wherever it is mounted; also through a symlink such as `/dev/stdout`) returns
-    /// the rest as the generator's absolute path (`/proc/self/fd/1`) to continue with, and so
-    /// does a walk that ends at such a mount's root (`/proc`).
-    pub fn resolve_escape(&self, cwd: Loc, path: &[u8], follow: bool) -> Result<Resolved, Errno> {
-        Ok(match self.walk(cwd, path, follow)? {
-            Resolved::Loc(at) => match self.mounts.generated(at.mnt) {
-                Some(prefix) => Resolved::Escape(prefix.to_vec()),
-                None => Resolved::Loc(at),
-            },
-            escape => escape,
-        })
     }
 
     /// [`Vfs::resolve`]'s walk, which ends at a generated mount's root when the path does.
@@ -1704,6 +1678,23 @@ impl Vfs {
         let mut parts = Vec::new();
         let mut at = self.mounts.leave(dir);
         while at.ino != ROOT {
+            // The root of a mount in a generated directory: on through the generator's path
+            // of that directory, then the generated mount's own place.
+            if let Some((parent, key)) = self.mounts.key_point(at) {
+                let top = self.mounts.generated(parent).unwrap_or(b"");
+                let rest = key.strip_prefix(top).unwrap_or(key);
+                for c in rest.split(|&b| b == b'/').filter(|c| !c.is_empty()).rev() {
+                    parts.push(c.to_vec());
+                }
+                let Some(m) = self.mounts.get(parent) else {
+                    break;
+                };
+                at = self.mounts.leave(Loc {
+                    mnt: parent,
+                    ino: m.root,
+                });
+                continue;
+            }
             let d = at.ino;
             let parent = self.inode(d).parent;
             let Node::Dir(entries) = &self.inode(parent).node else {
@@ -1872,25 +1863,6 @@ mod tests {
             vfs.resolve_parent(ROOT_LOC, b"/tmp/inner/x"),
             Ok((on(inner), b"x".to_vec()))
         );
-        // openat2's RESOLVE_NO_XDEV refuses each crossing, down and up.
-        let no_xdev = Restrict {
-            no_xdev: true,
-            ..Restrict::default()
-        };
-        let walk = |start, path: &[u8], rules| vfs.resolve_restricted(start, path, true, rules);
-        assert_eq!(walk(ROOT_LOC, b"/tmp/inner", no_xdev), Err(Errno::EXDEV));
-        assert_eq!(walk(on(inner), b"../../etc", no_xdev), Err(Errno::EXDEV));
-        assert_eq!(
-            walk(on(other), b"inner/x", no_xdev),
-            Ok(Walked::Entry {
-                parent: on(inner),
-                name: b"x".to_vec()
-            })
-        );
-        assert_eq!(
-            walk(ROOT_LOC, b"/tmp/inner/..", Restrict::default()),
-            Ok(Walked::Dir(on(other)))
-        );
     }
 
     #[test]
@@ -1939,9 +1911,9 @@ mod tests {
     }
 }
 
-/// The outcome of [`Vfs::resolve_escape`].
+/// Where [`Vfs::resolve`]'s walk ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Resolved {
+enum Resolved {
     /// The path names this inode, reached through this mount.
     Loc(Loc),
     /// A symlink led out of the VFS, into `/proc`: continue with this absolute path.
@@ -2074,7 +2046,7 @@ impl Vfs {
     }
 }
 
-/// `openat2`'s `RESOLVE_*` rules for [`Vfs::resolve_restricted`].
+/// `openat2`'s `RESOLVE_*` rules, which the kernel's walk keeps.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Restrict {
     /// `RESOLVE_BENEATH`: the walk may not leave the start directory (`EXDEV`).
@@ -2087,134 +2059,7 @@ pub struct Restrict {
     pub no_xdev: bool,
 }
 
-/// Where [`Vfs::resolve_restricted`] ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Walked {
-    /// The final component `name` in directory `parent` (it may not exist), with the trailing
-    /// symlink already followed if asked.
-    Entry { parent: Loc, name: Vec<u8> },
-    /// The start itself (a path of only `.`/`..` components, or `/` under `RESOLVE_IN_ROOT`).
-    Dir(Loc),
-    /// The walk went on inside a generated file system (`/proc`, `/sys`): the rest, as the
-    /// generator's absolute path.
-    Proc(Vec<u8>),
-}
-
 impl Vfs {
-    /// Resolves `path` from `start` under `openat2`'s rules. `..` is tracked against the walk
-    /// itself, so `RESOLVE_BENEATH` and `RESOLVE_IN_ROOT` hold through symlinks too.
-    pub fn resolve_restricted(
-        &self,
-        start: Loc,
-        path: &[u8],
-        follow: bool,
-        rules: Restrict,
-    ) -> Result<Walked, Errno> {
-        if path.is_empty() {
-            return Err(Errno::ENOENT);
-        }
-        if path.len() >= PATH_MAX {
-            return Err(Errno::ENAMETOOLONG);
-        }
-        let confined = rules.beneath || rules.in_root;
-        // The directories walked from the root of the walk (`start` when confined).
-        let mut stack: Vec<Loc> = Vec::new();
-        let mut cur = start;
-        let restart = |stack: &mut Vec<Loc>, cur: &mut Loc| -> Result<(), Errno> {
-            if rules.beneath {
-                return Err(Errno::EXDEV);
-            }
-            stack.clear();
-            *cur = if rules.in_root { start } else { ROOT_LOC };
-            Ok(())
-        };
-        // RESOLVE_NO_XDEV: a step onto another mount, down or up, is EXDEV.
-        let crossing = |from: Loc, to: Loc| -> Result<Loc, Errno> {
-            if rules.no_xdev && from.mnt != to.mnt {
-                return Err(Errno::EXDEV);
-            }
-            Ok(to)
-        };
-        if path[0] == b'/' {
-            restart(&mut stack, &mut cur)?;
-        }
-        let trailing_slash = path.ends_with(b"/");
-        let mut todo: VecDeque<Vec<u8>> = components(path).map(<[u8]>::to_vec).collect();
-        let mut links = 0;
-        let mut last = None;
-        while let Some(name) = todo.pop_front() {
-            if name.len() > NAME_MAX {
-                return Err(Errno::ENAMETOOLONG);
-            }
-            let is_last = todo.is_empty();
-            if !self.inode(cur.ino).is_dir() {
-                return Err(Errno::ENOTDIR);
-            }
-            match name.as_slice() {
-                b"." => {
-                    last = None;
-                    continue;
-                }
-                b".." => {
-                    last = None;
-                    if let Some(up) = stack.pop() {
-                        cur = crossing(cur, up)?;
-                    } else if confined {
-                        if rules.beneath {
-                            return Err(Errno::EXDEV);
-                        }
-                        // IN_ROOT: `..` of the root is the root.
-                    } else {
-                        cur = crossing(cur, self.step(cur, b"..")?)?;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            // On a generated file system the generator walks the rest.
-            if let Some(rest) = self.generated_rest(cur, &name, &todo, trailing_slash) {
-                return Ok(Walked::Proc(rest));
-            }
-            let next = match self.step(cur, &name) {
-                Ok(n) => crossing(cur, n)?,
-                Err(Errno::ENOENT) if is_last => {
-                    last = Some(name);
-                    break;
-                }
-                Err(e) => return Err(e),
-            };
-            if let Node::Symlink(target) = &self.inode(next.ino).node
-                && (!is_last || follow || trailing_slash)
-            {
-                if rules.no_symlinks {
-                    return Err(Errno::ELOOP);
-                }
-                links += 1;
-                if links > MAX_SYMLINKS {
-                    return Err(Errno::ELOOP);
-                }
-                if target.first() == Some(&b'/') {
-                    restart(&mut stack, &mut cur)?;
-                }
-                for c in components(target).rev() {
-                    todo.push_front(c.to_vec());
-                }
-                last = None;
-                continue;
-            }
-            if is_last {
-                last = Some(name);
-                break;
-            }
-            stack.push(cur);
-            cur = next;
-        }
-        match last {
-            Some(name) => Ok(Walked::Entry { parent: cur, name }),
-            None => Ok(Walked::Dir(cur)),
-        }
-    }
-
     /// The value of extended attribute `name` of `ino`.
     pub fn get_xattr(&self, ino: Ino, name: &[u8]) -> Option<&[u8]> {
         self.inode(ino).xattrs.get(name).map(Vec::as_slice)

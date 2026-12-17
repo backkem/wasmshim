@@ -16,6 +16,7 @@ use crate::kernel::{Kernel, Tid};
 use crate::uaccess::read_cstr_max;
 use crate::vfs::Loc;
 use crate::vfs::mounts::{FsKind, MntId, ROOT_MNT, SbId, SbOpts, flags};
+use crate::walk::{GenLoc, Place};
 
 // mount(2)'s flags.
 const MS_RDONLY: u64 = 1;
@@ -179,6 +180,14 @@ fn parse_options(opts: &mut SbOpts, data: &[u8], fresh: bool) -> Result<(), Errn
     Ok(())
 }
 
+/// Where a new mount goes.
+enum Target {
+    /// On a directory of the VFS (a generated mount's root among them).
+    Loc(Loc),
+    /// On a directory of a generated file system.
+    Key(GenLoc),
+}
+
 impl Kernel {
     /// The mounts something refers to: a working directory, or an open file in a
     /// descriptor table.
@@ -246,6 +255,51 @@ impl Kernel {
         }
     }
 
+    /// The directory `mount(2)`'s `target` names. In a generated file system it must be a
+    /// directory there, and not one of a process (`/proc/<pid>/...`): Linux drops such a mount
+    /// with the directory; here it is refused (`EINVAL`), so a reused pid never has one.
+    fn mount_target(&self, tid: Tid, target: u64) -> Result<Target, Errno> {
+        let path = self.read_path_arg(tid, target)?;
+        let place = self.find_at(tid, at::AT_FDCWD as u64, &path, true)?;
+        if let Some(at) = self.loc_of(&place) {
+            if !self.vfs.inode(at.ino).is_dir() {
+                return Err(Errno::ENOTDIR);
+            }
+            return Ok(Target::Loc(at));
+        }
+        let Place::Gen(g) = place else {
+            return Err(Errno::ENOENT);
+        };
+        match self.proc_lookup(&g.key, 0, 0)? {
+            crate::procfs::ProcNode::Dir(_) => {}
+            _ => return Err(Errno::ENOTDIR),
+        }
+        let mut parts = g.key.split(|&b| b == b'/').filter(|c| !c.is_empty());
+        if parts.next() == Some(b"proc")
+            && parts
+                .next()
+                .is_some_and(|p| p.iter().all(u8::is_ascii_digit))
+        {
+            return Err(Errno::EINVAL);
+        }
+        if g.key.len() > crate::vfs::mounts::MAX_KEY {
+            return Err(Errno::ENAMETOOLONG);
+        }
+        Ok(Target::Key(g))
+    }
+
+    /// The mount root `target` names, for a remount or an unmount: `EINVAL` for a place that
+    /// is no mount's root.
+    fn mount_root_at(&self, tid: Tid, target: u64, follow: bool) -> Result<Loc, Errno> {
+        let path = self.read_path_arg(tid, target)?;
+        let place = self.find_at(tid, at::AT_FDCWD as u64, &path, follow)?;
+        let at = self.loc_of(&place).ok_or(Errno::EINVAL)?;
+        if !self.vfs.mounts.is_mount_root(at) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(at)
+    }
+
     /// `mount(2)`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sys_mount(
@@ -295,12 +349,7 @@ impl Kernel {
         let _ = source;
         let kind = FsKind::by_name(&ty).ok_or(Errno::ENODEV)?;
         let data = read(self, data)?;
-        let at = self
-            .lookup_at(tid, at::AT_FDCWD as i64 as u64, target, 0)?
-            .ok_or(Errno::ENOENT)?;
-        if !self.vfs.inode(at.ino).is_dir() {
-            return Err(Errno::ENOTDIR);
-        }
+        let at = self.mount_target(tid, target)?;
         let attached = self.vfs.mounts.count() - self.vfs.mounts.detached().count();
         if attached as u64 >= self.vfs.mount_max {
             return Err(Errno::ENOSPC);
@@ -353,16 +402,21 @@ impl Kernel {
                     .new_superblock(kind, None, ro, opts, (mode, uid, gid), now)
             }
         };
-        self.vfs.mounts.attach(at, sb, root, mount_flags(flags));
+        match at {
+            Target::Loc(at) => self.vfs.mounts.attach(at, sb, root, mount_flags(flags)),
+            Target::Key(g) => {
+                self.vfs
+                    .mounts
+                    .attach_key(g.mnt, &g.key, sb, root, mount_flags(flags))
+            }
+        };
         Ok(0)
     }
 
     /// `MS_REMOUNT`: the flags of the mount at `target` (with `MS_BIND`), or those of its
     /// superblock and options of its type, and the mount's flags with them.
     fn remount(&mut self, tid: Tid, target: u64, ms: u64, data: &[u8]) -> SysResult {
-        let at = self
-            .lookup_at(tid, at::AT_FDCWD as i64 as u64, target, 0)?
-            .ok_or(Errno::ENOENT)?;
+        let at = self.mount_root_at(tid, target, true)?;
         if !self.vfs.mounts.is_mount_root(at) {
             return Err(Errno::EINVAL);
         }
@@ -417,14 +471,7 @@ impl Kernel {
         if self.creds(tid).euid != 0 {
             return Err(Errno::EPERM);
         }
-        let follow = if flags & UMOUNT_NOFOLLOW != 0 {
-            at::AT_SYMLINK_NOFOLLOW
-        } else {
-            0
-        };
-        let at: Loc = self
-            .lookup_at(tid, at::AT_FDCWD as i64 as u64, target, follow)?
-            .ok_or(Errno::ENOENT)?;
+        let at = self.mount_root_at(tid, target, flags & UMOUNT_NOFOLLOW == 0)?;
         if !self.vfs.mounts.is_mount_root(at) {
             return Err(Errno::EINVAL);
         }

@@ -15,9 +15,9 @@ use crate::fd::{FileKind, FileRef};
 use crate::host::Host;
 use crate::kernel::{Kernel, Tid, WaitKey};
 use crate::pipe::PipeRef;
-use crate::procfs::ProcPath;
 use crate::uaccess::{MAX_IO, read_bytes, read_cstr_max, write_bytes};
-use crate::vfs::{Ino, Node, Restrict, Walked};
+use crate::vfs::{Ino, Node, Restrict};
+use crate::walk::{Found, GenLoc, MagicLink, OpenWalk, Rules};
 
 const XATTR_CREATE: u64 = 1;
 const XATTR_REPLACE: u64 = 2;
@@ -86,25 +86,24 @@ impl Kernel {
 
     /// The inode a path-based xattr call names.
     fn xattr_path(&self, tid: Tid, path: u64, follow: bool) -> Result<XattrTarget, Errno> {
-        let p = self.read_path_arg(tid, path)?;
-        if let Some(path) = self.proc_target(tid, at::AT_FDCWD as u64, &p) {
-            #[cfg(feature = "selinux")]
-            let dir = matches!(
-                self.proc_lookup(&path, 0, 0),
-                Ok(crate::procfs::ProcNode::Dir(_))
-            );
-            #[cfg(not(feature = "selinux"))]
-            let dir = false;
-            return Ok(XattrTarget::Generated {
-                path,
-                dir,
-                fd: false,
-            });
-        }
         let flags = if follow { 0 } else { at::AT_SYMLINK_NOFOLLOW };
-        Ok(self
-            .lookup_at(tid, at::AT_FDCWD as u64, path, flags)?
-            .map_or(XattrTarget::None, |at| XattrTarget::Inode(at.ino)))
+        let path = match self.found_at(tid, at::AT_FDCWD as u64, path, flags)? {
+            Found::Loc(at) => return Ok(XattrTarget::Inode(at.ino)),
+            Found::Desc => return Ok(XattrTarget::None),
+            Found::Gen(g) => g.key,
+        };
+        #[cfg(feature = "selinux")]
+        let dir = matches!(
+            self.proc_lookup(&path, 0, 0),
+            Ok(crate::procfs::ProcNode::Dir(_))
+        );
+        #[cfg(not(feature = "selinux"))]
+        let dir = false;
+        Ok(XattrTarget::Generated {
+            path,
+            dir,
+            fd: false,
+        })
     }
 
     /// The inode an fd-based xattr call names.
@@ -128,7 +127,7 @@ impl Kernel {
                 dir: false,
                 fd: true,
             },
-            FileKind::ProcDir { ref path } => XattrTarget::Generated {
+            FileKind::ProcDir { ref path, .. } => XattrTarget::Generated {
                 path: path.clone(),
                 dir: true,
                 fd: true,
@@ -769,71 +768,75 @@ impl Kernel {
             return Err(Errno::EAGAIN);
         }
         let path = self.read_path_arg(tid, path_ptr)?;
-        let rules = Restrict {
-            beneath: resolve & RESOLVE_BENEATH != 0,
-            in_root: resolve & RESOLVE_IN_ROOT != 0,
-            no_symlinks: resolve & RESOLVE_NO_SYMLINKS != 0,
-            no_xdev: resolve & RESOLVE_NO_XDEV != 0,
+        let rules = Rules {
+            restrict: Restrict {
+                beneath: resolve & RESOLVE_BENEATH != 0,
+                in_root: resolve & RESOLVE_IN_ROOT != 0,
+                no_symlinks: resolve & RESOLVE_NO_SYMLINKS != 0,
+                no_xdev: resolve & RESOLVE_NO_XDEV != 0,
+            },
+            no_magiclinks: resolve & RESOLVE_NO_MAGICLINKS != 0,
         };
-        let restricted = rules.beneath || rules.in_root || rules.no_symlinks || rules.no_xdev;
-        if !restricted {
-            if resolve & RESOLVE_NO_MAGICLINKS != 0 {
-                self.check_magic_link(tid, dirfd, &path, flags)?;
-            }
+        let r = rules.restrict;
+        if !(r.beneath || r.in_root || r.no_symlinks || r.no_xdev || rules.no_magiclinks) {
             return self.open_path(tid, dirfd, path, flags, mode, host, 0);
         }
-        let start = self.dir_loc(tid, dirfd)?;
-        let follow = flags & open::O_NOFOLLOW == 0;
-        let target = match self.vfs.resolve_restricted(start, &path, follow, rules)? {
-            Walked::Proc(rest) => {
-                if resolve & RESOLVE_NO_MAGICLINKS != 0 {
-                    self.check_magic_link(tid, at::AT_FDCWD as u64, &rest, flags)?;
-                }
-                rest
-            }
-            Walked::Dir(ino) => self.vfs.path_of(ino),
-            Walked::Entry { parent, name } => {
-                let mut p = self.vfs.path_of(parent);
-                if p != b"/" {
-                    p.push(b'/');
-                }
-                p.extend_from_slice(&name);
-                if path.ends_with(b"/") {
-                    p.push(b'/');
-                }
-                p
-            }
+        if path.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        // The walk's anchor is the descriptor's directory, an absolute path's too.
+        let how = OpenWalk {
+            start: self.start_place(tid, dirfd, b".")?,
+            rules,
         };
-        self.open_path(tid, at::AT_FDCWD as u64, target, flags, mode, host, 0)
+        self.open_walked(tid, how, path, flags, mode, host, 0)
     }
 
-    /// `RESOLVE_NO_MAGICLINKS`: a `/proc` "magic link" (`/proc/<pid>/fd/<n>`, `exe`, `cwd`,
-    /// `root`) that the open would follow is `ELOOP`.
-    fn check_magic_link(&self, tid: Tid, dirfd: u64, path: &[u8], flags: u64) -> Result<(), Errno> {
-        // The walk refuses one in the middle of the path itself; the last is decided here.
-        let walked = match Self::dev_alias(path, flags & open::O_NOFOLLOW == 0) {
-            Some(alias) => self.proc_walk_with(tid, at::AT_FDCWD as u64, &alias, false),
-            None => self.proc_walk_with(tid, dirfd, path, false),
-        };
-        let proc_path = match walked {
-            None | Some(Ok(ProcPath::Vfs { .. })) => return Ok(()),
-            Some(Err(e)) => return Err(e),
-            Some(Ok(ProcPath::Node(p))) => p,
-        };
-        let text = String::from_utf8_lossy(&proc_path).into_owned();
-        let parts: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).collect();
-        let magic = |i: usize| match parts.get(i..) {
-            Some([_, "fd", n, ..]) => n.parse::<u32>().is_ok() && i + 3 <= parts.len(),
-            Some([_, "exe" | "cwd" | "root", ..]) => true,
+    /// openat2's rules for a `/proc` "magic link" (`/proc/<pid>/fd/<n>`, `exe`, `cwd`,
+    /// `root`) as the last component, which the open follows unless `O_NOFOLLOW` or `O_PATH`:
+    /// `RESOLVE_NO_MAGICLINKS` refuses it (`ELOOP`), a confined walk follows none (`EXDEV`),
+    /// and `RESOLVE_NO_XDEV` refuses one that leads out of its mount (`EXDEV`).
+    pub(super) fn last_magic_link(
+        &self,
+        g: &GenLoc,
+        flags: u64,
+        rules: Rules,
+    ) -> Result<(), Errno> {
+        let parts: Vec<&[u8]> = g
+            .key
+            .split(|&b| b == b'/')
+            .filter(|c| !c.is_empty())
+            .collect();
+        let magic = match parts.as_slice() {
+            [proc, _, fd, n] if *proc == b"proc" && *fd == b"fd" => {
+                n.iter().all(u8::is_ascii_digit)
+            }
+            [proc, _, task, _, fd, n] if *proc == b"proc" && *task == b"task" && *fd == b"fd" => {
+                n.iter().all(u8::is_ascii_digit)
+            }
+            [proc, _, name] if *proc == b"proc" => matches!(*name, b"exe" | b"cwd" | b"root"),
+            [proc, _, task, _, name] if *proc == b"proc" && *task == b"task" => {
+                matches!(*name, b"exe" | b"cwd" | b"root")
+            }
             _ => false,
         };
-        // parts[0] is "proc"; a magic link is at parts[1..].
-        if parts.first() == Some(&"proc") && magic(1) {
-            let link_len = if parts.get(2) == Some(&"fd") { 4 } else { 3 };
-            let trailing = parts.len() == link_len;
-            let followed = !trailing || flags & (open::O_NOFOLLOW | open::O_PATH) == 0;
-            if followed {
-                return Err(Errno::ELOOP);
+        if !magic || flags & (open::O_NOFOLLOW | open::O_PATH) != 0 {
+            return Ok(());
+        }
+        let r = rules.restrict;
+        if rules.no_magiclinks {
+            return Err(Errno::ELOOP);
+        }
+        if r.beneath || r.in_root {
+            return Err(Errno::EXDEV);
+        }
+        if r.no_xdev {
+            let same = matches!(
+                self.magic_link(&g.key),
+                Some(Ok(MagicLink::Gen(ref t))) if t.mnt == g.mnt
+            );
+            if !same {
+                return Err(Errno::EXDEV);
             }
         }
         Ok(())

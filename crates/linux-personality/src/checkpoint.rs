@@ -637,8 +637,9 @@ impl Saver<'_> {
                 3u8.save(w);
                 w.bytes(data);
             }
-            FileKind::ProcDir { path } => {
+            FileKind::ProcDir { mnt, path } => {
                 4u8.save(w);
+                mnt.save(w);
                 path.save(w);
             }
             FileKind::EventFd(e) => {
@@ -1070,9 +1071,21 @@ impl Loader<'_> {
             3 => FileKind::Proc {
                 data: Rc::new(r.bytes()?.to_vec()),
             },
-            4 => FileKind::ProcDir {
-                path: Ckpt::load(r)?,
-            },
+            4 => {
+                let mnt = Ckpt::load(r)?;
+                let path: Vec<u8> = Ckpt::load(r)?;
+                let ok = self
+                    .vfs
+                    .mounts
+                    .generated(mnt)
+                    .is_some_and(|top| crate::vfs::mounts::key_is_normal(&path, top));
+                if !ok {
+                    return Err(CkptError::new(
+                        "an open generated directory not of its mount",
+                    ));
+                }
+                FileKind::ProcDir { mnt, path }
+            }
             5 => FileKind::EventFd(self.rc(r, |_, r| {
                 let ((id, count), (semaphore, generation)) = Ckpt::load(r)?;
                 Ok(Rc::new(RefCell::new(EventFd {
@@ -2616,6 +2629,53 @@ mod tests {
         let e = l.file(&mut Reader::new(&bytes)).expect_err("refused");
         assert!(e.0.contains("nested too deep"), "{e:?}");
         assert_eq!(l.depth, 0);
+    }
+
+    /// The key of an open generated directory is untrusted as the rest of a body is: it must
+    /// be normal, bounded, and under the prefix of a generated mount's own file system.
+    #[test]
+    fn an_open_generated_directorys_key_is_checked() {
+        let mut k = machine();
+        let proc = (0..8)
+            .find(|&m| k.vfs.mounts.generated(m) == Some(&b"/proc"[..]))
+            .expect("proc is mounted");
+        let long = [&b"/proc/"[..], &[b'a'; 5000]].concat();
+        let cases: [(u32, &[u8], bool); 8] = [
+            (proc, b"/proc/1", true),
+            (proc, b"/sys/kernel", false),
+            (proc, b"/proc/../etc", false),
+            (proc, b"/proc//1", false),
+            (proc, b"proc", false),
+            (proc, &long, false),
+            (0, b"/proc", false),
+            (99, b"/proc", false),
+        ];
+        for (mnt, key, good) in cases {
+            let mut w = Writer::new();
+            (0u64, true, 4u8).save(&mut w);
+            mnt.save(&mut w);
+            key.to_vec().save(&mut w);
+            let bytes = w.into_bytes();
+            let mut l = Loader {
+                objs: Vec::new(),
+                vfs: &mut k.vfs,
+                frontend: &Front,
+                spaces: 0,
+                pages: BTreeMap::new(),
+                inet: Vec::new(),
+                names: Vec::new(),
+                depth: 0,
+            };
+            // The body ends after the key, so even a good one fails, later.
+            let e = l.file(&mut Reader::new(&bytes)).expect_err("cut short");
+            let refused = e.0.contains("not of its mount");
+            assert_eq!(
+                refused,
+                !good,
+                "{mnt} {:?}: {e:?}",
+                String::from_utf8_lossy(key)
+            );
+        }
     }
 
     /// A netlink socket, an inotify instance with a watch (and the kernel's

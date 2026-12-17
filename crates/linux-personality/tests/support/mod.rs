@@ -1294,6 +1294,7 @@ macro_rules! errnos {
 
 errnos!(
     EPERM,
+    EROFS,
     E2BIG,
     ENOENT,
     ESRCH,

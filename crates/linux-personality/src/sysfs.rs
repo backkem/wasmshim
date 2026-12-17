@@ -48,7 +48,10 @@ pub(crate) fn lookup(parts: &[&str]) -> Result<ProcNode, Errno> {
         "thread_siblings_list",
     ];
     match parts {
-        [] => dir(&[("devices", true), ("kernel", true)]),
+        [] => dir(&[("devices", true), ("fs", true), ("kernel", true)]),
+        // Where cgroup2 is mounted; nothing else is there.
+        ["fs"] => dir(&[("cgroup", true)]),
+        ["fs", "cgroup"] => dir(&[]),
         ["devices"] => dir(&[("system", true)]),
         ["devices", "system"] => dir(&[("cpu", true), ("node", true)]),
         ["devices", "system", "cpu"] => dir(&[

@@ -1,12 +1,11 @@
 //! `/proc`, generated from live kernel state.
 //!
-//! Paths under `/proc` (absolute, or relative to an open `/proc` directory) never reach the
-//! VFS: [`Kernel::proc_walk`] recognises them (following the magic links `fd/<n>`, `cwd`,
-//! `root` in the middle of a path) and [`Kernel::proc_lookup`] produces a node.
+//! A path that enters a proc mount goes on here (`walk.rs`), as the generator's key
+//! (`/proc/<pid>/...`); [`Kernel::proc_lookup`] produces the node a key names, and the magic
+//! links `fd/<n>`, `cwd`, `root` and `exe` lead the walk to what they stand for.
 //! A file's contents are generated once, when it is opened (a snapshot, as most Linux proc files
 //! behave for one `read` loop). `self` and `thread-self` resolve to the caller.
 
-use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
@@ -21,6 +20,7 @@ use crate::kernel::{Kernel, Pid, ThreadState, Tid};
 use crate::mm::VmaKind;
 use crate::objects::netlink::{self, NetInterface};
 use crate::vfs::Loc;
+use crate::walk::{GenLoc, MagicLink};
 
 /// A generated node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,28 +35,9 @@ pub(crate) enum ProcNode {
 
 /// `st_dev` of procfs.
 pub(crate) const PROC_DEV: u64 = 0x16;
+
 /// `st_dev` of sysfs.
 pub(crate) const SYS_DEV: u64 = 0x15;
-
-/// Where a path under `/proc` leads ([`Kernel::proc_walk`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ProcPath {
-    /// A generated node: its normalised absolute path, `self` and `thread-self` expanded.
-    Node(Vec<u8>),
-    /// Through a magic link to a directory of the VFS: the walk goes on from `dir` with the
-    /// relative `rest` (`.` when only a trailing slash came after the link).
-    Vfs { dir: Loc, rest: Vec<u8> },
-}
-
-/// What a magic link followed in the middle of a path leads to.
-enum MagicLink {
-    /// A directory of the VFS (an open directory, a working directory).
-    Dir(Loc),
-    /// The root: the walk goes on as an absolute path.
-    Root,
-    /// An open `/proc` directory, by its path.
-    Proc(Vec<u8>),
-}
 
 /// The magic links of a process directory.
 enum LinkName {
@@ -66,29 +47,8 @@ enum LinkName {
     Exe,
 }
 
-/// Most magic links one walk follows (Linux's `MAXSYMLINKS`).
-const MAX_LINKS: u32 = 40;
-
 fn components(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     path.split(|&b| b == b'/').filter(|c| !c.is_empty())
-}
-
-/// The components still to walk, as a relative path.
-fn rest_of(todo: &VecDeque<Vec<u8>>, trailing_slash: bool) -> Vec<u8> {
-    if todo.is_empty() {
-        return b".".to_vec();
-    }
-    let mut rest = Vec::new();
-    for c in todo {
-        if !rest.is_empty() {
-            rest.push(b'/');
-        }
-        rest.extend_from_slice(c);
-    }
-    if trailing_slash {
-        rest.push(b'/');
-    }
-    rest
 }
 
 /// A number as `/proc` spells its pids and descriptors: decimal digits, no sign and no
@@ -294,159 +254,30 @@ impl Kernel {
         Some(out)
     }
 
-    /// If `(dirfd, path)` names something under `/proc`, the normalised absolute path with
-    /// `self`/`thread-self` expanded. `None` too when the path goes through a magic link to a
-    /// VFS directory, or fails on one: [`Kernel::proc_walk`] says which.
-    pub(crate) fn proc_target(&self, tid: Tid, dirfd: u64, path: &[u8]) -> Option<Vec<u8>> {
-        match self.proc_walk(tid, dirfd, path)? {
-            Ok(ProcPath::Node(p)) => Some(p),
-            _ => None,
-        }
-    }
-
-    /// Where `(dirfd, path)` leads if it starts under `/proc` (or `/sys`): absolute, or
-    /// relative to an open `/proc` directory. `None` for any other path.
-    ///
-    /// A magic link (`/proc/<pid>/fd/<n>`, `cwd`, `root`, `exe`, also under `task/<tid>/`)
-    /// with more of the path after it, or a trailing slash, is followed as Linux follows it
-    /// (`nd_jump_link`, fs/namei.c): to the open file itself, not to a path, so a directory
-    /// renamed or removed after it was opened is still the one reached. A closed descriptor or
-    /// a process that does not exist is `ENOENT`, a descriptor that is not a directory
-    /// `ENOTDIR`. The last component is never followed here; its caller decides.
-    pub(crate) fn proc_walk(
-        &self,
-        tid: Tid,
-        dirfd: u64,
-        path: &[u8],
-    ) -> Option<Result<ProcPath, Errno>> {
-        self.proc_walk_with(tid, dirfd, path, true)
-    }
-
-    /// [`Kernel::proc_walk`]; with `!magic_ok`, following a magic link is `ELOOP`
-    /// (`openat2`'s `RESOLVE_NO_MAGICLINKS`).
-    pub(crate) fn proc_walk_with(
-        &self,
-        tid: Tid,
-        dirfd: u64,
-        path: &[u8],
-        magic_ok: bool,
-    ) -> Option<Result<ProcPath, Errno>> {
-        let mut parts: Vec<Vec<u8>> = if path.starts_with(b"/") {
-            Vec::new()
-        } else if dirfd as i32 == wasmshim_linux_abi::consts::at::AT_FDCWD {
-            return None;
-        } else {
-            let file = self.file(tid, dirfd).ok()?;
-            let f = file.borrow();
-            match &f.kind {
-                FileKind::ProcDir { path } => components(path).map(<[u8]>::to_vec).collect(),
-                _ => return None,
-            }
-        };
-        let from_dir = !path.starts_with(b"/");
-        let trailing_slash = path.ends_with(b"/");
-        let mut todo: VecDeque<Vec<u8>> = components(path).map(<[u8]>::to_vec).collect();
-        let mut links = 0;
-        while let Some(c) = todo.pop_front() {
-            match c.as_slice() {
-                b"." => continue,
-                b".." => {
-                    parts.pop();
-                    // Up out of the generated tree from one of its directories: on at the root.
-                    if parts.is_empty() && from_dir {
-                        return Some(Ok(ProcPath::Vfs {
-                            dir: crate::vfs::ROOT_LOC,
-                            rest: rest_of(&todo, trailing_slash),
-                        }));
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            // `self` and `thread-self` are links within /proc, expanded where they stand.
-            if parts.len() == 1 && parts[0] == b"proc" {
-                let pid = self.pid_of(tid).to_string().into_bytes();
-                match c.as_slice() {
-                    b"self" => parts.push(pid),
-                    b"thread-self" => {
-                        parts.extend([pid, b"task".to_vec(), tid.to_string().into_bytes()]);
-                    }
-                    _ => parts.push(c),
-                }
-            } else {
-                parts.push(c);
-            }
-            if todo.is_empty() && !trailing_slash {
-                break;
-            }
-            let Some(link) = self.magic_link(&parts) else {
-                continue;
-            };
-            let link = link.and_then(|l| if magic_ok { Ok(l) } else { Err(Errno::ELOOP) });
-            links += 1;
-            if links > MAX_LINKS {
-                return Some(Err(Errno::ELOOP));
-            }
-            match link {
-                Err(e) => return Some(Err(e)),
-                Ok(MagicLink::Dir(dir)) => {
-                    return Some(Ok(ProcPath::Vfs {
-                        dir,
-                        rest: rest_of(&todo, trailing_slash),
-                    }));
-                }
-                Ok(MagicLink::Root) => {
-                    // On at the root: back in /proc only if the rest goes there.
-                    while todo.front().is_some_and(|c| c == b"." || c == b"..") {
-                        todo.pop_front();
-                    }
-                    if todo.front().is_some_and(|c| c == b"proc" || c == b"sys") {
-                        parts.clear();
-                        continue;
-                    }
-                    return Some(Ok(ProcPath::Vfs {
-                        dir: crate::vfs::ROOT_LOC,
-                        rest: rest_of(&todo, trailing_slash),
-                    }));
-                }
-                Ok(MagicLink::Proc(target)) => {
-                    parts = components(&target).map(<[u8]>::to_vec).collect();
-                }
-            }
-        }
-        // Taken as it is only while `/proc` (or `/sys`) shows the generated file system: once
-        // something else covers it, the path is walked as any other.
-        match parts.first() {
-            Some(top) if (top == b"proc" || top == b"sys") && self.vfs.shows_generated(top) => {}
-            _ => return None,
-        }
-        let mut out = Vec::new();
-        for p in &parts {
-            out.push(b'/');
-            out.extend_from_slice(p);
-        }
-        Some(Ok(ProcPath::Node(out)))
-    }
-
-    /// The magic link `parts` (a normalised path, `self` expanded) names, if it is one:
-    /// `Some(Err(ENOENT))` when its process or descriptor does not exist.
-    fn magic_link(&self, parts: &[Vec<u8>]) -> Option<Result<MagicLink, Errno>> {
-        let [proc, pid, rest @ ..] = parts else {
+    /// The magic link `key` (a generator's key, `self` expanded) names, if it is one:
+    /// `/proc/<pid>/fd/<n>`, `cwd`, `root` and `exe`, also under `task/<tid>/`. Followed in
+    /// the middle of a path as Linux follows it (`nd_jump_link`, fs/namei.c): to the open file
+    /// itself, not to a path, so a directory renamed or removed after it was opened is still the
+    /// one reached. `Some(Err(ENOENT))` when its process or descriptor does not exist, `ENOTDIR`
+    /// when it is not a directory.
+    pub(crate) fn magic_link(&self, key: &[u8]) -> Option<Result<MagicLink, Errno>> {
+        let parts: Vec<&[u8]> = components(key).collect();
+        let [proc, pid, rest @ ..] = parts.as_slice() else {
             return None;
         };
-        if proc != b"proc" {
+        if *proc != b"proc" {
             return None;
         }
         let pid: Pid = decimal(pid)?;
         let (thread, rest) = match rest {
-            [task, t, more @ ..] if task == b"task" => (Some(t), more),
+            [task, t, more @ ..] if *task == b"task" => (Some(t), more),
             _ => (None, rest),
         };
         let link = match rest {
-            [fd, _] if fd == b"fd" => LinkName::Fd,
-            [name] if name == b"cwd" => LinkName::Cwd,
-            [name] if name == b"root" => LinkName::Root,
-            [name] if name == b"exe" => LinkName::Exe,
+            [fd, _] if *fd == b"fd" => LinkName::Fd,
+            [name] if *name == b"cwd" => LinkName::Cwd,
+            [name] if *name == b"root" => LinkName::Root,
+            [name] if *name == b"exe" => LinkName::Exe,
             _ => return None,
         };
         let Some(p) = self.procs.get(&pid) else {
@@ -480,7 +311,10 @@ impl Kernel {
                             ino: *ino,
                         }))
                     }
-                    FileKind::ProcDir { path } => Ok(MagicLink::Proc(path.clone())),
+                    FileKind::ProcDir { mnt, path } => Ok(MagicLink::Gen(GenLoc {
+                        mnt: *mnt,
+                        key: path.clone(),
+                    })),
                     _ => Err(Errno::ENOTDIR),
                 }
             }
@@ -500,14 +334,13 @@ impl Kernel {
             // `/sys/fs/selinux`, made when SELinux is on; selinuxfs fills it once mounted.
             #[cfg(feature = "selinux")]
             match parts.as_slice() {
-                [] => {
+                ["fs"] => {
                     let mut node = crate::sysfs::lookup(&parts)?;
                     if let ProcNode::Dir(e) = &mut node {
-                        e.push((b"fs".to_vec(), dtype::DT_DIR));
+                        e.push((b"selinux".to_vec(), dtype::DT_DIR));
                     }
                     return Ok(node);
                 }
-                ["fs"] => return Ok(ProcNode::Dir(vec![(b"selinux".to_vec(), dtype::DT_DIR)])),
                 ["fs", "selinux", rest @ ..] => return self.sel_lookup(rest),
                 _ => {}
             }
@@ -667,6 +500,7 @@ impl Kernel {
                     FileKind::Pipe { pipe, .. } => format!("pipe:[{}]", pipe.borrow().id).into_bytes(),
                     FileKind::Stdio(_) => b"/dev/console".to_vec(),
                     FileKind::Inode { mnt, ino, .. } if self.vfs.exists(*ino) && self.vfs.inode(*ino).is_dir() => self.vfs.path_of(Loc { mnt: *mnt, ino: *ino }),
+                    FileKind::ProcDir { mnt, path } => self.gen_path(&GenLoc { mnt: *mnt, key: path.clone() }),
                     _ => f.path.clone(),
                 }))
             }

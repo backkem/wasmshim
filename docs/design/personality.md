@@ -209,13 +209,32 @@ those it had before they existed.
 node, transparent huge page settings. With the `selinux` feature, `/sys/fs/selinux` (selinuxfs, once
 mounted) and each process's `attr/` are SELinux's ([selinux.md](selinux.md)).
 
-`/proc` and `/sys` are not in the VFS. A walk that enters a proc or sysfs mount goes on in the
-generator, as `/proc` or `/sys` and the rest of the path; a working directory there can only be
-its root. An absolute path under `/proc` or `/sys`, or one from an open `/proc` directory, is
-taken to the generator before the VFS walks it (`Kernel::proc_walk`) while `/proc` (`/sys`)
-shows that file system; once something covers it, such a path is walked as any other. `..` out
-of an open `/proc` directory goes on at the root. A proc mounted elsewhere is reached as
-`/proc`, so a walk through it while `/proc` itself is covered goes to what covers it. Its magic links, `fd/<n>`, `cwd`,
+`/proc` and `/sys` are not in the VFS. One walk ([`walk.rs`](../../crates/linux-personality/src/walk.rs))
+goes through both: at a proc or sysfs mount it goes on in the generator, standing at that mount
+and a key, the generator's path (`/proc/1/fd` for `fd` of process 1 in any proc mount), and
+`..` out of the mount's root leaves through its mountpoint. So a proc mounted elsewhere is a
+proc of its own, its own device and walked through its own mount whatever covers `/proc`, and
+an open directory of it is named by the path it is mounted on. A directory of a generated file
+system can be a mountpoint (a tmpfs on `/proc/sys`, cgroup2's place `/sys/fs/cgroup`, which
+sysfs has empty): the walk enters it there and comes back into the generator by `..`. A
+directory of a process (`/proc/<pid>/...`) is no mountpoint (`EINVAL`): Linux drops such a mount
+with the process's directory; here it is refused, so a reused process number never finds one.
+The two halves share one count of symlinks, 40 in all (proc's `self` and `thread-self` are two
+of them, expanded where they stand, as the last component too), and one set of openat2(2)'s
+rules: `RESOLVE_NO_XDEV` at every change of mount, `RESOLVE_BENEATH` and `RESOLVE_IN_ROOT` from
+a generated directory as from any other, `RESOLVE_NO_SYMLINKS` for `self`.
+
+A change to a generated directory's entries is a question to its file system's type, the
+place a type whose directories take changes plugs in. None here does, and these are their
+answers (from what Linux does, not checked against its code): proc says `ENOENT` for any name
+it lacks, so making one in it is `ENOENT` (`EEXIST` for a name it has); sysfs (and selinuxfs)
+says `EEXIST` for a name it has, `EROFS` while read-only, and otherwise `EACCES` for
+`open(O_CREAT)` and `EPERM` for `mkdir`, `mknod`, `symlink` and `link`. Removing a name, or
+renaming onto it, is `ENOENT` where the name is missing, else `EROFS` read-only, else `EPERM`.
+A working directory in a generated file system can only be a mount's root (`chdir` deeper is
+`ENOENT`).
+
+Its magic links, `fd/<n>`, `cwd`,
 `root` and `exe` of a process or a thread, are followed in the middle of a path as Linux follows
 them: to the open file, not to a path. `/proc/self/fd/<n>/name` (and `/dev/fd/<n>/name`) goes on
 in the directory descriptor `<n>` holds, even after it was renamed or removed, for every call
@@ -260,3 +279,6 @@ expiry, and lock deadlock detection. Unimplemented calls return `ENOSYS`;
 - A blocking pipe write larger than `PIPE_BUF` returns a short count instead of blocking.
 - Host memory use is bounded for tasks and written files (Limits), and per call elsewhere; guest
   memory and page-cache objects are bounded only by the node's address space.
+- proc's `self` and `thread-self` are expanded as the last component too: `lstat` of
+  `/proc/self` shows the process's directory, and `readlink` of it is `EINVAL`.
+- A working directory in proc or sysfs can only be a mount's root; `chdir` deeper is `ENOENT`.

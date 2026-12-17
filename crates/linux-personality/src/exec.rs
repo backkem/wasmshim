@@ -348,8 +348,13 @@ impl Kernel {
         let Some(tid) = caller.filter(|_| path.starts_with(b"/")) else {
             return Ok((dir, path));
         };
-        let (dir, rest) = self.walk_start(tid, at::AT_FDCWD as u64, &path)?;
-        Ok((dir, rest.into_owned()))
+        let (dir, name) = self.find_parent(tid, at::AT_FDCWD as u64, &path, Default::default())?;
+        let dir = self.loc_of(&dir).ok_or(Errno::ENOENT)?;
+        let mut rest = name;
+        if path.ends_with(b"/") {
+            rest.push(b'/');
+        }
+        Ok((dir, rest))
     }
 
     /// What `/proc/self/exe`, `/proc/thread-self/exe` or `/proc/<pid>/exe` (as seen by process

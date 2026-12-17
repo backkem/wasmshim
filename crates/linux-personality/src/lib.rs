@@ -47,6 +47,7 @@ mod sysfs;
 mod task;
 mod uaccess;
 pub mod vfs;
+mod walk;
 
 pub use arch::Arch;
 pub use checkpoint::{SNAPSHOT_KIND, SNAPSHOT_VERSION, Snapshot};

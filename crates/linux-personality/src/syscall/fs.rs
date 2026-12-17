@@ -1,7 +1,5 @@
 //! File and filesystem syscalls.
 
-use std::borrow::Cow;
-
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::{access, at, fcntl, ioctl, mode, open, rwf, seek};
 use wasmshim_linux_abi::structs::{Dirent64, Iovec, Stat, Statx, Timespec};
@@ -11,9 +9,9 @@ use crate::fd::{FileKind, FileRef, OpenFile, Stdio, open_file};
 use crate::host::Host;
 use crate::kernel::{Kernel, Tid};
 use crate::objects::ObjectWait;
-use crate::procfs::ProcPath;
 use crate::uaccess::{MAX_IO, io_len, read_array, read_bytes, read_path, write_bytes, write_u64};
 use crate::vfs::{Device, Ino, Loc, Node, ROOT_LOC};
+use crate::walk::{Change, Found, GenLoc, OpenWalk, Place, Rules};
 #[cfg(feature = "selinux")]
 use wasmshim_linux_selinux::Class as SelClass;
 
@@ -87,7 +85,7 @@ impl Kernel {
         self.procs[&self.pid_of(tid)].umask
     }
 
-    /// The directory a `*at` call starts from.
+    /// The directory a `*at` call starts from, if it is one of the VFS.
     pub(super) fn dir_loc(&self, tid: Tid, dirfd: u64) -> Result<Loc, Errno> {
         if dirfd as i32 == at::AT_FDCWD {
             return Ok(self.cwd(tid));
@@ -104,34 +102,18 @@ impl Kernel {
         }
     }
 
-    /// The directory a `*at` call resolves `path` from: openat(2), "If pathname is absolute,
-    /// then dirfd is ignored" (it is not even checked).
-    fn start_dir(&self, tid: Tid, dirfd: u64, path: &[u8]) -> Result<Loc, Errno> {
-        if path.starts_with(b"/") {
-            Ok(ROOT_LOC)
-        } else {
-            self.dir_loc(tid, dirfd)
-        }
-    }
-
-    /// Where the walk of `(dirfd, path)` starts and what it walks from there: `path` from
-    /// [`Self::start_dir`], or, for a path through one of `/proc`'s magic links
-    /// (`/proc/self/fd/<n>/name`, `/dev/fd/<n>/name`, `/proc/self/cwd/name`), the directory the
-    /// link leads to and the rest of the path ([`Kernel::proc_walk`]).
-    pub(crate) fn walk_start<'p>(
+    /// Resolves `(dirfd, path)` ([`Kernel::find`]), `/dev/stdin` and the other stdio links
+    /// taken into `/proc/self/fd` where the image has no such links.
+    pub(crate) fn find_at(
         &self,
         tid: Tid,
         dirfd: u64,
-        path: &'p [u8],
-    ) -> Result<(Loc, Cow<'p, [u8]>), Errno> {
-        let walked = match Self::dev_alias(path, false) {
-            Some(alias) => self.proc_walk(tid, at::AT_FDCWD as u64, &alias),
-            None => self.proc_walk(tid, dirfd, path),
-        };
-        match walked {
-            Some(Ok(ProcPath::Vfs { dir, rest })) => Ok((dir, Cow::Owned(rest))),
-            Some(Err(e)) => Err(e),
-            _ => Ok((self.start_dir(tid, dirfd, path)?, Cow::Borrowed(path))),
+        path: &[u8],
+        follow: bool,
+    ) -> Result<Place, Errno> {
+        match Self::dev_alias(path, follow) {
+            Some(alias) => self.find(tid, at::AT_FDCWD as u64, &alias, follow, Rules::default()),
+            None => self.find(tid, dirfd, path, follow, Rules::default()),
         }
     }
 
@@ -139,8 +121,46 @@ impl Kernel {
         read_path(self.mm(tid).borrow_mut().mem.as_mut(), ptr)
     }
 
-    /// Resolves `(dirfd, path)`; an empty path with `AT_EMPTY_PATH` names `dirfd` itself
-    /// (`Ok(None)` when that is not an inode, e.g. stdio).
+    /// Resolves `(dirfd, path)` for a `*at` call that takes `AT_SYMLINK_NOFOLLOW` and
+    /// `AT_EMPTY_PATH` in `flags`: an empty path names `dirfd` itself.
+    pub(crate) fn found_at(
+        &self,
+        tid: Tid,
+        dirfd: u64,
+        path_ptr: u64,
+        flags: u64,
+    ) -> Result<Found, Errno> {
+        let path = self.read_path_arg(tid, path_ptr)?;
+        if path.is_empty() {
+            if flags & at::AT_EMPTY_PATH == 0 {
+                return Err(Errno::ENOENT);
+            }
+            if dirfd as i32 == at::AT_FDCWD {
+                return Ok(Found::Loc(self.cwd(tid)));
+            }
+            let file = self.file(tid, dirfd)?;
+            return Ok(match &file.borrow().kind {
+                FileKind::Inode { mnt, ino, .. } => Found::Loc(Loc {
+                    mnt: *mnt,
+                    ino: *ino,
+                }),
+                FileKind::ProcDir { mnt, path } => Found::Gen(GenLoc {
+                    mnt: *mnt,
+                    key: path.clone(),
+                }),
+                _ => Found::Desc,
+            });
+        }
+        let follow = flags & at::AT_SYMLINK_NOFOLLOW == 0;
+        Ok(match self.find_at(tid, dirfd, &path, follow)? {
+            Place::Vfs(l) => Found::Loc(l),
+            Place::Gen(g) => Found::Gen(g),
+        })
+    }
+
+    /// [`Kernel::found_at`] for a call that works on the VFS's inodes only: a generated
+    /// mount's root is its directory there, anything else of a generated file system `ENOENT`.
+    /// `Ok(None)` for a descriptor that is not an inode (stdio).
     pub(crate) fn lookup_at(
         &self,
         tid: Tid,
@@ -148,30 +168,37 @@ impl Kernel {
         path_ptr: u64,
         flags: u64,
     ) -> Result<Option<Loc>, Errno> {
-        let path = self.read_path_arg(tid, path_ptr)?;
-        if path.is_empty() {
-            if flags & at::AT_EMPTY_PATH == 0 {
-                return Err(Errno::ENOENT);
-            }
-            if dirfd as i32 == at::AT_FDCWD {
-                return Ok(Some(self.cwd(tid)));
-            }
-            let file = self.file(tid, dirfd)?;
-            return Ok(match file.borrow().kind {
-                FileKind::Inode { mnt, ino, .. } => Some(Loc { mnt, ino }),
-                _ => None,
-            });
+        match self.found_at(tid, dirfd, path_ptr, flags)? {
+            Found::Loc(l) => Ok(Some(l)),
+            Found::Gen(g) => self.loc_of(&Place::Gen(g)).map(Some).ok_or(Errno::ENOENT),
+            Found::Desc => Ok(None),
         }
-        let (dir, path) = self.walk_start(tid, dirfd, &path)?;
-        self.vfs
-            .resolve(dir, &path, flags & at::AT_SYMLINK_NOFOLLOW == 0)
-            .map(Some)
     }
 
-    fn parent_at(&self, tid: Tid, dirfd: u64, path_ptr: u64) -> Result<(Loc, Vec<u8>), Errno> {
+    /// The directory `path` would be made in or removed from, and its last component, for a
+    /// `change` there: refused as the file system's type refuses it ([`Kernel::may_change`]).
+    pub(super) fn parent_at(
+        &self,
+        tid: Tid,
+        dirfd: u64,
+        path_ptr: u64,
+        change: Change,
+    ) -> Result<(Loc, Vec<u8>), Errno> {
         let path = self.read_path_arg(tid, path_ptr)?;
-        let (dir, path) = self.walk_start(tid, dirfd, &path)?;
-        self.vfs.resolve_parent(dir, &path)
+        self.parent_of(tid, dirfd, &path, change)
+    }
+
+    /// [`Kernel::parent_at`] for a path already read.
+    pub(crate) fn parent_of(
+        &self,
+        tid: Tid,
+        dirfd: u64,
+        path: &[u8],
+        change: Change,
+    ) -> Result<(Loc, Vec<u8>), Errno> {
+        let (dir, name) = self.find_parent(tid, dirfd, path, Rules::default())?;
+        let dir = self.may_change(&dir, &name, change)?;
+        Ok((dir, name))
     }
 
     fn file_stat(&self, file: &FileRef) -> Stat {
@@ -225,7 +252,10 @@ impl Kernel {
             FileKind::Selinux(ref s) => {
                 crate::procfs::ProcNode::File(s.data.clone()).stat(&file.borrow().path)
             }
-            FileKind::ProcDir { ref path } => crate::procfs::ProcNode::Dir(Vec::new()).stat(path),
+            FileKind::ProcDir { mnt, ref path } => Stat {
+                dev: self.gen_dev(mnt),
+                ..crate::procfs::ProcNode::Dir(Vec::new()).stat(path)
+            },
             FileKind::Inode { ino, .. } => self.vfs.stat(ino),
             FileKind::Pipe { ref pipe, .. } => Stat {
                 dev: 0xd,
@@ -873,64 +903,101 @@ impl Kernel {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
-        if let Some(alias) = Self::dev_alias(&path, flags & open::O_NOFOLLOW == 0)
-            && let Some(proc_path) = self.proc_target(tid, at::AT_FDCWD as u64, &alias)
+        let follow = flags & open::O_NOFOLLOW == 0;
+        let (dirfd, path) = match Self::dev_alias(&path, follow) {
+            Some(alias) => (at::AT_FDCWD as u64, alias),
+            None => (dirfd, path),
+        };
+        let how = OpenWalk {
+            start: self.start_place(tid, dirfd, &path)?,
+            rules: Rules::default(),
+        };
+        self.open_walked(tid, how, path, flags, perm, host, depth)
+    }
+
+    /// Opens `path` walked from `how.start` under `how.rules` (`openat2(2)`'s, or none).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_walked(
+        &mut self,
+        tid: Tid,
+        how: OpenWalk,
+        path: Vec<u8>,
+        flags: u64,
+        perm: u64,
+        host: &mut dyn Host,
+        depth: u32,
+    ) -> SysResult {
+        let creating = flags & open::O_CREAT != 0;
+        // open(2): with O_CREAT|O_EXCL a trailing symlink is never followed, so any name there
+        // is EEXIST; with O_CREAT alone a dangling one's target is created.
+        let follow = flags & open::O_NOFOLLOW == 0 && !(creating && flags & open::O_EXCL != 0);
+        let (found, missing) =
+            self.find_restricted(tid, how.start.clone(), &path, follow, how.rules)?;
+        if missing.is_none()
+            && let Place::Gen(g) = &found
         {
-            return self.proc_open(tid, proc_path, flags, host, depth);
-        }
-        if let Some(proc_path) = self.proc_target(tid, dirfd, &path) {
-            return self.proc_open(tid, proc_path, flags, host, depth);
+            self.last_magic_link(g, flags, how.rules)?;
+            if creating {
+                // A generated name is looked up when it is opened; one that is not there is
+                // made or refused as its file system's type says.
+                if let Err(Errno::ENOENT) = self.proc_lookup(&g.key, 0, 0) {
+                    let name = g.key.rsplit(|&b| b == b'/').next().unwrap_or_default();
+                    let dir = Place::Gen(GenLoc {
+                        mnt: g.mnt,
+                        key: crate::walk::parent_key(&g.key),
+                    });
+                    self.may_change(&dir, name, Change::Create)?;
+                    return Err(Errno::ENOENT);
+                }
+                if flags & open::O_EXCL != 0 {
+                    return Err(Errno::EEXIST);
+                }
+            }
+            return self.proc_open(tid, g.clone(), flags, host, depth);
         }
         if flags & open::O_TMPFILE == open::O_TMPFILE {
             return Err(Errno::EOPNOTSUPP);
         }
-        let (dir, path) = match self.walk_start(tid, dirfd, &path)? {
-            (dir, Cow::Owned(rest)) => (dir, rest),
-            (dir, Cow::Borrowed(_)) => (dir, path),
-        };
-        let follow = flags & open::O_NOFOLLOW == 0;
-        // A symlink chain that leaves the VFS for /proc (`access.log -> /dev/stdout`).
-        if let Ok(crate::vfs::Resolved::Escape(rest)) = self.vfs.resolve_escape(dir, &path, follow)
-        {
-            if depth > 8 {
-                return Err(Errno::ELOOP);
-            }
-            return self.open_path(tid, at::AT_FDCWD as u64, rest, flags, perm, host, depth + 1);
-        }
         let acc = flags & open::O_ACCMODE;
         let now = Timespec::from_nanos(host.realtime_ns());
         let mut created = false;
-        let at = if flags & open::O_CREAT != 0 {
-            if path.ends_with(b"/") {
-                return Err(Errno::EISDIR);
+        let mut canonical = None;
+        let at = match (found, missing) {
+            (Place::Vfs(at), None) if creating && flags & open::O_EXCL != 0 => {
+                let _ = at;
+                return Err(Errno::EEXIST);
             }
-            match self.vfs.resolve(dir, &path, follow) {
-                Ok(_) if flags & open::O_EXCL != 0 => return Err(Errno::EEXIST),
-                Ok(at) => at,
-                Err(Errno::ENOENT) => {
-                    let (parent, name) = self.vfs.resolve_parent(dir, &path)?;
-                    // open(2): with O_CREAT|O_EXCL a trailing symlink is never followed, so a
-                    // dangling one is EEXIST; with O_CREAT alone its target is created.
-                    if flags & open::O_EXCL != 0 && self.vfs.lookup(parent.ino, &name).is_ok() {
-                        return Err(Errno::EEXIST);
-                    }
-                    let (Loc { mnt, ino: parent }, name) =
-                        self.vfs.creation_target(parent, name)?;
-                    #[cfg(feature = "binder")]
-                    self.binderfs_may_create(parent, &name, true)?;
-                    let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
-                    created = true;
-                    #[cfg(feature = "selinux")]
-                    let label = self.sel_new_label(tid, parent, &name, SelClass::File)?;
-                    let ino = self.vfs.create(parent, &name, perm, now)?;
-                    #[cfg(feature = "selinux")]
-                    self.sel_set_label(ino, label, now);
-                    Loc { mnt, ino }
+            (Place::Vfs(at), None) => {
+                if creating && path.ends_with(b"/") {
+                    return Err(Errno::EISDIR);
                 }
-                Err(e) => return Err(e),
+                at
             }
-        } else {
-            self.vfs.resolve(dir, &path, follow)?
+            (Place::Gen(_), None) => unreachable!("a generated node is opened above"),
+            (dir, Some(name)) if creating => {
+                if path.ends_with(b"/") {
+                    return Err(Errno::EISDIR);
+                }
+                let parent = self.may_change(&dir, &name, Change::Create)?;
+                let (Loc { mnt, ino: parent }, name) = self.vfs.creation_target(parent, name)?;
+                #[cfg(feature = "binder")]
+                self.binderfs_may_create(parent, &name, true)?;
+                let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
+                created = true;
+                #[cfg(feature = "selinux")]
+                let label = self.sel_new_label(tid, parent, &name, SelClass::File)?;
+                let ino = self.vfs.create(parent, &name, perm, now)?;
+                #[cfg(feature = "selinux")]
+                self.sel_set_label(ino, label, now);
+                let mut p = self.vfs.path_of(Loc { mnt, ino: parent });
+                if p != b"/" {
+                    p.push(b'/');
+                }
+                p.extend_from_slice(&name);
+                canonical = Some(p);
+                Loc { mnt, ino }
+            }
+            (_, Some(_)) => return Err(Errno::ENOENT),
         };
         let ino = at.ino;
         let inode = self.vfs.inode(ino);
@@ -958,7 +1025,14 @@ impl Kernel {
         {
             self.vfs.truncate(ino, 0, now)?;
         }
-        let canonical = self.vfs.realpath(dir, &path).unwrap_or(path);
+        let canonical = match canonical {
+            Some(p) => p,
+            None if is_dir => self.vfs.path_of(at),
+            None => {
+                let base = self.loc_of(&how.start).unwrap_or(ROOT_LOC);
+                self.vfs.realpath(base, &path).unwrap_or(path)
+            }
+        };
         let kind = match device {
             Some(Device::HidRaw(n)) if flags & open::O_PATH == 0 => Some(self.hidraw_open(n, ino)?),
             #[cfg(feature = "binder")]
@@ -1268,7 +1342,7 @@ impl Kernel {
                 sorted = true;
                 self.vfs.readdir(*ino)?
             }
-            FileKind::ProcDir { path } => {
+            FileKind::ProcDir { path, .. } => {
                 let crate::procfs::ProcNode::Dir(list) = self.proc_lookup(path, 0, 0)? else {
                     return Err(Errno::ENOTDIR);
                 };
@@ -1334,6 +1408,16 @@ impl Kernel {
         Ok(0)
     }
 
+    /// `fstatat`'s and `statx`'s `struct stat` of `(dirfd, path)`.
+    fn stat_at(&mut self, tid: Tid, dirfd: u64, path: u64, flags: u64) -> Result<Stat, Errno> {
+        let follow = flags & at::AT_SYMLINK_NOFOLLOW == 0;
+        Ok(match self.found_at(tid, dirfd, path, flags)? {
+            Found::Gen(g) => self.proc_stat(tid, &g, follow)?,
+            Found::Loc(at) => self.vfs.stat(at.ino),
+            Found::Desc => self.file_stat(&self.file(tid, dirfd)?),
+        })
+    }
+
     pub(super) fn sys_fstat(&mut self, tid: Tid, fd: u64, buf: u64) -> SysResult {
         let file = self.file(tid, fd)?;
         let st = self.file_stat(&file);
@@ -1348,15 +1432,7 @@ impl Kernel {
         buf: u64,
         flags: u64,
     ) -> SysResult {
-        let follow = flags & at::AT_SYMLINK_NOFOLLOW == 0;
-        if let Some(p) = self.proc_path_follow(tid, dirfd, path, follow)? {
-            let st = self.proc_stat(tid, &p, flags & at::AT_SYMLINK_NOFOLLOW == 0)?;
-            return self.put_stat(tid, buf, &st);
-        }
-        let st = match self.lookup_at(tid, dirfd, path, flags)? {
-            Some(at) => self.vfs.stat(at.ino),
-            None => self.file_stat(&self.file(tid, dirfd)?),
-        };
+        let st = self.stat_at(tid, dirfd, path, flags)?;
         self.put_stat(tid, buf, &st)
     }
 
@@ -1369,15 +1445,7 @@ impl Kernel {
         _mask: u64,
         buf: u64,
     ) -> SysResult {
-        let follow = flags & at::AT_SYMLINK_NOFOLLOW == 0;
-        let st = if let Some(p) = self.proc_path_follow(tid, dirfd, path, follow)? {
-            self.proc_stat(tid, &p, flags & at::AT_SYMLINK_NOFOLLOW == 0)?
-        } else {
-            match self.lookup_at(tid, dirfd, path, flags)? {
-                Some(at) => self.vfs.stat(at.ino),
-                None => self.file_stat(&self.file(tid, dirfd)?),
-            }
-        };
+        let st = self.stat_at(tid, dirfd, path, flags)?;
         let x = Statx {
             mask: Statx::STATX_BASIC_STATS,
             blksize: st.blksize as u32,
@@ -1417,12 +1485,12 @@ impl Kernel {
     /// (statfs(2): ENOENT, ENOTDIR, ELOOP, EFAULT...). `/proc` and `/sys` paths are generated
     /// outside the VFS and taken as they are.
     pub(super) fn sys_statfs(&mut self, tid: Tid, path: u64, buf: u64) -> SysResult {
-        let magic = match self.proc_path_follow(tid, at::AT_FDCWD as u64, path, true)? {
-            Some(p) => self.statfs_magic_of(&p),
-            None => {
-                self.lookup_at(tid, at::AT_FDCWD as u64, path, 0)?;
-                TMPFS_MAGIC
+        let magic = match self.found_at(tid, at::AT_FDCWD as u64, path, 0)? {
+            Found::Gen(g) => {
+                self.proc_stat(tid, &g, true)?;
+                self.statfs_magic_of(&g.key)
             }
+            _ => TMPFS_MAGIC,
         };
         self.put_statfs(tid, buf, magic)
     }
@@ -1430,7 +1498,7 @@ impl Kernel {
     pub(super) fn sys_fstatfs(&mut self, tid: Tid, fd: u64, buf: u64) -> SysResult {
         let file = self.file(tid, fd)?;
         let magic = match &file.borrow().kind {
-            FileKind::ProcDir { path } => self.statfs_magic_of(path),
+            FileKind::ProcDir { path, .. } => self.statfs_magic_of(path),
             #[cfg(feature = "selinux")]
             FileKind::Selinux(s) if !matches!(s.node, crate::selinux::SelNode::Attr { .. }) => {
                 crate::selinux::SELINUX_MAGIC
@@ -1462,23 +1530,19 @@ impl Kernel {
         if (size as i64) <= 0 {
             return Err(Errno::EINVAL);
         }
-        if let Some(p) = self.proc_path_arg(tid, dirfd, path)? {
-            let crate::procfs::ProcNode::Link(target) = self.proc_lookup(&p, 0, 0)? else {
-                return Err(Errno::EINVAL);
-            };
-            let n = target.len().min(size as usize);
-            write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &target[..n])?;
-            return Ok(n as u64);
-        }
-        let ino = self
-            .lookup_at(
-                tid,
-                dirfd,
-                path,
-                at::AT_SYMLINK_NOFOLLOW | at::AT_EMPTY_PATH,
-            )?
-            .ok_or(Errno::EINVAL)?
-            .ino;
+        let flags = at::AT_SYMLINK_NOFOLLOW | at::AT_EMPTY_PATH;
+        let ino = match self.found_at(tid, dirfd, path, flags)? {
+            Found::Gen(g) => {
+                let crate::procfs::ProcNode::Link(target) = self.proc_lookup(&g.key, 0, 0)? else {
+                    return Err(Errno::EINVAL);
+                };
+                let n = target.len().min(size as usize);
+                write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &target[..n])?;
+                return Ok(n as u64);
+            }
+            Found::Loc(at) => at.ino,
+            Found::Desc => return Err(Errno::EINVAL),
+        };
         let target = self.vfs.readlink(ino)?;
         let n = target.len().min(size as usize);
         let data = target[..n].to_vec();
@@ -1494,14 +1558,14 @@ impl Kernel {
         amode: u64,
         flags: u64,
     ) -> SysResult {
-        if let Some(p) = self.proc_path_follow(tid, dirfd, path, true)? {
-            self.proc_stat(tid, &p, true)?;
-            return Ok(0);
-        }
-        let ino = self
-            .lookup_at(tid, dirfd, path, flags)?
-            .ok_or(Errno::EBADF)?
-            .ino;
+        let ino = match self.found_at(tid, dirfd, path, flags)? {
+            Found::Gen(g) => {
+                self.proc_stat(tid, &g, flags & at::AT_SYMLINK_NOFOLLOW == 0)?;
+                return Ok(0);
+            }
+            Found::Loc(at) => at.ino,
+            Found::Desc => return Err(Errno::EBADF),
+        };
         if amode & access::X_OK != 0 {
             let i = self.vfs.inode(ino);
             if !i.is_dir() && i.mode & 0o111 == 0 {
@@ -1521,13 +1585,15 @@ impl Kernel {
     ) -> SysResult {
         // An existing path (including "/", which has no parent entry) is EEXIST.
         let full = self.read_path_arg(tid, path)?;
-        if !full.is_empty() {
-            let (base, rest) = self.walk_start(tid, dirfd, &full)?;
-            if self.vfs.resolve(base, &rest, false).is_ok() {
-                return Err(Errno::EEXIST);
-            }
+        let exists = match self.find_at(tid, dirfd, &full, false) {
+            Ok(Place::Vfs(_)) => true,
+            Ok(Place::Gen(g)) => self.proc_lookup(&g.key, 0, 0).is_ok(),
+            Err(_) => false,
+        };
+        if exists {
+            return Err(Errno::EEXIST);
         }
-        let (parent, name) = self.parent_at(tid, dirfd, path)?;
+        let (parent, name) = self.parent_of(tid, dirfd, &full, Change::Mkdir)?;
         let dir = parent.ino;
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
@@ -1557,7 +1623,7 @@ impl Kernel {
             mode::S_IFCHR | mode::S_IFBLK | mode::S_IFSOCK => return Err(Errno::EPERM),
             _ => return Err(Errno::EINVAL),
         }
-        let (parent, name) = self.parent_at(tid, dirfd, path)?;
+        let (parent, name) = self.parent_at(tid, dirfd, path, Change::Mknod)?;
         let dir = parent.ino;
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
@@ -1593,7 +1659,7 @@ impl Kernel {
         if flags & !at::AT_REMOVEDIR != 0 {
             return Err(Errno::EINVAL);
         }
-        let (parent, name) = self.parent_at(tid, dirfd, path)?;
+        let (parent, name) = self.parent_at(tid, dirfd, path, Change::Remove)?;
         let dir = parent.ino;
         #[cfg(feature = "binder")]
         self.binderfs_may_unlink(dir, &name, flags & at::AT_REMOVEDIR != 0)?;
@@ -1618,12 +1684,18 @@ impl Kernel {
         if flags & !RENAME_NOREPLACE != 0 {
             return Err(Errno::EINVAL);
         }
-        let (oparent, oname) = self.parent_at(tid, odirfd, opath)?;
-        let (nparent, nname) = self.parent_at(tid, ndirfd, npath)?;
+        let (opath, npath) = (
+            self.read_path_arg(tid, opath)?,
+            self.read_path_arg(tid, npath)?,
+        );
+        let (oparent, oname) = self.find_parent(tid, odirfd, &opath, Rules::default())?;
+        let (nparent, nname) = self.find_parent(tid, ndirfd, &npath, Rules::default())?;
         // rename(2): EXDEV "oldpath and newpath are not on the same mounted filesystem".
-        if oparent.mnt != nparent.mnt {
+        if oparent.mnt() != nparent.mnt() {
             return Err(Errno::EXDEV);
         }
+        let oparent = self.may_change(&oparent, &oname, Change::Remove)?;
+        let nparent = self.may_change(&nparent, &nname, Change::RenameTo)?;
         let (odir, ndir) = (oparent.ino, nparent.ino);
         #[cfg(feature = "binder")]
         self.binderfs_may_rename(odir, &oname, ndir, &nname)?;
@@ -1648,7 +1720,7 @@ impl Kernel {
         if target.is_empty() {
             return Err(Errno::ENOENT);
         }
-        let (parent, name) = self.parent_at(tid, dirfd, path)?;
+        let (parent, name) = self.parent_at(tid, dirfd, path, Change::Symlink)?;
         let dir = parent.ino;
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
@@ -1680,7 +1752,7 @@ impl Kernel {
         let old = self
             .lookup_at(tid, odirfd, opath, follow | (flags & at::AT_EMPTY_PATH))?
             .ok_or(Errno::EPERM)?;
-        let (parent, name) = self.parent_at(tid, ndirfd, npath)?;
+        let (parent, name) = self.parent_at(tid, ndirfd, npath, Change::Link)?;
         // link(2): EXDEV "oldpath and newpath are not on the same mounted filesystem".
         if parent.mnt != old.mnt {
             return Err(Errno::EXDEV);
@@ -2131,7 +2203,7 @@ impl Kernel {
     fn proc_open(
         &mut self,
         tid: Tid,
-        path: Vec<u8>,
+        g: GenLoc,
         flags: u64,
         host: &mut dyn Host,
         depth: u32,
@@ -2140,6 +2212,7 @@ impl Kernel {
         if depth > 8 {
             return Err(Errno::ELOOP);
         }
+        let path = g.key.clone();
         // selinuxfs's files that take writes or are mapped, and the attributes of a process.
         #[cfg(feature = "selinux")]
         if let Some(node) = self.sel_special(tid, &path) {
@@ -2215,7 +2288,10 @@ impl Kernel {
                 if acc != open::O_RDONLY {
                     return Err(Errno::EISDIR);
                 }
-                FileKind::ProcDir { path: path.clone() }
+                FileKind::ProcDir {
+                    mnt: g.mnt,
+                    path: path.clone(),
+                }
             }
         };
         let file = open_file(
@@ -2259,55 +2335,38 @@ impl Kernel {
         kind.clone()
     }
 
-    /// The normalised `/proc` path named by `(dirfd, path_ptr)`, if it is one.
-    /// [`Self::proc_path_arg`], also following `/dev/std*` and `/dev/fd` into `/proc`.
-    fn proc_path_follow(
-        &self,
-        tid: Tid,
-        dirfd: u64,
-        path_ptr: u64,
-        follow: bool,
-    ) -> Result<Option<Vec<u8>>, Errno> {
-        let path = self.read_path_arg(tid, path_ptr)?;
-        if let Some(alias) = Self::dev_alias(&path, follow) {
-            return Ok(self.proc_target(tid, at::AT_FDCWD as u64, &alias));
-        }
-        Ok(self.proc_target(tid, dirfd, &path))
-    }
-
-    fn proc_path_arg(&self, tid: Tid, dirfd: u64, path_ptr: u64) -> Result<Option<Vec<u8>>, Errno> {
-        let path = self.read_path_arg(tid, path_ptr)?;
-        Ok(self.proc_target(tid, dirfd, &path))
-    }
-
-    /// `stat` of a `/proc` path (following symlinks if `follow`).
-    fn proc_stat(&mut self, tid: Tid, path: &[u8], follow: bool) -> Result<Stat, Errno> {
+    /// `stat` of a generated node (following its links if `follow`), its device its mount's.
+    fn proc_stat(&mut self, tid: Tid, g: &GenLoc, follow: bool) -> Result<Stat, Errno> {
         use crate::procfs::ProcNode;
-        let mut path = path.to_vec();
+        let mut g = g.clone();
         for _ in 0..8 {
-            let node = self.proc_lookup(&path, 0, 0)?;
+            let node = self.proc_lookup(&g.key, 0, 0)?;
+            let dev = self.gen_dev(g.mnt);
             let ProcNode::Link(target) = &node else {
-                return Ok(node.stat(&path));
+                return Ok(Stat {
+                    dev,
+                    ..node.stat(&g.key)
+                });
             };
             if !follow {
-                return Ok(node.stat(&path));
+                return Ok(Stat {
+                    dev,
+                    ..node.stat(&g.key)
+                });
             }
-            if let Some(file) = self.proc_fd_description(&path) {
+            if let Some(file) = self.proc_fd_description(&g.key) {
                 return Ok(self.file_stat(&file));
             }
             if target.starts_with(b"/") {
-                match self.proc_target(tid, at::AT_FDCWD as u64, target) {
-                    Some(p) => path = p,
-                    None => {
-                        let at = self.vfs.resolve(ROOT_LOC, target, true)?;
-                        return Ok(self.vfs.stat(at.ino));
-                    }
+                match self.find_at(tid, at::AT_FDCWD as u64, target, true)? {
+                    Place::Gen(next) => g = next,
+                    Place::Vfs(at) => return Ok(self.vfs.stat(at.ino)),
                 }
             } else {
-                let mut t = path[..path.iter().rposition(|&b| b == b'/').unwrap_or(0)].to_vec();
+                let mut t = g.key[..g.key.iter().rposition(|&b| b == b'/').unwrap_or(0)].to_vec();
                 t.push(b'/');
                 t.extend_from_slice(target);
-                path = t;
+                g.key = t;
             }
         }
         Err(Errno::ELOOP)

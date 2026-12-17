@@ -33,16 +33,14 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 `io_uring_setup`, `ioprio_get`, `ioprio_set`, `kcmp`, `kexec_file_load`, `kexec_load`,
 `keyctl`, `landlock_add_rule`, `landlock_create_ruleset`, `landlock_restrict_self`,
 `listmount`, `lookup_dcookie`, `lsm_get_self_attr`, `lsm_list_modules`, `lsm_set_self_attr`,
-`map_shadow_stack`, `mbind`, `memfd_secret`, `migrate_pages`, `mount` (but binderfs with the
-`binder` feature: [design/binder.md](design/binder.md), and selinuxfs at `/sys/fs/selinux` with the
-`selinux` feature: [design/selinux.md](design/selinux.md)),
+`map_shadow_stack`, `mbind`, `memfd_secret`, `migrate_pages`,
 `mount_setattr`, `move_mount`, `move_pages`, `mseal`, `name_to_handle_at`, `nfsservctl`,
 `open_by_handle_at`, `open_tree`, `perf_event_open`, `personality`, `pivot_root`, `pkey_alloc`,
 `pkey_free`, `pkey_mprotect`, `process_madvise`, `process_mrelease`, `process_vm_readv`,
 `process_vm_writev`, `ptrace`, `quotactl`, `quotactl_fd`, `remap_file_pages`,
 `request_key`, `restart_syscall`, `rseq`, `sched_getattr`, `sched_rr_get_interval`,
 `sched_setattr`, `seccomp`, `set_mempolicy`, `set_mempolicy_home_node`, `setdomainname`,
-`sethostname`, `setns`, `statmount`, `swapoff`, `swapon`, `syslog`, `umount2`, `unshare`,
+`sethostname`, `setns`, `statmount`, `swapoff`, `swapon`, `syslog`, `unshare`,
 `vhangup`.
 
 ## Files and directories
@@ -50,7 +48,8 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | Call | Note |
 |---|---|
 | `openat` | `O_TMPFILE` is `EOPNOTSUPP`. Paths under `/proc` and `/sys` are generated, not read from the VFS; a path through one of `/proc`'s magic links (`/proc/self/fd/<n>/name`) goes on in the file the link stands for, in this call and every other that takes a path ([personality.md](design/personality.md#proc-and-sys)). |
-| `openat2` | |
+| `openat2` | Its `RESOLVE_*` rules hold for the whole walk, in `/proc` and `/sys` as in the VFS ([personality.md](design/personality.md#proc-and-sys)). |
+| `mount`, `umount2` | `tmpfs`, `proc`, `sysfs`, `devpts`, and with their features binderfs ([design/binder.md](design/binder.md)) and selinuxfs ([design/selinux.md](design/selinux.md)); `MS_BIND`, `MS_MOVE` and propagation are `EINVAL` ([personality.md](design/personality.md#files-and-the-vfs)). |
 | `close` | |
 | `close_range` | `CLOSE_RANGE_CLOEXEC` honoured; other flags ignored. |
 | `read`, `write`, `readv`, `writev` | |

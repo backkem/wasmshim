@@ -521,7 +521,6 @@ impl Mounts {
     }
 
     /// [`Mounts::attach`] in directory `key` of generated mount `mnt`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn attach_key(
         &mut self,
         mnt: MntId,

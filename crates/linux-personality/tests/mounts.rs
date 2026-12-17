@@ -276,3 +276,253 @@ fn mounting_takes_root() {
         g.exit(0);
     });
 }
+
+fn openat2(g: &mut Guest, dirfd: i64, path: &str, resolve: u64) -> i64 {
+    let how = g.put(&[O_RDONLY, 0, resolve].map(u64::to_le_bytes).concat());
+    let p = g.cstr(path);
+    g.syscall(Sysno::openat2, &[dirfd as u64, p, how, 24])
+}
+
+fn names(g: &mut Guest, path: &str) -> Vec<String> {
+    let fd = g.open(path, O_RDONLY | O_DIRECTORY);
+    assert!(fd >= 0, "{path}: {fd}");
+    let mut out: Vec<String> = g
+        .list_dir(fd)
+        .into_iter()
+        .map(|(n, _)| n)
+        .filter(|n| n != "." && n != "..")
+        .collect();
+    g.close(fd);
+    out.sort();
+    out
+}
+
+/// A tmpfs over `/proc` hides proc from every walk, a symlink's into it too; unmounting it
+/// brings proc back.
+#[test]
+fn a_mount_over_proc_hides_it() {
+    run(|g| {
+        let comm = read(g, -100, "/proc/self/comm").unwrap();
+        assert_eq!(g.symlink("/proc/self/comm", "/data/l"), 0);
+        assert_eq!(read(g, -100, "/data/l"), Ok(comm.clone()));
+        assert_eq!(mount(g, "x", "/proc", "tmpfs", 0, ""), 0);
+        assert_eq!(g.stat("/proc/self/comm").0, -ENOENT);
+        assert_eq!(read(g, -100, "/data/l"), Err(-ENOENT));
+        assert_eq!(write_file(g, "/proc/x", "x"), 0);
+        assert_eq!(names(g, "/proc"), ["x"]);
+        assert_eq!(umount(g, "/proc", 0), 0);
+        assert_eq!(read(g, -100, "/data/l"), Ok(comm.clone()));
+        assert_eq!(g.stat("/proc/x").0, -ENOENT);
+        g.exit(0);
+    });
+}
+
+/// A mount on a directory of proc or sysfs: walked into from the generator and left by `..`
+/// back into it, named by its path, and gone again when unmounted. sysfs has `/sys/fs/cgroup`
+/// for cgroup2, empty. A directory of a process is no mountpoint (Linux drops such a mount
+/// with the process; here it is refused).
+#[test]
+fn mounts_on_generated_directories() {
+    run(|g| {
+        let comm = read(g, -100, "/proc/self/comm").unwrap();
+        assert!(names(g, "/sys/fs").contains(&"cgroup".to_owned()));
+        assert!(names(g, "/sys/fs/cgroup").is_empty());
+        assert_eq!(mount(g, "x", "/sys/fs/cgroup", "tmpfs", 0, ""), 0);
+        assert_eq!(write_file(g, "/sys/fs/cgroup/f", "c"), 0);
+        assert_eq!(read(g, -100, "/sys/fs/cgroup/f"), Ok("c".to_owned()));
+        assert_eq!(
+            g.stat("/sys/fs/cgroup/..").1.ino,
+            g.stat("/sys/fs").1.ino,
+            "`..` of the mount's root is the generated directory under it"
+        );
+        assert_eq!(g.stat("/sys/fs/cgroup/../../kernel").0, 0);
+        assert_eq!(g.chdir("/sys/fs/cgroup"), 0);
+        assert_eq!(g.getcwd(), (15, b"/sys/fs/cgroup".to_vec()));
+        assert_eq!(read(g, -100, "../../../proc/self/comm"), Ok(comm.clone()));
+        assert_eq!(umount(g, "/sys/fs/cgroup", 0), -EBUSY);
+        assert_eq!(g.chdir("/"), 0);
+        assert_eq!(umount(g, "/sys/fs/cgroup", 0), 0);
+        assert!(names(g, "/sys/fs/cgroup").is_empty());
+
+        // On /proc/sys, reached from a descriptor of /proc as from the root.
+        assert_eq!(g.stat("/proc/sys/kernel").0, 0);
+        assert_eq!(mount(g, "x", "/proc/sys", "tmpfs", 0, ""), 0);
+        assert_eq!(g.stat("/proc/sys/kernel").0, -ENOENT);
+        assert_eq!(write_file(g, "/proc/sys/f", "s"), 0);
+        let proc = g.open("/proc", O_RDONLY | O_DIRECTORY);
+        assert_eq!(read(g, proc as i32, "sys/f"), Ok("s".to_owned()));
+        assert_eq!(read(g, -100, "/proc/sys/../self/comm"), Ok(comm.clone()));
+        let f = g.open("/proc/sys/f", O_RDONLY);
+        assert_eq!(
+            g.readlink(&format!("/proc/self/fd/{f}")).1,
+            b"/proc/sys/f".to_vec()
+        );
+        g.close(f);
+        g.close(proc);
+        assert_eq!(umount(g, "/proc/sys", 0), 0);
+        assert_eq!(g.stat("/proc/sys/kernel").0, 0);
+
+        // Refused: a process's directory, a name proc does not have, a file.
+        assert_eq!(mount(g, "x", "/proc/self", "tmpfs", 0, ""), -EINVAL);
+        assert_eq!(mount(g, "x", "/proc/self/fd", "tmpfs", 0, ""), -EINVAL);
+        assert_eq!(mount(g, "x", "/proc/nothing", "tmpfs", 0, ""), -ENOENT);
+        assert_eq!(mount(g, "x", "/proc/uptime", "tmpfs", 0, ""), -ENOTDIR);
+        g.exit(0);
+    });
+}
+
+/// A proc mounted elsewhere is a proc of its own: its own device, walked through its own
+/// mount while `/proc` is covered, and named by the path it is mounted on.
+#[test]
+fn a_second_proc_is_its_own() {
+    run(|g| {
+        let comm = read(g, -100, "/proc/self/comm").unwrap();
+        let pid = g.syscall(Sysno::getpid, &[]);
+        assert_eq!(g.mkdir("/data/p", 0o555), 0);
+        assert_eq!(mount(g, "proc", "/data/p", "proc", 0, ""), 0);
+        let dev = g.stat("/data/p").1.dev;
+        assert_ne!(dev, g.stat("/proc").1.dev);
+        assert_eq!(g.stat("/data/p/self/comm").1.dev, dev);
+        assert_eq!(mount(g, "x", "/proc", "tmpfs", 0, ""), 0);
+        assert_eq!(read(g, -100, "/data/p/self/comm"), Ok(comm.clone()));
+        assert_eq!(
+            g.stat("/data/p/self").1.ino,
+            g.stat(&format!("/data/p/{pid}")).1.ino
+        );
+        assert_eq!(g.stat("/data/p/..").1.ino, g.stat("/data").1.ino);
+        assert_eq!(write_file(g, "/data/f", "d"), 0);
+        let p = g.open("/data/p", O_RDONLY | O_DIRECTORY);
+        assert_eq!(read(g, p as i32, "../f"), Ok("d".to_owned()));
+        let own = g.open("/data/p/self", O_RDONLY | O_DIRECTORY);
+        assert_eq!(read(g, own as i32, "comm"), Ok(comm.clone()));
+        assert_eq!(read(g, own as i32, "../self/comm"), Ok(comm.clone()));
+        assert_eq!(
+            g.readlink(&format!("/data/p/self/fd/{own}")).1,
+            format!("/data/p/{pid}").into_bytes()
+        );
+        assert_eq!(g.chdir("/data/p"), 0);
+        assert_eq!(g.getcwd(), (8, b"/data/p".to_vec()));
+        assert_eq!(read(g, -100, "self/comm"), Ok(comm.clone()));
+        assert_eq!(g.chdir("/"), 0);
+        g.close(own);
+        g.close(p);
+        assert_eq!(umount(g, "/proc", 0), 0);
+        assert_eq!(umount(g, "/data/p", 0), 0);
+        assert_eq!(g.stat("/data/p/self").0, -ENOENT);
+        g.exit(0);
+    });
+}
+
+/// Making, removing and renaming in proc and sysfs: each file system's type answers. proc's
+/// own lookup says `ENOENT` for a name it lacks; sysfs refuses a new name `EROFS` read-only
+/// and `EPERM` (`EACCES` for `open(O_CREAT)`) writable.
+#[test]
+fn proc_and_sys_refuse_changes_in_their_words() {
+    use wasmshim_linux_abi::consts::open::{O_CREAT, O_EXCL, O_WRONLY};
+    run(|g| {
+        assert_eq!(g.mkdir("/proc/x", 0o755), -ENOENT);
+        assert_eq!(g.mkdir("/proc/self", 0o755), -EEXIST);
+        assert_eq!(
+            g.openat(-100, "/proc/x", O_CREAT | O_WRONLY, 0o644),
+            -ENOENT
+        );
+        assert_eq!(
+            g.openat(-100, "/proc/self", O_CREAT | O_EXCL | O_WRONLY, 0o644),
+            -EEXIST
+        );
+        assert_eq!(g.symlink("/", "/proc/x"), -ENOENT);
+        assert_eq!(g.unlinkat(-100, "/proc/x", 0), -ENOENT);
+        assert_eq!(g.unlinkat(-100, "/proc/self/comm", 0), -EPERM);
+        assert_eq!(write_file(g, "/data/f", ""), 0);
+        assert_eq!(g.rename("/data/f", "/proc/x"), -EXDEV);
+
+        assert_eq!(g.mkdir("/sys/x", 0o755), -EROFS);
+        assert_eq!(g.mkdir("/sys/kernel", 0o755), -EEXIST);
+        assert_eq!(g.openat(-100, "/sys/x", O_CREAT | O_WRONLY, 0o644), -EROFS);
+        assert_eq!(g.unlinkat(-100, "/sys/kernel", 0x200), -EROFS);
+        assert_eq!(mount(g, "sysfs", "/sys", "sysfs", MS_REMOUNT, ""), 0);
+        assert_eq!(g.mkdir("/sys/x", 0o755), -EPERM);
+        assert_eq!(g.openat(-100, "/sys/x", O_CREAT | O_WRONLY, 0o644), -EACCES);
+        assert_eq!(g.unlinkat(-100, "/sys/kernel", 0x200), -EPERM);
+        assert_eq!(g.unlinkat(-100, "/sys/x", 0), -ENOENT);
+        assert_eq!(
+            mount(g, "sysfs", "/sys", "sysfs", MS_REMOUNT | MS_RDONLY, ""),
+            0
+        );
+        assert_eq!(g.mkdir("/sys/x", 0o755), -EROFS);
+        g.exit(0);
+    });
+}
+
+/// openat2's rules hold across the walk's handovers between the VFS and a generated file
+/// system: one of each that crosses.
+#[test]
+fn openat2s_rules_cross_into_proc() {
+    const NO_XDEV: u64 = 0x01;
+    const NO_MAGICLINKS: u64 = 0x02;
+    const NO_SYMLINKS: u64 = 0x04;
+    const BENEATH: u64 = 0x08;
+    const IN_ROOT: u64 = 0x10;
+    run(|g| {
+        let comm = read(g, -100, "/proc/self/comm").unwrap();
+        let pid = g.syscall(Sysno::getpid, &[]);
+        let root = g.open("/", O_RDONLY | O_DIRECTORY);
+        let proc = g.open("/proc", O_RDONLY | O_DIRECTORY);
+        let ok = |r: i64| assert!(r >= 0, "{r}");
+        // NO_XDEV: into proc, out of it, and into a mount on one of its directories.
+        assert_eq!(openat2(g, root, "proc/self/comm", NO_XDEV), -EXDEV);
+        ok(openat2(g, root, "etc/hostname", NO_XDEV));
+        ok(openat2(g, proc, "self/comm", NO_XDEV));
+        assert_eq!(openat2(g, proc, "../etc/hostname", NO_XDEV), -EXDEV);
+        assert_eq!(mount(g, "x", "/proc/sys", "tmpfs", 0, ""), 0);
+        assert_eq!(write_file(g, "/proc/sys/f", ""), 0);
+        assert_eq!(openat2(g, proc, "sys/f", NO_XDEV), -EXDEV);
+        ok(openat2(g, proc, "sys/f", BENEATH));
+        assert_eq!(openat2(g, proc, "sys/../../etc", BENEATH), -EXDEV);
+        // BENEATH: no magic link, in the middle or last; not out by `..`.
+        ok(openat2(g, proc, "self/comm", BENEATH));
+        assert_eq!(openat2(g, proc, "self/cwd/etc", BENEATH), -EXDEV);
+        assert_eq!(openat2(g, proc, "self/cwd", BENEATH), -EXDEV);
+        assert_eq!(openat2(g, proc, "..", BENEATH), -EXDEV);
+        // IN_ROOT: `/` and `..` stay at the descriptor's directory, inside proc.
+        let f = openat2(g, proc, "/self/comm", IN_ROOT);
+        ok(f);
+        assert_eq!(String::from_utf8(g.read_vec(f, 64)).unwrap(), comm);
+        ok(openat2(g, proc, "../../self/comm", IN_ROOT));
+        let own = g.open("/proc/self", O_RDONLY | O_DIRECTORY);
+        assert_eq!(openat2(g, own, "../../etc/hostname", IN_ROOT), -ENOENT);
+        ok(openat2(g, own, "../../comm", IN_ROOT));
+        // NO_SYMLINKS: proc's `self` is a symlink.
+        assert_eq!(openat2(g, root, "proc/self/comm", NO_SYMLINKS), -ELOOP);
+        ok(openat2(g, root, &format!("proc/{pid}/comm"), NO_SYMLINKS));
+        // NO_MAGICLINKS: a symlink of the VFS that leads to one, in the middle or last.
+        assert_eq!(g.symlink("/proc/self/cwd", "/data/c"), 0);
+        ok(g.open("/data/c/etc/hostname", O_RDONLY));
+        assert_eq!(
+            openat2(g, root, "data/c/etc/hostname", NO_MAGICLINKS),
+            -ELOOP
+        );
+        assert_eq!(openat2(g, root, "data/c", NO_MAGICLINKS), -ELOOP);
+        ok(openat2(g, root, "data/c", 0));
+        g.exit(0);
+    });
+}
+
+/// The walk counts every symlink it follows, in the VFS and in proc alike, against one
+/// bound of 40 (path_resolution(7)): proc's `self` is the 40th here, and one more is `ELOOP`.
+#[test]
+fn forty_links_in_all() {
+    run(|g| {
+        let comm = read(g, -100, "/proc/self/comm").unwrap();
+        for i in 1..40 {
+            assert_eq!(
+                g.symlink(&format!("/data/l{}", i + 1), &format!("/data/l{i}")),
+                0
+            );
+        }
+        assert_eq!(g.symlink("/proc/self/comm", "/data/l40"), 0);
+        assert_eq!(read(g, -100, "/data/l2"), Ok(comm));
+        assert_eq!(read(g, -100, "/data/l1"), Err(-ELOOP));
+        g.exit(0);
+    });
+}

@@ -37,7 +37,10 @@ pub enum FileKind {
     /// A `/proc` file: contents generated at open.
     Proc { data: std::rc::Rc<Vec<u8>> },
     /// A `/proc` directory (by normalised path).
-    ProcDir { path: Vec<u8> },
+    ProcDir {
+        mnt: crate::vfs::mounts::MntId,
+        path: Vec<u8>,
+    },
     /// An eventfd.
     EventFd(Rc<RefCell<crate::objects::eventfd::EventFd>>),
     /// A timerfd.
