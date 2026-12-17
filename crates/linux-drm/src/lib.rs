@@ -27,6 +27,7 @@
 //! * Vertical blanks on the embedder's clock: vblank `k` falls at
 //!   `t0 + ceil(k * den * 1e9 / num)` ns. Nothing ticks: the device asks for a deadline only
 //!   while something waits on it ([`Drm::next_deadline`]).
+//! * Its whole state as bytes and back, for a checkpoint ([`Drm::save`], [`Drm::load`]).
 //!
 //! # Where it is not Linux's
 //!
@@ -56,9 +57,12 @@
 mod atomic;
 mod kms;
 mod legacy;
+mod save;
 #[cfg(test)]
 mod tests;
 pub mod uapi;
+
+pub use save::LoadError;
 mod vblank;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -975,49 +979,15 @@ impl Drm {
     }
 }
 
-/// Checks the device's counts against a walk of everything (the laws call it).
+/// Checks the device's counts against a walk of everything, and that its state comes back
+/// from its bytes the same (the laws call it after every step).
 #[cfg(test)]
 impl Drm {
     pub(crate) fn audit(&self) {
-        let mut uses: BTreeMap<BufId, u32> = BTreeMap::new();
-        for f in self.files.values() {
-            assert_eq!(f.handles.len(), f.by_buf.len());
-            for (h, b) in &f.handles {
-                assert_eq!(f.by_buf.get(b), Some(h));
-                *uses.entry(*b).or_default() += 1;
-            }
-            assert!(f.fbs.iter().all(|id| self.fbs.contains_key(id)));
-            let bytes: usize = f.blobs.iter().map(|id| self.blobs[id].data.len()).sum();
-            assert_eq!(bytes, f.blob_bytes);
+        if let Err(e) = self.consistent() {
+            panic!("inconsistent: {e}");
         }
-        for (id, fb) in &self.fbs {
-            assert!(self.files[&fb.owner].fbs.contains(id));
-            *uses.entry(fb.buf).or_default() += 1;
-        }
-        for (id, b) in &self.blobs {
-            match b.owner {
-                Some(o) => assert!(self.files[&o].blobs.contains(id)),
-                None => assert_eq!(*id, self.state.mode_blob),
-            }
-        }
-        let shown = self.pending.iter().map(|p| p.view).chain([self.shown]);
-        let on_display: BTreeSet<BufId> = shown.flatten().map(|v| v.buf).collect();
-        for (id, b) in &self.buffers {
-            assert_eq!(b.uses, uses.get(id).copied().unwrap_or(0), "uses of {id}");
-            assert!(
-                b.uses > 0 || on_display.contains(id),
-                "{id} held for nothing"
-            );
-            if let Some(m) = b.map {
-                assert_eq!(self.maps.get(&m), Some(id));
-            }
-        }
-        assert_eq!(
-            self.maps.len(),
-            self.buffers.values().filter(|b| b.map.is_some()).count()
-        );
-        assert!(uses.keys().all(|b| self.buffers.contains_key(b)));
-        assert!(on_display.iter().all(|b| self.buffers.contains_key(b)));
+        assert_eq!(Drm::load(&self.save()).as_ref(), Ok(self));
     }
 }
 

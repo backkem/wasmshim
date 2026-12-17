@@ -1284,3 +1284,139 @@ fn the_legacy_calls_are_commits() {
     assert_eq!(w.drm.showing(), None);
     w.drm.audit();
 }
+
+/// A device that has made buffers, framebuffers, blobs and commits, with events queued and a
+/// flip to be shown.
+fn busy_world(seed: u64) -> World {
+    let mut g = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut w = World::new();
+    w.drm.open(2, Node::Render).unwrap();
+    let (h1, h2) = (w.dumb(MASTER), w.dumb(MASTER));
+    let (fb1, fb2) = (w.fb(MASTER, h1), w.fb(MASTER, h2));
+    let blob = w.mode_blob(MASTER);
+    w.commit(
+        MASTER,
+        fl::ALLOW_MODESET | fl::NONBLOCK,
+        &on_sets(fb1, blob),
+        0,
+    )
+    .unwrap();
+    for _ in 0..g.below(4) {
+        w.dumb(2);
+    }
+    w.call(MASTER, nr::MODE_MAP_DUMB, size::MAP_DUMB, &le32(&[h2]))
+        .unwrap();
+    w.now += g.below(40_000_000);
+    w.drm.expire(w.now);
+    let fb = if g.below(2) == 0 { fb2 } else { fb1 };
+    let flip = [(PLANE, p::FB_ID, u64::from(fb))];
+    let _ = w.commit(MASTER, fl::NONBLOCK | fl::PAGE_FLIP_EVENT, &flip, seed);
+    w
+}
+
+/// Bytes the device saved load as the same device, and any other bytes are refused or load as
+/// a device that saves them back unchanged (one encoding a state) and passes every check.
+#[test]
+fn law_saved_bytes_load_as_they_were_and_others_are_refused() {
+    for seed in 1..40u64 {
+        let w = busy_world(seed);
+        let bytes = w.drm.save();
+        assert_eq!(Drm::load(&bytes).as_ref(), Ok(&w.drm));
+        let mut g = Rng(seed | 1);
+        for _ in 0..200 {
+            let mut b = bytes.clone();
+            match g.below(3) {
+                0 => {
+                    let i = g.below(b.len() as u64) as usize;
+                    b[i] ^= 1 << g.below(8);
+                }
+                1 => b.truncate(g.below(b.len() as u64) as usize),
+                _ => b.push(g.next() as u8),
+            }
+            if let Ok(d) = Drm::load(&b) {
+                assert_eq!(d.save(), b);
+                d.audit();
+            }
+        }
+    }
+}
+
+/// Loading refuses a state the device cannot be in, though its bytes are well formed.
+#[test]
+fn states_the_device_cannot_be_in_are_refused() {
+    let w = busy_world(3);
+    let fb = *w.drm.fbs.keys().next().unwrap();
+    let file = *w.drm.files.keys().next().unwrap();
+    type Break = fn(&mut Drm, u32, u64);
+    let breaks: [(&str, Break); 7] = [
+        ("a framebuffer", |d, fb, _| {
+            d.fbs.get_mut(&fb).unwrap().pitch = 1 << 30;
+        }),
+        ("a framebuffer", |d, fb, _| {
+            d.fbs.get_mut(&fb).unwrap().format = 0x2020_2020;
+        }),
+        ("an event", |d, _, f| {
+            let e = d.files.get_mut(&f).unwrap().events.front_mut().unwrap();
+            e.bytes[0] = 9;
+        }),
+        ("the commits to show", |d, _, _| {
+            let p = d.pending.front().copied().unwrap();
+            d.pending.push_back(p);
+        }),
+        ("the modesetting state", |d, _, _| d.state.crtc_w += 1),
+        ("the modesetting state", |d, _, _| d.state.mode_blob = 9999),
+        ("a wait", |d, _, f| {
+            d.waiters.insert(
+                9,
+                crate::Waiter {
+                    file: f + 100,
+                    pc: 0,
+                    arg: 0,
+                    until: 0,
+                    kind: crate::WaitKind::Commit {
+                        nr: nr::MODE_ATOMIC,
+                    },
+                },
+            );
+        }),
+    ];
+    for (what, f) in breaks {
+        let mut d = w.drm.clone();
+        f(&mut d, fb, file);
+        assert_eq!(
+            Drm::load(&d.save()),
+            Err(crate::LoadError::Malformed(what)),
+            "{what}"
+        );
+    }
+    let mut b = w.drm.save();
+    b[0] = 2;
+    assert_eq!(Drm::load(&b), Err(crate::LoadError::Version(2)));
+}
+
+/// A blocking commit's note goes with the state: its call run again after a load only waits,
+/// and answers at its vblank, the commit made once.
+#[test]
+fn a_blocking_commit_waits_on_across_a_load() {
+    let mut w = World::new();
+    let h = w.dumb(MASTER);
+    let fb = w.fb(MASTER, h);
+    let blob = w.mode_blob(MASTER);
+    let on = on_sets(fb, blob);
+    let wait = Outcome::Block {
+        until: 16_666_667,
+        signal: OnSignal::Wait,
+    };
+    assert_eq!(w.commit(MASTER, fl::ALLOW_MODESET, &on, 0), Ok(wait));
+    w.drm = Drm::load(&w.drm.save()).unwrap();
+    w.now = 9;
+    assert_eq!(w.commit(MASTER, fl::ALLOW_MODESET, &on, 0), Ok(wait));
+    w.drm = Drm::load(&w.drm.save()).unwrap();
+    w.now = 16_666_667;
+    assert_eq!(
+        w.commit(MASTER, fl::ALLOW_MODESET, &on, 0),
+        Ok(Outcome::Done(0))
+    );
+    assert_eq!(w.drm.pending.len(), 1);
+    assert_eq!(w.env.fences.len(), 0);
+}
