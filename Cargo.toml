@@ -26,6 +26,7 @@ wasmshim-linux-abi = { path = "crates/linux-abi" }
 wasmshim-linux-elf = { path = "crates/linux-elf" }
 wasmshim-linux = { path = "crates/linux-personality" }
 wasmshim-linux-binder = { path = "crates/linux-binder" }
+wasmshim-linux-ext4 = { path = "crates/linux-ext4" }
 wasmshim-linux-selinux = { path = "crates/linux-selinux" }
 wasmshim-linux-capability = { path = "crates/linux-capability" }
 wasmshim-linux-seccomp = { path = "crates/linux-seccomp" }

@@ -5,3 +5,4 @@
 *.pcapng binary
 *.tgz binary
 *.tar binary
+*.blocks binary

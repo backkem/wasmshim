@@ -1621,6 +1621,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmshim-linux-ext4"
+version = "0.0.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "wasmshim-linux-image"
 version = "0.0.0"
 dependencies = [
