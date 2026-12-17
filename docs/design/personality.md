@@ -63,7 +63,8 @@ bounds the mounts in the tree: a mount past it is `ENOSPC`; root writes it as a 
 of at least 1 (`EINVAL` otherwise), and a checkpoint keeps it.
 
 `mount(2)` ([`syscall/mount.rs`](../../crates/linux-personality/src/syscall/mount.rs)) mounts
-`tmpfs`, `proc`, `sysfs` and `devpts` on a directory, as root. The target is looked up first
+`tmpfs`, `proc`, `sysfs` and `devpts` on a directory, and with their features `selinuxfs`
+([selinux.md](selinux.md#selinuxfs)) and `binder` ([binder.md](binder.md)), as root. The target is looked up first
 (its `ENOENT` and the like come before all else), then `EPERM` for another user, then the
 flags; a new mount with no type is `EINVAL`, one of a type there is none of `ENODEV`; every inode belongs to one superblock, whose device number `stat`
 reports. A tmpfs takes tmpfs(5)'s `size` (with a suffix or a share of `MemTotal`), `nr_inodes`,
@@ -283,8 +284,8 @@ and the same for the life of the machine (a checkpoint keeps it); `sys/kernel/ra
 new one at each open. A machine that opens neither draws no entropy for them, so its runs are
 those it had before they existed.
 [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA
-node, transparent huge page settings. With the `selinux` feature, `/sys/fs/selinux` (selinuxfs, once
-mounted) and each process's `attr/` are SELinux's ([selinux.md](selinux.md)).
+node, transparent huge page settings. With the `selinux` feature, selinuxfs (a generated type of its own, mounted at
+`/sys/fs/selinux`) and each process's `attr/` are SELinux's ([selinux.md](selinux.md)).
 
 `/proc` and `/sys` are not in the VFS. One walk ([`walk.rs`](../../crates/linux-personality/src/walk.rs))
 goes through both: at a proc or sysfs mount it goes on in the generator, standing at that mount

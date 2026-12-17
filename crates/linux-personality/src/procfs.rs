@@ -384,9 +384,16 @@ impl Kernel {
         wall_ns: u64,
     ) -> Result<ProcNode, Errno> {
         let text = std::str::from_utf8(path).map_err(|_| Errno::ENOENT)?;
-        if text.split('/').find(|c| !c.is_empty()) == Some("sys") {
+        let first = text.split('/').find(|c| !c.is_empty());
+        // selinuxfs, under its own key: what a selinuxfs mount shows.
+        #[cfg(feature = "selinux")]
+        if first == Some("selinuxfs") {
+            let rest: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).skip(1).collect();
+            return self.sel_lookup(&rest);
+        }
+        if first == Some("sys") {
             let parts: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).skip(1).collect();
-            // `/sys/fs/selinux`, made when SELinux is on; selinuxfs fills it once mounted.
+            // `/sys/fs/selinux`, made empty when SELinux is on: where selinuxfs is mounted.
             #[cfg(feature = "selinux")]
             match parts.as_slice() {
                 ["fs"] => {
@@ -396,7 +403,8 @@ impl Kernel {
                     }
                     return Ok(node);
                 }
-                ["fs", "selinux", rest @ ..] => return self.sel_lookup(rest),
+                ["fs", "selinux"] => return Ok(ProcNode::Dir(Vec::new())),
+                ["fs", "selinux", ..] => return Err(Errno::ENOENT),
                 _ => {}
             }
             return crate::sysfs::lookup(&parts);

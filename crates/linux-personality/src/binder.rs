@@ -31,7 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use wasmshim_linux_abi::Errno;
-use wasmshim_linux_abi::consts::{at, mode, open, prot};
+use wasmshim_linux_abi::consts::{mode, open, prot};
 use wasmshim_linux_abi::structs::Timespec;
 use wasmshim_linux_binder::{Area, Binder, Caller, Env, Fault, Outcome, uapi};
 
@@ -39,9 +39,7 @@ use crate::fd::{FileKind, FileRef};
 use crate::kernel::{Kernel, Tid, WaitKey};
 use crate::mm::{AddressSpace, VmaKind};
 use crate::shm::MemRef;
-use crate::uaccess::{read_bytes, read_cstr_max, untagged_addr, write_bytes};
-#[cfg(feature = "selinux")]
-use crate::vfs::Loc;
+use crate::uaccess::{read_bytes, untagged_addr, write_bytes};
 use crate::vfs::{Device, FileData, Ino, Node};
 
 /// The major number of binderfs's devices. Linux allocates it at boot; this is a fixed
@@ -57,15 +55,6 @@ const DEFAULT_DEVICES: [&[u8]; 3] = [b"binder", b"hwbinder", b"vndbinder"];
 
 /// `BINDERFS_MAX_MINOR`: the most devices, and the largest `max=`.
 const MAX_MINOR: u32 = 1 << 20;
-
-/// `mount(2)` flags that change an existing mount rather than make one: not supported.
-const MS_CHANGE: u64 = 32 /* MS_REMOUNT */
-    | 4096 /* MS_BIND */
-    | 8192 /* MS_MOVE */
-    | (1 << 17) /* MS_UNBINDABLE */
-    | (1 << 18) /* MS_PRIVATE */
-    | (1 << 19) /* MS_SLAVE */
-    | (1 << 20) /* MS_SHARED */;
 
 /// A process's buffer area: the memory object its mapping of the device shows.
 #[derive(Clone)]
@@ -198,6 +187,13 @@ impl Env for KEnv<'_> {
     }
 }
 
+/// binderfs's `max=`: at most [`MAX_MINOR`] devices (`EINVAL` past it).
+pub(crate) fn binderfs_max(v: &[u8]) -> Result<u32, Errno> {
+    parse_uint(v)
+        .filter(|&n| n <= MAX_MINOR)
+        .ok_or(Errno::EINVAL)
+}
+
 /// `max=`'s number as `kstrtouint` with base 0 reads it: `0x` hexadecimal, a leading `0`
 /// octal, else decimal.
 fn parse_uint(s: &[u8]) -> Option<u32> {
@@ -248,66 +244,36 @@ impl Kernel {
         Some(r)
     }
 
-    /// `mount(2)`: binderfs, the one file system type that can be mounted.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn binderfs_mount(
+    /// A new binderfs superblock, whose root is `root`: its `binder-control`, its default
+    /// devices and `features` (`binderfs_fill_super`). `ENOSPC` if `max` holds fewer devices
+    /// than the defaults.
+    pub(crate) fn binderfs_new(
         &mut self,
-        tid: Tid,
-        _source: u64,
-        target: u64,
-        fstype: u64,
-        flags: u64,
-        data: u64,
+        root: Ino,
+        max: Option<u32>,
+        stats: bool,
         now: Timespec,
-    ) -> Result<u64, Errno> {
-        let fstype = {
-            let mm = self.mm(tid);
-            let mm = mm.borrow();
-            read_cstr_max(mm.mem.as_ref(), fstype, 4096)?
-        };
-        if fstype != b"binder" || flags & MS_CHANGE != 0 {
-            return Err(Errno::ENOSYS);
-        }
-        if self.creds(tid).euid != 0 {
-            return Err(Errno::EPERM);
-        }
-        let data = if data == 0 {
-            Vec::new()
-        } else {
-            let mm = self.mm(tid);
-            let mm = mm.borrow();
-            read_cstr_max(mm.mem.as_ref(), data, 4096)?
-        };
-        let (mut max, mut stats) = (MAX_MINOR, false);
-        for opt in data.split(|&b| b == b',').filter(|o| !o.is_empty()) {
-            let (key, value) = match opt.iter().position(|&b| b == b'=') {
-                Some(i) => (&opt[..i], Some(&opt[i + 1..])),
-                None => (opt, None),
-            };
-            match (key, value) {
-                (b"max", Some(v)) => {
-                    max = parse_uint(v)
-                        .filter(|&n| n <= MAX_MINOR)
-                        .ok_or(Errno::EINVAL)?;
-                }
-                (b"stats", Some(b"global")) => stats = true,
-                _ => return Err(Errno::EINVAL),
-            }
-        }
-        let dir = self
-            .lookup_at(tid, at::AT_FDCWD as i64 as u64, target, 0)?
-            .ok_or(Errno::ENOENT)?
-            .ino;
-        match &self.vfs.inode(dir).node {
-            Node::Dir(entries) if entries.is_empty() => {}
-            Node::Dir(_) => return Err(Errno::EBUSY),
-            _ => return Err(Errno::ENOTDIR),
-        }
+    ) -> Result<(), Errno> {
+        let max = max.unwrap_or(MAX_MINOR);
         if (max as usize) < DEFAULT_DEVICES.len() {
             return Err(Errno::ENOSPC);
         }
-        self.binderfs_fill(dir, max, stats, now)?;
-        Ok(0)
+        self.binderfs_fill(root, max, stats, now)
+    }
+
+    /// A remount's `max=` for the instance whose root is `root`.
+    pub(crate) fn binderfs_set_max(&mut self, root: Ino, max: Option<u32>) {
+        for inst in self.binder.instances.values_mut() {
+            if inst.root == root {
+                inst.max = max.unwrap_or(MAX_MINOR);
+            }
+        }
+    }
+
+    /// Forgets the instances whose superblock was freed (its root gone).
+    pub(crate) fn binderfs_forget_freed(&mut self) {
+        let vfs = &self.vfs;
+        self.binder.instances.retain(|_, i| vfs.exists(i.root));
     }
 
     /// `binderfs_fill_super`: the instance's nodes in `root`.
@@ -717,18 +683,26 @@ impl Kernel {
     /// what Linux's `genfscon binder` lines match.
     #[cfg(feature = "selinux")]
     pub(crate) fn binderfs_path(&self, ino: Ino) -> Option<Vec<u8>> {
-        if self.binder.instances.is_empty() {
+        use crate::vfs::mounts::FsKind;
+        if !self.vfs.exists(ino) {
             return None;
         }
-        let p = self.vfs.path_of(Loc::root_fs(ino));
-        self.binder.instances.values().find_map(|i| {
-            let root = self.vfs.path_of(Loc::root_fs(i.root));
-            let rest = p.strip_prefix(root.as_slice())?;
-            match rest.first() {
-                None => Some(b"/".to_vec()),
-                Some(b'/') => Some(rest.to_vec()),
-                Some(_) => None,
-            }
-        })
+        let sb = self.vfs.inode(ino).sb;
+        if self.vfs.mounts.sbs.get(&sb)?.kind != FsKind::Binderfs {
+            return None;
+        }
+        // Up through its directories to the superblock's root, which is its own parent.
+        let mut names = Vec::new();
+        let mut at = ino;
+        while let Some((parent, name)) = self.vfs.name_in_parent(at) {
+            names.push(name);
+            at = parent;
+        }
+        let mut path = Vec::new();
+        for name in names.iter().rev() {
+            path.push(b'/');
+            path.extend_from_slice(name);
+        }
+        Some(if path.is_empty() { b"/".to_vec() } else { path })
     }
 }

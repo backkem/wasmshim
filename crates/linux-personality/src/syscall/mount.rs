@@ -175,6 +175,12 @@ fn parse_options(opts: &mut SbOpts, data: &[u8], fresh: bool) -> Result<(), Errn
             }
             // Every devpts mount is the one instance here, as `newinstance` would not make it.
             (SbOpts::Devpts { .. }, b"newinstance", None) => {}
+            #[cfg(feature = "binder")]
+            (SbOpts::Binderfs { max, .. }, b"max", Some(v)) => {
+                *max = Some(crate::binder::binderfs_max(v)?);
+            }
+            // Whether it shows the statistics is fixed when it is made.
+            (SbOpts::Binderfs { stats, .. }, b"stats", Some(b"global")) if fresh => *stats = true,
             _ => return Err(Errno::EINVAL),
         }
     }
@@ -254,6 +260,8 @@ impl Kernel {
                 self.vfs.free_superblock(sb);
             }
         }
+        #[cfg(feature = "binder")]
+        self.binderfs_forget_freed();
     }
 
     /// The directory `mount(2)`'s `target` names. In a generated file system it must be a
@@ -349,15 +357,6 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let ty = read(self, fstype)?;
-        #[cfg(feature = "selinux")]
-        if ty == b"selinuxfs" {
-            let path = self.read_path_arg(tid, target)?;
-            return self.sel_mount(tid, &path);
-        }
-        #[cfg(feature = "binder")]
-        if ty == b"binder" {
-            return self.binderfs_mount(tid, source, target, fstype, flags, data, now);
-        }
         let source = read(self, source)?;
         let kind = FsKind::by_name(&ty).ok_or(Errno::ENODEV)?;
         let data = read(self, data)?;
@@ -384,11 +383,15 @@ impl Kernel {
                 ptmxmode: 0o000,
                 gid: None,
             },
+            FsKind::Binderfs => SbOpts::Binderfs {
+                max: None,
+                stats: false,
+            },
             _ => SbOpts::None,
         };
-        // A shared instance (sysfs, devpts) takes no options from a second mount.
+        // A shared instance (sysfs, devpts, selinuxfs) takes no options from a second mount.
         let shared = match kind {
-            FsKind::Sysfs | FsKind::Devpts => self
+            FsKind::Sysfs | FsKind::Devpts | FsKind::Selinuxfs => self
                 .vfs
                 .mounts
                 .sbs
@@ -410,8 +413,11 @@ impl Kernel {
                 } else {
                     mode
                 };
-                self.vfs
-                    .new_superblock(kind, None, ro, opts, (mode, uid, gid), now)
+                let made =
+                    self.vfs
+                        .new_superblock(kind, None, ro, opts.clone(), (mode, uid, gid), now);
+                self.fill_superblock(kind, made, &opts, now)?;
+                made
             }
         };
         let mnt = match at {
@@ -424,6 +430,35 @@ impl Kernel {
         };
         self.vfs.mounts.set_source(mnt, &source);
         Ok(0)
+    }
+
+    /// What a new superblock of `kind` holds from the start: binderfs's devices; selinuxfs
+    /// marks SELinux's state as one a checkpoint keeps. On failure the superblock is freed.
+    fn fill_superblock(
+        &mut self,
+        kind: FsKind,
+        (sb, root): (crate::vfs::mounts::SbId, crate::vfs::Ino),
+        opts: &SbOpts,
+        now: Timespec,
+    ) -> Result<(), Errno> {
+        let _ = (sb, root, opts, now);
+        match kind {
+            #[cfg(feature = "binder")]
+            FsKind::Binderfs => {
+                let &SbOpts::Binderfs { max, stats } = opts else {
+                    return Ok(());
+                };
+                if let Err(e) = self.binderfs_new(root, max, stats, now) {
+                    self.vfs.free_superblock(sb);
+                    self.binderfs_forget_freed();
+                    return Err(e);
+                }
+            }
+            #[cfg(feature = "selinux")]
+            FsKind::Selinuxfs => self.selinux.mounted = true,
+            _ => {}
+        }
+        Ok(())
     }
 
     /// `MS_REMOUNT`: the flags of the mount at `target` (with `MS_BIND`), or those of its
@@ -468,6 +503,10 @@ impl Kernel {
                 if (nr_inodes != 0 && used.inodes > nr_inodes) || (size != 0 && bytes > size) {
                     return Err(Errno::EINVAL);
                 }
+            }
+            #[cfg(feature = "binder")]
+            if let SbOpts::Binderfs { max, .. } = opts {
+                self.binderfs_set_max(sb.root, max);
             }
             if let Some(s) = self.vfs.mounts.sb_mut(m.sb) {
                 s.ro = ro;

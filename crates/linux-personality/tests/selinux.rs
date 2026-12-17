@@ -30,7 +30,6 @@ use wasmshim_linux_selinux::testing::{base, write};
 const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 const EACCES: i64 = -13;
-const EBUSY: i64 = -16;
 const EINVAL: i64 = -22;
 const EPERM: i64 = -1;
 const EFBIG: i64 = -27;
@@ -223,6 +222,9 @@ fn label(g: &mut Guest, path: &str, context: &str) {
 }
 
 #[test]
+/// selinuxfs is a type of the mount table: mounted anywhere, one instance whatever mounts it,
+/// listed in `/proc/self/mounts`; `/sys/fs/selinux` is sysfs's empty directory until then,
+/// and stays so in another sysfs mount.
 fn selinuxfs_is_found_by_its_magic_once_mounted() {
     run(|g| {
         let (r, st) = g.stat("/sys/fs/selinux");
@@ -233,9 +235,22 @@ fn selinuxfs_is_found_by_its_magic_once_mounted() {
             "sysfs's, until mounted"
         );
         assert!(g.open("/sys/fs/selinux/enforce", O_RDONLY) < 0);
-        assert_eq!(mount_selinuxfs(g, "/proc"), EINVAL);
         assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), 0);
-        assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), EBUSY);
+        assert_eq!(g.mkdir("/data/s", 0o755), 0);
+        assert_eq!(mount_selinuxfs(g, "/data/s"), 0);
+        assert_eq!(read_all(g, "/data/s/policyvers"), b"33");
+        let mounts = String::from_utf8(read_all(g, "/proc/self/mounts")).unwrap();
+        assert!(
+            mounts.contains("selinuxfs /sys/fs/selinux selinuxfs rw,relatime 0 0\n")
+                && mounts.contains("selinuxfs /data/s selinuxfs rw,relatime 0 0\n"),
+            "{mounts}"
+        );
+        assert_eq!(g.mkdir("/data/sys", 0o755), 0);
+        let (sys, ty) = (g.cstr("sysfs"), g.cstr("sysfs"));
+        let at = g.cstr("/data/sys");
+        assert_eq!(g.syscall(Sysno::mount, &[sys, at, ty, 0, 0]), 0);
+        assert!(g.open("/data/sys/fs/selinux/enforce", O_RDONLY) < 0);
+        assert_eq!(magic(g, "/data/sys/fs/selinux"), SYSFS_MAGIC);
         assert_eq!(magic(g, "/sys/fs/selinux"), SELINUX_MAGIC);
         assert_eq!(magic(g, "/sys/fs/selinux/enforce"), SELINUX_MAGIC);
         assert_eq!(magic(g, "/sys"), SYSFS_MAGIC);

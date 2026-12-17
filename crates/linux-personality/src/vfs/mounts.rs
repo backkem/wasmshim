@@ -71,6 +71,10 @@ pub enum FsKind {
     Tmpfs,
     /// `devpts`: the pseudoterminals' nodes (one instance, whatever mounts it).
     Devpts,
+    /// `selinuxfs`: SELinux's interface, generated (one instance, whatever mounts it).
+    Selinuxfs,
+    /// `binder`: binderfs, a set of binder devices of its own for each mount.
+    Binderfs,
 }
 
 impl FsKind {
@@ -80,7 +84,9 @@ impl FsKind {
         match self {
             Self::Proc => Some(b"/proc"),
             Self::Sysfs => Some(b"/sys"),
-            Self::Rootfs | Self::Tmpfs | Self::Devpts => None,
+            // A key of its own: sysfs's `fs/selinux` is an empty directory, mounted on or not.
+            Self::Selinuxfs => Some(b"/selinuxfs"),
+            Self::Rootfs | Self::Tmpfs | Self::Devpts | Self::Binderfs => None,
         }
     }
 
@@ -92,6 +98,8 @@ impl FsKind {
             Self::Sysfs => "sysfs",
             Self::Tmpfs => "tmpfs",
             Self::Devpts => "devpts",
+            Self::Selinuxfs => "selinuxfs",
+            Self::Binderfs => "binder",
         }
     }
 
@@ -102,6 +110,10 @@ impl FsKind {
             b"sysfs" => Self::Sysfs,
             b"tmpfs" => Self::Tmpfs,
             b"devpts" => Self::Devpts,
+            #[cfg(feature = "selinux")]
+            b"selinuxfs" => Self::Selinuxfs,
+            #[cfg(feature = "binder")]
+            b"binder" => Self::Binderfs,
             _ => return None,
         })
     }
@@ -113,6 +125,8 @@ impl FsKind {
             Self::Sysfs => 2,
             Self::Tmpfs => 3,
             Self::Devpts => 4,
+            Self::Selinuxfs => 5,
+            Self::Binderfs => 6,
         }
     }
 
@@ -123,6 +137,8 @@ impl FsKind {
             2 => Self::Sysfs,
             3 => Self::Tmpfs,
             4 => Self::Devpts,
+            5 => Self::Selinuxfs,
+            6 => Self::Binderfs,
             _ => return None,
         })
     }
@@ -207,6 +223,9 @@ pub enum SbOpts {
         ptmxmode: u32,
         gid: Option<u32>,
     },
+    /// binderfs: the most binder devices it holds (`max`, if named) and whether it shows the
+    /// driver's statistics (`stats=global`).
+    Binderfs { max: Option<u32>, stats: bool },
 }
 
 /// A file system instance.
@@ -828,6 +847,11 @@ impl SbOpts {
                 ptmxmode.save(w);
                 gid.save(w);
             }
+            Self::Binderfs { max, stats } => {
+                4u8.save(w);
+                max.save(w);
+                stats.save(w);
+            }
         }
     }
 
@@ -849,6 +873,10 @@ impl SbOpts {
                 mode: Ckpt::load(r)?,
                 ptmxmode: Ckpt::load(r)?,
                 gid: Ckpt::load(r)?,
+            },
+            4 => Self::Binderfs {
+                max: Ckpt::load(r)?,
+                stats: Ckpt::load(r)?,
             },
             _ => return Err(CkptError::new("bad superblock options")),
         })
@@ -1130,6 +1158,16 @@ fn type_opts(out: &mut Vec<u8>, opts: &SbOpts) {
                 s += &format!(",gid={gid}");
             }
             s + &format!(",mode={mode:03o},ptmxmode={ptmxmode:03o}")
+        }
+        SbOpts::Binderfs { max, stats } => {
+            let mut s = String::new();
+            if let Some(max) = max {
+                s += &format!(",max={max}");
+            }
+            if stats {
+                s += ",stats=global";
+            }
+            s
         }
     };
     out.extend_from_slice(s.as_bytes());

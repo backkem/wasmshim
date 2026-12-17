@@ -23,6 +23,9 @@ const TMPFS_MAGIC: u64 = 0x0102_1994;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
+/// statfs(2)'s `f_type` of selinuxfs and binderfs.
+const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
+const BINDERFS_SUPER_MAGIC: u64 = 0x6c6f_6f70;
 /// `ST_VALID`: `f_flags` holds the mount's flags (statfs(2)).
 const ST_VALID: u64 = 0x20;
 
@@ -1575,6 +1578,8 @@ impl Kernel {
             (FsKind::Proc, _) => none(PROC_SUPER_MAGIC),
             (FsKind::Sysfs, _) => none(SYSFS_MAGIC),
             (FsKind::Devpts, _) => none(DEVPTS_SUPER_MAGIC),
+            (FsKind::Selinuxfs, _) => none(SELINUX_MAGIC),
+            (FsKind::Binderfs, _) => none(BINDERFS_SUPER_MAGIC),
             _ => FsStat {
                 magic: TMPFS_MAGIC,
                 blocks: 1 << 20,
@@ -1592,7 +1597,7 @@ impl Kernel {
         let fs = match self.found_at(tid, at::AT_FDCWD as u64, path, 0)? {
             Found::Gen(g) => {
                 self.proc_stat(tid, &g, true)?;
-                self.gen_fs_stat(&g)
+                self.fs_stat(g.mnt)
             }
             Found::Loc(at) => self.fs_stat(at.mnt),
             Found::Desc => self.fs_stat(crate::vfs::mounts::ROOT_MNT),
@@ -1603,34 +1608,19 @@ impl Kernel {
     pub(super) fn sys_fstatfs(&mut self, tid: Tid, fd: u64, buf: u64) -> SysResult {
         let file = self.file(tid, fd)?;
         let fs = match &file.borrow().kind {
-            FileKind::ProcDir { mnt, path } => self.gen_fs_stat(&GenLoc {
-                mnt: *mnt,
-                key: path.clone(),
-            }),
-            FileKind::Proc { mnt, .. } | FileKind::Inode { mnt, .. } => self.fs_stat(*mnt),
+            FileKind::ProcDir { mnt, .. }
+            | FileKind::Proc { mnt, .. }
+            | FileKind::Inode { mnt, .. } => self.fs_stat(*mnt),
             #[cfg(feature = "selinux")]
             FileKind::Selinux(s) if !matches!(s.node, crate::selinux::SelNode::Attr { .. }) => {
                 FsStat {
-                    magic: crate::selinux::SELINUX_MAGIC,
+                    magic: SELINUX_MAGIC,
                     ..FsStat::default()
                 }
             }
             _ => self.fs_stat(crate::vfs::mounts::ROOT_MNT),
         };
         self.put_statfs(tid, buf, &fs)
-    }
-
-    /// What `statfs` says of a generated directory: selinuxfs's magic under it (libselinux
-    /// finds selinuxfs so), otherwise its mount's file system's.
-    fn gen_fs_stat(&self, g: &GenLoc) -> FsStat {
-        #[cfg(feature = "selinux")]
-        if self.sel_is_fs(&g.key) {
-            return FsStat {
-                magic: crate::selinux::SELINUX_MAGIC,
-                ..self.fs_stat(g.mnt)
-            };
-        }
-        self.fs_stat(g.mnt)
     }
 
     pub(super) fn sys_readlinkat(

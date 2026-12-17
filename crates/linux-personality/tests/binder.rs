@@ -200,8 +200,22 @@ fn binderfs_mounts_with_its_devices_and_features() {
         // Three devices do not fit in two.
         assert_eq!(mount(g, "/mnt", "binder", Some("max=2")), ENOSPC);
         assert_eq!(mount(g, "/dev/null", "binder", None), ENOTDIR);
-        assert_eq!(mount(g, "/etc", "binder", None), EBUSY);
         binderfs(g);
+        // Each mount is an instance of its own, over whatever the directory held.
+        assert_eq!(mount(g, "/etc", "binder", Some("max=4")), 0);
+        assert!(g.open("/etc/hostname", O_RDONLY) < 0);
+        assert!(g.open("/etc/binder", O_RDONLY) >= 0);
+        let fd = g.open("/proc/self/mounts", O_RDONLY);
+        let mounts = String::from_utf8(g.read_vec(fd, 1 << 16)).unwrap();
+        g.close(fd);
+        assert!(
+            mounts.contains("binder /dev/binderfs binder rw,relatime,stats=global 0 0\n")
+                && mounts.contains("binder /etc binder rw,relatime,max=4 0 0\n"),
+            "{mounts}"
+        );
+        let at = g.cstr("/etc");
+        assert_eq!(g.syscall(Sysno::umount2, &[at, 2]), 0);
+        assert!(g.open("/etc/hostname", O_RDONLY) >= 0);
         let dir = g.open("/dev/binderfs", O_RDONLY);
         let mut names: Vec<String> = g.list_dir(dir).into_iter().map(|(n, _)| n).collect();
         names.retain(|n| n != "." && n != "..");

@@ -51,9 +51,11 @@ kernel around it.
 
 ### selinuxfs
 
-`/sys/fs/selinux` exists, empty, with the feature. `mount -t selinuxfs` by root fills it: once,
-and only there, since there are no mount points (`EINVAL` elsewhere, `EBUSY` a second time).
-`statfs` under it then answers `SELINUX_MAGIC`, which is how libselinux finds it.
+selinuxfs is a type of the mount table ([personality.md](personality.md)), one instance
+whatever mounts it, mounted by root where it is asked to be, and listed in `/proc/self/mounts`.
+`/sys/fs/selinux` is sysfs's empty directory with the feature, where Android's `init` mounts it;
+it stays empty in a sysfs mounted elsewhere. `statfs` on a selinuxfs mount answers
+`SELINUX_MAGIC` (statfs(2)), which is how libselinux finds it.
 
 It is generated as `/proc` is. Its files:
 
@@ -260,7 +262,7 @@ context. The body then holds, after binder's section:
 
 - the security server: the policy's bytes, the booleans, `enforce`, each SID by its context and
   the cache;
-- whether selinuxfs is mounted;
+- whether selinuxfs was ever mounted (its mounts are the mount table's);
 - the audit serial;
 - each process's SIDs;
 - the status page, if it was made;

@@ -3,8 +3,9 @@
 //! The security server is `wasmshim-linux-selinux`'s state machine; this is the kernel around
 //! it, as Linux's `hooks.c`, `selinuxfs.c` and the parts of `avc.c` that log are:
 //!
-//! * **selinuxfs.** `/sys/fs/selinux` exists empty; `mount -t selinuxfs selinuxfs
-//!   /sys/fs/selinux` fills it, generated as `/proc` is, and `statfs` there answers
+//! * **selinuxfs.** A file system type of the mount table (one instance, whatever mounts it),
+//!   generated as `/proc` is under a key of its own; `/sys/fs/selinux` exists empty, where
+//!   `mount -t selinuxfs selinuxfs /sys/fs/selinux` puts it, and `statfs` there answers
 //!   `SELINUX_MAGIC`. It holds `load`, `enforce`, `status` (one page, mapped read-only, as
 //!   `selinux_status_open(3)` reads it), the transaction files `access`, `context`, `create`,
 //!   `member` and `relabel` (a write, then a read of the answer on the same description),
@@ -38,9 +39,6 @@ use crate::Host;
 use crate::kernel::{Kernel, Pid, Tid};
 use crate::shm::MemRef;
 use crate::vfs::Ino;
-
-/// `SELINUX_MAGIC`: what `statfs` says of selinuxfs.
-pub(crate) const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
 
 /// The binary policy version this kernel reads at most (`POLICYDB_VERSION_MAX`).
 const POLICYVERS: u32 = 33;
@@ -87,7 +85,7 @@ impl Default for TaskSids {
 #[derive(Default)]
 pub(crate) struct Selinux {
     pub server: Security,
-    /// Whether selinuxfs is mounted at `/sys/fs/selinux`.
+    /// Whether selinuxfs was ever mounted (a checkpoint then holds SELinux's state).
     pub mounted: bool,
     /// Each process's SIDs; a process missing here has the defaults (the kernel's context).
     pub tasks: BTreeMap<Pid, TaskSids>,
@@ -366,9 +364,8 @@ impl Kernel {
     /// and `/proc`'s by `genfscon`, a process's own `/proc/<pid>` by its context
     /// (`selinux_task_to_inode`).
     pub(crate) fn sel_generated_sid(&mut self, tid: Option<Tid>, path: &[u8], class: Class) -> Sid {
-        if let Some(rest) = path.strip_prefix(b"/sys/fs/selinux".as_slice())
+        if let Some(rest) = path.strip_prefix(b"/selinuxfs".as_slice())
             && (rest.is_empty() || rest[0] == b'/')
-            && self.selinux.mounted
         {
             return self.sel_genfs(b"selinuxfs", rest, class);
         }
@@ -547,47 +544,12 @@ impl Kernel {
         }
     }
 
-    // ---- mount and statfs ----
-
-    /// `mount -t selinuxfs` at `/sys/fs/selinux`, by `root`.
-    pub(crate) fn sel_mount(&mut self, tid: Tid, target: &[u8]) -> Result<u64, Errno> {
-        if self.creds(tid).euid != 0 {
-            return Err(Errno::EPERM);
-        }
-        let t: Vec<&[u8]> = target
-            .split(|&b| b == b'/')
-            .filter(|c| !c.is_empty())
-            .collect();
-        if t != [&b"sys"[..], b"fs", b"selinux"] {
-            // There are no mount points: selinuxfs is where Linux makes its directory.
-            return Err(Errno::EINVAL);
-        }
-        if self.selinux.mounted {
-            return Err(Errno::EBUSY);
-        }
-        self.selinux.mounted = true;
-        Ok(0)
-    }
-
-    /// Whether a path under `/proc` or `/sys` (normalised) is selinuxfs's.
-    pub(crate) fn sel_is_fs(&self, path: &[u8]) -> bool {
-        self.selinux.mounted
-            && (path == b"/sys/fs/selinux" || path.starts_with(b"/sys/fs/selinux/"))
-    }
-
     // ---- generated nodes ----
 
-    /// `/sys/fs/selinux/...`: `rest` the components after it.
+    /// What a selinuxfs mount shows: `rest` the components after its root.
     pub(crate) fn sel_lookup(&self, rest: &[&str]) -> Result<crate::procfs::ProcNode, Errno> {
         use crate::procfs::ProcNode;
         use wasmshim_linux_abi::consts::dtype::{DT_DIR, DT_REG};
-        if !self.selinux.mounted {
-            return if rest.is_empty() {
-                Ok(ProcNode::Dir(Vec::new()))
-            } else {
-                Err(Errno::ENOENT)
-            };
-        }
         let s = &self.selinux.server;
         let file = |b: Vec<u8>| Ok(ProcNode::File(b));
         let entries =
@@ -735,7 +697,7 @@ impl Kernel {
         let text = std::str::from_utf8(path).ok()?;
         let parts: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).collect();
         match parts.as_slice() {
-            ["sys", "fs", "selinux", name] if self.selinux.mounted => Some(match *name {
+            ["selinuxfs", name] => Some(match *name {
                 "load" => SelNode::Load,
                 "enforce" => SelNode::Enforce,
                 "access" => SelNode::Access,

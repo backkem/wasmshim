@@ -46,13 +46,17 @@ and the areas handed out and back by the kernel.
 [`crates/linux-personality/src/binder.rs`](../../crates/linux-personality/src/binder.rs) is the
 kernel around it:
 
-- `mount(2)` of type `binder` (the other types are [personality.md](personality.md)'s) makes an instance in
-  an empty directory: `binder-control`, the devices `binder`, `hwbinder` and `vndbinder` (Linux's
+- `mount(2)` of type `binder`, a type of the mount table as the others are
+  ([personality.md](personality.md)), makes an instance, a superblock of its own for each mount,
+  and shows it at the target, over what the directory held: `binder-control`, the devices `binder`, `hwbinder` and `vndbinder` (Linux's
   default `CONFIG_ANDROID_BINDER_DEVICES`; character devices, mode 0600, one major for all,
   minors from one counter) and `features/` with `oneway_spam_detection` and `extended_error`,
   each `1`. Options: `max=<n>` (at most 2^20; the default devices count against it, so less
-  than 3 is `ENOSPC`) and `stats=global`. Unknown options are `EINVAL`, as `fs_parse` makes them;
-  mount needs euid 0.
+  than 3 is `ENOSPC`) and `stats=global`, both listed in `/proc/self/mounts` when given; a
+  remount may change `max`, not `stats` (`EINVAL`, from general knowledge of Linux). Unknown
+  options are `EINVAL`, as `fs_parse` makes them; mount needs euid 0. `statfs` answers
+  `BINDERFS_SUPER_MAGIC` (statfs(2)). An unmount takes the instance away once nothing holds it;
+  devices already open stay with their descriptors.
 - `BINDER_CTL_ADD` on `binder-control` adds a device to its instance: `ENOSPC` once the instance
   holds `max`, then `EACCES` for a name `lookup_one_len` refuses (empty, `.`, `..`, a `/`), then
   `EEXIST`; on success the structure comes back with the major and minor.
@@ -89,12 +93,8 @@ kernel around it:
   uses) are refused as objects of no type (`BR_FAILED_REPLY`, `EINVAL`).
 - **Freezing** (`BINDER_FREEZE`, `BINDER_GET_FROZEN_INFO`) is `EINVAL`, as an ioctl Linux does
   not know. Priorities are kept and reported, never applied.
-- **binderfs is a directory of the one tree, not a file system of its own.** Its nodes are
-  made in the directory, which must be empty (`EBUSY` otherwise); `umount2` is `EINVAL`, as for
-  any directory that is not a mount, and
-  `/proc/self/mounts` does not list it. Its edges are kept as Linux's mount and inode
-  operations keep them: the root cannot be removed, renamed or renamed over (`EBUSY`, a mount
-  point); a rename or link across its edge is `EXDEV`; inside it nothing is made (`EPERM`,
+- **binderfs's own rules.** Its root is a mount's root, so its mountpoint is busy as any is;
+  a rename or link across its edge is `EXDEV`; inside it nothing is made (`EPERM`,
   `EACCES` for `open` with `O_CREAT`), nothing linked (`EPERM`), `binder-control` is neither
   unlinked nor renamed (`EPERM`), and nothing is unlinked or renamed out of `features/`
   (`EPERM`). A device can be
@@ -123,4 +123,5 @@ holds in flight, the areas (by identity: the mappings of them name the same obje
 instances. Everything the driver holds is kept, a call in the middle included: a restored
 machine reads it and goes on as the original does. A build without the feature refuses a body
 that holds the driver, in words; a build with it loads a body without it, the driver empty and
-no instance mounted. A body whose instance root is not a directory is refused.
+no instance mounted. A body whose instance root is not a directory is refused. Each instance's
+superblock and mount are the mount table's, in its own part of the body.
