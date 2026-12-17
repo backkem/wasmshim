@@ -2452,6 +2452,27 @@ impl Vfs {
             _ => None,
         }
     }
+
+    /// The path of `ino` from its superblock's root (`/` for the root): its names up through
+    /// its directories, as a file system labelled by path (`genfscon`) sees it.
+    #[cfg(all(feature = "selinux", any(feature = "binder", feature = "bpf")))]
+    pub(crate) fn path_in_superblock(&self, ino: Ino) -> Vec<u8> {
+        let mut names = Vec::new();
+        let mut at = ino;
+        while let Some((parent, name)) = self.name_in_parent(at) {
+            names.push(name);
+            at = parent;
+        }
+        let mut path = Vec::new();
+        for name in names.iter().rev() {
+            path.push(b'/');
+            path.extend_from_slice(name);
+        }
+        if path.is_empty() {
+            path.push(b'/');
+        }
+        path
+    }
 }
 
 /// `openat2`'s `RESOLVE_*` rules, which the kernel's walk keeps.

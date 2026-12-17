@@ -2,8 +2,9 @@
 //! kernel's `Documentation/bpf/`): a map made, written and read; a program loaded and
 //! described, its translation's length given and its code not; objects pinned in a mount of
 //! `bpf`, got again by path, and let go when their last descriptor and pin are gone; each mount
-//! an instance of its own; the file system refusing other files; every attach refused; the
-//! settings under `/proc/sys`. The objects' own rules are the tests of `wasmshim-linux-bpf`.
+//! an instance of its own; the file system refusing other files and keeping no attributes;
+//! every attach refused; the settings under `/proc/sys`. The objects' own rules are the tests
+//! of `wasmshim-linux-bpf`.
 
 mod support;
 
@@ -206,6 +207,16 @@ fn a_map_is_pinned_got_again_and_let_go() {
         assert_eq!(get(g, "/sys/fs/bpf/none", 0), -ENOENT);
         // A rename keeps the pin.
         assert_eq!(g.rename("/sys/fs/bpf/net/m", "/sys/fs/bpf/m2"), 0);
+        // No extended attributes: none to set, get, remove or list.
+        let (pinned, buf) = (g.cstr("/sys/fs/bpf/m2"), g.alloc(64));
+        for name in ["user.x", "trusted.x", "security.selinux"] {
+            let (n, v) = (g.cstr(name), g.put(b"v"));
+            let eop = -(Errno::EOPNOTSUPP.0 as i64);
+            assert_eq!(g.syscall(Sysno::setxattr, &[pinned, n, v, 1, 0]), eop);
+            assert_eq!(g.syscall(Sysno::getxattr, &[pinned, n, buf, 64]), eop);
+            assert_eq!(g.syscall(Sysno::removexattr, &[pinned, n]), eop);
+        }
+        assert_eq!(g.syscall(Sysno::listxattr, &[pinned, buf, 64]), 0);
         assert_eq!(g.unlinkat(AT_FDCWD, "/sys/fs/bpf/m2", 0), 0);
         assert_eq!(ids(g), [1], "descriptors hold it");
         g.close(r);

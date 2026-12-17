@@ -206,6 +206,10 @@ impl Kernel {
             XattrTarget::None => return Err(Errno::EOPNOTSUPP),
             _ => return Err(special_xattr(&name, true)),
         };
+        #[cfg(feature = "bpf")]
+        if let Some(r) = self.bpffs_xattr(ino, &name, false) {
+            return r.map(|_| 0);
+        }
         self.xattr_check(tid, ino, &name, true)?;
         let data = self
             .security_xattr_write(tid, &name, Some(&data))?
@@ -257,6 +261,10 @@ impl Kernel {
                     XattrTarget::None => return Err(Errno::EOPNOTSUPP),
                     _ => return Err(special_xattr(&name, false)),
                 };
+                #[cfg(feature = "bpf")]
+                if let Some(r) = self.bpffs_xattr(ino, &name, true) {
+                    return self.xattr_answer(tid, value, size, &r?);
+                }
                 self.xattr_check(tid, ino, &name, false)?;
                 #[cfg(feature = "selinux")]
                 let label = if name == crate::selinux::XATTR_NAME {
@@ -276,14 +284,43 @@ impl Kernel {
                 }
             }
         };
+        self.xattr_answer(tid, value, size, &data)
+    }
+
+    /// A value read, as `getxattr` answers it: its length when `size` is 0, `ERANGE` when it
+    /// does not fit, else written at `value`.
+    fn xattr_answer(&mut self, tid: Tid, value: u64, size: u64, data: &[u8]) -> SysResult {
         if size == 0 {
             return Ok(data.len() as u64);
         }
         if size < data.len() as u64 {
             return Err(Errno::ERANGE);
         }
-        write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), value, &data)?;
+        write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), value, data)?;
         Ok(data.len() as u64)
+    }
+
+    /// What a bpf file system answers for attribute `name` of `ino`, if `ino` is on one. It keeps
+    /// none: every name is `EOPNOTSUPP` to set, get and remove, `security.selinux` included, so
+    /// there is no relabel (as Linux 6.12 answers). A read of the SELinux label once a policy is
+    /// loaded is the exception; a list gives what is kept, which is that label alone.
+    #[cfg(feature = "bpf")]
+    fn bpffs_xattr(&mut self, ino: Ino, name: &[u8], read: bool) -> Option<Result<Vec<u8>, Errno>> {
+        if !self.on_bpffs(ino) {
+            return None;
+        }
+        if name.is_empty() || name.len() > XATTR_NAME_MAX {
+            return Some(Err(Errno::ERANGE));
+        }
+        #[cfg(feature = "selinux")]
+        if read
+            && name == crate::selinux::XATTR_NAME
+            && let Some(label) = self.sel_getxattr(ino)
+        {
+            return Some(Ok(label));
+        }
+        let _ = read;
+        Some(Err(Errno::EOPNOTSUPP))
     }
 
     /// `listxattr`, `llistxattr`, `flistxattr`: the names the caller may see, NUL-terminated.
@@ -332,6 +369,10 @@ impl Kernel {
             XattrTarget::None => return Err(Errno::EOPNOTSUPP),
             _ => return Err(special_xattr(&name, true)),
         };
+        #[cfg(feature = "bpf")]
+        if let Some(r) = self.bpffs_xattr(ino, &name, false) {
+            return r.map(|_| 0);
+        }
         self.xattr_check(tid, ino, &name, true)?;
         self.security_xattr_write(tid, &name, None)?;
         #[cfg(feature = "selinux")]

@@ -197,7 +197,12 @@ impl Kernel {
         }
         let perm = 0o600 & !self.umask_of(tid);
         let now = Timespec::from_nanos(host.realtime_ns());
-        self.vfs.mkpin(parent.ino, &name, perm, obj.0, now)?;
+        #[cfg(feature = "selinux")]
+        let label =
+            self.sel_new_label(tid, parent.ino, &name, wasmshim_linux_selinux::Class::File)?;
+        let _pin = self.vfs.mkpin(parent.ino, &name, perm, obj.0, now)?;
+        #[cfg(feature = "selinux")]
+        self.sel_set_label(_pin, label, now);
         self.bpf.hold(obj);
         Ok(())
     }

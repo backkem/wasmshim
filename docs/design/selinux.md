@@ -134,6 +134,16 @@ Once a policy is loaded:
 - The files of `/proc`, `/sys` and selinuxfs, and those of a binderfs instance, have the label
   the policy's `genfscon` gives their path (`proc`, `sysfs`, `selinuxfs`, `binder`), or
   `unlabeled` when no line covers it; a process's `/proc/<pid>` has the process's context.
+- The files of a bpf file system (with `bpf`) have the label `genfscon bpf` gives the path each is
+  made at, the longest line that covers it winning, or `unlabeled` when none does: the root at
+  the mount, every directory and pin when it is made. A symbolic link takes the root's label
+  (unless the policy has the capability `genfs_seclabel_symlinks`, gk). The label is fixed then:
+  a rename keeps it, and the maker's `fscreate` and the policy's transitions play no part (a
+  loader that wants a pin of a given label pins it in a directory of that label and renames it
+  into place). There is no relabel: the file system keeps no attributes, so `setxattr` of
+  `security.selinux` there is `EOPNOTSUPP`, as every other name is to set, get and remove. A bpf
+  file system mounted before the policy is labelled by each file's path when the policy first
+  loads; until then its label reads `EOPNOTSUPP`. All as Linux 6.12 answers.
 - `getxattr` of `security.selinux` answers the label's canonical context with its NUL: the
   `unlabeled` initial SID's for a label the policy does not know, the `file` one's for none.
 - `setxattr` asks the file's class `relabelfrom` and `relabelto`, refuses a context the policy

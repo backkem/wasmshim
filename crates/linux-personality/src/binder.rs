@@ -691,18 +691,6 @@ impl Kernel {
         if self.vfs.mounts.sbs.get(&sb)?.kind != FsKind::Binderfs {
             return None;
         }
-        // Up through its directories to the superblock's root, which is its own parent.
-        let mut names = Vec::new();
-        let mut at = ino;
-        while let Some((parent, name)) = self.vfs.name_in_parent(at) {
-            names.push(name);
-            at = parent;
-        }
-        let mut path = Vec::new();
-        for name in names.iter().rev() {
-            path.push(b'/');
-            path.extend_from_slice(name);
-        }
-        Some(if path.is_empty() { b"/".to_vec() } else { path })
+        Some(self.vfs.path_in_superblock(ino))
     }
 }

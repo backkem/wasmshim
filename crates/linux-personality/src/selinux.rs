@@ -187,6 +187,10 @@ fn with_nul(mut c: Vec<u8>) -> Vec<u8> {
 /// The policy capability `nnp_nosuid_transition` (its number in a policy's capabilities).
 const POLICYCAP_NNP_NOSUID_TRANSITION: u32 = 5;
 
+/// The policy capability `genfs_seclabel_symlinks` (gk: its number).
+#[cfg(feature = "bpf")]
+const POLICYCAP_GENFS_SECLABEL_SYMLINKS: u32 = 6;
+
 /// The bit of permission `name` of `class` (named by this kernel; never missing).
 fn bit(class: Class, name: &str) -> u32 {
     class.bit(name).unwrap_or(0)
@@ -1263,7 +1267,8 @@ impl Kernel {
 impl Kernel {
     /// The label a new object of `class` named `name` in directory `dir` gets
     /// (`selinux_inode_init_security`): the maker's `fscreate`, or the policy's transition from
-    /// the maker's context and the directory's label with the name. `None` before a policy:
+    /// the maker's context and the directory's label with the name; on a bpf file system, what
+    /// [`Kernel::sel_bpffs_label`] says. `None` before a policy:
     /// Linux labels nothing then. An error refuses the creation.
     pub(crate) fn sel_new_label(
         &mut self,
@@ -1272,6 +1277,10 @@ impl Kernel {
         name: &[u8],
         class: Class,
     ) -> Result<Option<Vec<u8>>, Errno> {
+        #[cfg(feature = "bpf")]
+        if self.selinux.server.initialized() && self.on_bpffs(dir) {
+            return Ok(Some(self.sel_bpffs_label(dir, Some(name), class)));
+        }
         let dir_sid = self.sel_inode_sid(dir);
         self.sel_new_label_in(tid, dir_sid, name, class)
     }
@@ -1296,6 +1305,41 @@ impl Kernel {
                 .compute_sid(t.sid, dir_sid, class, Kind::Transition, Some(name))?
         };
         Ok(Some(with_nul(self.selinux.server.sid_to_context(sid))))
+    }
+
+    /// The label `genfscon bpf` gives the path of `name` in directory `dir` of a bpf file system
+    /// (of `dir` itself when `name` is `None`), with its NUL. It is given when the inode is made
+    /// and a rename keeps it, which a loader relies on when it pins an object in a directory of
+    /// the label it wants and renames it into place; `fscreate` and the policy's transitions
+    /// play no part (as Linux 6.12 labels them). A symbolic link takes the file system's own
+    /// label, its root's, unless the policy has the capability `genfs_seclabel_symlinks` (a link
+    /// under a path of another label read the root's on Linux 6.12; the capability's part is gk).
+    #[cfg(feature = "bpf")]
+    pub(crate) fn sel_bpffs_label(
+        &mut self,
+        dir: Ino,
+        name: Option<&[u8]>,
+        class: Class,
+    ) -> Vec<u8> {
+        let by_path = class != Class::LnkFile
+            || self
+                .selinux
+                .server
+                .policycap(POLICYCAP_GENFS_SECLABEL_SYMLINKS);
+        let (path, class) = if by_path {
+            let mut path = self.vfs.path_in_superblock(dir);
+            if let Some(name) = name {
+                if path != b"/" {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(name);
+            }
+            (path, class)
+        } else {
+            (b"/".to_vec(), Class::Dir)
+        };
+        let sid = self.sel_genfs(b"bpf", &path, class);
+        with_nul(self.selinux.server.sid_to_context(sid))
     }
 
     /// Writes the label [`Kernel::sel_new_label`] gave to the new inode.
@@ -1346,6 +1390,14 @@ impl Kernel {
     fn sel_label_early_inodes(&mut self) {
         let mut uses = BTreeMap::new();
         for (ino, kind) in self.vfs.without_xattr(XATTR_NAME) {
+            // A bpf file system mounted before the policy: by each file's path then.
+            #[cfg(feature = "bpf")]
+            if kind == FsKind::Bpf {
+                let class = self.sel_inode_class(ino);
+                let label = self.sel_bpffs_label(ino, None, class);
+                self.vfs.put_xattr(ino, XATTR_NAME, label);
+                continue;
+            }
             let fs_use = *uses
                 .entry(kind.name())
                 .or_insert_with(|| self.selinux.server.fs_use(kind.name().as_bytes()));
@@ -1361,6 +1413,12 @@ impl Kernel {
     /// labelled by transition its root takes the transition from the mounter's context.
     pub(crate) fn sel_new_superblock(&mut self, tid: Tid, kind: FsKind, root: Ino) {
         if !self.selinux.server.initialized() || self.vfs.get_xattr(root, XATTR_NAME).is_some() {
+            return;
+        }
+        #[cfg(feature = "bpf")]
+        if kind == FsKind::Bpf {
+            let label = self.sel_bpffs_label(root, None, Class::Dir);
+            self.vfs.put_xattr(root, XATTR_NAME, label);
             return;
         }
         if let Some(wasmshim_linux_selinux::FsUse::Trans(fs)) =

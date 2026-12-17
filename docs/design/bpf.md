@@ -153,6 +153,8 @@ yet: no program is attached anywhere.** So:
   here, not enforced.
 - An object lives while a descriptor or a pin holds it. A pin lets go when its last name goes
   (unlink, or the unmount of its instance) and no open file keeps its inode.
+- It keeps no extended attributes: every name is `EOPNOTSUPP` to set, get and remove, as on
+  Linux 6.12. With SELinux the label is read all the same, and listed.
 
 A descriptor of an object:
 
@@ -181,6 +183,9 @@ A descriptor of an object:
   - `map_read` and `map_write` (as asked) for a map, `prog_run` for a program: whenever a
     descriptor of one is made for a process or sent to one through binder, checked of the holder
     against the object's label, its maker's;
+  - the bpf file system's directories and pins are labelled by `genfscon bpf` by the path each
+    is made at, its links as its root, and keep it through a rename; there is no relabel, and
+    no other attribute ([selinux.md](selinux.md#labels));
   - a policy without the class decides as its `handle_unknown` says.
 
 ## Bounds

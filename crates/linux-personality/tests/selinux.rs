@@ -35,6 +35,8 @@ const EPERM: i64 = -1;
 const EFBIG: i64 = -27;
 const EAGAIN: i64 = -11;
 const ENODATA: i64 = -61;
+#[cfg(feature = "bpf")]
+const EOPNOTSUPP: i64 = -95;
 
 /// The process permissions in Linux's order (the image's policy has them so).
 const PROCESS: [&str; 31] = [
@@ -991,6 +993,133 @@ fn bpf_maps_and_programs_are_checked() {
                 .any(|l| l.contains("avc:  denied  { prog_load }")),
             "{log:?}"
         );
+        g.exit(0);
+    });
+}
+
+/// A bpf file system is labelled by `genfscon bpf`, by path, when each file is made: its root
+/// at the mount (or when the policy loads, for one mounted before), each directory and pin by the
+/// path it is made at, the longest line that covers it winning, and a symbolic link as the file
+/// system's root. A rename keeps the label, and the maker's `fscreate` plays no part. The file
+/// system keeps no attributes: a relabel, and every other name, is `EOPNOTSUPP` (as Linux 6.12).
+#[cfg(feature = "bpf")]
+#[test]
+fn a_bpf_file_system_is_labelled_by_path_when_each_file_is_made() {
+    let mut s = spec();
+    s.genfs.push(("bpf", "/", 0, 1, 1, 6));
+    s.genfs.push(("bpf", "/net", 0, 1, 1, 8));
+    s.genfs.push(("bpf", "/net/special", 0, 1, 1, 5));
+    let policy = write(&s);
+    let mount_bpf = |g: &mut Guest, target: &str| {
+        let (src, target, fstype) = (g.cstr("bpf"), g.cstr(target), g.cstr("bpf"));
+        g.syscall(Sysno::mount, &[src, target, fstype, 0, 0])
+    };
+    let map = |g: &mut Guest| {
+        let mut a = [0u8; 72];
+        for (at, v) in [(0, 2u32), (4, 4), (8, 8), (12, 1)] {
+            a[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let at = g.put(&a);
+        g.syscall(Sysno::bpf, &[0, at, 72])
+    };
+    let pin = |g: &mut Guest, fd: i64, path: &str| {
+        let p = g.cstr(path);
+        let mut a = [0u8; 16];
+        a[..8].copy_from_slice(&p.to_le_bytes());
+        a[8..12].copy_from_slice(&(fd as u32).to_le_bytes());
+        let at = g.put(&a);
+        g.syscall(Sysno::bpf, &[6, at, 16])
+    };
+    run(move |g| {
+        let ctx = |t: &str| Ok(format!("u:object_r:{t}:s0\0").into_bytes());
+        // Mounted and filled before the policy: labelled by path when it loads.
+        assert_eq!(g.mkdir("/tmp/early", 0o755), 0);
+        assert_eq!(mount_bpf(g, "/tmp/early"), 0);
+        assert_eq!(g.mkdir("/tmp/early/net", 0o755), 0);
+        assert_eq!(get_label(g, "/tmp/early/net"), Err(EOPNOTSUPP));
+        assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), 0);
+        load_policy(g, &policy);
+        assert_eq!(
+            transaction(g, "/sys/fs/selinux/enforce", b"0"),
+            Ok(b"0".to_vec())
+        );
+        assert_eq!(get_label(g, "/tmp/early"), ctx("file_t"));
+        assert_eq!(get_label(g, "/tmp/early/net"), ctx("other"));
+
+        // Mounted after it: the root at the mount, each file as it is made.
+        assert_eq!(g.mkdir("/tmp/b", 0o755), 0);
+        assert_eq!(mount_bpf(g, "/tmp/b"), 0);
+        assert_eq!(get_label(g, "/tmp/b"), ctx("file_t"));
+        assert_eq!(g.mkdir("/tmp/b/net", 0o755), 0);
+        assert_eq!(g.mkdir("/tmp/b/x", 0o755), 0);
+        assert_eq!(get_label(g, "/tmp/b/net"), ctx("other"));
+        assert_eq!(get_label(g, "/tmp/b/x"), ctx("file_t"));
+        let m = map(g);
+        assert!(m >= 0, "{m}");
+        assert_eq!(pin(g, m, "/tmp/b/net/m"), 0);
+        assert_eq!(pin(g, m, "/tmp/b/net/special"), 0);
+        assert_eq!(pin(g, m, "/tmp/b/x/m"), 0);
+        assert_eq!(g.symlink("m", "/tmp/b/net/l"), 0);
+        assert_eq!(get_label(g, "/tmp/b/net/m"), ctx("other"));
+        assert_eq!(get_label(g, "/tmp/b/net/special"), ctx("sm_exec"));
+        assert_eq!(get_label(g, "/tmp/b/x/m"), ctx("file_t"));
+        let p = g.cstr("/tmp/b/net/l");
+        let (name, buf) = (g.cstr("security.selinux"), g.alloc(64));
+        let n = g.syscall(Sysno::lgetxattr, &[p, name, buf, 64]);
+        assert_eq!(Ok(g.bytes(buf, n.max(0) as usize)), ctx("file_t"));
+
+        // A rename keeps the label it was made with, either way.
+        assert_eq!(g.rename("/tmp/b/x/m", "/tmp/b/net/moved"), 0);
+        assert_eq!(g.rename("/tmp/b/net/m", "/tmp/b/x/moved"), 0);
+        assert_eq!(get_label(g, "/tmp/b/net/moved"), ctx("file_t"));
+        assert_eq!(get_label(g, "/tmp/b/x/moved"), ctx("other"));
+        // A directory moved keeps its label and what is in it theirs; what is made in it after
+        // takes its new path's.
+        assert_eq!(g.rename("/tmp/b/x", "/tmp/b/net/xdir"), 0);
+        assert_eq!(get_label(g, "/tmp/b/net/xdir"), ctx("file_t"));
+        assert_eq!(get_label(g, "/tmp/b/net/xdir/moved"), ctx("other"));
+        assert_eq!(g.mkdir("/tmp/b/net/xdir/new", 0o755), 0);
+        assert_eq!(get_label(g, "/tmp/b/net/xdir/new"), ctx("other"));
+
+        // No attributes of its own: no relabel, of a pin, a directory or a link, and no other
+        // name to set, get or remove.
+        assert_eq!(
+            set_label(g, "/tmp/b/net/moved", "u:object_r:other:s0"),
+            EOPNOTSUPP
+        );
+        assert_eq!(
+            set_label(g, "/tmp/b/net", "u:object_r:file_t:s0"),
+            EOPNOTSUPP
+        );
+        assert_eq!(set_label(g, "/tmp/b/net/moved", "not a label"), EOPNOTSUPP);
+        let v = g.put(b"u:object_r:other:s0");
+        assert_eq!(
+            g.syscall(Sysno::lsetxattr, &[p, name, v, 19, 0]),
+            EOPNOTSUPP
+        );
+        assert_eq!(get_label(g, "/tmp/b/net/moved"), ctx("file_t"));
+        let pinned = g.cstr("/tmp/b/net/moved");
+        for n in ["user.x", "trusted.x"] {
+            let n = g.cstr(n);
+            let set = g.syscall(Sysno::setxattr, &[pinned, n, v, 1, 0]);
+            assert_eq!(set, EOPNOTSUPP);
+            assert_eq!(
+                g.syscall(Sysno::getxattr, &[pinned, n, buf, 64]),
+                EOPNOTSUPP
+            );
+        }
+        assert_eq!(g.syscall(Sysno::removexattr, &[pinned, name]), EOPNOTSUPP);
+        let names = g.syscall(Sysno::listxattr, &[pinned, buf, 64]);
+        assert_eq!(g.bytes(buf, names.max(0) as usize), b"security.selinux\0");
+
+        // The maker's fscreate is not consulted.
+        let fscreate = g.open("/proc/self/attr/fscreate", O_WRONLY);
+        assert!(fscreate >= 0);
+        let c = g.put(b"u:object_r:sm_exec:s0");
+        assert_eq!(g.write(fscreate, c, 21), 21);
+        g.close(fscreate);
+        assert_eq!(g.mkdir("/tmp/b/net/y", 0o755), 0);
+        assert_eq!(get_label(g, "/tmp/b/net/y"), ctx("other"));
         g.exit(0);
     });
 }
