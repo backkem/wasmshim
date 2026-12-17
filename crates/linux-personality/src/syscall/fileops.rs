@@ -104,7 +104,7 @@ impl Kernel {
         let flags = if follow { 0 } else { at::AT_SYMLINK_NOFOLLOW };
         Ok(self
             .lookup_at(tid, at::AT_FDCWD as u64, path, flags)?
-            .map_or(XattrTarget::None, XattrTarget::Inode))
+            .map_or(XattrTarget::None, |at| XattrTarget::Inode(at.ino)))
     }
 
     /// The inode an fd-based xattr call names.
@@ -373,7 +373,9 @@ impl Kernel {
     /// The regular file behind a `copy_file_range` argument.
     fn regular_file(&self, file: &FileRef) -> Result<Ino, Errno> {
         match file.borrow().kind {
-            FileKind::Inode { ino, device: None } => {
+            FileKind::Inode {
+                ino, device: None, ..
+            } => {
                 if self.vfs.inode(ino).is_dir() {
                     Err(Errno::EISDIR)
                 } else if matches!(self.vfs.inode(ino).node, Node::File(_)) {
@@ -780,7 +782,7 @@ impl Kernel {
             }
             return self.open_path(tid, dirfd, path, flags, mode, host, 0);
         }
-        let start = self.dir_ino(tid, dirfd)?;
+        let start = self.dir_loc(tid, dirfd)?;
         let follow = flags & open::O_NOFOLLOW == 0;
         let target = match self.vfs.resolve_restricted(start, &path, follow, rules)? {
             Walked::Proc(rest) => {
@@ -862,8 +864,8 @@ impl Kernel {
                     return Err(Errno::ENOENT);
                 }
                 let file = self.file(tid, dirfd)?;
-                let ino = match file.borrow().kind {
-                    FileKind::Inode { ino, .. } => ino,
+                let at = match file.borrow().kind {
+                    FileKind::Inode { mnt, ino, .. } => crate::vfs::Loc { mnt, ino },
                     _ => return Err(Errno::EACCES),
                 };
                 let name = file.borrow().path.clone();
@@ -871,16 +873,16 @@ impl Kernel {
                 return Ok((
                     shown,
                     ExecStart {
-                        dir: ino,
+                        dir: at,
                         follow: true,
-                        file: Some((ino, name)),
+                        file: Some((at, name)),
                     },
                 ));
             }
             let dir = if path.starts_with(b"/") {
-                crate::vfs::ROOT
+                crate::vfs::ROOT_LOC
             } else {
-                self.dir_ino(tid, dirfd)?
+                self.dir_loc(tid, dirfd)?
             };
             Ok((
                 path,
@@ -905,11 +907,9 @@ impl Kernel {
             return Err(Errno::EBADF);
         }
         match file.borrow().kind {
-            FileKind::Inode { ino, device: None }
-                if matches!(self.vfs.inode(ino).node, Node::File(_)) =>
-            {
-                Ok(0)
-            }
+            FileKind::Inode {
+                ino, device: None, ..
+            } if matches!(self.vfs.inode(ino).node, Node::File(_)) => Ok(0),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -930,11 +930,12 @@ impl Kernel {
         }
         let file = self.file(tid, fd)?;
         match file.borrow().kind {
-            FileKind::Inode { ino, device: None }
-                if matches!(
-                    self.vfs.inode(ino).node,
-                    Node::File(_) | Node::Dir(_) | Node::Symlink(_)
-                ) =>
+            FileKind::Inode {
+                ino, device: None, ..
+            } if matches!(
+                self.vfs.inode(ino).node,
+                Node::File(_) | Node::Dir(_) | Node::Symlink(_)
+            ) =>
             {
                 Ok(0)
             }
@@ -985,7 +986,9 @@ impl Kernel {
         }
         let ino = match file.borrow().kind {
             FileKind::Pipe { .. } => return Err(Errno::ESPIPE),
-            FileKind::Inode { ino, device: None } => ino,
+            FileKind::Inode {
+                ino, device: None, ..
+            } => ino,
             _ => return Err(Errno::ENODEV),
         };
         match self.vfs.inode(ino).node {

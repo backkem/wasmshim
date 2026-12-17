@@ -395,7 +395,7 @@ impl Kernel {
 
     /// The fields an audit line gives a file: its path and inode.
     fn sel_file_fields(&self, ino: Ino) -> String {
-        let path = self.vfs.path_of(ino);
+        let path = self.vfs.path_of(crate::vfs::Loc::root_fs(ino));
         format!(
             " path={} dev=\"rootfs\" ino={ino}",
             wasmshim_linux_selinux::untrusted(&path)

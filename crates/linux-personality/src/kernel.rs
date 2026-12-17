@@ -26,7 +26,7 @@ use crate::fd::{FdTable, FileKind, Stdio, open_file};
 use crate::host::{Frontend, Host};
 use crate::mm::AddressSpace;
 use crate::syscall::Flow;
-use crate::vfs::{Ino, ROOT, Vfs};
+use crate::vfs::{Loc, ROOT_LOC, Vfs};
 
 /// A process id.
 pub type Pid = u32;
@@ -271,7 +271,7 @@ pub(crate) struct Process {
     pub sid: Pid,
     pub mm: Rc<RefCell<AddressSpace>>,
     pub fds: Rc<RefCell<FdTable>>,
-    pub cwd: Ino,
+    pub cwd: Loc,
     pub umask: u32,
     pub sigactions: Rc<RefCell<[KernelSigaction; 64]>>,
     pub exe: Vec<u8>,
@@ -593,7 +593,7 @@ impl Kernel {
                 sid: pid,
                 mm: Rc::new(RefCell::new(mm)),
                 fds: Rc::new(RefCell::new(fds)),
-                cwd: ROOT,
+                cwd: ROOT_LOC,
                 umask: 0o022,
                 sigactions: Rc::new(RefCell::new([KernelSigaction::default(); 64])),
                 exe: Vec::new(),

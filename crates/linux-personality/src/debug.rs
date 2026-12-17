@@ -416,7 +416,7 @@ impl Kernel {
     /// Replaces the contents of the file at absolute `path` (links followed) with `bytes`.
     pub fn replace_file(&mut self, path: &[u8], bytes: &[u8]) -> Result<(), Errno> {
         let now = wasmshim_linux_abi::structs::Timespec::from_nanos(self.core.slice_now);
-        let ino = self.vfs.resolve(0, path, true)?;
+        let ino = self.vfs.resolve(crate::vfs::ROOT_LOC, path, true)?.ino;
         self.vfs
             .truncate(ino, 0, now)
             .and_then(|()| self.vfs.write(ino, 0, bytes, now).map(|_| ()))

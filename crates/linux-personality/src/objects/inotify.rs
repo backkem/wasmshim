@@ -155,7 +155,8 @@ impl Kernel {
                 path,
                 flags,
             )?
-            .ok_or(Errno::ENOENT)?;
+            .ok_or(Errno::ENOENT)?
+            .ino;
         if mask & IN_ONLYDIR != 0 && !self.vfs.inode(ino).is_dir() {
             return Err(Errno::ENOTDIR);
         }

@@ -13,7 +13,7 @@ use crate::kernel::{Kernel, Tid};
 use crate::objects::ObjectWait;
 use crate::procfs::ProcPath;
 use crate::uaccess::{MAX_IO, io_len, read_array, read_bytes, read_path, write_bytes, write_u64};
-use crate::vfs::{Device, Ino, Node, ROOT};
+use crate::vfs::{Device, Ino, Loc, Node, ROOT_LOC};
 #[cfg(feature = "selinux")]
 use wasmshim_linux_selinux::Class as SelClass;
 
@@ -70,7 +70,7 @@ fn stdio_stat(s: Stdio) -> Stat {
 }
 
 impl Kernel {
-    fn cwd(&self, tid: Tid) -> Ino {
+    fn cwd(&self, tid: Tid) -> Loc {
         self.procs[&self.pid_of(tid)].cwd
     }
 
@@ -79,7 +79,7 @@ impl Kernel {
     pub(crate) fn reap_dirs(&mut self) {
         let procs = &self.procs;
         self.vfs
-            .reap_dead_dirs(|ino| procs.values().any(|p| p.cwd == ino));
+            .reap_dead_dirs(|ino| procs.values().any(|p| p.cwd.ino == ino));
     }
 
     fn umask_of(&self, tid: Tid) -> u32 {
@@ -87,15 +87,17 @@ impl Kernel {
     }
 
     /// The directory a `*at` call starts from.
-    pub(super) fn dir_ino(&self, tid: Tid, dirfd: u64) -> Result<Ino, Errno> {
+    pub(super) fn dir_loc(&self, tid: Tid, dirfd: u64) -> Result<Loc, Errno> {
         if dirfd as i32 == at::AT_FDCWD {
             return Ok(self.cwd(tid));
         }
         let file = self.file(tid, dirfd)?;
         let f = file.borrow();
         match f.kind {
-            FileKind::Inode { ino, .. } if self.vfs.exists(ino) && self.vfs.inode(ino).is_dir() => {
-                Ok(ino)
+            FileKind::Inode { mnt, ino, .. }
+                if self.vfs.exists(ino) && self.vfs.inode(ino).is_dir() =>
+            {
+                Ok(Loc { mnt, ino })
             }
             _ => Err(Errno::ENOTDIR),
         }
@@ -103,11 +105,11 @@ impl Kernel {
 
     /// The directory a `*at` call resolves `path` from: openat(2), "If pathname is absolute,
     /// then dirfd is ignored" (it is not even checked).
-    fn start_dir(&self, tid: Tid, dirfd: u64, path: &[u8]) -> Result<Ino, Errno> {
+    fn start_dir(&self, tid: Tid, dirfd: u64, path: &[u8]) -> Result<Loc, Errno> {
         if path.starts_with(b"/") {
-            Ok(ROOT)
+            Ok(ROOT_LOC)
         } else {
-            self.dir_ino(tid, dirfd)
+            self.dir_loc(tid, dirfd)
         }
     }
 
@@ -120,7 +122,7 @@ impl Kernel {
         tid: Tid,
         dirfd: u64,
         path: &'p [u8],
-    ) -> Result<(Ino, Cow<'p, [u8]>), Errno> {
+    ) -> Result<(Loc, Cow<'p, [u8]>), Errno> {
         let walked = match Self::dev_alias(path, false) {
             Some(alias) => self.proc_walk(tid, at::AT_FDCWD as u64, &alias),
             None => self.proc_walk(tid, dirfd, path),
@@ -144,7 +146,7 @@ impl Kernel {
         dirfd: u64,
         path_ptr: u64,
         flags: u64,
-    ) -> Result<Option<Ino>, Errno> {
+    ) -> Result<Option<Loc>, Errno> {
         let path = self.read_path_arg(tid, path_ptr)?;
         if path.is_empty() {
             if flags & at::AT_EMPTY_PATH == 0 {
@@ -155,7 +157,7 @@ impl Kernel {
             }
             let file = self.file(tid, dirfd)?;
             return Ok(match file.borrow().kind {
-                FileKind::Inode { ino, .. } => Some(ino),
+                FileKind::Inode { mnt, ino, .. } => Some(Loc { mnt, ino }),
                 _ => None,
             });
         }
@@ -165,7 +167,7 @@ impl Kernel {
             .map(Some)
     }
 
-    fn parent_at(&self, tid: Tid, dirfd: u64, path_ptr: u64) -> Result<(Ino, Vec<u8>), Errno> {
+    fn parent_at(&self, tid: Tid, dirfd: u64, path_ptr: u64) -> Result<(Loc, Vec<u8>), Errno> {
         let path = self.read_path_arg(tid, path_ptr)?;
         let (dir, path) = self.walk_start(tid, dirfd, &path)?;
         self.vfs.resolve_parent(dir, &path)
@@ -409,7 +411,9 @@ impl Kernel {
                 #[cfg(feature = "binder")]
                 Device::BinderControl(_) => return Err(Errno::EINVAL),
             }),
-            FileKind::Inode { ino, device: None } => {
+            FileKind::Inode {
+                ino, device: None, ..
+            } => {
                 if self.vfs.inode(ino).is_dir() {
                     return Err(Errno::EISDIR);
                 }
@@ -567,7 +571,9 @@ impl Kernel {
                 drop(f);
                 self.tty_write(&tty, master, data, nonblock, host.monotonic_ns())
             }
-            FileKind::Inode { ino, device: None } => {
+            FileKind::Inode {
+                ino, device: None, ..
+            } => {
                 let now = Timespec::from_nanos(host.realtime_ns());
                 let append = rw_flags & rwf::RWF_APPEND != 0
                     || (f.flags & open::O_APPEND != 0 && rw_flags & rwf::RWF_NOAPPEND == 0);
@@ -893,21 +899,22 @@ impl Kernel {
         let acc = flags & open::O_ACCMODE;
         let now = Timespec::from_nanos(host.realtime_ns());
         let mut created = false;
-        let ino = if flags & open::O_CREAT != 0 {
+        let at = if flags & open::O_CREAT != 0 {
             if path.ends_with(b"/") {
                 return Err(Errno::EISDIR);
             }
             match self.vfs.resolve(dir, &path, follow) {
                 Ok(_) if flags & open::O_EXCL != 0 => return Err(Errno::EEXIST),
-                Ok(ino) => ino,
+                Ok(at) => at,
                 Err(Errno::ENOENT) => {
                     let (parent, name) = self.vfs.resolve_parent(dir, &path)?;
                     // open(2): with O_CREAT|O_EXCL a trailing symlink is never followed, so a
                     // dangling one is EEXIST; with O_CREAT alone its target is created.
-                    if flags & open::O_EXCL != 0 && self.vfs.lookup(parent, &name).is_ok() {
+                    if flags & open::O_EXCL != 0 && self.vfs.lookup(parent.ino, &name).is_ok() {
                         return Err(Errno::EEXIST);
                     }
-                    let (parent, name) = self.vfs.creation_target(parent, name)?;
+                    let (Loc { mnt, ino: parent }, name) =
+                        self.vfs.creation_target(parent, name)?;
                     #[cfg(feature = "binder")]
                     self.binderfs_may_create(parent, &name, true)?;
                     let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
@@ -917,13 +924,14 @@ impl Kernel {
                     let ino = self.vfs.create(parent, &name, perm, now)?;
                     #[cfg(feature = "selinux")]
                     self.sel_set_label(ino, label, now);
-                    ino
+                    Loc { mnt, ino }
                 }
                 Err(e) => return Err(e),
             }
         } else {
             self.vfs.resolve(dir, &path, follow)?
         };
+        let ino = at.ino;
         let inode = self.vfs.inode(ino);
         let is_dir = inode.is_dir();
         let device = match inode.node {
@@ -961,7 +969,11 @@ impl Kernel {
             Some(d) if flags & open::O_PATH == 0 => self.tty_open(tid, d, ino, flags, now)?,
             _ => None,
         }
-        .unwrap_or(FileKind::Inode { ino, device });
+        .unwrap_or(FileKind::Inode {
+            mnt: at.mnt,
+            ino,
+            device,
+        });
         let file = open_file(
             kind,
             flags & !(open::O_CREAT | open::O_EXCL | open::O_TRUNC | open::O_CLOEXEC),
@@ -1202,7 +1214,9 @@ impl Kernel {
             | ioctl::TIOCSPGRP
             | ioctl::TIOCSCTTY => Err(Errno::ENOTTY),
             ioctl::FIONREAD => match file.borrow().kind {
-                FileKind::Inode { ino, device: None } => {
+                FileKind::Inode {
+                    ino, device: None, ..
+                } => {
                     let left = self.vfs.size(ino).saturating_sub(file.borrow().offset);
                     crate::uaccess::write_u32(
                         self.mm(tid).borrow_mut().mem.as_mut(),
@@ -1339,7 +1353,7 @@ impl Kernel {
             return self.put_stat(tid, buf, &st);
         }
         let st = match self.lookup_at(tid, dirfd, path, flags)? {
-            Some(ino) => self.vfs.stat(ino),
+            Some(at) => self.vfs.stat(at.ino),
             None => self.file_stat(&self.file(tid, dirfd)?),
         };
         self.put_stat(tid, buf, &st)
@@ -1359,7 +1373,7 @@ impl Kernel {
             self.proc_stat(tid, &p, flags & at::AT_SYMLINK_NOFOLLOW == 0)?
         } else {
             match self.lookup_at(tid, dirfd, path, flags)? {
-                Some(ino) => self.vfs.stat(ino),
+                Some(at) => self.vfs.stat(at.ino),
                 None => self.file_stat(&self.file(tid, dirfd)?),
             }
         };
@@ -1462,7 +1476,8 @@ impl Kernel {
                 path,
                 at::AT_SYMLINK_NOFOLLOW | at::AT_EMPTY_PATH,
             )?
-            .ok_or(Errno::EINVAL)?;
+            .ok_or(Errno::EINVAL)?
+            .ino;
         let target = self.vfs.readlink(ino)?;
         let n = target.len().min(size as usize);
         let data = target[..n].to_vec();
@@ -1484,7 +1499,8 @@ impl Kernel {
         }
         let ino = self
             .lookup_at(tid, dirfd, path, flags)?
-            .ok_or(Errno::EBADF)?;
+            .ok_or(Errno::EBADF)?
+            .ino;
         if amode & access::X_OK != 0 {
             let i = self.vfs.inode(ino);
             if !i.is_dir() && i.mode & 0o111 == 0 {
@@ -1510,7 +1526,8 @@ impl Kernel {
                 return Err(Errno::EEXIST);
             }
         }
-        let (dir, name) = self.parent_at(tid, dirfd, path)?;
+        let (parent, name) = self.parent_at(tid, dirfd, path)?;
+        let dir = parent.ino;
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
         let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
@@ -1539,7 +1556,8 @@ impl Kernel {
             mode::S_IFCHR | mode::S_IFBLK | mode::S_IFSOCK => return Err(Errno::EPERM),
             _ => return Err(Errno::EINVAL),
         }
-        let (dir, name) = self.parent_at(tid, dirfd, path)?;
+        let (parent, name) = self.parent_at(tid, dirfd, path)?;
+        let dir = parent.ino;
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
         let perm = (kind as u32) & !self.umask_of(tid) & 0o7777;
@@ -1574,7 +1592,8 @@ impl Kernel {
         if flags & !at::AT_REMOVEDIR != 0 {
             return Err(Errno::EINVAL);
         }
-        let (dir, name) = self.parent_at(tid, dirfd, path)?;
+        let (parent, name) = self.parent_at(tid, dirfd, path)?;
+        let dir = parent.ino;
         #[cfg(feature = "binder")]
         self.binderfs_may_unlink(dir, &name, flags & at::AT_REMOVEDIR != 0)?;
         let now = Timespec::from_nanos(host.realtime_ns());
@@ -1598,8 +1617,13 @@ impl Kernel {
         if flags & !RENAME_NOREPLACE != 0 {
             return Err(Errno::EINVAL);
         }
-        let (odir, oname) = self.parent_at(tid, odirfd, opath)?;
-        let (ndir, nname) = self.parent_at(tid, ndirfd, npath)?;
+        let (oparent, oname) = self.parent_at(tid, odirfd, opath)?;
+        let (nparent, nname) = self.parent_at(tid, ndirfd, npath)?;
+        // rename(2): EXDEV "oldpath and newpath are not on the same mounted filesystem".
+        if oparent.mnt != nparent.mnt {
+            return Err(Errno::EXDEV);
+        }
+        let (odir, ndir) = (oparent.ino, nparent.ino);
         #[cfg(feature = "binder")]
         self.binderfs_may_rename(odir, &oname, ndir, &nname)?;
         if flags & RENAME_NOREPLACE != 0 && self.vfs.lookup(ndir, &nname).is_ok() {
@@ -1623,7 +1647,8 @@ impl Kernel {
         if target.is_empty() {
             return Err(Errno::ENOENT);
         }
-        let (dir, name) = self.parent_at(tid, dirfd, path)?;
+        let (parent, name) = self.parent_at(tid, dirfd, path)?;
+        let dir = parent.ino;
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
         let now = Timespec::from_nanos(host.realtime_ns());
@@ -1651,10 +1676,15 @@ impl Kernel {
         } else {
             at::AT_SYMLINK_NOFOLLOW
         };
-        let ino = self
+        let old = self
             .lookup_at(tid, odirfd, opath, follow | (flags & at::AT_EMPTY_PATH))?
             .ok_or(Errno::EPERM)?;
-        let (dir, name) = self.parent_at(tid, ndirfd, npath)?;
+        let (parent, name) = self.parent_at(tid, ndirfd, npath)?;
+        // link(2): EXDEV "oldpath and newpath are not on the same mounted filesystem".
+        if parent.mnt != old.mnt {
+            return Err(Errno::EXDEV);
+        }
+        let (ino, dir) = (old.ino, parent.ino);
         #[cfg(feature = "binder")]
         self.binderfs_may_link(ino, dir)?;
         let now = Timespec::from_nanos(host.realtime_ns());
@@ -1690,7 +1720,10 @@ impl Kernel {
         perm: u64,
         host: &mut dyn Host,
     ) -> SysResult {
-        let ino = self.lookup_at(tid, dirfd, path, 0)?.ok_or(Errno::EBADF)?;
+        let ino = self
+            .lookup_at(tid, dirfd, path, 0)?
+            .ok_or(Errno::EBADF)?
+            .ino;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.chmod(ino, perm as u32, now);
         Ok(0)
@@ -1714,7 +1747,8 @@ impl Kernel {
         }
         let ino = self
             .lookup_at(tid, dirfd, path, flags)?
-            .ok_or(Errno::EBADF)?;
+            .ok_or(Errno::EBADF)?
+            .ino;
         if self.vfs.stat(ino).mode & mode::S_IFMT == mode::S_IFLNK {
             return Err(Errno::EOPNOTSUPP);
         }
@@ -1751,7 +1785,8 @@ impl Kernel {
     ) -> SysResult {
         let ino = self
             .lookup_at(tid, dirfd, path, flags)?
-            .ok_or(Errno::EBADF)?;
+            .ok_or(Errno::EBADF)?
+            .ino;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.chown(ino, uid as u32, gid as u32, now);
         Ok(0)
@@ -1769,7 +1804,7 @@ impl Kernel {
         let ino = if path == 0 {
             self.fd_ino(tid, dirfd)?
         } else {
-            self.lookup_at(tid, dirfd, path, flags)?
+            self.lookup_at(tid, dirfd, path, flags)?.map(|at| at.ino)
         };
         let Some(ino) = ino else { return Ok(0) };
         let now = Timespec::from_nanos(host.realtime_ns());
@@ -1801,7 +1836,8 @@ impl Kernel {
     ) -> SysResult {
         let ino = self
             .lookup_at(tid, at::AT_FDCWD as u64, path, 0)?
-            .ok_or(Errno::EINVAL)?;
+            .ok_or(Errno::EINVAL)?
+            .ino;
         if (len as i64) < 0 {
             return Err(Errno::EINVAL);
         }
@@ -1818,7 +1854,10 @@ impl Kernel {
     ) -> SysResult {
         let file = self.file(tid, fd)?;
         let f = file.borrow();
-        let FileKind::Inode { ino, device: None } = f.kind else {
+        let FileKind::Inode {
+            ino, device: None, ..
+        } = f.kind
+        else {
             return Err(Errno::EINVAL);
         };
         if !writable(&f) || (len as i64) < 0 {
@@ -1830,7 +1869,7 @@ impl Kernel {
 
     pub(super) fn sys_getcwd(&mut self, tid: Tid, buf: u64, size: u64) -> SysResult {
         // getcwd(2): ENOENT "The current working directory has been unlinked."
-        if self.vfs.is_dead_dir(self.cwd(tid)) {
+        if self.vfs.is_dead_dir(self.cwd(tid).ino) {
             return Err(Errno::ENOENT);
         }
         let mut path = self.vfs.path_of(self.cwd(tid));
@@ -1843,27 +1882,27 @@ impl Kernel {
     }
 
     pub(super) fn sys_chdir(&mut self, tid: Tid, path: u64) -> SysResult {
-        let ino = self
+        let to = self
             .lookup_at(tid, at::AT_FDCWD as u64, path, 0)?
-            .unwrap_or(ROOT);
-        if !self.vfs.inode(ino).is_dir() {
+            .unwrap_or(ROOT_LOC);
+        if !self.vfs.inode(to.ino).is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        self.set_cwd(tid, ino);
+        self.set_cwd(tid, to);
         Ok(0)
     }
 
     pub(super) fn sys_fchdir(&mut self, tid: Tid, fd: u64) -> SysResult {
-        let ino = self.dir_ino(tid, fd)?;
-        self.set_cwd(tid, ino);
+        let to = self.dir_loc(tid, fd)?;
+        self.set_cwd(tid, to);
         Ok(0)
     }
 
-    /// Moves the caller's process to directory `ino`; the old one may have been removed.
-    fn set_cwd(&mut self, tid: Tid, ino: Ino) {
+    /// Moves the caller's process to directory `to`; the old one may have been removed.
+    fn set_cwd(&mut self, tid: Tid, to: Loc) {
         let pid = self.pid_of(tid);
         if let Some(p) = self.procs.get_mut(&pid) {
-            p.cwd = ino;
+            p.cwd = to;
         }
         self.reap_dirs();
     }
@@ -2259,8 +2298,8 @@ impl Kernel {
                 match self.proc_target(tid, at::AT_FDCWD as u64, target) {
                     Some(p) => path = p,
                     None => {
-                        let ino = self.vfs.resolve(crate::vfs::ROOT, target, true)?;
-                        return Ok(self.vfs.stat(ino));
+                        let at = self.vfs.resolve(ROOT_LOC, target, true)?;
+                        return Ok(self.vfs.stat(at.ino));
                     }
                 }
             } else {

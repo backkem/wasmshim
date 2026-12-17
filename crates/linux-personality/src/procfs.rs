@@ -20,7 +20,7 @@ use crate::fd::FileKind;
 use crate::kernel::{Kernel, Pid, ThreadState, Tid};
 use crate::mm::VmaKind;
 use crate::objects::netlink::{self, NetInterface};
-use crate::vfs::Ino;
+use crate::vfs::Loc;
 
 /// A generated node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,13 +43,13 @@ pub(crate) enum ProcPath {
     Node(Vec<u8>),
     /// Through a magic link to a directory of the VFS: the walk goes on from `dir` with the
     /// relative `rest` (`.` when only a trailing slash came after the link).
-    Vfs { dir: Ino, rest: Vec<u8> },
+    Vfs { dir: Loc, rest: Vec<u8> },
 }
 
 /// What a magic link followed in the middle of a path leads to.
 enum MagicLink {
     /// A directory of the VFS (an open directory, a working directory).
-    Dir(Ino),
+    Dir(Loc),
     /// The root: the walk goes on as an absolute path.
     Root,
     /// An open `/proc` directory, by its path.
@@ -395,7 +395,7 @@ impl Kernel {
                         continue;
                     }
                     return Some(Ok(ProcPath::Vfs {
-                        dir: crate::vfs::ROOT,
+                        dir: crate::vfs::ROOT_LOC,
                         rest: rest_of(&todo, trailing_slash),
                     }));
                 }
@@ -459,10 +459,13 @@ impl Kernel {
                 };
                 let f = file.borrow();
                 match &f.kind {
-                    FileKind::Inode { ino, .. }
+                    FileKind::Inode { mnt, ino, .. }
                         if self.vfs.exists(*ino) && self.vfs.inode(*ino).is_dir() =>
                     {
-                        Ok(MagicLink::Dir(*ino))
+                        Ok(MagicLink::Dir(Loc {
+                            mnt: *mnt,
+                            ino: *ino,
+                        }))
                     }
                     FileKind::ProcDir { path } => Ok(MagicLink::Proc(path.clone())),
                     _ => Err(Errno::ENOTDIR),
@@ -650,7 +653,7 @@ impl Kernel {
                 Ok(ProcNode::Link(match &f.kind {
                     FileKind::Pipe { pipe, .. } => format!("pipe:[{}]", pipe.borrow().id).into_bytes(),
                     FileKind::Stdio(_) => b"/dev/console".to_vec(),
-                    FileKind::Inode { ino, .. } if self.vfs.exists(*ino) && self.vfs.inode(*ino).is_dir() => self.vfs.path_of(*ino),
+                    FileKind::Inode { mnt, ino, .. } if self.vfs.exists(*ino) && self.vfs.inode(*ino).is_dir() => self.vfs.path_of(Loc { mnt: *mnt, ino: *ino }),
                     _ => f.path.clone(),
                 }))
             }

@@ -276,6 +276,7 @@ impl Vfs {
         self.next_ino.save(w);
         self.events.save(w);
         self.next_cookie.save(w);
+        self.mounts.save(w);
         Ok(())
     }
 
@@ -298,6 +299,7 @@ impl Vfs {
         let next_ino = Ckpt::load(r)?;
         let events = Ckpt::load(r)?;
         let next_cookie = Ckpt::load(r)?;
+        let mounts = super::Mounts::load(r, |ino| inodes.contains_key(&ino))?;
         // Every name and parent must point at an inode.
         let known = |ino| inodes.contains_key(&ino);
         for i in inodes.values() {
@@ -318,6 +320,7 @@ impl Vfs {
         self.next_ino = next_ino;
         self.events = events;
         self.next_cookie = next_cookie;
+        self.mounts = mounts;
         self.find_dead_dirs();
         Ok(())
     }
@@ -349,7 +352,7 @@ mod tests {
     fn a_filesystem_round_trips_over_its_image() {
         let mut v = Vfs::new();
         v.mount_image(Box::new(MemBlob(image()))).unwrap();
-        let bin = v.resolve(super::super::ROOT, b"/bin", true).unwrap();
+        let bin = v.ino_at(b"/bin", true).unwrap();
         let f = v.create(bin, b"new", 0o644, now()).unwrap();
         v.write(f, 3, b"abc", now()).unwrap();
         v.mkdir(super::super::ROOT, b"work", 0o700, now()).unwrap();
@@ -357,7 +360,7 @@ mod tests {
             .unwrap();
         v.set_xattr(f, b"user.x", Some(b"y".to_vec()), now());
         v.watch_events();
-        let hello = v.resolve(super::super::ROOT, b"/bin/hello", true).unwrap();
+        let hello = v.ino_at(b"/bin/hello", true).unwrap();
         v.note(hello, 2);
         let bytes = saved(&v);
 
@@ -368,7 +371,7 @@ mod tests {
         assert_eq!(d.read_all(f).unwrap(), b"\0\0\0abc");
         assert_eq!(d.read_all(hello).unwrap(), b"hello from the image");
         assert_eq!(
-            d.realpath(super::super::ROOT, b"/link").unwrap(),
+            d.realpath(super::super::ROOT_LOC, b"/link").unwrap(),
             b"/bin/hello"
         );
         assert_eq!(d.take_events(), v.take_events());

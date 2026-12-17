@@ -182,7 +182,9 @@ impl Kernel {
                 let path = f.path.clone();
                 return Ok(Backing::Binder { id, path });
             }
-            FileKind::Inode { ino, device: None } if !self.vfs.inode(ino).is_dir() => ino,
+            FileKind::Inode {
+                ino, device: None, ..
+            } if !self.vfs.inode(ino).is_dir() => ino,
             _ => return Err(Errno::ENODEV),
         };
         let acc = f.flags & open::O_ACCMODE;
@@ -595,8 +597,8 @@ impl Kernel {
             let source = match &v.kind {
                 VmaKind::File { path, offset } if file => self
                     .vfs
-                    .resolve(crate::vfs::ROOT, path, true)
-                    .and_then(|ino| self.vfs.file_contents(ino))
+                    .resolve(crate::vfs::ROOT_LOC, path, true)
+                    .and_then(|at| self.vfs.file_contents(at.ino))
                     .ok()
                     .map(|c| c.pages(offset + (s - v.start), c.len())),
                 _ => None,

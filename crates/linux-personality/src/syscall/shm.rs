@@ -77,7 +77,11 @@ impl Kernel {
         path.extend_from_slice(&name);
         path.extend_from_slice(b" (deleted)");
         let file = open_file(
-            FileKind::Inode { ino, device: None },
+            FileKind::Inode {
+                mnt: crate::vfs::ROOT_MNT,
+                ino,
+                device: None,
+            },
             open::O_RDWR | open::O_LARGEFILE,
             &path,
         );
@@ -99,7 +103,10 @@ impl Kernel {
     pub(super) fn add_seals(&mut self, file: &FileRef, add: u64) -> SysResult {
         let (ino, writable) = {
             let f = file.borrow();
-            let FileKind::Inode { ino, device: None } = f.kind else {
+            let FileKind::Inode {
+                ino, device: None, ..
+            } = f.kind
+            else {
                 return Err(Errno::EINVAL);
             };
             (ino, f.flags & open::O_ACCMODE != open::O_RDONLY)
@@ -128,7 +135,9 @@ impl Kernel {
     /// `fcntl(F_GET_SEALS)`.
     pub(super) fn get_seals(&self, file: &FileRef) -> SysResult {
         match file.borrow().kind {
-            FileKind::Inode { ino, device: None } => self
+            FileKind::Inode {
+                ino, device: None, ..
+            } => self
                 .vfs
                 .inode(ino)
                 .seals

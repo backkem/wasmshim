@@ -45,7 +45,7 @@ use crate::objects::signalfd::SignalFd;
 use crate::objects::timerfd::TimerFd;
 use crate::pipe::Pipe;
 use crate::syscall::{Creds, ITimer};
-use crate::vfs::{ROOT, Vfs};
+use crate::vfs::Vfs;
 
 pub use wasmshim_snapshot::Snapshot;
 
@@ -53,9 +53,11 @@ pub use wasmshim_snapshot::Snapshot;
 pub const SNAPSHOT_KIND: &str = "linux";
 /// The body's version: bumped when what the body holds changes meaning. Version 10: after the
 /// header, a word saying which of the build's features the body holds (bit 0: the binder
-/// driver), then the boot's id; 11: the kernel's log after the boot's id. One version for every
+/// driver), then the boot's id; 11: the kernel's log after the boot's id; 12: the mount table
+/// after the filesystem's counters, the mount each open file and working directory was reached
+/// through, and a reboot asked for after the status process 1 ended with. One version for every
 /// build.
-pub const SNAPSHOT_VERSION: u64 = 11;
+pub const SNAPSHOT_VERSION: u64 = 12;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -137,6 +139,25 @@ impl Ckpt for ExitStatus {
             (0, c) => Ok(Self::Code(c as u8)),
             (1, s) => Ok(Self::Signal(s)),
             _ => Err(CkptError::new("bad exit status")),
+        }
+    }
+}
+
+impl Ckpt for crate::kernel::Reboot {
+    fn save(&self, w: &mut Writer) {
+        match self {
+            Self::Restart => 0u8,
+            Self::Halt => 1,
+            Self::PowerOff => 2,
+        }
+        .save(w);
+    }
+    fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
+        match u8::load(r)? {
+            0 => Ok(Self::Restart),
+            1 => Ok(Self::Halt),
+            2 => Ok(Self::PowerOff),
+            _ => Err(CkptError::new("bad reboot")),
         }
     }
 }
@@ -292,7 +313,7 @@ fn load_sigaction(r: &mut Reader<'_>) -> Result<KernelSigaction, CkptError> {
 /// filesystem (which is restored first), from the mapping's offset. A file that is gone, or
 /// is no regular file, replays as zeros (the checkpoint then stores every page that is not).
 fn file_pages(vfs: &mut Vfs, path: &[u8], offset: u64) -> Option<Rc<dyn wasmshim_cpu::PageSource>> {
-    let ino = vfs.resolve(ROOT, path, true).ok()?;
+    let ino = vfs.resolve(crate::vfs::ROOT_LOC, path, true).ok()?.ino;
     if vfs.file_pages(ino).is_some() {
         return None;
     }
@@ -592,8 +613,9 @@ impl Saver<'_> {
                 0u8.save(w);
                 (*s as u8).save(w);
             }
-            FileKind::Inode { ino, device } => {
+            FileKind::Inode { mnt, ino, device } => {
                 1u8.save(w);
+                mnt.save(w);
                 ino.save(w);
                 device.save(w);
             }
@@ -1019,10 +1041,17 @@ impl Loader<'_> {
                 2 => Stdio::Err,
                 _ => return Err(CkptError::new("bad stdio stream")),
             }),
-            1 => FileKind::Inode {
-                ino: Ckpt::load(r)?,
-                device: Ckpt::load(r)?,
-            },
+            1 => {
+                let mnt = Ckpt::load(r)?;
+                if !self.vfs.mounts.mounts.contains_key(&mnt) {
+                    return Err(CkptError::new("a file of a mount that is not there"));
+                }
+                FileKind::Inode {
+                    mnt,
+                    ino: Ckpt::load(r)?,
+                    device: Ckpt::load(r)?,
+                }
+            }
             2 => {
                 let write = bool::load(r)?;
                 let pipe = self.rc(r, |_, r| {
@@ -1322,7 +1351,12 @@ impl Loader<'_> {
             }
             Ok(Rc::new(RefCell::new(fds)))
         })?;
-        let cwd = Ckpt::load(r)?;
+        let cwd: crate::vfs::Loc = Ckpt::load(r)?;
+        if !self.vfs.mounts.mounts.contains_key(&cwd.mnt) {
+            return Err(CkptError::new(
+                "a working directory on a mount that is not there",
+            ));
+        }
         let umask = Ckpt::load(r)?;
         let sigactions = self.rc(r, |_, r| {
             let mut a = [KernelSigaction::default(); 64];
@@ -1422,6 +1456,7 @@ impl Kernel {
         self.core.save(&mut w);
         (self.next_pid, self.next_ephemeral).save(&mut w);
         self.init_exit.save(&mut w);
+        self.reboot.save(&mut w);
         self.sig_generation.save(&mut w);
         for (seq, max) in [
             (self.shm.next_seq, self.shm.max),
@@ -1847,6 +1882,7 @@ impl Kernel {
         k.core = wasmshim_kernel::Core::load(sched, r, &mut new_cpu)?;
         (k.next_pid, k.next_ephemeral) = Ckpt::load(r)?;
         k.init_exit = Ckpt::load(r)?;
+        k.reboot = Ckpt::load(r)?;
         k.sig_generation = Ckpt::load(r)?;
         (k.shm.next_seq, k.shm.max) = Ckpt::load(r)?;
         (k.sem.next_seq, k.sem.max) = Ckpt::load(r)?;
@@ -2231,7 +2267,7 @@ mod tests {
             sid: 1,
             mm: Rc::new(RefCell::new(mm)),
             fds,
-            cwd: ROOT,
+            cwd: crate::vfs::ROOT_LOC,
             umask: 0o022,
             sigactions: Rc::new(RefCell::new([KernelSigaction::default(); 64])),
             exe: b"/bin/x".to_vec(),
@@ -2327,7 +2363,7 @@ mod tests {
             mm.map(0x10000, 0x14000, Perms::RW, VmaKind::Anon).unwrap();
             mm.set_anon_name(0x12000, 0x13000, Some(b"named")).unwrap();
             mm.mem.write_u64(0x11008, 0xfeed).unwrap();
-            let lib = k.vfs.resolve(ROOT, b"/lib/libx.so", true).unwrap();
+            let lib = k.vfs.ino_at(b"/lib/libx.so", true).unwrap();
             let contents = k.vfs.file_contents(lib).unwrap();
             mm.map(
                 0x40000,
@@ -2601,7 +2637,7 @@ mod tests {
             2,
             b"socket:[netlink]",
         );
-        let ino = ROOT;
+        let ino = crate::vfs::ROOT;
         let inotify = Rc::new(RefCell::new(Inotify {
             id: k.new_object_id(),
             generation: 1,
@@ -2688,7 +2724,7 @@ mod tests {
             )
             .unwrap();
         let hid = k.attach_hid(crate::devices::HidInfo::boot_keyboard("kbd", "usb-1"));
-        let ino = k.vfs.resolve(ROOT, b"/dev/hidraw0", true).unwrap();
+        let ino = k.vfs.ino_at(b"/dev/hidraw0", true).unwrap();
         let open = open_file(k.hidraw_open(hid, ino).unwrap(), 2, b"/dev/hidraw0");
         k.procs[&pid]
             .fds
@@ -2753,7 +2789,7 @@ mod tests {
     #[test]
     fn a_shared_file_mapping_round_trips_with_its_file() {
         let mut k = machine();
-        let ino = k.vfs.resolve(ROOT, b"/lib/libx.so", true).unwrap();
+        let ino = k.vfs.ino_at(b"/lib/libx.so", true).unwrap();
         let obj = k.file_object(ino).unwrap();
         obj.pages.write(100, b"dirty").unwrap();
         let pid = *k.procs.keys().next().unwrap();
@@ -2983,7 +3019,7 @@ mod tests {
         assert!(r.binder.driver.is_some());
         let dir = r
             .vfs
-            .mkdir(ROOT, b"binderfs", 0o755, Timespec::default())
+            .mkdir(crate::vfs::ROOT, b"binderfs", 0o755, Timespec::default())
             .unwrap();
         r.binderfs_fill(dir, 4, false, Timespec::default()).unwrap();
         let bytes = saved(&mut r);
@@ -3088,11 +3124,11 @@ mod tests {
             .unwrap();
         let dir = k
             .vfs
-            .mkdir(ROOT, b"binderfs", 0o755, Timespec::default())
+            .mkdir(crate::vfs::ROOT, b"binderfs", 0o755, Timespec::default())
             .unwrap();
         k.binderfs_fill(dir, 1 << 20, false, Timespec::default())
             .unwrap();
-        let ino = k.vfs.resolve(ROOT, b"/binderfs/binder", true).unwrap();
+        let ino = k.vfs.ino_at(b"/binderfs/binder", true).unwrap();
         let Node::Device(Device::Binder(minor)) = k.vfs.inode(ino).node else {
             panic!("not a binder device");
         };

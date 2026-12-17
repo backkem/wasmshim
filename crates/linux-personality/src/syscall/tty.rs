@@ -41,8 +41,8 @@ impl Kernel {
     pub fn attach_console(&mut self, rows: u16, cols: u16) {
         let ino = self
             .vfs
-            .resolve(crate::vfs::ROOT, b"/dev/console", true)
-            .unwrap_or(0);
+            .resolve(crate::vfs::ROOT_LOC, b"/dev/console", true)
+            .map_or(0, |at| at.ino);
         let id = self.new_object_id();
         let ws = Winsize {
             rows,
@@ -321,8 +321,8 @@ impl Kernel {
                     .find(|n| !self.ptys.contains_key(n))
                     .ok_or(Errno::ENOSPC)?;
                 #[cfg(feature = "selinux")]
-                let label = match self.vfs.resolve(crate::vfs::ROOT, b"/dev/pts", true) {
-                    Ok(dir) => self.sel_pts_label(tid, dir, n.to_string().as_bytes())?,
+                let label = match self.vfs.resolve(crate::vfs::ROOT_LOC, b"/dev/pts", true) {
+                    Ok(dir) => self.sel_pts_label(tid, dir.ino, n.to_string().as_bytes())?,
                     Err(_) => None,
                 };
                 let pts = self.vfs.add_pts(n, now)?;

@@ -531,7 +531,7 @@ impl Kernel {
             SockName::Unix(p) if p.first() == Some(&0) => UnixName::Abstract(p.clone()),
             SockName::Unix(p) => {
                 let (dir, p) = self.walk_start(tid, at::AT_FDCWD as u64, p)?;
-                let ino = self.vfs.resolve(dir, &p, true)?;
+                let ino = self.vfs.resolve(dir, &p, true)?.ino;
                 if !matches!(self.vfs.inode(ino).node, Node::Socket) {
                     return Err(Errno::ECONNREFUSED);
                 }
@@ -701,7 +701,8 @@ impl Kernel {
             }
             SockName::Unix(p) => {
                 let (dir, rest) = self.walk_start(tid, at::AT_FDCWD as u64, &p)?;
-                let (dir, base) = self.vfs.resolve_parent(dir, &rest)?;
+                let (at, base) = self.vfs.resolve_parent(dir, &rest)?;
+                let dir = at.ino;
                 if self.vfs.lookup(dir, &base).is_ok() {
                     return Err(Errno::EADDRINUSE);
                 }

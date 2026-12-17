@@ -327,12 +327,12 @@ mod tests {
             let mut v = super::super::Vfs::new();
             v.mount_image(Box::new(SliceBlob(Box::leak(image.into_boxed_slice()))))
                 .unwrap();
-            let f = v.resolve(super::super::ROOT, b"/bin/hello", true).unwrap();
+            let f = v.ino_at(b"/bin/hello", true).unwrap();
             assert_eq!(
                 v.get_xattr(f, b"security.selinux"),
                 Some(&b"u:object_r:a:s0\0"[..])
             );
-            let d = v.resolve(super::super::ROOT, b"/bin", true).unwrap();
+            let d = v.ino_at(b"/bin", true).unwrap();
             assert_eq!(v.get_xattr(d, b"security.selinux"), None);
         }
     }
@@ -470,7 +470,7 @@ mod tests {
     /// changes) and the user's files, each without end-of-archive blocks.
     #[test]
     fn concatenated_archives_mount_every_part() {
-        use crate::vfs::{ROOT, Vfs};
+        use crate::vfs::Vfs;
         let base = with_index(&sample()).unwrap();
         let added: &[(&str, u8, u32, &[u8])] = &[
             ("usr/", b'5', 0o755, b""),
@@ -495,14 +495,14 @@ mod tests {
         vfs.mount_image(Box::new(super::super::tar::tests::MemBlob(composed)))
             .unwrap();
         let read = |vfs: &mut Vfs, path: &[u8]| {
-            let ino = vfs.resolve(ROOT, path, true).unwrap();
+            let ino = vfs.ino_at(path, true).unwrap();
             vfs.read_all(ino).unwrap()
         };
         assert_eq!(read(&mut vfs, b"/bin/hello"), b"hello world\n");
         assert_eq!(read(&mut vfs, b"/usr/bin/python3"), b"python\n");
         assert_eq!(read(&mut vfs, b"/etc/hosts"), b"layer hosts\n");
         assert_eq!(read(&mut vfs, b"/home/notes"), b"mine\n");
-        assert!(vfs.resolve(ROOT, b"/.linux-image-index", true).is_err());
+        assert!(vfs.ino_at(b"/.linux-image-index", true).is_err());
 
         // The base alone mounts through its index; with no index at the start, everything is
         // scanned (and a stray index member is never a file).

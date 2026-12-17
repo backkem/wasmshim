@@ -8,9 +8,13 @@
 //!
 //! The guest runs as root, so permission bits are recorded but not enforced, except that
 //! `execve` needs an execute bit.
+//!
+//! Walks go through the mount table ([`mounts`]): a walk stands at a [`Loc`], a mount and an
+//! inode.
 
 pub(crate) mod ckpt;
 pub mod index;
+pub mod mounts;
 mod pages;
 pub mod tar;
 
@@ -23,6 +27,7 @@ use wasmshim_linux_abi::consts::{dtype, mode, seal};
 use wasmshim_linux_abi::structs::{Stat, Timespec};
 
 use crate::host::Blob;
+pub use mounts::{Loc, MntId, Mounts, ROOT_LOC, ROOT_MNT};
 pub use pages::FileContents;
 use pages::SharedBlob;
 
@@ -204,6 +209,8 @@ pub struct Vfs {
     /// up to date wherever one grows, shrinks, appears or goes ([`Vfs::recount_written`] is the
     /// same number counted from scratch).
     written: u64,
+    /// The mount table: which file system instances are attached where.
+    pub(crate) mounts: Mounts,
 }
 
 impl Default for Vfs {
@@ -244,6 +251,7 @@ impl Vfs {
             dead_dirs: BTreeSet::new(),
             limits: DataLimits::default(),
             written: 0,
+            mounts: Mounts::new(),
         };
         let epoch = Timespec::default();
         let root = vfs.alloc(
@@ -362,12 +370,30 @@ impl Vfs {
         }
     }
 
+    /// The inode at absolute `path`, through the root mount (for tests).
+    #[cfg(test)]
+    pub(crate) fn ino_at(&self, path: &[u8], follow: bool) -> Result<Ino, Errno> {
+        self.resolve(ROOT_LOC, path, follow).map(|at| at.ino)
+    }
+
+    /// One step of a walk from directory `cur`: `.`, `..` (from a mount's root, through the
+    /// mountpoint it is attached at) or a name, then into what is mounted there.
+    pub fn step(&self, cur: Loc, name: &[u8]) -> Result<Loc, Errno> {
+        let from = match name {
+            b"." => return self.lookup(cur.ino, name).map(|_| cur),
+            b".." => self.mounts.leave(cur),
+            _ => cur,
+        };
+        let ino = self.lookup(from.ino, name)?;
+        Ok(self.mounts.enter(Loc { mnt: from.mnt, ino }))
+    }
+
     /// Resolves `path` relative to `cwd`. Symlinks in the middle are always followed; the
     /// last component's symlink only if `follow`. A symlink into `/proc` (which is not in the
     /// VFS) ends in `ENOENT` here; see [`Vfs::resolve_escape`].
-    pub fn resolve(&self, cwd: Ino, path: &[u8], follow: bool) -> Result<Ino, Errno> {
+    pub fn resolve(&self, cwd: Loc, path: &[u8], follow: bool) -> Result<Loc, Errno> {
         match self.resolve_escape(cwd, path, follow)? {
-            Resolved::Ino(ino) => Ok(ino),
+            Resolved::Loc(at) => Ok(at),
             Resolved::Escape(_) => Err(Errno::ENOENT),
         }
     }
@@ -375,7 +401,7 @@ impl Vfs {
     /// [`Vfs::resolve`], but a followed symlink whose target is under `/proc` (generated at
     /// the path layer, outside the VFS: `/dev/stdout`, Docker-style `access.log -> /dev/stdout`
     /// chains end there) returns the rest of the walk as an absolute path to continue with.
-    pub fn resolve_escape(&self, cwd: Ino, path: &[u8], follow: bool) -> Result<Resolved, Errno> {
+    pub fn resolve_escape(&self, cwd: Loc, path: &[u8], follow: bool) -> Result<Resolved, Errno> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -383,16 +409,16 @@ impl Vfs {
             return Err(Errno::ENAMETOOLONG);
         }
         let trailing_slash = path.ends_with(b"/");
-        let mut cur = if path[0] == b'/' { ROOT } else { cwd };
+        let mut cur = if path[0] == b'/' { ROOT_LOC } else { cwd };
         let mut todo: VecDeque<Vec<u8>> = components(path).map(<[u8]>::to_vec).collect();
         let mut links = 0;
         while let Some(name) = todo.pop_front() {
             if name.len() > NAME_MAX {
                 return Err(Errno::ENAMETOOLONG);
             }
-            let next = self.lookup(cur, &name)?;
+            let next = self.step(cur, &name)?;
             let is_last = todo.is_empty();
-            if let Node::Symlink(target) = &self.inode(next).node
+            if let Node::Symlink(target) = &self.inode(next.ino).node
                 && (!is_last || follow || trailing_slash)
             {
                 links += 1;
@@ -411,7 +437,7 @@ impl Vfs {
                     return Ok(Resolved::Escape(rest));
                 }
                 if target.first() == Some(&b'/') {
-                    cur = ROOT;
+                    cur = ROOT_LOC;
                 }
                 for c in components(target).rev() {
                     todo.push_front(c.to_vec());
@@ -420,15 +446,15 @@ impl Vfs {
             }
             cur = next;
         }
-        if trailing_slash && !self.inode(cur).is_dir() {
+        if trailing_slash && !self.inode(cur.ino).is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        Ok(Resolved::Ino(cur))
+        Ok(Resolved::Loc(cur))
     }
 
     /// Resolves everything but the last component: returns the parent directory and the final
     /// name (which may not exist). `ENOENT` for `/` itself or an empty path.
-    pub fn resolve_parent(&self, cwd: Ino, path: &[u8]) -> Result<(Ino, Vec<u8>), Errno> {
+    pub fn resolve_parent(&self, cwd: Loc, path: &[u8]) -> Result<(Loc, Vec<u8>), Errno> {
         let trimmed = {
             let mut p = path;
             while p.len() > 1 && p.ends_with(b"/") {
@@ -447,11 +473,11 @@ impl Vfs {
             return Err(Errno::ENAMETOOLONG);
         }
         let dir = if trimmed.starts_with(b"/") && dir_path == b"/" {
-            ROOT
+            ROOT_LOC
         } else {
             self.resolve(cwd, dir_path, true)?
         };
-        if !self.inode(dir).is_dir() {
+        if !self.inode(dir.ino).is_dir() {
             return Err(Errno::ENOTDIR);
         }
         Ok((dir, name.to_vec()))
@@ -538,7 +564,7 @@ impl Vfs {
                 Err(_) => return true,
             },
             tar::EntryKind::HardLink => {
-                let Ok(target) = self.resolve(ROOT, &e.link, false) else {
+                let Ok(Loc { ino: target, .. }) = self.resolve(ROOT_LOC, &e.link, false) else {
                     return false;
                 };
                 if self.inode(target).is_dir() {
@@ -622,11 +648,11 @@ impl Vfs {
     /// symlinks ends at (Linux follows a trailing symlink to create; up to [`MAX_SYMLINKS`]).
     pub(crate) fn creation_target(
         &self,
-        mut dir: Ino,
+        mut dir: Loc,
         mut name: Vec<u8>,
-    ) -> Result<(Ino, Vec<u8>), Errno> {
+    ) -> Result<(Loc, Vec<u8>), Errno> {
         for _ in 0..=MAX_SYMLINKS {
-            let ino = match self.lookup(dir, &name) {
+            let ino = match self.lookup(dir.ino, &name) {
                 Err(Errno::ENOENT) => return Ok((dir, name)),
                 Err(e) => return Err(e),
                 Ok(ino) => ino,
@@ -857,7 +883,7 @@ impl Vfs {
 
     /// devpts: creates `/dev/pts/<n>` (mode 0620, as `grantpt` would leave it).
     pub fn add_pts(&mut self, n: u32, now: Timespec) -> Result<Ino, Errno> {
-        let dir = self.resolve(ROOT, b"/dev/pts", true)?;
+        let dir = self.resolve(ROOT_LOC, b"/dev/pts", true)?.ino;
         let name = n.to_string().into_bytes();
         if self.lookup(dir, &name).is_ok() {
             return Err(Errno::EEXIST);
@@ -871,7 +897,7 @@ impl Vfs {
 
     /// Adds a device node `/dev/<name>` (an embedder attaching hardware: hidraw, fb).
     pub fn add_device(&mut self, name: &[u8], d: Device, perm: u32) {
-        let Ok(dir) = self.resolve(ROOT, b"/dev", true) else {
+        let Ok(Loc { ino: dir, .. }) = self.resolve(ROOT_LOC, b"/dev", true) else {
             return;
         };
         if self.lookup(dir, name).is_ok() {
@@ -919,7 +945,7 @@ impl Vfs {
 
     /// devpts: removes `/dev/pts/<n>` (the pty is gone; open slaves keep the inode).
     pub fn remove_pts(&mut self, n: u32) {
-        if let Ok(dir) = self.resolve(ROOT, b"/dev/pts", true) {
+        if let Ok(Loc { ino: dir, .. }) = self.resolve(ROOT_LOC, b"/dev/pts", true) {
             let name = n.to_string().into_bytes();
             if matches!(self.lookup(dir, &name).map(|i| &self.inode(i).node), Ok(Node::Device(Device::Pts(m))) if *m == n)
             {
@@ -1456,12 +1482,12 @@ impl Vfs {
     }
 
     /// The canonical absolute path of `path` (all symlinks resolved), like `realpath(3)`.
-    pub fn realpath(&self, cwd: Ino, path: &[u8]) -> Result<Vec<u8>, Errno> {
+    pub fn realpath(&self, cwd: Loc, path: &[u8]) -> Result<Vec<u8>, Errno> {
         let mut path = path.to_vec();
         let mut base = cwd;
         for _ in 0..MAX_SYMLINKS {
             let (dir, name) = self.resolve_parent(base, &path)?;
-            let ino = self.lookup(dir, &name)?;
+            let ino = self.lookup(dir.ino, &name)?;
             if let Node::Symlink(target) = &self.inode(ino).node {
                 path = target.clone();
                 base = dir;
@@ -1479,11 +1505,13 @@ impl Vfs {
         Err(Errno::ELOOP)
     }
 
-    /// The absolute path of a directory (for `getcwd`).
-    pub fn path_of(&self, dir: Ino) -> Vec<u8> {
+    /// The absolute path of a directory (for `getcwd`): up through its parents, and from a
+    /// mount's root through the mountpoint it is attached at.
+    pub fn path_of(&self, dir: Loc) -> Vec<u8> {
         let mut parts = Vec::new();
-        let mut d = dir;
-        while d != ROOT {
+        let mut at = self.mounts.leave(dir);
+        while at.ino != ROOT {
+            let d = at.ino;
             let parent = self.inode(d).parent;
             let Node::Dir(entries) = &self.inode(parent).node else {
                 break;
@@ -1492,7 +1520,10 @@ impl Vfs {
                 Some((name, _)) => parts.push(name.clone()),
                 None => break,
             }
-            d = parent;
+            at = self.mounts.leave(Loc {
+                mnt: at.mnt,
+                ino: parent,
+            });
         }
         if parts.is_empty() {
             return b"/".to_vec();
@@ -1515,7 +1546,7 @@ mod tests {
     fn changes_are_recorded_only_while_watched_and_in_linux_order() {
         let mut v = image();
         let t = Timespec::default();
-        let tmp = v.resolve(ROOT, b"/tmp", true).expect("tmp");
+        let tmp = v.ino_at(b"/tmp", true).expect("tmp");
         v.create(tmp, b"quiet", 0o644, t).expect("create");
         assert!(
             v.take_events().is_empty(),
@@ -1579,38 +1610,98 @@ mod tests {
         ]);
         let mut vfs = Vfs::new();
         assert_eq!(vfs.mount_image(Box::new(MemBlob(tar))).unwrap(), 6);
-        let zz = vfs.resolve(ROOT, b"/bin/zz", true).unwrap();
-        assert_eq!(vfs.resolve(ROOT, b"/bin/a", false), Ok(zz));
+        let zz = vfs.ino_at(b"/bin/zz", true).unwrap();
+        assert_eq!(vfs.ino_at(b"/bin/a", false), Ok(zz));
         assert_eq!(vfs.inode(zz).nlink, 2);
-        assert_eq!(vfs.resolve(ROOT, b"/bin/b", false), Err(Errno::ENOENT));
+        assert_eq!(vfs.ino_at(b"/bin/b", false), Err(Errno::ENOENT));
         // The later symlink keeps its name.
-        let c = vfs.resolve(ROOT, b"/bin/c", false).unwrap();
+        let c = vfs.ino_at(b"/bin/c", false).unwrap();
         assert!(matches!(vfs.inode(c).node, Node::Symlink(_)));
     }
 
     #[test]
     fn resolves_paths_and_symlinks() {
         let vfs = image();
-        let bb = vfs.resolve(ROOT, b"/bin/busybox", true).unwrap();
-        assert_eq!(vfs.resolve(ROOT, b"/bin/sh", true), Ok(bb));
-        assert_eq!(vfs.resolve(ROOT, b"bin/ls", true), Ok(bb));
+        let bb = vfs.ino_at(b"/bin/busybox", true).unwrap();
+        assert_eq!(vfs.ino_at(b"/bin/sh", true), Ok(bb));
+        assert_eq!(vfs.ino_at(b"bin/ls", true), Ok(bb));
         assert_eq!(vfs.inode(bb).nlink, 2);
-        assert_ne!(vfs.resolve(ROOT, b"/bin/sh", false), Ok(bb));
-        assert!(vfs.resolve(ROOT, b"/lib/libc.so", true).is_ok());
+        assert_ne!(vfs.ino_at(b"/bin/sh", false), Ok(bb));
+        assert!(vfs.ino_at(b"/lib/libc.so", true).is_ok());
+        assert_eq!(vfs.ino_at(b"/etc/hostname/", true), Err(Errno::ENOTDIR));
+        assert_eq!(vfs.ino_at(b"/nope", true), Err(Errno::ENOENT));
+        let etc = vfs.ino_at(b"/etc", true).unwrap();
+        let etc = Loc::root_fs(etc);
         assert_eq!(
-            vfs.resolve(ROOT, b"/etc/hostname/", true),
-            Err(Errno::ENOTDIR)
+            vfs.resolve(etc, b"../bin/./busybox", true),
+            Ok(Loc::root_fs(bb))
         );
-        assert_eq!(vfs.resolve(ROOT, b"/nope", true), Err(Errno::ENOENT));
-        let etc = vfs.resolve(ROOT, b"/etc", true).unwrap();
-        assert_eq!(vfs.resolve(etc, b"../bin/./busybox", true), Ok(bb));
-        assert_eq!(vfs.resolve(ROOT, b"/..", true), Ok(ROOT));
+        assert_eq!(vfs.ino_at(b"/..", true), Ok(ROOT));
         assert_eq!(vfs.path_of(etc), b"/etc");
         assert_eq!(
-            vfs.resolve_parent(ROOT, b"/tmp/x"),
-            Ok((vfs.resolve(ROOT, b"/tmp", true).unwrap(), b"x".to_vec()))
+            vfs.resolve_parent(ROOT_LOC, b"/tmp/x"),
+            Ok((
+                Loc::root_fs(vfs.ino_at(b"/tmp", true).unwrap()),
+                b"x".to_vec()
+            ))
         );
-        assert_eq!(vfs.resolve_parent(ROOT, b"x"), Ok((ROOT, b"x".to_vec())));
+        assert_eq!(
+            vfs.resolve_parent(ROOT_LOC, b"x"),
+            Ok((ROOT_LOC, b"x".to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_walk_crosses_mounts_both_ways() {
+        let mut vfs = image();
+        let now = Timespec::default();
+        // A directory of the root file system stands in for another file system's root.
+        let other = vfs.mkdir(ROOT, b"other", 0o755, now).unwrap();
+        let inner = vfs.mkdir(other, b"inner", 0o755, now).unwrap();
+        let tmp = vfs.ino_at(b"/tmp", true).unwrap();
+        let sb = vfs.mounts.add_superblock(mounts::Superblock {
+            kind: mounts::FsKind::Rootfs,
+            dev: 0x99,
+            root: other,
+        });
+        let m = vfs.mounts.attach(Loc::root_fs(tmp), sb, other);
+        let on = |ino| Loc { mnt: m, ino };
+        assert_eq!(vfs.resolve(ROOT_LOC, b"/tmp", true), Ok(on(other)));
+        assert_eq!(vfs.resolve(ROOT_LOC, b"/tmp/inner", true), Ok(on(inner)));
+        assert_eq!(vfs.resolve(on(inner), b"../..", true), Ok(ROOT_LOC));
+        assert_eq!(vfs.resolve(on(other), b"../tmp", true), Ok(on(other)));
+        // The same inodes through the root mount are other places.
+        assert_eq!(
+            vfs.resolve(ROOT_LOC, b"/other/inner", true),
+            Ok(Loc::root_fs(inner))
+        );
+        assert_eq!(vfs.path_of(on(inner)), b"/tmp/inner");
+        assert_eq!(vfs.path_of(on(other)), b"/tmp");
+        assert_eq!(vfs.path_of(Loc::root_fs(inner)), b"/other/inner");
+        assert_eq!(vfs.realpath(on(other), b"inner").unwrap(), b"/tmp/inner");
+        assert_eq!(
+            vfs.resolve_parent(ROOT_LOC, b"/tmp/inner/x"),
+            Ok((on(inner), b"x".to_vec()))
+        );
+        // openat2's RESOLVE_NO_XDEV refuses each crossing, down and up.
+        let no_xdev = Restrict {
+            no_xdev: true,
+            ..Restrict::default()
+        };
+        let walk = |start, path: &[u8], rules| vfs.resolve_restricted(start, path, true, rules);
+        assert_eq!(walk(ROOT_LOC, b"/tmp/inner", no_xdev), Err(Errno::EXDEV));
+        assert_eq!(walk(on(inner), b"../../etc", no_xdev), Err(Errno::EXDEV));
+        assert_eq!(
+            walk(on(other), b"inner/x", no_xdev),
+            Ok(Walked::Entry {
+                parent: on(inner),
+                name: b"x".to_vec()
+            })
+        );
+        assert_eq!(
+            walk(ROOT_LOC, b"/tmp/inner/..", Restrict::default()),
+            Ok(Walked::Dir(on(other)))
+        );
     }
 
     #[test]
@@ -1618,13 +1709,13 @@ mod tests {
         let mut vfs = Vfs::new();
         vfs.symlink(ROOT, b"a", b"b", Timespec::default()).unwrap();
         vfs.symlink(ROOT, b"b", b"a", Timespec::default()).unwrap();
-        assert_eq!(vfs.resolve(ROOT, b"/a", true), Err(Errno::ELOOP));
+        assert_eq!(vfs.ino_at(b"/a", true), Err(Errno::ELOOP));
     }
 
     #[test]
     fn copy_up_on_write_leaves_the_image_alone() {
         let mut vfs = image();
-        let host = vfs.resolve(ROOT, b"/etc/hostname", true).unwrap();
+        let host = vfs.ino_at(b"/etc/hostname", true).unwrap();
         assert_eq!(vfs.read_all(host).unwrap(), b"box\n");
         vfs.write(host, 4, b"x", Timespec::default()).unwrap();
         assert_eq!(vfs.read_all(host).unwrap(), b"box\nx");
@@ -1636,13 +1727,13 @@ mod tests {
     fn create_rename_remove() {
         let mut vfs = image();
         let now = Timespec::default();
-        let tmp = vfs.resolve(ROOT, b"/tmp", true).unwrap();
+        let tmp = vfs.ino_at(b"/tmp", true).unwrap();
         let f = vfs.create(tmp, b"x", 0o644, now).unwrap();
         vfs.write(f, 0, b"hi\n", now).unwrap();
         assert_eq!(vfs.create(tmp, b"x", 0o644, now), Err(Errno::EEXIST));
         let d = vfs.mkdir(tmp, b"d", 0o755, now).unwrap();
         vfs.rename(tmp, b"x", d, b"y", now).unwrap();
-        assert_eq!(vfs.resolve(ROOT, b"/tmp/d/y", true), Ok(f));
+        assert_eq!(vfs.ino_at(b"/tmp/d/y", true), Ok(f));
         assert_eq!(vfs.remove(tmp, b"d", true, now), Err(Errno::ENOTEMPTY));
         assert_eq!(vfs.rename(tmp, b"d", d, b"inner", now), Err(Errno::EINVAL));
         vfs.remove(d, b"y", false, now).unwrap();
@@ -1654,7 +1745,7 @@ mod tests {
             .map(|e| e.name)
             .collect();
         assert_eq!(names, [b".".to_vec(), b"..".to_vec()]);
-        let devnull = vfs.resolve(ROOT, b"/dev/null", true).unwrap();
+        let devnull = vfs.ino_at(b"/dev/null", true).unwrap();
         assert_eq!(vfs.stat(devnull).rdev, 0x103);
     }
 }
@@ -1662,8 +1753,8 @@ mod tests {
 /// The outcome of [`Vfs::resolve_escape`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolved {
-    /// The path names this inode.
-    Ino(Ino),
+    /// The path names this inode, reached through this mount.
+    Loc(Loc),
     /// A symlink led out of the VFS, into `/proc`: continue with this absolute path.
     Escape(Vec<u8>),
 }
@@ -1812,9 +1903,9 @@ pub struct Restrict {
 pub enum Walked {
     /// The final component `name` in directory `parent` (it may not exist), with the trailing
     /// symlink already followed if asked.
-    Entry { parent: Ino, name: Vec<u8> },
+    Entry { parent: Loc, name: Vec<u8> },
     /// The start itself (a path of only `.`/`..` components, or `/` under `RESOLVE_IN_ROOT`).
-    Dir(Ino),
+    Dir(Loc),
     /// The walk entered `/proc` (not in the VFS): the rest, as an absolute path.
     Proc(Vec<u8>),
 }
@@ -1824,7 +1915,7 @@ impl Vfs {
     /// itself, so `RESOLVE_BENEATH` and `RESOLVE_IN_ROOT` hold through symlinks too.
     pub fn resolve_restricted(
         &self,
-        start: Ino,
+        start: Loc,
         path: &[u8],
         follow: bool,
         rules: Restrict,
@@ -1837,15 +1928,22 @@ impl Vfs {
         }
         let confined = rules.beneath || rules.in_root;
         // The directories walked from the root of the walk (`start` when confined).
-        let mut stack: Vec<Ino> = Vec::new();
+        let mut stack: Vec<Loc> = Vec::new();
         let mut cur = start;
-        let restart = |stack: &mut Vec<Ino>, cur: &mut Ino| -> Result<(), Errno> {
+        let restart = |stack: &mut Vec<Loc>, cur: &mut Loc| -> Result<(), Errno> {
             if rules.beneath {
                 return Err(Errno::EXDEV);
             }
             stack.clear();
-            *cur = if rules.in_root { start } else { ROOT };
+            *cur = if rules.in_root { start } else { ROOT_LOC };
             Ok(())
+        };
+        // RESOLVE_NO_XDEV: a step onto another mount, down or up, is EXDEV.
+        let crossing = |from: Loc, to: Loc| -> Result<Loc, Errno> {
+            if rules.no_xdev && from.mnt != to.mnt {
+                return Err(Errno::EXDEV);
+            }
+            Ok(to)
         };
         if path[0] == b'/' {
             restart(&mut stack, &mut cur)?;
@@ -1859,7 +1957,7 @@ impl Vfs {
                 return Err(Errno::ENAMETOOLONG);
             }
             let is_last = todo.is_empty();
-            if !self.inode(cur).is_dir() {
+            if !self.inode(cur.ino).is_dir() {
                 return Err(Errno::ENOTDIR);
             }
             match name.as_slice() {
@@ -1870,21 +1968,21 @@ impl Vfs {
                 b".." => {
                     last = None;
                     if let Some(up) = stack.pop() {
-                        cur = up;
+                        cur = crossing(cur, up)?;
                     } else if confined {
                         if rules.beneath {
                             return Err(Errno::EXDEV);
                         }
                         // IN_ROOT: `..` of the root is the root.
                     } else {
-                        cur = self.inode(cur).parent;
+                        cur = crossing(cur, self.step(cur, b"..")?)?;
                     }
                     continue;
                 }
                 _ => {}
             }
             // `/proc` is another filesystem, mounted on the real root.
-            if cur == ROOT && !(rules.in_root && start != ROOT) && name == b"proc" {
+            if cur == ROOT_LOC && !(rules.in_root && start != ROOT_LOC) && name == b"proc" {
                 if rules.no_xdev {
                     return Err(Errno::EXDEV);
                 }
@@ -1895,15 +1993,15 @@ impl Vfs {
                 }
                 return Ok(Walked::Proc(rest));
             }
-            let next = match self.lookup(cur, &name) {
-                Ok(n) => n,
+            let next = match self.step(cur, &name) {
+                Ok(n) => crossing(cur, n)?,
                 Err(Errno::ENOENT) if is_last => {
                     last = Some(name);
                     break;
                 }
                 Err(e) => return Err(e),
             };
-            if let Node::Symlink(target) = &self.inode(next).node
+            if let Node::Symlink(target) = &self.inode(next.ino).node
                 && (!is_last || follow || trailing_slash)
             {
                 if rules.no_symlinks {

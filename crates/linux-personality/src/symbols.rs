@@ -71,9 +71,9 @@ impl Kernel {
         }
         let parsed = self
             .vfs
-            .resolve(0, path, true)
+            .resolve(crate::vfs::ROOT_LOC, path, true)
             .ok()
-            .and_then(|ino| self.vfs.read_all(ino).ok())
+            .and_then(|at| self.vfs.read_all(at.ino).ok())
             .and_then(|bytes| DebugInfo::parse(&bytes).ok())
             .map(Rc::new);
         self.programs.by_path.insert(path.to_vec(), parsed.clone());

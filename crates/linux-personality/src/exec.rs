@@ -11,7 +11,7 @@ use wasmshim_linux_abi::structs::KernelSigaction;
 use crate::host::Host;
 use crate::kernel::{Kernel, Pid, Spawn, Tid};
 use crate::mm::{INTERP_BASE, PIE_BASE, SIGTRAMP, STACK_SIZE, STACK_TOP, VmaKind, page_up};
-use crate::vfs::{Node, ROOT};
+use crate::vfs::{Node, ROOT_LOC};
 
 const MAX_SHEBANG_DEPTH: usize = 4;
 
@@ -45,11 +45,11 @@ fn record_segments(
 #[derive(Clone, Debug)]
 pub(crate) struct ExecStart {
     /// The directory a relative path starts from (`dirfd`).
-    pub dir: crate::vfs::Ino,
+    pub dir: crate::vfs::Loc,
     /// Follow a trailing symlink (not `AT_SYMLINK_NOFOLLOW`).
     pub follow: bool,
     /// `AT_EMPTY_PATH`: the file itself, and the name `/proc/<pid>/exe` shows.
-    pub file: Option<(crate::vfs::Ino, Vec<u8>)>,
+    pub file: Option<(crate::vfs::Loc, Vec<u8>)>,
 }
 
 impl Kernel {
@@ -66,7 +66,7 @@ impl Kernel {
         start: Option<ExecStart>,
         host: &mut dyn Host,
     ) -> Result<(), Errno> {
-        let cwd = self.procs.get(&pid).map_or(ROOT, |p| p.cwd);
+        let cwd = self.procs.get(&pid).map_or(ROOT_LOC, |p| p.cwd);
         let mut start = start;
         let mut exe_name = None;
         let mut start_dir = cwd;
@@ -90,21 +90,21 @@ impl Kernel {
         loop {
             let lookup = alias.take().unwrap_or_else(|| path.clone());
             looked_up = lookup.clone();
-            let ino = match start.take() {
+            let at = match start.take() {
                 Some(ExecStart {
-                    file: Some((ino, name)),
+                    file: Some((at, name)),
                     ..
                 }) => {
                     exe_name = Some(name);
-                    ino
+                    at
                 }
                 Some(ExecStart { dir, follow, .. }) => {
                     (start_dir, looked_up) = self.exec_walk(caller, dir, lookup)?;
-                    let ino = self.vfs.resolve(start_dir, &looked_up, follow)?;
-                    if !follow && matches!(self.vfs.inode(ino).node, Node::Symlink(_)) {
+                    let at = self.vfs.resolve(start_dir, &looked_up, follow)?;
+                    if !follow && matches!(self.vfs.inode(at.ino).node, Node::Symlink(_)) {
                         return Err(Errno::ELOOP);
                     }
-                    ino
+                    at
                 }
                 None => {
                     (start_dir, looked_up) = self.exec_walk(caller, cwd, lookup)?;
@@ -112,6 +112,7 @@ impl Kernel {
                     self.vfs.resolve(start_dir, &looked_up, true)?
                 }
             };
+            let ino = at.ino;
             #[cfg(feature = "selinux")]
             first_ino.get_or_insert(ino);
             let inode = self.vfs.inode(ino);
@@ -167,8 +168,9 @@ impl Kernel {
             Some(ipath) => {
                 let ino = self
                     .vfs
-                    .resolve(ROOT, ipath, true)
-                    .map_err(|_| Errno::ENOENT)?;
+                    .resolve(ROOT_LOC, ipath, true)
+                    .map_err(|_| Errno::ENOENT)?
+                    .ino;
                 if !matches!(self.vfs.inode(ino).node, Node::File(_)) {
                     return Err(Errno::EACCES);
                 }
@@ -211,7 +213,7 @@ impl Kernel {
                 .map_err(|_| Errno::ELIBBAD)?;
                 let ipath = self
                     .vfs
-                    .realpath(ROOT, ipath)
+                    .realpath(ROOT_LOC, ipath)
                     .unwrap_or_else(|_| ipath.clone());
                 record_segments(&mut mm, &loaded.mappings, &ipath);
                 (loaded.entry, loaded.bias)
@@ -340,9 +342,9 @@ impl Kernel {
     fn exec_walk(
         &self,
         caller: Option<Tid>,
-        dir: crate::vfs::Ino,
+        dir: crate::vfs::Loc,
         path: Vec<u8>,
-    ) -> Result<(crate::vfs::Ino, Vec<u8>), Errno> {
+    ) -> Result<(crate::vfs::Loc, Vec<u8>), Errno> {
         let Some(tid) = caller.filter(|_| path.starts_with(b"/")) else {
             return Ok((dir, path));
         };

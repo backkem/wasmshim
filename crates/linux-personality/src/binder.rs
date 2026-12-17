@@ -40,6 +40,8 @@ use crate::kernel::{Kernel, Tid, WaitKey};
 use crate::mm::{AddressSpace, VmaKind};
 use crate::shm::MemRef;
 use crate::uaccess::{read_bytes, read_cstr_max, untagged_addr, write_bytes};
+#[cfg(feature = "selinux")]
+use crate::vfs::Loc;
 use crate::vfs::{Device, FileData, Ino, Node};
 
 /// The major number of binderfs's devices. Linux allocates it at boot; this is a fixed
@@ -294,7 +296,8 @@ impl Kernel {
         }
         let dir = self
             .lookup_at(tid, at::AT_FDCWD as i64 as u64, target, 0)?
-            .ok_or(Errno::ENOENT)?;
+            .ok_or(Errno::ENOENT)?
+            .ino;
         match &self.vfs.inode(dir).node {
             Node::Dir(entries) if entries.is_empty() => {}
             Node::Dir(_) => return Err(Errno::EBUSY),
@@ -717,9 +720,9 @@ impl Kernel {
         if self.binder.instances.is_empty() {
             return None;
         }
-        let p = self.vfs.path_of(ino);
+        let p = self.vfs.path_of(Loc::root_fs(ino));
         self.binder.instances.values().find_map(|i| {
-            let root = self.vfs.path_of(i.root);
+            let root = self.vfs.path_of(Loc::root_fs(i.root));
             let rest = p.strip_prefix(root.as_slice())?;
             match rest.first() {
                 None => Some(b"/".to_vec()),

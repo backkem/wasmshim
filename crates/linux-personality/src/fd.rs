@@ -7,7 +7,7 @@ use std::rc::Rc;
 use wasmshim_linux_abi::Errno;
 
 use crate::pipe::PipeRef;
-use crate::vfs::{Device, Ino};
+use crate::vfs::{Device, Ino, MntId};
 
 /// Highest number of descriptors per process (`RLIMIT_NOFILE` default soft limit).
 pub const MAX_FDS: i32 = 1024;
@@ -25,8 +25,13 @@ pub enum Stdio {
 pub enum FileKind {
     /// One of the host's standard streams (the initial fds 0–2).
     Stdio(Stdio),
-    /// A VFS inode: regular file, directory, symlink (`O_PATH`) or device.
-    Inode { ino: Ino, device: Option<Device> },
+    /// A VFS inode: regular file, directory, symlink (`O_PATH`) or device, opened through mount
+    /// `mnt`.
+    Inode {
+        mnt: MntId,
+        ino: Ino,
+        device: Option<Device>,
+    },
     /// One end of a pipe.
     Pipe { pipe: PipeRef, write: bool },
     /// A `/proc` file: contents generated at open.
