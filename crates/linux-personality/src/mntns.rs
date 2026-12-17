@@ -132,7 +132,12 @@ impl Kernel {
     /// it: a thread has no namespace of its own here. `CLONE_FILES` gives the process a descriptor
     /// table of its own if it shares one; `CLONE_SYSVSEM` changes nothing (no process shares
     /// its semaphore adjustments here).
-    pub(crate) fn sys_unshare(&mut self, tid: Tid, flags: u64) -> SysResult {
+    pub(crate) fn sys_unshare(
+        &mut self,
+        tid: Tid,
+        flags: u64,
+        host: &mut dyn crate::host::Host,
+    ) -> SysResult {
         let known = clone::CLONE_NEWNS
             | clone::CLONE_FS
             | clone::CLONE_FILES
@@ -155,6 +160,13 @@ impl Kernel {
         }
         if flags & clone::CLONE_NEWNS != 0 {
             self.unshare_mnt_ns(pid)?;
+            if threads > 1 {
+                // Linux moves the caller alone; here the process moves (docs).
+                let line = format!(
+                    "wasmshim: unshare(CLONE_NEWNS) by thread {tid} moved all {threads} threads of process {pid}"
+                );
+                self.printk(4, line.as_bytes(), host.monotonic_ns());
+            }
         }
         if flags & clone::CLONE_FILES != 0
             && let Some(p) = self.procs.get_mut(&pid)

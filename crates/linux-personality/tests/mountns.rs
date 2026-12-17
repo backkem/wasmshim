@@ -8,7 +8,7 @@ mod support;
 
 use support::*;
 use wasmshim_linux_abi::Sysno;
-use wasmshim_linux_abi::consts::open::{O_CREAT, O_RDONLY, O_WRONLY};
+use wasmshim_linux_abi::consts::open::{O_CREAT, O_NONBLOCK, O_RDONLY, O_WRONLY};
 
 const CLONE_NEWNS: u64 = 0x0002_0000;
 const CLONE_FS: u64 = 0x200;
@@ -435,12 +435,29 @@ fn a_process_with_threads_takes_a_namespace() {
             g.write_all(back_w, b"y");
             g.exit(0);
         });
+        let first = g.open("/proc/self/ns/mnt", O_RDONLY);
         assert_eq!(unshare(g, CLONE_FS), -EINVAL);
         assert_eq!(unshare(g, CLONE_NEWNS), 0);
+        // Joining a namespace is refused while another thread shares the caller's fs.
+        assert_eq!(setns(g, first, CLONE_NEWNS), -EINVAL);
         assert_eq!(g.mkdir("/data/t", 0o755), 0);
         assert_eq!(mount(g, "none", "/data/t", "tmpfs", 0), 0);
         g.write_all(w, b"x");
         assert_eq!(g.read_vec(back_r, 1), b"y");
+        // The kernel's log says the whole process moved.
+        let kmsg = g.open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+        assert!(kmsg >= 0);
+        let mut said = false;
+        let buf = g.alloc(2048);
+        for _ in 0..64 {
+            let n = g.read(kmsg, buf, 2048);
+            if n <= 0 {
+                break;
+            }
+            let rec = g.bytes(buf, n);
+            said |= String::from_utf8_lossy(&rec).contains("moved all 2 threads");
+        }
+        assert!(said, "the kernel's log says so");
         g.exit(0);
     });
 }
