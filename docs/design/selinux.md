@@ -91,26 +91,39 @@ The new context is the `exec` attribute, or else the policy's transition from th
 label: the first file, so a script's rather than its interpreter's. Then:
 
 - If the context stays, `exec` asks `file:execute_no_trans`.
-- Otherwise it asks `process:transition` and `file:entrypoint`, then, without auditing,
-  `process:noatsecure` and `process:siginh`.
+- Otherwise it asks `process:transition` and `file:entrypoint`, then `process:noatsecure`,
+  `process:siginh` and `process:rlimitinh`. These three are logged as any check is (a policy's
+  `dontaudit` is what quiets them), and their refusal changes what passes rather than
+  refusing the `exec`:
   - `noatsecure` refused sets `AT_SECURE`.
   - `siginh` refused resets the handlers and the blocked masks, and drops pending signals and
     interval timers.
+  - `rlimitinh` has nothing to lower, as `setrlimit` sets no limit here.
 
 Every check is made before the point of no return, so a refused `exec` leaves the process as it
 was (`EACCES`). The other attributes are cleared.
 
 ### Labels
 
-A file's label is its `security.selinux` attribute, from the image or set since. A file without
-one has the `file` initial SID's context.
+A file's label is its `security.selinux` attribute, from the image, given at its making or set
+since. A file of the image without one has the `file` initial SID's context. The class a check
+asks of a file is its type's: `file`, `dir`, `lnk_file`, `chr_file`, `blk_file`, `fifo_file` or
+`sock_file`.
 
 Once a policy is loaded:
 
+- A new file, directory, link, FIFO, socket or pseudo-terminal is labelled as it is made: the
+  maker's `fscreate` attribute, or else the policy's transition from the maker's context and its
+  directory's label, with its name. A pseudo-terminal's transition is from devpts's `fs_use`
+  context. A label the policy cannot give refuses the making.
+- The files of `/proc`, `/sys` and selinuxfs, and those of a binderfs instance, have the label
+  the policy's `genfscon` gives their path (`proc`, `sysfs`, `selinuxfs`, `binder`), or
+  `unlabeled` when no line covers it; a process's `/proc/<pid>` has the process's context.
 - `getxattr` of `security.selinux` answers the label's canonical context with its NUL: the
   `unlabeled` initial SID's for a label the policy does not know, the `file` one's for none.
-- `setxattr` asks `file:relabelfrom` and `file:relabelto`, refuses a context the policy does not
-  know (`EINVAL`), and stores the canonical form.
+- `setxattr` asks the file's class `relabelfrom` and `relabelto`, refuses a context the policy
+  does not know (`EINVAL`), and stores the canonical form.
+- `removexattr` of `security.selinux` is `EACCES`.
 
 Before a policy, the attribute is stored and read as it is, as Linux reads it from the file
 system then.
@@ -164,16 +177,25 @@ Each decision is bounded by the policy's size. It looks up each pair of the sour
 attributes, or reads the class's rules once when that is cheaper. Constraint expressions are at
 most 5 deep (Linux's `CEXPR_MAXDEPTH`) and at most 1,024 terms long, a bound of ours.
 
-The SID table holds at most 65,536 contexts beyond the initial ones. Past that, a question that
-would add one is `ENOMEM`, Linux's error when it cannot add one. Questions through `access`,
-`context`, `create`, `member` and `relabel` add nothing to it.
+The SID table holds at most 65,536 contexts beyond the initial ones, and at most 64 MiB of them,
+counted as each context's name and the words of its categories' bitmaps (a policy may give a
+context any number of categories). Past either bound a question that would add one is `ENOMEM`,
+Linux's error when it cannot add one. A file whose label would be a new context past the bound
+is checked as `unlabeled`. On a new policy, a context of the old one past the bound stays its
+name and is checked as `unlabeled`. Questions through `access`, `context`, `create`, `member` and
+`relabel` add nothing to it.
+
+A check of no permission is refused: a permission the kernel names wrongly is never a silent yes.
+A genfs path or file system named twice is found by sorting, so a policy cannot make loading
+quadratic.
 
 The crate states these as laws:
 
 - a policy cut at every length, and thousands of mutations, each refused or loaded;
 - counts that cannot reach the cost of a decision;
 - a decision over 1,500 attributes equal both ways it can be computed;
-- the SID bound;
+- the SID bounds, by count and by bytes;
+- a check of no permission refused;
 - a save and load giving identical decisions.
 
 ## Where it is not Linux's
@@ -181,15 +203,22 @@ The crate states these as laws:
 - **The checks made are the ones above**:
   - `security` for selinuxfs;
   - `process` for the attributes and `exec`;
-  - `file` for `exec` and relabelling;
+  - a file's class for `exec` and relabelling;
   - binder's hooks and the passed descriptor's.
 
   Linux checks much more: opening, reading, writing, mapping and creating files and
   directories, sockets, IPC, signals, `ptrace`, capabilities, mounts, keys. None of those is
   checked here, and nothing is logged for them as if it were.
-- **New files are not labelled.** Linux gives a new file the `fscreate` attribute or the
-  policy's transition, and writes it to the file. Here a new file has no attribute and reads as
-  the `file` initial SID's context.
+- **Labels of new files**:
+  - a new file's label is not checked against its directory (`dir:add_name`, `file:create`)
+    or its file system (`filesystem:associate`), as no making of a file is checked;
+  - the tree is one file system: its labels are its files' attributes (`fs_use_xattr`), and
+    the policy's `fs_use` lines for other file systems are not consulted, but devpts's;
+  - tmpfs mounts and the `context=` mount options are not modelled;
+  - a binderfs file's label is looked up by its path each time it is asked, not given once
+    at its making.
+- **Generated files**: every file under `/proc/<pid>` is labelled with the process's context,
+  `fd/` and `attr/` included; before a policy their label reads as unsupported (`EOPNOTSUPP`).
 - **The threads of a process share its SIDs.** Writing `current` in a process of more than one
   thread is `EPERM`. Linux allows it there when the policy bounds the new domain by the old.
 - **exec**:
@@ -198,7 +227,6 @@ The crate states these as laws:
   - `process:share` and `process:ptrace` are not asked;
   - descriptors the new domain may not use are not closed (Linux's
     `flush_unauthorized_files`);
-  - `process:rlimitinh` has nothing to lower, as `setrlimit` sets no limit here.
 - **Another process's attributes** are read without `process:getattr`.
 - **A descriptor passed through binder** is checked as if its sender had opened it. The
   description's own SID, its opener's, is not kept. A description that is neither a file of the
@@ -251,3 +279,22 @@ refuses a body that holds it, in words.
 - Behaviour that can be observed: what `dmesg` shows of denials, and what selinuxfs answers.
 
 No code of Linux or libsepol was copied or transcribed.
+
+Some behaviour comes from general knowledge of how Linux behaves, and was not checked against a
+document or a running kernel:
+
+- the order in which a binary policy's sections are read past the symbol tables (checked only
+  by reading the two real policies above to their last byte);
+- where binder asks its hooks in a transaction, and that a refusal there is `EPERM` (`EACCES`
+  for the context manager);
+- the permission a passed descriptor is asked for, by how it was opened;
+- `ENOMEM` for a full SID table, and `unlabeled` for a file whose label cannot be added;
+- the audit line's fields beyond what `dmesg` was seen to show: their order, the hex form of
+  untrusted names, `dev="rootfs"`;
+- a permissive denial logged once until the cache is emptied;
+- which checks Linux makes without auditing, and that `noatsecure`, `siginh` and `rlimitinh`
+  are audited (from a policy's own `dontaudit` lines for them);
+- the labels of new files: `fscreate` before the transition, devpts's transition from its
+  `fs_use` context, a `/proc/<pid>` labelled by its process;
+- `EPERM` for writing `current` in a process of more than one thread, and `EACCES` for
+  `removexattr` of a label.
