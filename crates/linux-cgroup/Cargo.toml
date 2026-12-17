@@ -1,0 +1,14 @@
+[package]
+name = "wasmshim-linux-cgroup"
+version = "0.0.0"
+description = "The cgroup v2 hierarchy: groups, which group each process is in, the pids controller, the interface files' contents and the commands their writes are."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wasmshim-linux-abi.workspace = true
+
+[lints]
+workspace = true
