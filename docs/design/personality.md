@@ -64,8 +64,9 @@ of at least 1 (`EINVAL` otherwise), and a checkpoint keeps it.
 
 `mount(2)` ([`syscall/mount.rs`](../../crates/linux-personality/src/syscall/mount.rs)) mounts
 `tmpfs`, `proc`, `sysfs` and `devpts` on a directory, and with their features `selinuxfs`
-([selinux.md](selinux.md#selinuxfs)) and `binder` ([binder.md](binder.md)), as root. The target is looked up first
-(its `ENOENT` and the like come before all else), then `EPERM` for another user, then the
+([selinux.md](selinux.md#selinuxfs)) and `binder` ([binder.md](binder.md)), with `CAP_SYS_ADMIN`. The target is looked
+up first (its `ENOENT` and the like come before all else), then `EPERM` without the capability,
+then the
 flags; a new mount with no type is `EINVAL`, one of a type there is none of `ENODEV`; every inode belongs to one superblock, whose device number `stat`
 reports. A tmpfs takes tmpfs(5)'s `size` (with a suffix or a share of `MemTotal`), `nr_inodes`,
 `mode`, `uid`, `gid` and `inode64` (listed always: inode numbers are 64 bits wide), its defaults those Linux derives for this machine's 4 GiB (2 GiB,
@@ -83,8 +84,8 @@ reading a link still works. `MS_REMOUNT` changes a superblock's options and
 read-only state (`EBUSY` while one of its files is open for writing; a tmpfs's `size` or
 `nr_inodes` below what it holds is `EINVAL`) and the mount's flags, or with `MS_BIND` the mount's
 flags alone; its target must be a mount's root (`EINVAL`). `MS_BIND`, `MS_MOVE` and the
-propagation flags are `EINVAL` for now. `umount2(2)` checks its flags (`EINVAL`), looks the target up, then refuses another user
-(`EPERM`); it takes a mount's root (`EINVAL` otherwise;
+propagation flags are `EINVAL` for now. `umount2(2)` checks its flags (`EINVAL`), looks the target up, then refuses a caller without
+`CAP_SYS_ADMIN` (`EPERM`); it takes a mount's root (`EINVAL` otherwise;
 `/` is `EBUSY`): busy (`EBUSY`) while a mount is under it, a working directory or a descriptor is
 through it (in a descriptor table or in flight, `SCM_RIGHTS`), or a file of its superblock is
 open and no other mount shows it; `MNT_DETACH` takes it, and every mount under it, out of the

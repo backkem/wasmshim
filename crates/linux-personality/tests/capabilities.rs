@@ -578,6 +578,23 @@ fn calls_ask_for_their_capability() {
             let buf = g.alloc(16);
             assert_eq!(g.syscall(Sysno::getxattr, &[p, n, buf, 16]), -ENODATA);
             assert_eq!(g.syscall(Sysno::listxattr, &[p, buf, 16]), 0);
+            // mount and umount2 ask for CAP_SYS_ADMIN, after the target is looked up.
+            let (s, t, ty) = (g.cstr("x"), g.cstr("/tmp"), g.cstr("tmpfs"));
+            assert_eq!(g.syscall(Sysno::mount, &[s, t, ty, 0, 0]), -EPERM);
+            let missing = g.cstr("/no/such");
+            assert_eq!(g.syscall(Sysno::mount, &[s, missing, ty, 0, 0]), -ENOENT);
+            let proc_ = g.cstr("/proc");
+            assert_eq!(g.syscall(Sysno::umount2, &[proc_, 0]), -EPERM);
+        });
+        // Another user that kept CAP_SYS_ADMIN mounts and unmounts.
+        in_child(g, |g| {
+            assert_eq!(prctl(g, PR_SET_KEEPCAPS, &[1]), 0);
+            assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+            let [_, p, _] = caps(g);
+            assert_eq!(capset(g, bit(CAP_SYS_ADMIN), p, 0), 0);
+            let (s, t, ty) = (g.cstr("x"), g.cstr("/tmp"), g.cstr("tmpfs"));
+            assert_eq!(g.syscall(Sysno::mount, &[s, t, ty, 0, 0]), 0);
+            assert_eq!(g.syscall(Sysno::umount2, &[t, 0]), 0);
         });
         in_child(g, |g| {
             lower(g, CAP_SETFCAP);

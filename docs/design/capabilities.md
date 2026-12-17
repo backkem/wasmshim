@@ -90,7 +90,7 @@ calling thread's effective set:
 |---|---|
 | `setuid` and friends beyond one's own ids | `CAP_SETUID` |
 | `setgid` and friends beyond one's own ids, `setgroups` | `CAP_SETGID` |
-| mounting binderfs (`binder`), selinuxfs (`selinux`) | `CAP_SYS_ADMIN` |
+| `mount` (binderfs and selinuxfs among them) and `umount2`, after the target is looked up | `CAP_SYS_ADMIN` |
 | `setxattr` and `removexattr` of `trusted.*` (`EPERM`), `getxattr` of it (`ENODATA`) | `CAP_SYS_ADMIN` |
 | `listxattr`: whether `trusted.*` names are listed | `CAP_SYS_ADMIN` |
 | `setxattr` and `removexattr` of `security.*` but `security.capability` (and SELinux's label with the feature) | `CAP_SYS_ADMIN` |

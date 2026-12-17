@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 use wasmshim_linux_abi::Errno;
+use wasmshim_linux_abi::consts::capability::CAP_SYS_ADMIN;
 use wasmshim_linux_abi::consts::{at, open};
 use wasmshim_linux_abi::structs::Timespec;
 
@@ -343,7 +344,7 @@ impl Kernel {
         // The target is looked up first: its errors come before EPERM, and before a type's.
         let path = self.read_path_arg(tid, target)?;
         self.find_at(tid, at::AT_FDCWD as u64, &path, true)?;
-        if self.creds(tid).euid != 0 {
+        if !self.capable(tid, CAP_SYS_ADMIN) {
             return Err(Errno::EPERM);
         }
         if flags & MS_REMOUNT != 0 {
@@ -536,7 +537,7 @@ impl Kernel {
             &path,
             flags & UMOUNT_NOFOLLOW == 0,
         )?;
-        if self.creds(tid).euid != 0 {
+        if !self.capable(tid, CAP_SYS_ADMIN) {
             return Err(Errno::EPERM);
         }
         let at = self.mount_root_at(tid, target, flags & UMOUNT_NOFOLLOW == 0)?;
