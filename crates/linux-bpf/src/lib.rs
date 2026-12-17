@@ -21,16 +21,20 @@
 //!   A full LRU hash lets go of the element written longest ago, exactly (the module `lru`); an
 //!   LPM trie answers the longest prefix that matches (the module `lpm`). A ring buffer is
 //!   made, mapped and polled ([`Bpf::mmap`], [`Bpf::poll`]; the module `ring`): its memory is
-//!   the personality's, and nothing produces into it, since no program runs. Socket and task
-//!   storage and the device hash map are made and held, and their elements cannot be used here:
-//!   an element call is `EOPNOTSUPP` (`EINVAL` for the ring buffer, as Linux's), and the first
-//!   map of each such type since boot is said in the kernel's log ([`Bpf::take_notes`]).
+//!   the personality's, and a program run here produces into it. Socket storage's elements
+//!   are made and used by programs only. Task storage and the device hash map are made and
+//!   held, and their elements cannot be used here. A system call on the elements of any of
+//!   these is `EOPNOTSUPP` (`EINVAL` for the ring buffer, as Linux's), and the first map of
+//!   each such type since boot is said in the kernel's log ([`Bpf::take_notes`]).
 //!   Every other type is `EINVAL`.
 //! * Programs are checked for structure at load, not proved safe as Linux's verifier proves
 //!   them (the module `prog` says what is checked), and translated into the form this machine
-//!   would execute. That form is not machine code, and nothing runs it yet: no program is ever
-//!   attached. Its size is what `jited_prog_len` reports; its bytes are never handed out, as
+//!   executes. Its size is what `jited_prog_len` reports; its bytes are never handed out, as
 //!   Linux hands none to a caller that may not see raw kernel addresses.
+//! * Running a cgroup socket, address or option program on its context ([`Bpf::run`]): the
+//!   modules `vm`, `helpers` and `ctx`. With no verifier before it, every access is checked as
+//!   it is made; a fault or [`MAX_STEPS`] ends the run. No hook calls it yet: no program is
+//!   ever attached.
 //! * Attaching: every way of attaching a program asks [`attach::admit`], whose list of attach
 //!   points that exist here is empty. So every attach is refused: `ENOENT` for a point that
 //!   does not exist here, `EOPNOTSUPP` for a hook that exists and would run the program.
@@ -50,6 +54,8 @@ pub mod attach;
 mod attr;
 mod btf;
 mod ckpt;
+pub mod ctx;
+mod helpers;
 mod info;
 mod lpm;
 mod lru;
@@ -58,6 +64,7 @@ mod prog;
 mod ring;
 #[cfg(test)]
 mod tests;
+mod vm;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -68,9 +75,12 @@ use alloc::vec::Vec;
 use wasmshim_linux_abi::Errno;
 
 pub use ckpt::DecodeError;
+pub use ctx::Context;
+pub use helpers::HELPERS;
 pub use map::MapType;
 pub use prog::ProgType;
 pub use ring::{CONSUMER_POS, PRODUCER_POS, RingMapping, RingPiece};
+pub use vm::{Fault, MAX_STEPS, Ran, RunEnv, Task};
 
 use attr::Attr;
 use btf::Btf;
@@ -489,6 +499,101 @@ impl Bpf {
         }
     }
 
+    /// Runs program `prog` on `ctx` for `task`, its ring buffers' memory reached through
+    /// `env`: what it returned, or where it faulted. The context's fields the program may
+    /// write are written in `ctx`. `ENOENT` if `prog` is not a program; `EINVAL` if `ctx` is not
+    /// of its type.
+    pub fn run(
+        &mut self,
+        prog: ObjId,
+        ctx: &mut Context,
+        task: Task,
+        env: &mut dyn RunEnv,
+    ) -> Result<Result<Ran, Fault>, Errno> {
+        let Some(Obj {
+            body: Body::Prog(p),
+            ..
+        }) = self.objs.get_mut(&prog)
+        else {
+            return Err(Errno::ENOENT);
+        };
+        let fits = matches!(
+            (p.ty, &*ctx),
+            (ProgType::CgroupSock, Context::Sock(_))
+                | (ProgType::CgroupSockAddr, Context::SockAddr(_))
+                | (ProgType::CgroupSockopt, Context::Sockopt(_))
+        );
+        if !fits {
+            return Err(Errno::EINVAL);
+        }
+        // The translation is lent to the run and given back: nothing a run does frees a
+        // program.
+        let ops = core::mem::take(&mut p.ops);
+        let (attach, maps) = (p.expected_attach, p.maps.clone());
+        let out = vm::Machine::new(self, ctx, attach, task, env, maps).run(&ops);
+        if let Some(Obj {
+            body: Body::Prog(p),
+            ..
+        }) = self.objs.get_mut(&prog)
+        {
+            p.ops = ops;
+        }
+        Ok(out)
+    }
+
+    /// A socket is gone: its storage in every socket storage map goes with it (and its
+    /// charge).
+    pub fn sock_gone(&mut self, cookie: u64) {
+        let key = cookie.to_le_bytes();
+        let maps: Vec<ObjId> = self
+            .objs
+            .iter()
+            .filter(|(_, o)| matches!(&o.body, Body::Map(m) if m.ty == MapType::SkStorage))
+            .map(|(id, _)| *id)
+            .collect();
+        for m in maps {
+            self.storage_remove(m, &key);
+        }
+    }
+
+    /// Makes socket storage `key` in `map` with `value`, charging it: `false` past the limit.
+    pub(crate) fn storage_insert(&mut self, map: ObjId, key: Vec<u8>, value: Vec<u8>) -> bool {
+        let Some(cost) = self.map(map).map(Map::storage_elem_bytes) else {
+            return false;
+        };
+        if self.room(cost).is_err() {
+            return false;
+        }
+        let Some(o) = self.objs.get_mut(&map) else {
+            return false;
+        };
+        let Body::Map(m) = &mut o.body else {
+            return false;
+        };
+        if m.elems.insert(key, value).is_none() {
+            o.charge = o.charge.saturating_add(cost);
+            self.used = self.used.saturating_add(cost);
+        }
+        true
+    }
+
+    /// Removes socket storage `key` from `map`, and its charge; whether it was there.
+    pub(crate) fn storage_remove(&mut self, map: ObjId, key: &[u8]) -> bool {
+        let Some(o) = self.objs.get_mut(&map) else {
+            return false;
+        };
+        let Body::Map(m) = &mut o.body else {
+            return false;
+        };
+        let cost = m.storage_elem_bytes();
+        if m.elems.remove(key).is_none() {
+            return false;
+        }
+        o.charge = o.charge.saturating_sub(cost);
+        self.used = self.used.saturating_sub(cost);
+        true
+    }
+
     /// One holder of `obj` is gone (a description closed, a pin removed). At the last, the
     /// object is freed and lets go of what it holds.
     pub fn release(&mut self, obj: ObjId) {
@@ -726,7 +831,7 @@ impl Bpf {
         }
     }
 
-    fn map_mut(&mut self, obj: ObjId) -> Option<&mut Map> {
+    pub(crate) fn map_mut(&mut self, obj: ObjId) -> Option<&mut Map> {
         match &mut self.objs.get_mut(&obj)?.body {
             Body::Map(m) => Some(m),
             _ => None,

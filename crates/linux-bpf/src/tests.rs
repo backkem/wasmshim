@@ -317,7 +317,7 @@ impl World {
         }
         for o in self.bpf.objs.values() {
             let own = match &o.body {
-                Body::Map(m) => m.declared_bytes(),
+                Body::Map(m) => m.declared_bytes() + m.storage_bytes(),
                 Body::Prog(p) => p.bytes(),
                 Body::Btf(b) => b.raw.len() as u64,
             };
@@ -596,6 +596,8 @@ fn random_programs_never_panic_and_those_taken_read_back() {
     assert!(taken > 10, "some programs are taken ({taken})");
     w.check();
 }
+
+mod run;
 
 // ---- examples ----
 

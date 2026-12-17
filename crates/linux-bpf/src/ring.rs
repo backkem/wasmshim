@@ -19,7 +19,7 @@ pub const CONSUMER_POS: u64 = 0;
 /// Where the producer position is: the first word of the second page.
 pub const PRODUCER_POS: u64 = PAGE;
 /// Where the data starts: the third page.
-const DATA: u64 = 2 * PAGE;
+pub(crate) const DATA: u64 = 2 * PAGE;
 
 /// The bytes of a ring buffer's memory for `size` bytes of data: the consumer's page, the
 /// producer's page and the data once.

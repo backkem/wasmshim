@@ -109,7 +109,7 @@ impl MapType {
         )
     }
 
-    fn is_array(self) -> bool {
+    pub(crate) fn is_array(self) -> bool {
         matches!(self, Self::Array | Self::PercpuArray)
     }
 
@@ -134,6 +134,8 @@ impl MapType {
 /// host when half full) and the allocator's own header and rounding of the two blocks. A
 /// bound of this implementation, so that what the limit counts is what is held.
 pub(crate) const ELEM_COST: u64 = 144;
+/// A socket storage's key: the socket's cookie.
+pub(crate) const STORAGE_KEY: usize = 8;
 
 /// `BPF_F_NO_PREALLOC`.
 const NO_PREALLOC: u32 = 1;
@@ -144,9 +146,9 @@ const NUMA_NODE: u32 = 4;
 /// `BPF_F_ZERO_SEED`.
 const ZERO_SEED: u32 = 64;
 /// `BPF_F_RDONLY_PROG`.
-const RDONLY_PROG: u32 = 128;
+pub(crate) const RDONLY_PROG: u32 = 128;
 /// `BPF_F_WRONLY_PROG`.
-const WRONLY_PROG: u32 = 256;
+pub(crate) const WRONLY_PROG: u32 = 256;
 /// `BPF_F_CLONE`: a socket's storage is cloned with the socket.
 const CLONE: u32 = 512;
 /// `BPF_F_MMAPABLE`.
@@ -393,6 +395,30 @@ impl Map {
         n.saturating_mul(per).saturating_add(256)
     }
 
+    /// The size of the keys it holds: a socket storage's are its sockets' cookies (8 bytes),
+    /// not the descriptors its system calls would name them by.
+    pub(crate) fn held_key_size(&self) -> usize {
+        if self.ty == MapType::SkStorage {
+            STORAGE_KEY
+        } else {
+            self.key_size as usize
+        }
+    }
+
+    /// What a socket storage's elements are charged, each as it is held (made by programs, so
+    /// not declared at creation).
+    pub(crate) fn storage_bytes(&self) -> u64 {
+        if self.ty != MapType::SkStorage {
+            return 0;
+        }
+        self.elems.len() as u64 * self.storage_elem_bytes()
+    }
+
+    /// One socket storage element's charge.
+    pub(crate) fn storage_elem_bytes(&self) -> u64 {
+        ELEM_COST + STORAGE_KEY as u64 + round8(self.value_size)
+    }
+
     /// A value as the system calls carry it.
     pub(crate) fn user_value_size(&self) -> usize {
         if self.ty.percpu() {
@@ -457,6 +483,33 @@ impl Map {
                 .ok_or(Errno::ENOENT);
         }
         self.elems.get(key).cloned().ok_or(Errno::ENOENT)
+    }
+
+    /// A program's lookup (`bpf_map_lookup_elem`): the key of the element `key` finds, as held
+    /// (an LPM trie's longest prefix that matches; an array's index in range, held or not), or
+    /// `None`. A program's lookup is a use of an LRU hash's element, as Linux counts one (gk);
+    /// a system call's is not.
+    pub(crate) fn find(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        if !self.ty.usable() || key.len() != self.key_size as usize {
+            return None;
+        }
+        if self.ty.is_array() {
+            return self.slot(key).map(|_| key.to_vec());
+        }
+        let found = match &self.index {
+            Index::Lpm(trie) => {
+                let (len, data) = lpm::split(key)?;
+                (len <= self.max_prefixlen())
+                    .then(|| trie.longest(data, len))
+                    .flatten()
+                    .cloned()
+            }
+            _ => self.elems.contains_key(key).then(|| key.to_vec()),
+        }?;
+        if let Index::Lru(order) = &mut self.index {
+            order.touch(&found);
+        }
+        Some(found)
     }
 
     /// A per-CPU value with each CPU's slot cut to the value and padded with zeros.
@@ -609,6 +662,19 @@ impl Map {
     /// past the largest), a per-CPU value with bytes in its padding, an array's element out of
     /// range or all zero.
     pub(crate) fn restore(&mut self, elems: Vec<(Vec<u8>, Vec<u8>)>) -> bool {
+        if self.ty == MapType::SkStorage {
+            let fits = elems.iter().all(|(k, v)| {
+                k.len() == STORAGE_KEY
+                    && v.len() == self.value_size as usize
+                    && !self.elems.contains_key(k)
+            });
+            for (k, v) in elems {
+                if !fits || self.elems.insert(k, v).is_some() {
+                    return false;
+                }
+            }
+            return true;
+        }
         if !self.ty.usable() && !elems.is_empty() || elems.len() > self.room as usize {
             return false;
         }

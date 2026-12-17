@@ -25,7 +25,9 @@ impl core::fmt::Display for DecodeError {
 }
 
 const MAGIC: &[u8; 4] = b"BPFo";
-const VERSION: u8 = 1;
+/// 2: a socket storage's elements, by their sockets' cookies (version 1 held none, and reads
+/// the same).
+const VERSION: u8 = 2;
 
 fn put32(w: &mut Vec<u8>, v: u32) {
     w.extend_from_slice(&v.to_le_bytes());
@@ -194,7 +196,7 @@ impl Bpf {
     pub fn decode(bytes: &[u8], limits: Limits) -> Result<Self, DecodeError> {
         let bad = DecodeError;
         let mut r = Reader(bytes);
-        if r.take(4)? != MAGIC || r.u8()? != VERSION {
+        if r.take(4)? != MAGIC || !(1..=VERSION).contains(&r.u8()?) {
             return Err(bad("not objects of this version"));
         }
         let next_obj = r.u32()?;
@@ -247,7 +249,7 @@ impl Bpf {
             match r.u8()? {
                 0 => {
                     let m = read_map(&mut r, cpus)?;
-                    let charge = m.declared_bytes();
+                    let charge = m.declared_bytes().saturating_add(m.storage_bytes());
                     insert(&mut b, ObjId(h), id, label, Body::Map(m), charge)?;
                 }
                 1 => progs.push((ObjId(h), id, label, read_prog(&mut r)?)),
@@ -376,10 +378,10 @@ fn read_map(r: &mut Reader<'_>, cpus: u32) -> Result<Map, DecodeError> {
     let mut m = Map::create(ty, &req, btf, cpus).map_err(|_| bad("a map its command refuses"))?;
     m.frozen = frozen;
     let n = r.u32()?;
-    if n > m.max_entries {
+    if n > m.max_entries && ty != MapType::SkStorage {
         return Err(bad("more elements than the map holds"));
     }
-    let (ks, vs) = (m.key_size as usize, m.user_value_size());
+    let (ks, vs) = (m.held_key_size(), m.user_value_size());
     // An LRU hash's elements come in their order of use, every other map's by their keys.
     let rising = ty != MapType::LruHash;
     let mut elems = Vec::new();

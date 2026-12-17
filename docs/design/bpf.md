@@ -159,13 +159,13 @@ A program is not proved safe, as Linux's verifier proves one. It is checked for 
 - the last instruction an exit or a jump back.
 
 A program Linux's verifier would refuse for what it proves (a path, a bound, a helper a type may not
-call) may load here. It can never run.
+call) may load here. Run, it is checked at each step instead (below).
 
 A refusal's log, when one is asked for, is this kernel's own words.
 
 **The translation.** A program is translated at load into the form this machine would execute:
 records of 16 bytes with jump targets and map references resolved. Its size is what
-`jited_prog_len` reports. **The translation is not machine code, and nothing runs it yet.**
+`jited_prog_len` reports. It is not machine code: `Bpf::run` executes it (below).
 
 - `net.core.bpf_jit_enable` reads 1 and refuses 0 (`EINVAL`), as a kernel that always
   translates does (Linux 6.12 built otherwise takes 0). Nothing runs a program either way, and
@@ -180,14 +180,117 @@ records of 16 bytes with jump targets and map references resolved. Its size is w
 ### Attaching
 
 Every way of attaching a program asks one place, `attach::admit`. Its list of attach points that
-exist here, `ATTACHABLE`, is empty. **The translation is not machine code, and nothing runs it
-yet: no program is attached anywhere.** So:
+exist here, `ATTACHABLE`, is empty. **No program is attached anywhere yet**, so none runs. So:
 
 | Asked | Answer |
 |---|---|
 | A point that does not exist here (a tracepoint name) | `ENOENT`, as a kernel without that event |
 | A hook that exists here and would run the program (cgroup hooks; `SO_ATTACH_BPF` and `SO_ATTACH_REUSEPORT_EBPF` on a socket of any family) | `EOPNOTSUPP` |
 | A program of the wrong type for the hook | `EINVAL` |
+
+### Running
+
+`Bpf::run` runs a cgroup program of one of three types on its context: a socket program
+(`struct bpf_sock`), an address program (`struct bpf_sock_addr`) or an option program
+(`struct bpf_sockopt`). Nothing calls it yet: no hook is attached (above). The machine is the
+module `vm`, its helpers the module `helpers`, the contexts the module `ctx`.
+
+No verifier runs before a program, so the machine checks every step as it is taken:
+
+- A register holds a number, a pointer or a map. A pointer is a region and an offset. The regions
+  are the context, the socket it names, a frame's stack (512 bytes), a map's element, a ring
+  buffer's record and an option's bytes.
+- A load or store goes through a pointer and must lie inside its region. In the context it must
+  be a field at a width the field takes; a store also needs a field the attach point lets it
+  write.
+- A pointer may be moved by adding or subtracting a number. Two pointers of one region may be
+  subtracted and compared, and a pointer compared with 0, which it never is. Anything else done
+  with a pointer is a fault. So is reading a register before it is written.
+- A pointer may be kept only in a whole, aligned stack slot. Reading part of one is a fault.
+- Calls of the program's own functions keep `r6` to `r9` and get their own stack, at most eight
+  frames deep. A function's address (`BPF_PSEUDO_FUNC`) and the old packet loads are faults.
+- A run ends at its exit, at a fault, or after `MAX_STEPS` (1,000,000) steps. The steps bound
+  the work, not only the instructions. Each of these is charged:
+  - an instruction, one step;
+  - each 8 bytes a helper reads, copies or makes (a key, a value, a record, socket storage);
+  - a search of a map for a key, at a helper and at each load or store through an element: the
+    key's 8-byte words, plus one, at each level of the map's tree;
+  - an array element's first write in a run, which makes it and is scanned for zeros at the end:
+    its value's words;
+  - a call of the program's own function, its stack: 64.
+
+  The worst programs found for each (keys of 512 KiB, values of 4 MiB, 4,096 elements, socket
+  storage made and freed, records copied, calls) end at the bound within 10 ms in a release
+  build. A run points into at most 4,096 elements, whose keys hold at most 1 MiB.
+- A run that ends with a ring buffer record still open is a fault, and the record is discarded.
+
+A fault ends the run with the record of the step and a reason; what a hook does with a fault is
+the hook's to say. The arithmetic, jumps, byte swaps, sign extensions and atomic operations are as
+the kernel's `Documentation/bpf/standardization/instruction-set.rst` defines them. A division by
+zero gives 0, and a remainder by zero leaves the dividend.
+
+**Helpers** (`HELPERS`):
+
+| Helper | Number | Here |
+|---|---|---|
+| `map_lookup_elem`, `map_update_elem`, `map_delete_elem` | 1, 2, 3 | The map types whose elements are used here. A lookup is a use of an LRU hash's element. A per-CPU map's value is the one CPU's slot. A map its programs may only read (`BPF_F_RDONLY_PROG`) refuses writes, and one they may only write refuses reads, as faults. |
+| `ktime_get_ns`, `ktime_get_boot_ns` | 5, 125 | The caller's clock, one clock for both. |
+| `get_smp_processor_id` | 8 | 0. |
+| `get_current_pid_tgid`, `get_current_uid_gid` | 14, 15 | The task's. |
+| `get_socket_cookie` | 46 | The socket's cookie, from a socket's or an address program's context. |
+| `sk_storage_get`, `sk_storage_delete` | 107, 108 | Socket storage by the socket's cookie. |
+| `get_netns_cookie` | 122 | 1, the one namespace, for the context or NULL. |
+| `ringbuf_output`, `ringbuf_reserve`, `ringbuf_submit`, `ringbuf_discard`, `ringbuf_query` | 130 to 134 | Below. |
+| `get_retval`, `set_retval` | 186, 187 | The run's return value: an option program's `retval` field, otherwise the run's own. |
+
+A helper not in the table is a fault.
+
+**Socket storage.** An element is made by `sk_storage_get` with `BPF_SK_STORAGE_GET_F_CREATE`,
+zeroed or copied from the value given. It is kept under the socket's cookie and charged when it is
+made: 144 bytes, 8 for the key and its value in 8-byte slots. Past the limit the helper answers
+NULL. `Bpf::sock_gone` frees a socket's storage in every map and its charge. A checkpoint keeps the
+elements (the crate's objects' version 2; version 1 held none).
+
+**Ring buffers** follow `Documentation/bpf/ringbuf.rst`:
+
+- A record has an 8-byte header: its length with a busy bit (31) and a discard bit (30), then a
+  page offset. Its data is rounded to 8 bytes. A reader sees the busy bit until the record is
+  submitted or discarded.
+- A reservation is refused (NULL; `-EAGAIN` from `ringbuf_output`) when the length is past the
+  data less the header, or when the producer position after it would be as far as the data's size
+  or more ahead of the consumer's (gk).
+- `BPF_RB_NO_WAKEUP` sends no wakeup and `BPF_RB_FORCE_WAKEUP` always sends one. With neither, a
+  wakeup goes when the consumer has caught up with the record. The wakeups come back in
+  `Ran::wake`, each ring once.
+- Both positions are read from the ring's memory at every use. The consumer writes its own, and a
+  checkpoint gives both, so they are untrusted: they are only subtracted and compared. No loop or
+  length comes from them.
+
+**The contexts** are the uapi structures' layouts. All fields of `struct bpf_sock` are readable
+at every attach point (gk: Linux hides some fields at some points).
+
+| Attach point | Writable |
+|---|---|
+| socket create | `bound_dev_if`, `mark`, `priority` |
+| bind, connect, sendmsg, recvmsg (v4) | `user_ip4`, `user_port` |
+| the same (v6) | `user_ip6`, `user_port` |
+| sendmsg (v4, v6) | `msg_src_ip4`, `msg_src_ip6` |
+| getsockopt | `optlen`, `retval` |
+| setsockopt | `level`, `optname`, `optlen` |
+
+The option's bytes are `optval` to `optval_end`, and are read and written through a pointer
+checked against them. `sk` in an address or option context points to the socket's fields, which
+are read-only.
+
+**Laws, as tests** (`src/tests/run.rs`):
+
+- each arithmetic operation, jump, byte swap, sign extension and atomic operation against its
+  definition, on values at the edges;
+- every access outside its region refused: the stack, a map's value, the context's fields, an
+  option's bytes, a record;
+- random programs run on two machines give the same answer, context, objects and ring memory;
+- no program, input or ring position panics, and a loop stops at its bound;
+- a ring buffer's consumer position ahead, far ahead, unaligned and at `u64::MAX`.
 
 ## The bpf file system
 
@@ -253,6 +356,7 @@ object is made, as Linux charges a map that allocates its elements at creation. 
   Elements are stored only as they are written, so a large map costs little until it fills.
 - **A program** is charged its instructions, translation, records and list of maps; each map
   `PROG_BIND_MAP` adds costs 8 bytes.
+- **Socket storage** is charged as each element is made (below), not at creation.
 - **A BTF** is charged its bytes.
 - **Objects:** at most 65,536 of each kind.
 
@@ -284,8 +388,13 @@ not a fresh machine's.
 
 ## Where it is not Linux's
 
-- No program runs, and no attach is taken (above). A program is checked for structure, not
-  verified.
+- No attach is taken, so no program runs (above). A program is checked for structure, not
+  verified; run, every step is checked instead, and what Linux's verifier would refuse at load
+  is a fault when it is reached.
+- A pointer to a hash's element that is deleted, or let go of by a full LRU hash, during a run is
+  a fault when it is next used; on Linux the memory stays readable until the run ends.
+- Helpers past the table in "Running" are faults, among them `trace_printk`, tail calls and
+  `get_socket_uid`.
 - The held map types' elements, and `mmap` of an mmapable array.
 - A ring buffer's mapping that takes the data's second copy is two mappings here: the first copy
   with the pages before it, and the second copy, which `/proc/<pid>/maps` shows as a line of its
@@ -338,6 +447,7 @@ the crate's documentation:
 - the program tag's hash;
 - the id ranges;
 - the SELinux hooks.
+- what a socket program reads at each attach point, and the ring buffer's room rule.
 
 ### Checked against Linux
 
