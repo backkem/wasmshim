@@ -423,8 +423,29 @@ mod tests {
             let pid = *k.procs.keys().next().unwrap();
             let mounts = k.vfs.mounts.count();
             let mut held: Vec<i32> = Vec::new();
+            let mut added_first = std::collections::BTreeSet::new();
             for step in 0..40 {
-                match rng.below(5) {
+                match rng.below(7) {
+                    // A mount on `/tmp` of the namespace the process is in, or the last one there
+                    // taken off.
+                    5 | 6 => {
+                        let ns = k.procs[&pid].mnt_ns;
+                        let root = k.procs[&pid].root;
+                        let tmp = k.vfs.resolve_in(root, root, b"/tmp", true).unwrap();
+                        if rng.below(2) == 0 {
+                            let sb = crate::vfs::mounts::ROOT_SB;
+                            let m = k.vfs.mounts.attach(tmp, sb, crate::vfs::ROOT, 0);
+                            if ns == INIT_NS {
+                                added_first.insert(m);
+                            }
+                        } else if tmp.mnt != root.mnt
+                            && k.vfs.mounts.children(tmp.mnt).next().is_none()
+                            && (ns != INIT_NS || added_first.remove(&tmp.mnt))
+                        {
+                            k.vfs.mounts.detach(tmp.mnt);
+                            k.reap_mounts();
+                        }
+                    }
                     0 | 1 => k.unshare_mnt_ns(pid).unwrap(),
                     2 => {
                         let ns = k.procs[&pid].mnt_ns;
@@ -453,6 +474,10 @@ mod tests {
                     }
                     _ => {}
                 }
+                assert!(
+                    k.vfs.mounts.counts_hold(),
+                    "seed {seed} step {step}: the counts"
+                );
                 if step % 13 == 12 {
                     let bytes = saved(&mut k);
                     let r = restored(&bytes).expect("restore");
@@ -476,8 +501,8 @@ mod tests {
             k.move_to_ns(pid, INIT_NS, |_| ROOT_LOC);
             assert_eq!(k.vfs.mounts.namespaces(), 1, "seed {seed}");
             assert_eq!(
-                k.vfs.mounts.count(),
-                mounts,
+                k.vfs.mounts.count() as u64,
+                (mounts + added_first.len()) as u64,
                 "seed {seed}: every copy's mounts freed"
             );
         }

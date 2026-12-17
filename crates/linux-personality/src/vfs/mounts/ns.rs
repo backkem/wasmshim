@@ -108,6 +108,21 @@ impl Mounts {
         self.ns_mounts.get(&ns).copied().unwrap_or(0)
     }
 
+    /// Whether the running counts of each namespace's mounts, and which namespace each mount
+    /// is in, are what a count from the tree gives.
+    #[cfg(test)]
+    pub(crate) fn counts_hold(&self) -> bool {
+        let mut c = self.clone();
+        c.count_namespaces();
+        let some = |m: &BTreeMap<NsId, u64>| -> BTreeMap<NsId, u64> {
+            m.iter()
+                .filter(|(_, n)| **n > 0)
+                .map(|(k, v)| (*k, *v))
+                .collect()
+        };
+        some(&c.ns_mounts) == some(&self.ns_mounts) && c.ns_of == self.ns_of
+    }
+
     /// How many namespaces there are.
     pub fn namespaces(&self) -> usize {
         self.nss.len()
