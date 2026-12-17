@@ -29,9 +29,9 @@ fn both_are_empty_by_default() {
 fn both_say_what_the_boot_loader_gave() {
     let m = Machine {
         config: Config {
-            cmdline: "console=hvc0 loglevel=7 androidboot.hardware=board".into(),
+            cmdline: "console=hvc0 loglevel=7 board.name=one".into(),
             bootconfig: vec![
-                ("androidboot.hardware".into(), vec!["board".into()]),
+                ("board.name".into(), vec!["one".into()]),
                 ("kernel.list".into(), vec!["a".into(), "b c".into()]),
                 ("quoted".into(), vec!["say \"hi\"".into()]),
             ],
@@ -42,11 +42,11 @@ fn both_say_what_the_boot_loader_gave() {
     let out = m.run(|g| {
         assert_eq!(
             read(g, "/proc/cmdline"),
-            "console=hvc0 loglevel=7 androidboot.hardware=board\n"
+            "console=hvc0 loglevel=7 board.name=one\n"
         );
         assert_eq!(
             read(g, "/proc/bootconfig"),
-            "androidboot.hardware = \"board\"\nkernel.list = \"a\", \"b c\"\nquoted = 'say \"hi\"'\n"
+            "board.name = \"one\"\nkernel.list = \"a\", \"b c\"\nquoted = 'say \"hi\"'\n"
         );
         g.exit(0);
     });

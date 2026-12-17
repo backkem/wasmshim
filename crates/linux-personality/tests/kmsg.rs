@@ -162,6 +162,7 @@ fn the_console_shows_the_levels_below_its_own() {
         assert_eq!(g.write_all(w, b"<4>a warning"), 12);
         assert_eq!(g.write_all(w, b"<14>user info"), 13);
         assert_eq!(g.write_all(w, b"<8>user emergency"), 17);
+        assert_eq!(g.write_all(w, b"<2>two\nlines\n"), 13);
         g.exit(3);
     });
     assert_eq!(
@@ -169,6 +170,9 @@ fn the_console_shows_the_levels_below_its_own() {
         [
             "init: an error",
             "user emergency",
+            // Each line of a record has its time stamp.
+            "two",
+            "lines",
             // Linux panics when its init ends; the run ends with init's status instead.
             "Kernel panic - not syncing: Attempted to kill init! exitcode=0x00000300",
         ]

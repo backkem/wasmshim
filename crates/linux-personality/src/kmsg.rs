@@ -102,16 +102,18 @@ impl Kmsg {
     /// Appends one record of priority `prio` (`facility << 3 | level`).
     fn record(&mut self, prio: u32, text: &[u8], ts_ns: u64) {
         if prio & 7 < self.console_level {
-            self.console.extend_from_slice(
-                format!(
-                    "[{:5}.{:06}] ",
-                    ts_ns / 1_000_000_000,
-                    (ts_ns / 1000) % 1_000_000
-                )
-                .as_bytes(),
+            // Each line of a record gets the time stamp, as Linux's console prints it.
+            let stamp = format!(
+                "[{:5}.{:06}] ",
+                ts_ns / 1_000_000_000,
+                (ts_ns / 1000) % 1_000_000
             );
-            self.console.extend_from_slice(text);
-            self.console.push(b'\n');
+            let text = text.strip_suffix(b"\n").unwrap_or(text);
+            for line in text.split(|&b| b == b'\n') {
+                self.console.extend_from_slice(stamp.as_bytes());
+                self.console.extend_from_slice(line);
+                self.console.push(b'\n');
+            }
         }
         let seq = self.next;
         self.next += 1;
