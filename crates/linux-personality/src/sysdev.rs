@@ -21,6 +21,7 @@ use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::dtype;
 
 use crate::kernel::Kernel;
+use crate::objects::netlink::UEVENT_BUFFER_SIZE;
 use crate::procfs::ProcNode;
 use crate::vfs::Device;
 
@@ -395,7 +396,8 @@ impl Kernel {
     }
 
     /// A write to a device's `uevent`: the action's message sent. Nothing for an empty write;
-    /// `ENODEV` for a device that has gone.
+    /// `ENODEV` for a device that has gone; `ENOMEM` for arguments that make a message larger
+    /// than the buffer Linux builds one in (from knowledge, unchecked).
     pub(crate) fn uevent_write(
         &mut self,
         block: bool,
@@ -407,7 +409,11 @@ impl Kernel {
         }
         let d = self.device_numbered(block, rdev).ok_or(Errno::ENODEV)?;
         let (action, uuid, args) = written_action(data)?;
-        self.uevent_send(&d, action, Some((&uuid, &args)));
+        let synth = Some((uuid.as_str(), args.as_slice()));
+        if message(&d, action, synth, self.uevent_seqnum).len() > UEVENT_BUFFER_SIZE {
+            return Err(Errno::ENOMEM);
+        }
+        self.uevent_send(&d, action, synth);
         Ok(())
     }
 
@@ -442,7 +448,7 @@ impl Kernel {
     /// Sends device `d`'s `action` to every uevent socket bound to its group, with the next
     /// sequence number: a synthetic one (written to `uevent`) carries its UUID and arguments.
     pub(crate) fn uevent_send(&mut self, d: &Dev, action: &str, synth: Option<(&str, &[String])>) {
-        self.uevent_seqnum += 1;
+        self.uevent_seqnum = self.uevent_seqnum.wrapping_add(1);
         let m = message(d, action, synth, self.uevent_seqnum);
         let mut seen = std::collections::BTreeSet::new();
         let mut ids = Vec::new();

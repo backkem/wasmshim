@@ -475,8 +475,8 @@ A write of an action (`add`, `remove`, `change`, `move`, `online`, `offline`, `b
 then an optional UUID and `KEY=VALUE` arguments) to a device's `uevent` sends its message, as
 Linux's synthetic uevents: `<action>@<devpath>`, `ACTION`, `DEVPATH`, `SUBSYSTEM`, `SYNTH_UUID`
 (`0` without one), `SYNTH_ARG_<KEY>`, the `uevent` file's variables and `SEQNUM`, each ended by
-a NUL. Another word is `EINVAL`, an empty write sends nothing; the file is root's to write (mode
-0644, `EACCES` else). `LOOP_CTL_ADD` (and `LOOP_CTL_GET_FREE` or an open that makes a device) and
+a NUL. Another word is `EINVAL`, arguments that make a message of more than 2048 bytes `ENOMEM`,
+an empty write sends nothing; the file is root's to write (mode 0644, `EACCES` else). `LOOP_CTL_ADD` (and `LOOP_CTL_GET_FREE` or an open that makes a device) and
 `LOOP_CTL_REMOVE` send the device's `add` and `remove`, without `SYNTH_UUID`. Each message has
 the next sequence number, which a checkpoint keeps. It goes to every uevent socket bound to group
 1, from port 0 and group 1, with `SCM_CREDENTIALS` of pid, uid and gid 0 when the socket set
@@ -487,8 +487,8 @@ a receive once the queue is empty is `ENOBUFS`, once, and `poll` says `POLLERR` 
 checkpoint keeps the queue, refusing one past its buffer. The messages, the `uevent` and `dev`
 files, the links, the words, `ENOBUFS` after two messages at the least buffer and the queue
 settings were compared with Linux 6.12 (the actions `move`, `offline`, `bind`, `unbind`, the
-UUID's and arguments' forms, the charge, `CAP_NET_ADMIN` and the most `nr_requests` are from
-general knowledge, not checked). The machine mounts `/sys` read-only; a device manager's system
+UUID's and arguments' forms, `ENOMEM`, the charge, `CAP_NET_ADMIN` and the most `nr_requests` are
+from general knowledge, not checked). The machine mounts `/sys` read-only; a device manager's system
 mounts its own, or remounts it.
 
 What Linux 6.12 has that the table does not: each device's `power/` and the console's `active`;

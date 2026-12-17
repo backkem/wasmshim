@@ -274,7 +274,7 @@ pub const RCVBUF_DEFAULT: u32 = 212_992;
 /// What a queued uevent message is charged against the receive buffer beyond its own bytes:
 /// the buffer Linux builds one in (`UEVENT_BUFFER_SIZE`; from knowledge, unchecked). Linux
 /// charges its buffers' whole size, which is somewhat more.
-const UEVENT_BUFFER_SIZE: usize = 2048;
+pub(crate) const UEVENT_BUFFER_SIZE: usize = 2048;
 
 impl Netlink {
     /// What its queued messages are charged against its receive buffer.

@@ -24,6 +24,7 @@ const EEXIST: i64 = 17;
 const EINVAL: i64 = 22;
 const ENOBUFS: i64 = 105;
 const ENODEV: i64 = 19;
+const ENOMEM: i64 = 12;
 const LOOP_CTL_ADD: u64 = 0x4C80;
 const LOOP_CTL_REMOVE: u64 = 0x4C81;
 
@@ -271,6 +272,9 @@ fn a_written_action_is_heard() {
         for bad in [&b"bogus"[..], b"add extra"] {
             assert_eq!(write_file(g, null, bad), -EINVAL);
         }
+        // Arguments past the buffer a message is built in.
+        let long = format!("add {uuid} A={}", "b".repeat(2048));
+        assert_eq!(write_file(g, null, long.as_bytes()), -ENOMEM);
         assert_eq!(write_file(g, null, b""), 0);
         assert_eq!(receive(g, s).message, Err(-EAGAIN));
 
