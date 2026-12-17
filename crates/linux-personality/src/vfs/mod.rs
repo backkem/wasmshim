@@ -1487,15 +1487,38 @@ impl Vfs {
         if sb == mounts::ROOT_SB {
             return;
         }
-        let gone: Vec<Ino> = self
-            .inodes
-            .values()
-            .filter(|i| i.sb == sb)
-            .map(|i| i.ino)
-            .collect();
-        for ino in gone {
+        // Its inodes are its root's tree; one no name reaches any more (a file removed while
+        // mapped) is found by a scan of all, only when some are left.
+        let Some(root) = self.mounts.sbs.get(&sb).map(|s| s.root) else {
+            return;
+        };
+        let mut todo = vec![root];
+        let mut seen = BTreeSet::new();
+        while let Some(ino) = todo.pop() {
+            match self.inodes.get(&ino) {
+                Some(i) if i.sb == sb && seen.insert(ino) => {
+                    if let Node::Dir(entries) = &i.node {
+                        todo.extend(entries.values().copied());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for ino in seen {
             self.dead_dirs.remove(&ino);
             self.forget(ino);
+        }
+        if self.sb_use(sb).inodes > 0 {
+            let left: Vec<Ino> = self
+                .inodes
+                .values()
+                .filter(|i| i.sb == sb)
+                .map(|i| i.ino)
+                .collect();
+            for ino in left {
+                self.dead_dirs.remove(&ino);
+                self.forget(ino);
+            }
         }
         self.sb_use.remove(&sb);
         self.mounts.drop_superblock(sb);
@@ -1722,6 +1745,13 @@ impl Vfs {
     /// The absolute path of a directory (for `getcwd`): up through its parents, and from a
     /// mount's root through the mountpoint it is attached at.
     pub fn path_of(&self, dir: Loc) -> Vec<u8> {
+        self.path_with(dir, &mut Names::default())
+    }
+
+    /// [`Vfs::path_of`], finding each name in `names`, which holds the names of each
+    /// directory met by its inode: a path of many directories with names in one, as the
+    /// mount table's, searches that one once.
+    pub(crate) fn path_with(&self, dir: Loc, names: &mut Names) -> Vec<u8> {
         let mut parts = Vec::new();
         let mut at = self.mounts.leave(dir);
         while at.ino != ROOT {
@@ -1744,11 +1774,19 @@ impl Vfs {
             }
             let d = at.ino;
             let parent = self.inode(d).parent;
+            // A directory that is its own parent (a file system's root out of the tree) is
+            // where the path ends.
+            if parent == d {
+                break;
+            }
             let Node::Dir(entries) = &self.inode(parent).node else {
                 break;
             };
-            match entries.iter().find(|(_, i)| **i == d) {
-                Some((name, _)) => parts.push(name.clone()),
+            let of_parent = names
+                .entry(parent)
+                .or_insert_with(|| entries.iter().map(|(n, &i)| (i, n.clone())).collect());
+            match of_parent.get(&d) {
+                Some(name) => parts.push(name.clone()),
                 None => break,
             }
             at = self.mounts.leave(Loc {
@@ -1767,6 +1805,9 @@ impl Vfs {
         out
     }
 }
+
+/// The names of directories' entries by inode, per directory, for [`Vfs::path_with`].
+pub(crate) type Names = BTreeMap<Ino, BTreeMap<Ino, Vec<u8>>>;
 
 #[cfg(test)]
 mod tests {
@@ -1954,6 +1995,30 @@ mod tests {
             vfs.free_superblock(sb);
         }
         assert_eq!(held(&vfs), before);
+    }
+
+    /// The path of a detached file system's root ends there, even where a crafted
+    /// checkpoint gave that root an entry naming itself.
+    #[test]
+    fn a_detached_roots_path_ends() {
+        let mut vfs = Vfs::new();
+        let t = Timespec::default();
+        let tmp = vfs.ino_at(b"/tmp", true).unwrap();
+        let opts = mounts::SbOpts::Tmpfs {
+            size: 0,
+            nr_inodes: 0,
+            mode: 0o1777,
+            uid: 0,
+            gid: 0,
+        };
+        let (sb, root) =
+            vfs.new_superblock(mounts::FsKind::Tmpfs, None, false, opts, (0o1777, 0, 0), t);
+        let mnt = vfs.mounts.attach(Loc::root_fs(tmp), sb, root, 0);
+        vfs.mounts.detach(mnt);
+        if let Node::Dir(e) = &mut vfs.inode_mut(root).node {
+            e.insert(b"me".to_vec(), root);
+        }
+        assert_eq!(vfs.path_of(Loc { mnt, ino: root }), b"/");
     }
 
     #[test]

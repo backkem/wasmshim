@@ -282,8 +282,9 @@ pub struct Mount {
 pub struct Mounts {
     pub(crate) sbs: BTreeMap<SbId, Superblock>,
     pub(crate) mounts: BTreeMap<MntId, Mount>,
-    /// The mount on top of each mountpoint, by (parent mount, point).
-    over: BTreeMap<(MntId, Ino), MntId>,
+    /// The mount on top of each mountpoint, by (point, parent mount): all the mounts on an
+    /// inode, through whichever mount, are one range.
+    over: BTreeMap<(Ino, MntId), MntId>,
     over_key: BTreeMap<(MntId, Vec<u8>), MntId>,
     /// The mounts attached under each mount.
     children: BTreeMap<MntId, BTreeSet<MntId>>,
@@ -295,6 +296,15 @@ pub struct Mounts {
     expiring: BTreeSet<MntId>,
     /// The next mount's [`Mount::seq`].
     next_seq: u64,
+    /// The mounts taken out of the tree and not yet forgotten.
+    out_of_tree: BTreeSet<MntId>,
+    /// How many superblocks have each device number.
+    dev_users: BTreeMap<u64, u64>,
+    /// How many mounts, in the tree or out of it, show each superblock.
+    sb_mounts: BTreeMap<SbId, u64>,
+    /// How many open file descriptions were opened through each mount, and how many of
+    /// those for writing (not saved: a restore counts them again as it loads them).
+    uses: BTreeMap<MntId, (u64, u64)>,
 }
 
 impl Default for Mounts {
@@ -352,7 +362,20 @@ impl Mounts {
             children: BTreeMap::new(),
             expiring: BTreeSet::new(),
             next_seq: 0,
+            dev_users: BTreeMap::new(),
+            out_of_tree: BTreeSet::new(),
+            sb_mounts: BTreeMap::new(),
+            uses: BTreeMap::new(),
         };
+        for s in t.sbs.values() {
+            *t.dev_users.entry(s.dev).or_default() += 1;
+        }
+        for (&id, m) in &t.mounts {
+            *t.sb_mounts.entry(m.sb).or_default() += 1;
+            if m.parent == id && id != ROOT_MNT {
+                t.out_of_tree.insert(id);
+            }
+        }
         t.next_seq = t
             .mounts
             .values()
@@ -373,7 +396,7 @@ impl Mounts {
 
     fn index(&mut self, id: MntId, parent: MntId, point: Point) {
         match point {
-            Point::Ino(ino) => self.over.insert((parent, ino), id),
+            Point::Ino(ino) => self.over.insert((ino, parent), id),
             Point::Key(key) => self.over_key.insert((parent, key), id),
         };
         self.children.entry(parent).or_default().insert(id);
@@ -395,14 +418,10 @@ impl Mounts {
     }
 
     /// Whether `mnt` is attached in the tree (the root mount, or one whose parents lead to it).
-    pub fn attached(&self, mut mnt: MntId) -> bool {
-        loop {
-            match self.mounts.get(&mnt) {
-                Some(_) if mnt == ROOT_MNT => return true,
-                Some(m) if m.parent != mnt => mnt = m.parent,
-                _ => return false,
-            }
-        }
+    pub fn attached(&self, mnt: MntId) -> bool {
+        // Nothing is mounted in a mount out of the tree, and taking one out takes out all
+        // under it: a mount is in the tree unless it was taken out itself.
+        self.mounts.contains_key(&mnt) && !self.out_of_tree.contains(&mnt)
     }
 
     /// The mounts attached directly under `mnt`.
@@ -413,7 +432,7 @@ impl Mounts {
     /// `at` as a walk enters it: the root of the mount on top of it, if it is a mountpoint
     /// (through every mount stacked there).
     pub fn enter(&self, mut at: Loc) -> Loc {
-        while let Some(&m) = self.over.get(&(at.mnt, at.ino)) {
+        while let Some(&m) = self.over.get(&(at.ino, at.mnt)) {
             match self.mounts.get(&m) {
                 Some(mount) => {
                     at = Loc {
@@ -491,13 +510,16 @@ impl Mounts {
     /// Whether inode `ino` is a mountpoint through any mount: what `rmdir`, `unlink` and
     /// `rename` refuse with `EBUSY`.
     pub fn is_mountpoint_inode(&self, ino: Ino) -> bool {
-        !self.over.is_empty() && self.over.keys().any(|&(_, i)| i == ino)
+        self.over
+            .range((ino, 0)..=(ino, MntId::MAX))
+            .next()
+            .is_some()
     }
 
     /// Whether a mount is attached at `at` (keyed by its mount and inode: a mountpoint
     /// reached through another mount is another place).
     pub fn is_mountpoint(&self, at: Loc) -> bool {
-        self.over.contains_key(&(at.mnt, at.ino))
+        self.over.contains_key(&(at.ino, at.mnt))
     }
 
     /// Whether mount `mnt` has flag `flag` ([`flags`]).
@@ -520,6 +542,7 @@ impl Mounts {
         {
             self.devs.mark(d);
         }
+        *self.dev_users.entry(sb.dev).or_default() += 1;
         let id = self.sb_ids.take();
         self.sbs.insert(id, sb);
         id
@@ -534,9 +557,19 @@ impl Mounts {
     pub(crate) fn drop_superblock(&mut self, sb: SbId) -> Option<Superblock> {
         let s = self.sbs.remove(&sb)?;
         self.sb_ids.give_back(sb);
+        let last = match self.dev_users.get_mut(&s.dev) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
+            }
+            _ => {
+                self.dev_users.remove(&s.dev);
+                true
+            }
+        };
         if let Ok(d) = u32::try_from(s.dev)
             && d > 0
-            && !self.sbs.values().any(|o| o.dev == s.dev)
+            && last
         {
             self.devs.give_back(d);
         }
@@ -545,7 +578,7 @@ impl Mounts {
 
     /// Whether some mount shows superblock `sb`.
     pub fn sb_in_use(&self, sb: SbId) -> bool {
-        self.mounts.values().any(|m| m.sb == sb)
+        self.sb_mounts.get(&sb).is_some_and(|&n| n > 0)
     }
 
     /// Attaches superblock `sb` (from its directory `root` down) on top of what is at `at`,
@@ -584,6 +617,7 @@ impl Mounts {
                 source: Vec::new(),
             },
         );
+        *self.sb_mounts.entry(sb).or_default() += 1;
         self.next_seq = self.next_seq.saturating_add(1);
         self.index(id, parent, point);
         id
@@ -601,7 +635,7 @@ impl Mounts {
         let mut out: Vec<(u64, MntId)> = self
             .mounts
             .iter()
-            .filter(|&(&id, _)| self.attached(id))
+            .filter(|&(id, _)| !self.out_of_tree.contains(id))
             .map(|(&id, m)| (m.seq, id))
             .collect();
         out.sort_unstable();
@@ -635,7 +669,7 @@ impl Mounts {
             }
             let (parent, point) = (m.parent, m.point.clone());
             match point {
-                Point::Ino(ino) => self.over.remove(&(parent, ino)),
+                Point::Ino(ino) => self.over.remove(&(ino, parent)),
                 Point::Key(key) => self.over_key.remove(&(parent, key)),
             };
             if let Some(c) = self.children.get_mut(&parent) {
@@ -648,6 +682,7 @@ impl Mounts {
                 m.parent = id;
                 m.point = Point::Ino(m.root);
             }
+            self.out_of_tree.insert(id);
             out.push(id);
         }
         out
@@ -668,16 +703,69 @@ impl Mounts {
         let sb = m.sb;
         self.mounts.remove(&mnt);
         self.expiring.remove(&mnt);
+        self.out_of_tree.remove(&mnt);
+        self.uses.remove(&mnt);
+        if let Some(n) = self.sb_mounts.get_mut(&sb) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.sb_mounts.remove(&sb);
+            }
+        }
         self.mnt_ids.give_back(mnt);
         (!self.sb_in_use(sb)).then_some(sb)
     }
 
     /// The detached mounts.
     pub fn detached(&self) -> impl Iterator<Item = MntId> + '_ {
-        self.mounts
+        self.out_of_tree.iter().copied()
+    }
+
+    /// How many mounts are detached.
+    pub fn detached_count(&self) -> usize {
+        self.out_of_tree.len()
+    }
+
+    /// How many mounts show superblock `sb`.
+    pub fn sb_mount_count(&self, sb: SbId) -> u64 {
+        self.sb_mounts.get(&sb).copied().unwrap_or(0)
+    }
+
+    /// One more open file description through mount `mnt` (`write`: one open for writing).
+    pub(crate) fn hold(&mut self, mnt: MntId, write: bool) {
+        let u = self.uses.entry(mnt).or_default();
+        u.0 += 1;
+        u.1 += u64::from(write);
+    }
+
+    /// One fewer open file description through mount `mnt`; `true` if none is left.
+    pub(crate) fn unhold(&mut self, mnt: MntId, write: bool) -> bool {
+        let Some(u) = self.uses.get_mut(&mnt) else {
+            return true;
+        };
+        u.0 = u.0.saturating_sub(1);
+        u.1 = u.1.saturating_sub(u64::from(write));
+        if u.0 == 0 {
+            self.uses.remove(&mnt);
+            return true;
+        }
+        false
+    }
+
+    /// How many open file descriptions were opened through mount `mnt`.
+    pub fn uses(&self, mnt: MntId) -> u64 {
+        self.uses.get(&mnt).map_or(0, |u| u.0)
+    }
+
+    /// Whether a file open for writing was opened through mount `mnt`.
+    pub fn written_through(&self, mnt: MntId) -> bool {
+        self.uses.get(&mnt).is_some_and(|u| u.1 > 0)
+    }
+
+    /// Whether a file open for writing was opened through a mount of superblock `sb`.
+    pub fn sb_written(&self, sb: SbId) -> bool {
+        self.uses
             .iter()
-            .filter(|(id, m)| m.parent == **id && **id != ROOT_MNT)
-            .map(|(&id, _)| id)
+            .any(|(m, u)| u.1 > 0 && self.mounts.get(m).is_some_and(|m| m.sb == sb))
     }
 
     /// The mounts attached in generated directories of mount `mnt` whose key starts with
@@ -1055,6 +1143,7 @@ impl super::Vfs {
     pub fn mounts_text(&self, info: bool) -> Vec<u8> {
         let t = &self.mounts;
         let mut out = Vec::new();
+        let mut names = super::Names::default();
         for id in t.in_order() {
             let (Some(m), Some(sb)) = (t.get(id), t.sb_of(id)) else {
                 continue;
@@ -1062,10 +1151,13 @@ impl super::Vfs {
             let point = if id == ROOT_MNT {
                 b"/".to_vec()
             } else {
-                self.path_of(super::Loc {
-                    mnt: id,
-                    ino: m.root,
-                })
+                self.path_with(
+                    super::Loc {
+                        mnt: id,
+                        ino: m.root,
+                    },
+                    &mut names,
+                )
             };
             let source: &[u8] = if m.source.is_empty() {
                 b"none"

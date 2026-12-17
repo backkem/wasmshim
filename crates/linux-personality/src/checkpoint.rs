@@ -1025,14 +1025,19 @@ impl Loader<'_> {
     fn file(&mut self, r: &mut Reader<'_>) -> Result<FileRef, CkptError> {
         self.rc(r, |s, r| {
             let kind = s.kind(r)?;
-            Ok(Rc::new(RefCell::new(OpenFile {
+            let file = Rc::new(RefCell::new(OpenFile {
                 kind,
                 flags: Ckpt::load(r)?,
                 offset: Ckpt::load(r)?,
                 path: Ckpt::load(r)?,
                 owner: Ckpt::load(r)?,
                 dir_cursor: Ckpt::load(r)?,
-            })))
+            }));
+            // Each description counts against its mount as it did when it was opened.
+            if let Some((mnt, write)) = Kernel::file_mount(&file) {
+                s.vfs.mounts.hold(mnt, write);
+            }
+            Ok(file)
         })
     }
 

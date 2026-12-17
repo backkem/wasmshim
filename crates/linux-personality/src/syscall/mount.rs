@@ -11,11 +11,11 @@ use wasmshim_linux_abi::consts::{at, open};
 use wasmshim_linux_abi::structs::Timespec;
 
 use super::SysResult;
-use crate::fd::FileKind;
+use crate::fd::{FileKind, FileRef};
 use crate::kernel::{Kernel, Tid};
 use crate::uaccess::read_cstr_max;
 use crate::vfs::Loc;
-use crate::vfs::mounts::{FsKind, MntId, ROOT_MNT, SbId, SbOpts, flags};
+use crate::vfs::mounts::{FsKind, MntId, ROOT_MNT, SbOpts, TMPFS_INODES, TMPFS_SIZE, flags};
 use crate::walk::{GenLoc, Place};
 
 // mount(2)'s flags.
@@ -42,7 +42,6 @@ const MNT_DETACH: u64 = 2;
 const MNT_EXPIRE: u64 = 4;
 const UMOUNT_NOFOLLOW: u64 = 8;
 
-use crate::vfs::mounts::{TMPFS_INODES, TMPFS_SIZE};
 /// The RAM `size=<n>%` is a share of.
 const MEM_TOTAL: u64 = 4 << 30;
 
@@ -189,73 +188,64 @@ enum Target {
 }
 
 impl Kernel {
-    /// The mounts something refers to: a working directory, or an open file in a
-    /// descriptor table.
-    fn mounts_in_use(&self) -> BTreeSet<MntId> {
-        let mut used = BTreeSet::new();
-        for p in self.procs.values() {
-            used.insert(p.cwd.mnt);
-            for (_, fd) in p.fds.borrow().iter() {
-                match fd.file.borrow().kind {
-                    FileKind::Inode { mnt, .. }
-                    | FileKind::Proc { mnt, .. }
-                    | FileKind::ProcDir { mnt, .. } => {
-                        used.insert(mnt);
-                    }
-                    _ => {}
-                }
-            }
+    /// The mount an open file description was opened through, and whether it is open for
+    /// writing, if it is a file of a mount.
+    pub(crate) fn file_mount(file: &FileRef) -> Option<(MntId, bool)> {
+        let f = file.borrow();
+        let write = f.flags & open::O_ACCMODE != open::O_RDONLY && f.flags & open::O_PATH == 0;
+        match f.kind {
+            FileKind::Inode { mnt, .. } => Some((mnt, write)),
+            FileKind::Proc { mnt, .. } | FileKind::ProcDir { mnt, .. } => Some((mnt, false)),
+            _ => None,
         }
-        used
     }
 
-    /// Whether a file of superblock `sb` is open for writing.
-    fn sb_open_for_writing(&self, sb: SbId) -> bool {
-        self.open_for_writing(|mnt| self.vfs.mounts.get(mnt).is_some_and(|m| m.sb == sb))
+    /// Counts a new open file description against the mount it was opened through.
+    pub(crate) fn hold_mount(&mut self, file: &FileRef) {
+        if let Some((mnt, write)) = Self::file_mount(file) {
+            self.vfs.mounts.hold(mnt, write);
+        }
     }
 
-    /// Whether a file open for writing was opened through a mount `through` says yes to.
-    fn open_for_writing(&self, through: impl Fn(MntId) -> bool) -> bool {
-        self.procs.values().any(|p| {
-            p.fds.borrow().iter().any(|(_, fd)| {
-                let f = fd.file.borrow();
-                matches!(f.kind, FileKind::Inode { mnt, .. } if through(mnt))
-                    && f.flags & open::O_ACCMODE != open::O_RDONLY
-                    && f.flags & open::O_PATH == 0
-            })
+    /// Counts a closed open file description off its mount: `true` if it was the last use
+    /// of a detached mount, which [`Kernel::reap_mounts`] may then forget.
+    pub(crate) fn unhold_mount(&mut self, file: &FileRef) -> bool {
+        Self::file_mount(file).is_some_and(|(mnt, write)| {
+            self.vfs.mounts.unhold(mnt, write) && !self.vfs.mounts.attached(mnt)
         })
     }
 
-    /// Whether mount `mnt` is busy for `umount2`: mounts under it, a working directory or a
-    /// descriptor on it, or an open file of its superblock when no other mount shows that.
-    fn mount_busy(&self, mnt: MntId, used: &BTreeSet<MntId>) -> bool {
-        if self.vfs.mounts.children(mnt).next().is_some() || used.contains(&mnt) {
+    /// The mounts a working directory is in.
+    fn cwd_mounts(&self) -> BTreeSet<MntId> {
+        self.procs.values().map(|p| p.cwd.mnt).collect()
+    }
+
+    /// Whether mount `mnt` is busy for `umount2`: mounts under it, a working directory
+    /// (`cwds`) or an open file description in it, or an open file of its superblock when no
+    /// other mount shows that.
+    fn mount_busy(&self, mnt: MntId, cwds: &BTreeSet<MntId>) -> bool {
+        let m = &self.vfs.mounts;
+        if m.children(mnt).next().is_some() || m.uses(mnt) > 0 || cwds.contains(&mnt) {
             return true;
         }
-        let Some(sb) = self.vfs.mounts.get(mnt).map(|m| m.sb) else {
+        let Some(sb) = m.get(mnt).map(|m| m.sb) else {
             return false;
         };
-        let shown_elsewhere = self
-            .vfs
-            .mounts
-            .mounts
-            .iter()
-            .any(|(&id, m)| id != mnt && m.sb == sb);
-        !shown_elsewhere && self.vfs.sb_use(sb).opens > 0
+        m.sb_mount_count(sb) == 1 && self.vfs.sb_use(sb).opens > 0
     }
 
     /// Forgets the detached mounts nothing uses any more, and frees the superblocks no
     /// mount shows then (a no-op while there are none).
     pub(crate) fn reap_mounts(&mut self) {
-        if self.vfs.mounts.detached().next().is_none() {
+        if self.vfs.mounts.detached_count() == 0 {
             return;
         }
-        let used = self.mounts_in_use();
+        let cwds = self.cwd_mounts();
         let idle: Vec<MntId> = self
             .vfs
             .mounts
             .detached()
-            .filter(|&m| !self.mount_busy(m, &used))
+            .filter(|&m| !self.mount_busy(m, &cwds))
             .collect();
         for m in idle {
             if let Some(sb) = self.vfs.mounts.forget(m) {
@@ -363,7 +353,7 @@ impl Kernel {
         let kind = FsKind::by_name(&ty).ok_or(Errno::ENODEV)?;
         let data = read(self, data)?;
         let at = self.mount_target(tid, target)?;
-        let attached = self.vfs.mounts.count() - self.vfs.mounts.detached().count();
+        let attached = self.vfs.mounts.count() - self.vfs.mounts.detached_count();
         if attached as u64 >= self.vfs.mount_max {
             return Err(Errno::ENOSPC);
         }
@@ -446,7 +436,7 @@ impl Kernel {
         // A mount made read-only waits for the files written through it, as its superblock does.
         if new & flags::RDONLY != 0
             && m.flags & flags::RDONLY == 0
-            && self.open_for_writing(|mnt| mnt == at.mnt)
+            && self.vfs.mounts.written_through(at.mnt)
         {
             return Err(Errno::EBUSY);
         }
@@ -455,7 +445,7 @@ impl Kernel {
                 return Err(Errno::EINVAL);
             };
             let ro = ms & MS_RDONLY != 0;
-            if ro && !sb.ro && self.sb_open_for_writing(m.sb) {
+            if ro && !sb.ro && self.vfs.mounts.sb_written(m.sb) {
                 return Err(Errno::EBUSY);
             }
             let mut opts = sb.opts.clone();
@@ -493,15 +483,15 @@ impl Kernel {
         if at.mnt == ROOT_MNT {
             return Err(Errno::EBUSY);
         }
-        let used = self.mounts_in_use();
+        let cwds = self.cwd_mounts();
         if flags & MNT_EXPIRE != 0 {
-            if self.mount_busy(at.mnt, &used) {
+            if self.mount_busy(at.mnt, &cwds) {
                 return Err(Errno::EBUSY);
             }
             if self.vfs.mounts.mark_expiring(at.mnt) {
                 return Err(Errno::EAGAIN);
             }
-        } else if flags & MNT_DETACH == 0 && self.mount_busy(at.mnt, &used) {
+        } else if flags & MNT_DETACH == 0 && self.mount_busy(at.mnt, &cwds) {
             return Err(Errno::EBUSY);
         }
         self.vfs.mounts.detach(at.mnt);

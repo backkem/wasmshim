@@ -1109,6 +1109,7 @@ impl Kernel {
             file.borrow_mut().offset = self.kmsg.first();
         }
         self.vfs.retain(ino);
+        self.hold_mount(&file);
         let fd =
             match self
                 .fds(tid)
@@ -2309,6 +2310,9 @@ impl Kernel {
         let kind = file.borrow().kind.clone();
         match kind {
             FileKind::Inode { ino, .. } => {
+                // Its mount is forgotten, if it was the last use, once the inode is released
+                // (`reap_dirs`).
+                self.unhold_mount(file);
                 self.locks_description_closed(file);
                 let wrote = file.borrow().flags & open::O_ACCMODE != open::O_RDONLY;
                 let path_only = file.borrow().flags & open::O_PATH != 0;
@@ -2333,8 +2337,9 @@ impl Kernel {
             FileKind::Userfaultfd(u) => self.userfaultfd_closed(&u),
             #[cfg(feature = "binder")]
             FileKind::Binder { id, ino } => self.binder_release(id, ino),
-            // The last use of a detached proc or sysfs mount may be gone.
-            FileKind::Proc { .. } | FileKind::ProcDir { .. } => self.reap_mounts(),
+            FileKind::Proc { .. } | FileKind::ProcDir { .. } if self.unhold_mount(file) => {
+                self.reap_mounts();
+            }
             _ => {}
         }
     }
@@ -2408,11 +2413,7 @@ impl Kernel {
                         flags & !(open::O_CREAT | open::O_EXCL | open::O_TRUNC | open::O_CLOEXEC),
                         &p,
                     );
-                    return Ok(self.fds(tid).borrow_mut().insert(
-                        new,
-                        flags & open::O_CLOEXEC != 0,
-                        0,
-                    )? as u64);
+                    return self.install(tid, new, flags & open::O_CLOEXEC != 0);
                 }
                 // A magic link to a directory opens that directory; any other link goes on from
                 // its own directory, in the mount it was reached through.
@@ -2465,10 +2466,21 @@ impl Kernel {
             flags & !(open::O_CREAT | open::O_EXCL | open::O_TRUNC | open::O_CLOEXEC),
             &path,
         );
-        Ok(self
-            .fds(tid)
-            .borrow_mut()
-            .insert(file, flags & open::O_CLOEXEC != 0, 0)? as u64)
+        self.install(tid, file, flags & open::O_CLOEXEC != 0)
+    }
+
+    /// Puts a new open file description in `tid`'s table, counted against its mount; on
+    /// failure (`EMFILE`) it is released again.
+    fn install(&mut self, tid: Tid, file: FileRef, cloexec: bool) -> SysResult {
+        self.hold_mount(&file);
+        let fd = self.fds(tid).borrow_mut().insert(file.clone(), cloexec, 0);
+        match fd {
+            Ok(fd) => Ok(fd as u64),
+            Err(e) => {
+                self.release_file(&file);
+                Err(e)
+            }
+        }
     }
 
     /// The open file behind `/proc/<pid>/fd/<n>`, if `path` is one.

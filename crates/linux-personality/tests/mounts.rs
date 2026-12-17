@@ -1036,3 +1036,102 @@ fn a_remount_keeps_the_whole_access_time_mode() {
         g.exit(0);
     });
 }
+
+/// A descriptor in flight (`SCM_RIGHTS`) keeps its mount: a proc directory sent, closed by
+/// the sender and its mount detached, still names that proc when received, and its mount's
+/// id is not handed to a new mount meanwhile.
+#[test]
+fn a_descriptor_in_flight_keeps_its_mount() {
+    const PROC_MAGIC: u64 = 0x9fa0;
+    run(|g| {
+        for d in ["/data/p", "/data/q"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "proc", "/data/p", "proc", 0, ""), 0);
+        let dir = g.open("/data/p", O_RDONLY | O_DIRECTORY);
+        let sv = g.alloc(8);
+        assert_eq!(g.syscall(Sysno::socketpair, &[1, 1, 0, sv]), 0);
+        let (a, b) = (g.i32_at(sv), g.i32_at(sv + 4));
+        // One byte, and the descriptor in a control message (cmsghdr: len, level, type).
+        let byte = g.put(b"x");
+        let iov = g.put(&[byte.to_le_bytes(), 1u64.to_le_bytes()].concat());
+        let mut cmsg = [0u8; 24];
+        cmsg[..8].copy_from_slice(&20u64.to_le_bytes());
+        cmsg[8..12].copy_from_slice(&1u32.to_le_bytes());
+        cmsg[12..16].copy_from_slice(&1u32.to_le_bytes());
+        cmsg[16..20].copy_from_slice(&(dir as i32).to_le_bytes());
+        let control = g.put(&cmsg);
+        let msghdr = |g: &mut Guest, control: u64| {
+            let mut h = [0u8; 56];
+            h[16..24].copy_from_slice(&iov.to_le_bytes());
+            h[24..32].copy_from_slice(&1u64.to_le_bytes());
+            h[32..40].copy_from_slice(&control.to_le_bytes());
+            h[40..48].copy_from_slice(&24u64.to_le_bytes());
+            g.put(&h)
+        };
+        let msg = msghdr(g, control);
+        assert_eq!(g.syscall(Sysno::sendmsg, &[a as u64, msg, 0]), 1);
+        g.close(dir);
+        assert_eq!(umount(g, "/data/p", MNT_DETACH), 0);
+        assert_eq!(mount(g, "x", "/data/q", "tmpfs", 0, ""), 0);
+        let space = g.alloc(24);
+        let msg = msghdr(g, space);
+        assert_eq!(g.syscall(Sysno::recvmsg, &[b as u64, msg, 0]), 1);
+        let got = i64::from(g.i32_at(space + 16));
+        let st = g.alloc(120);
+        assert_eq!(g.syscall(Sysno::fstatfs, &[got as u64, st]), 0);
+        assert_eq!(g.u64_at(st), PROC_MAGIC);
+        g.exit(0);
+    });
+}
+
+/// Tens of thousands of mounts are made, listed and unmounted in a time linear in their
+/// number (each step is a lookup, not a scan of the table or of the inodes).
+#[test]
+fn thirty_thousand_mounts() {
+    const N: usize = 30_000;
+    // A whole file, read 64 KiB at a time into one buffer.
+    let read_whole = |g: &mut Guest, buf: u64, path: &str| -> String {
+        let fd = g.open(path, O_RDONLY);
+        let mut out = Vec::new();
+        loop {
+            let n = g.read(fd, buf, 65536);
+            assert!(n >= 0, "{n}");
+            if n == 0 {
+                break;
+            }
+            out.extend(g.bytes(buf, n as usize));
+        }
+        g.close(fd);
+        String::from_utf8(out).unwrap()
+    };
+    run(move |g| {
+        let buf = g.alloc(65536);
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        let started = std::time::Instant::now();
+        for i in 0..N {
+            let d = format!("/data/m/{i}");
+            assert_eq!(g.mkdir(&d, 0o755), 0);
+            assert_eq!(mount(g, "x", &d, "tmpfs", 0, ""), 0, "{i}");
+        }
+        let mounts = read_whole(g, buf, "/proc/self/mounts");
+        assert!(mounts.lines().count() > N);
+        let info = read_whole(g, buf, "/proc/self/mountinfo");
+        assert!(info.lines().count() > N);
+        // Half unmounted at once, half lazily (each then forgotten, nothing using it).
+        for i in 0..N {
+            let d = format!("/data/m/{i}");
+            let flags = if i % 2 == 0 { 0 } else { MNT_DETACH };
+            assert_eq!(umount(g, &d, flags), 0, "{i}");
+        }
+        let mounts = read_whole(g, buf, "/proc/self/mounts");
+        assert!(!mounts.contains("/data/m/"));
+        eprintln!(
+            "{N} mounts made, listed and unmounted in {:?}",
+            started.elapsed()
+        );
+        // About 5 s in a debug build; a table scanned at each step took minutes.
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+        g.exit(0);
+    });
+}

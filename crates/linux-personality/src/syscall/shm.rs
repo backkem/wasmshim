@@ -86,6 +86,7 @@ impl Kernel {
             &path,
         );
         self.vfs.retain(ino);
+        self.hold_mount(&file);
         let fd =
             self.fds(tid)
                 .borrow_mut()
