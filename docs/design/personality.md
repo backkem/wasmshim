@@ -63,10 +63,11 @@ bounds the mounts in the tree: a mount past it is `ENOSPC`; root writes it as a 
 of at least 1 (`EINVAL` otherwise), and a checkpoint keeps it.
 
 `mount(2)` ([`syscall/mount.rs`](../../crates/linux-personality/src/syscall/mount.rs)) mounts
-`tmpfs`, `proc`, `sysfs` and `devpts` on a directory, as root (`EPERM` otherwise; a type there
-is none of is `ENODEV`); every inode belongs to one superblock, whose device number `stat`
+`tmpfs`, `proc`, `sysfs` and `devpts` on a directory, as root. The target is looked up first
+(its `ENOENT` and the like come before all else), then `EPERM` for another user, then the
+flags; a new mount with no type is `EINVAL`, one of a type there is none of `ENODEV`; every inode belongs to one superblock, whose device number `stat`
 reports. A tmpfs takes tmpfs(5)'s `size` (with a suffix or a share of `MemTotal`), `nr_inodes`,
-`mode`, `uid` and `gid`, its defaults those Linux derives for this machine's 4 GiB (2 GiB,
+`mode`, `uid`, `gid` and `inode64` (listed always: inode numbers are 64 bits wide), its defaults those Linux derives for this machine's 4 GiB (2 GiB,
 524288 inodes, 01777; a `size` or `nr_inodes` of 0 is no bound); proc takes `hidepid` and `gid`,
 which it keeps and lists but which hide nothing yet; devpts `mode`, `ptmxmode` and `gid`. An
 option a type does not take is `EINVAL`. Every proc mount is a superblock of its own; sysfs and
@@ -81,7 +82,8 @@ reading a link still works. `MS_REMOUNT` changes a superblock's options and
 read-only state (`EBUSY` while one of its files is open for writing; a tmpfs's `size` or
 `nr_inodes` below what it holds is `EINVAL`) and the mount's flags, or with `MS_BIND` the mount's
 flags alone; its target must be a mount's root (`EINVAL`). `MS_BIND`, `MS_MOVE` and the
-propagation flags are `EINVAL` for now. `umount2(2)` takes a mount's root (`EINVAL` otherwise;
+propagation flags are `EINVAL` for now. `umount2(2)` checks its flags (`EINVAL`), looks the target up, then refuses another user
+(`EPERM`); it takes a mount's root (`EINVAL` otherwise;
 `/` is `EBUSY`): busy (`EBUSY`) while a mount is under it, a working directory or a descriptor is
 through it (in a descriptor table or in flight, `SCM_RIGHTS`), or a file of its superblock is
 open and no other mount shows it; `MNT_DETACH` takes it, and every mount under it, out of the
@@ -90,30 +92,64 @@ its superblock, the superblock's files; `MNT_EXPIRE` marks it the first time (`E
 unmounts it the second if it is not busy, the mark kept until then (Linux clears it when the
 mount is used; here nothing clears it, and a restore does); `MNT_FORCE` is an ordinary unmount
 (no type here has a forced one). `MNT_EXPIRE` with `MNT_FORCE` or `MNT_DETACH` is `EINVAL`. A mount
-out of the tree is no longer unmounted or remounted, and nothing is mounted in it (`EINVAL`).
+out of the tree is no longer unmounted or remounted (`EINVAL`), and nothing is mounted in it
+(`ENOENT`).
 When a superblock goes, each inotify watch on one of its inodes hears `IN_UNMOUNT`, then
 `IN_IGNORED`, and ends (inotify(7)). An
 open file or directory of proc or sysfs keeps its mount as one of the VFS does; a file mapped
 from a mount does not keep it busy. A tmpfs holds at most its `size` in bytes of file data
 (counted in bytes, not in pages as Linux counts them) and its `nr_inodes` inodes, its root among
-them: a write, a truncation or a new name past either is `ENOSPC`, and what is removed is free
+them: a write past the size writes what still fits and returns that count (`ENOSPC` once
+nothing fits), a truncation or a new name past either is `ENOSPC`, and what is removed is free
 again. Its bytes count against the bound on all written files as well (Limits); a file whose
 bytes moved into a page cache object (mapped shared) no longer counts against its tmpfs.
 
-A mountpoint is busy: `rmdir`, `unlink` and `rename` of it or onto it are `EBUSY`. A mountpoint
+A mountpoint is busy: `rmdir`, `unlink` and `rename` of it or onto it are `EBUSY` (after the
+name's type: `unlink` of a directory is `EISDIR`, `rmdir` of a file `ENOTDIR`). A mountpoint
 is an inode a mount is on, through whichever mount it is reached; only directories are
 mountpoints until bind mounts, so a file's other names are no question yet. A read-only mount, or one whose
 superblock is read-only, refuses every change to its files with `EROFS`: opening one for writing
 or with `O_TRUNC` (a device is opened for writing all the same), `truncate`, `chmod`, `chown`,
-`utimensat`, `setxattr`, `removexattr`, and making, removing or renaming a name. A remount that
+`utimensat`, `setxattr`, `removexattr`, and making, removing or renaming a name (a name removed
+or renamed is refused before it is looked up; one made that exists is `EEXIST`); `access(2)`
+asking `W_OK` of such a file (not a device, FIFO or socket) is `EROFS`. A remount that
 makes a mount read-only by itself (`MS_BIND`) is `EBUSY` while a file opened through it is open
 for writing, as its superblock's is. `noexec`: a program, script or interpreter on such a mount
-is not run (execve(2): `EACCES`) and its files are not mapped executable (mmap(2): `EPERM`);
-`mprotect` adding `PROT_EXEC` to such a mapping is not refused, where Linux refuses it. `nodev`:
+is not run (execve(2): `EACCES`), `access(2)` asking `X_OK` of a regular file there is `EACCES`,
+and its files are not mapped executable (mmap(2): `EPERM`); `mprotect` adding `PROT_EXEC` to
+such a mapping is not refused, where Linux refuses it (`EACCES`): a mapping here does not keep
+whether it may become executable. `nodev`:
 a device on such a mount is not opened (`EACCES`). `nosuid`: no program here gains an owner by
 its set-user-ID bit, so it changes nothing but, with the `selinux` feature, a change of domain
-at `exec` ([selinux.md](selinux.md#exec)). Errors not named by a man page above are from what
-Linux does, not checked against its code.
+at `exec` ([selinux.md](selinux.md#exec)). A FIFO is made (`mknod`, `mkfifo`) but not opened
+(`ENXIO`): no pipe stands behind a name yet.
+
+**Checked against Linux.** One program makes the calls of this section and of the next one on
+generated directories, and prints each answer; it was run on Linux 6.12 (arm64, as root in a
+mount namespace of its own) and here, from the same image, and the answers compared line by
+line. They agree on: the errors of `mount` and `umount2` and their order; the flags, the
+access time modes and what a remount keeps; `/proc/self/mounts` and `mountinfo` (normalized for
+mount numbers and devices); read-only mounts, bind remounts read-only and the errors of each
+change on them; busy mountpoints and mounts; `noexec`, `nodev`, `nosuid` and `nosymfollow`
+(proc's links among them); tmpfs's `size` and `nr_inodes`, `0` for no bound, and a write past
+the size; `statfs`'s types and flags; the bound on mounts; making and removing names in proc
+and in a writable sysfs; a mount detached from inside it. They differ, and stay so:
+
+- a tmpfs on a directory of a process (`/proc/self/task`): Linux takes it; here it is `EINVAL`
+  (below);
+- bind and move mounts, propagation and `unshare(CLONE_NEWNS)`: not yet (`EINVAL`, `ENOSYS`);
+- `mprotect` adding `PROT_EXEC` on a `noexec` mount, and opening a FIFO (above);
+- device nodes (`mknod` of a character device is `EPERM` here), and `poll` or `epoll` on
+  `/proc/self/mounts`, which Linux wakes at a change: not yet;
+- what follows from the machine and its setup, not from the calls: memory and so a tmpfs's
+  default size, the flags of the `/proc` and `/sys` mounted at boot (`/sys` read-only here),
+  mounts Linux counts that a process in a `chroot` does not see, and `/sys/fs/cgroup`, where
+  Linux had cgroup2 mounted in another namespace (`EBUSY`, `ENOENT` inside).
+
+What a man page says was read for mount(2), umount2(2), proc(5), tmpfs(5), statfs(2), access(2),
+rename(2), write(2), execve(2), mmap(2) and inotify(7). What neither the program nor a man page
+covers is from general knowledge of Linux, not checked: the order of errors past those above,
+and what the `selinux` feature does at a `nosuid` mount ([selinux.md](selinux.md#exec)).
 
 The tree always has `/dev` (`null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`,
 `ptmx`, `kmsg`, `pts/`, `shm/`, and `stdin`/`stdout`/`stderr`/`fd` links into `/proc/self`) and
@@ -258,8 +294,9 @@ proc of its own, its own device and walked through its own mount whatever covers
 an open directory of it is named by the path it is mounted on. A directory of a generated file
 system can be a mountpoint (a tmpfs on `/proc/sys`, cgroup2's place `/sys/fs/cgroup`, which
 sysfs has empty): the walk enters it there and comes back into the generator by `..`. A
-directory of a process (`/proc/<pid>/...`) is no mountpoint (`EINVAL`): Linux drops such a mount
-with the process's directory; here it is refused, so a reused process number never finds one.
+directory of a process (`/proc/<pid>/...`) is no mountpoint (`EINVAL`): Linux 6.12 takes such a
+mount and drops it with the process's directory; here it is refused, so a reused process number
+never finds one.
 The two halves share one count of symlinks, 40 in all (proc's `self` and `thread-self` are two
 of them, expanded where they stand, as the last component too), and one set of openat2(2)'s
 rules: `RESOLVE_NO_XDEV` at every change of mount, `RESOLVE_BENEATH` and `RESOLVE_IN_ROOT` from
@@ -267,11 +304,13 @@ a generated directory as from any other, `RESOLVE_NO_SYMLINKS` for `self`.
 
 A change to a generated directory's entries is a question to its file system's type, the
 place a type whose directories take changes plugs in. None here does, and these are their
-answers (from what Linux does, not checked against its code): proc says `ENOENT` for any name
-it lacks, so making one in it is `ENOENT` (`EEXIST` for a name it has); sysfs (and selinuxfs)
+answers (checked against Linux 6.12 for proc and a writable sysfs, above): proc says `ENOENT`
+for any name it lacks, so making one in it is `ENOENT` (`EEXIST` for a name it has); sysfs (and selinuxfs)
 says `EEXIST` for a name it has, `EROFS` while read-only, and otherwise `EACCES` for
 `open(O_CREAT)` and `EPERM` for `mkdir`, `mknod`, `symlink` and `link`. Removing a name, or
-renaming onto it, is `ENOENT` where the name is missing, else `EROFS` read-only, else `EPERM`.
+renaming onto it, is `ENOENT` where the name is missing, else `EROFS` read-only, else `EPERM`;
+a rename is `ENOENT` when either name is missing before it is refused for the other. A file of
+proc opened for writing on a read-only proc is `EROFS`.
 A working directory in a generated file system can only be a mount's root (`chdir` deeper is
 `ENOENT`).
 
