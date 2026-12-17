@@ -114,7 +114,7 @@ records of 16 bytes with jump targets and map references resolved. Its size is w
   translates does.
 - `jited_prog_insns` and `xlated_prog_insns` give their lengths and no bytes: Linux's answer to
   a caller that may not see raw kernel addresses.
-- A caller without `CAP_SYS_ADMIN` gets the lengths as 0.
+- A caller without `CAP_BPF` (or `CAP_SYS_ADMIN`) gets the lengths as 0 (gk).
 - The translation is not saved in a checkpoint. It is made again on restore, which also checks
   what was loaded.
 
@@ -154,6 +154,9 @@ A descriptor of an object:
   as Linux makes them;
 - is shared by `dup`, `fork`, `SCM_RIGHTS` and binder as any description is;
 - answers `read` and `write` with `EINVAL`, `lseek` with `ESPIPE`.
+- takes `fcntl` and `flock` locks on the one anonymous inode every descriptor without a file of
+  its own shares ([personality.md](personality.md#files-and-the-vfs)): a lock on a range through
+  one map's descriptor meets a lock on that range through another's.
 
 ## Who may
 
