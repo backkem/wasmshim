@@ -1396,9 +1396,14 @@ impl Loader<'_> {
                 )))
             })?),
             18 => FileKind::Netlink(self.rc(r, |_, r| {
-                use crate::objects::netlink::{NETLINK_KOBJECT_UEVENT, Netlink};
+                use crate::objects::netlink::{NETLINK_KOBJECT_UEVENT, NETLINK_XFRM, Netlink};
                 let ((id, port), (groups, protocol)) = Ckpt::load(r)?;
-                if protocol != NETLINK_KOBJECT_UEVENT || groups > 1 {
+                let known = match protocol {
+                    NETLINK_KOBJECT_UEVENT => groups <= 1,
+                    NETLINK_XFRM => true,
+                    _ => false,
+                };
+                if !known {
                     return Err(CkptError::new("bad netlink socket"));
                 }
                 let n = Netlink {
@@ -3483,6 +3488,41 @@ pub(crate) mod tests {
         };
         let w = &r.inotify_watches[&ino];
         assert!(Rc::ptr_eq(&w[0].0.upgrade().unwrap(), i));
+    }
+
+    /// An XFRM socket keeps its protocol, port, groups and the answers it has not read.
+    #[test]
+    fn an_xfrm_socket_round_trips() {
+        use crate::objects::netlink::{NETLINK_XFRM, Netlink};
+        let mut k = machine();
+        let nl = open_file(
+            FileKind::Netlink(Rc::new(RefCell::new(Netlink {
+                id: k.new_object_id(),
+                port: 78,
+                groups: 0,
+                protocol: NETLINK_XFRM,
+                queue: VecDeque::from(vec![b"answer".to_vec()]),
+                generation: 1,
+                ..Default::default()
+            }))),
+            2,
+            b"socket:[netlink]",
+        );
+        let pid = *k.procs.keys().next().unwrap();
+        k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert_at(20, nl, false)
+            .unwrap();
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let f = r.procs[&pid].fds.borrow().get(20).unwrap();
+        let FileKind::Netlink(n) = &f.borrow().kind else {
+            panic!("not a netlink socket")
+        };
+        let n = n.borrow();
+        assert_eq!((n.protocol, n.port, n.queue.len()), (NETLINK_XFRM, 78, 1));
     }
 
     /// Display and input devices round-trip: a HID device with an open

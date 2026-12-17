@@ -176,7 +176,7 @@ with the `bpf` feature, [design/bpf.md](design/bpf.md)), `cachestat`, `clock_adj
 
 | Call | Note |
 |---|---|
-| `socket` | `AF_UNIX` (stream, datagram, seqpacket); `AF_INET`/`AF_INET6` (stream, datagram, ICMP echo datagram); `AF_NETLINK` (`NETLINK_ROUTE`, and `NETLINK_KOBJECT_UEVENT`, which hears the uevents of the devices in `/sys` ([personality.md](design/personality.md#devices-in-sys-and-their-uevents))). `SOCK_RAW` is `EPERM`; other families `EAFNOSUPPORT`. Non-loopback traffic needs a network provider, else `ENETUNREACH`. |
+| `socket` | `AF_UNIX` (stream, datagram, seqpacket); `AF_INET`/`AF_INET6` (stream, datagram, ICMP echo datagram); `AF_NETLINK` (`NETLINK_ROUTE`; `NETLINK_KOBJECT_UEVENT`, which hears the uevents of the devices in `/sys` ([personality.md](design/personality.md#devices-in-sys-and-their-uevents)); `NETLINK_XFRM`, an empty database ([personality.md](design/personality.md#sockets))). `SOCK_RAW` is `EPERM`; other families `EAFNOSUPPORT`. Non-loopback traffic needs a network provider, else `ENETUNREACH`. |
 | `socketpair` | `AF_UNIX` only (`EOPNOTSUPP` otherwise). |
 | `bind`, `connect`, `accept`, `accept4` | A `connect` to a port of this host the provider serves (`Network::serves`; the node's DNS stub) goes to the provider. |
 | `listen` | `EOPNOTSUPP` on datagram sockets. |

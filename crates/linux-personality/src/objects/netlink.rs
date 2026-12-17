@@ -1,7 +1,7 @@
-//! `AF_NETLINK` sockets, `NETLINK_ROUTE` and `NETLINK_KOBJECT_UEVENT`. Route sockets: enough
-//! of rtnetlink for programs to list the node's network interfaces and addresses (glibc's
-//! `getifaddrs`, so libuv's `uv_interface_addresses`, Node's `os.networkInterfaces()`,
-//! Python's `socket.if_nameindex`, `ip link`/`ip addr`).
+//! `AF_NETLINK` sockets: `NETLINK_ROUTE`, `NETLINK_KOBJECT_UEVENT` and `NETLINK_XFRM`. Route
+//! sockets: enough of rtnetlink for programs to list the node's network interfaces and
+//! addresses (glibc's `getifaddrs`, so libuv's `uv_interface_addresses`, Node's
+//! `os.networkInterfaces()`, Python's `socket.if_nameindex`, `ip link`/`ip addr`).
 //!
 //! A request is a sequence of `nlmsghdr` messages written with `sendto`/`sendmsg`/`write`;
 //! answers are queued as datagrams and read back with `recvmsg`/`recvfrom`/`read`. Implemented:
@@ -18,6 +18,9 @@
 //! receive once the queue is empty says so once (`ENOBUFS`), as Linux 6.12 was seen to. What a
 //! program writes to it is taken and dropped (Linux passes a privileged sender's message on to
 //! the group's listeners).
+//!
+//! An XFRM socket (`NETLINK_XFRM`) sees an empty database of security associations and
+//! policies: see [`Netlink::xfrm_request`].
 
 use std::collections::VecDeque;
 use std::net::IpAddr;
@@ -254,7 +257,7 @@ pub struct Netlink {
     /// The port id (`nl_pid`): set by `bind`, or the process id on first use.
     pub port: u32,
     pub groups: u32,
-    /// The protocol: [`NETLINK_ROUTE`] or [`NETLINK_KOBJECT_UEVENT`].
+    /// The protocol: [`NETLINK_ROUTE`], [`NETLINK_KOBJECT_UEVENT`] or [`NETLINK_XFRM`].
     pub protocol: u64,
     pub queue: VecDeque<Vec<u8>>,
     /// Bumped whenever an answer is queued (edge-triggered epoll).
@@ -347,6 +350,85 @@ fn message(ty: u16, flags: u16, seq: u32, port: u32, body: &[u8]) -> Vec<u8> {
     m.extend_from_slice(body);
     m.resize(align4(m.len()), 0);
     m
+}
+
+/// `NETLINK_XFRM`.
+pub const NETLINK_XFRM: u64 = 6;
+const XFRM_MSG_NEWSA: u16 = 16;
+const XFRM_MSG_GETSA: u16 = 18;
+const XFRM_MSG_GETPOLICY: u16 = 21;
+const XFRM_MSG_ALLOCSPI: u16 = 22;
+const XFRM_MSG_UPDPOLICY: u16 = 25;
+const XFRM_MSG_UPDSA: u16 = 26;
+const XFRM_MSG_FLUSHSA: u16 = 28;
+const XFRM_MSG_FLUSHPOLICY: u16 = 29;
+const XFRM_MSG_NEWAE: u16 = 30;
+const XFRM_MSG_GETAE: u16 = 31;
+const XFRM_MSG_MIGRATE: u16 = 33;
+const XFRM_MSG_NEWSADINFO: u16 = 34;
+const XFRM_MSG_GETSADINFO: u16 = 35;
+const XFRM_MSG_NEWSPDINFO: u16 = 36;
+const XFRM_MSG_GETSPDINFO: u16 = 37;
+const XFRM_MSG_SETDEFAULT: u16 = 39;
+const XFRM_MSG_GETDEFAULT: u16 = 40;
+/// `struct xfrm_usersa_id`'s size: an address, an SPI, a family and a protocol.
+const XFRM_USERSA_ID: usize = 24;
+/// `struct xfrm_userpolicy_id`'s size: a selector, an index and a direction.
+const XFRM_USERPOLICY_ID: usize = 64;
+const NLM_F_ACK: u16 = 0x4;
+
+/// What an XFRM message does here.
+enum XfrmKind {
+    /// A dump of a kind (`NLM_F_DUMP`), else a get of one by its key.
+    Dump,
+    /// A flush: the database is empty already.
+    Flush,
+    /// A count of the database, answered with its reply's type.
+    Info(u16),
+    /// A message that would add or change state, or ask the kernel for keys: this kernel has no
+    /// IPsec transform.
+    Refused,
+}
+
+/// An XFRM message's least body and what it does here, by its type (`XFRM_MSG_*`,
+/// include/uapi/linux/xfrm.h; the least body is the size of the type's structure); `None` for
+/// a type outside the family's or one only the kernel sends.
+fn xfrm_kind(ty: u16) -> Option<(usize, XfrmKind)> {
+    use XfrmKind::*;
+    Some(match ty {
+        XFRM_MSG_GETSA => (XFRM_USERSA_ID, Dump),
+        XFRM_MSG_GETPOLICY => (XFRM_USERPOLICY_ID, Dump),
+        XFRM_MSG_FLUSHSA => (1, Flush),
+        XFRM_MSG_FLUSHPOLICY => (0, Flush),
+        XFRM_MSG_GETSADINFO => (4, Info(XFRM_MSG_NEWSADINFO)),
+        XFRM_MSG_GETSPDINFO => (4, Info(XFRM_MSG_NEWSPDINFO)),
+        XFRM_MSG_NEWSA..=XFRM_MSG_ALLOCSPI
+        | XFRM_MSG_UPDPOLICY..=XFRM_MSG_UPDSA
+        | XFRM_MSG_NEWAE..=XFRM_MSG_GETAE
+        | XFRM_MSG_MIGRATE
+        | XFRM_MSG_NEWSPDINFO
+        | XFRM_MSG_SETDEFAULT..=XFRM_MSG_GETDEFAULT => (0, Refused),
+        _ => return None,
+    })
+}
+
+/// The attributes of an empty database's count, as Linux 6.12 was seen to give them at boot:
+/// for the associations (`XFRM_MSG_NEWSADINFO`) a count of 0 (`XFRMA_SAD_CNT`) and the hash's
+/// buckets, 8 of at most 1048576 (`XFRMA_SAD_HINFO`); for the policies the six counts at 0
+/// (`XFRMA_SPD_INFO`), the hash's buckets, 7 of at most 1048576 (`XFRMA_SPD_HINFO`), and the
+/// prefix lengths hashed, 32 and 32 for IPv4, 128 and 128 for IPv6 (`XFRMA_SPD_IPV4_HTHRESH`,
+/// `XFRMA_SPD_IPV6_HTHRESH`).
+fn xfrm_info(b: &mut Vec<u8>, reply: u16) {
+    let pair = |a: u32, c: u32| [a.to_le_bytes(), c.to_le_bytes()].concat();
+    if reply == XFRM_MSG_NEWSADINFO {
+        attr(b, 1, &0u32.to_le_bytes());
+        attr(b, 2, &pair(8, 1 << 20));
+    } else {
+        attr(b, 1, &[0; 24]);
+        attr(b, 2, &pair(7, 1 << 20));
+        attr(b, 3, &[32, 32]);
+        attr(b, 4, &[128, 128]);
+    }
 }
 
 /// `lo` (index 1) and the configured interfaces (index 2, 3, ...).
@@ -555,6 +637,78 @@ impl Netlink {
         }
         self.generation += 1;
         Ok(())
+    }
+
+    /// Handles the messages of one write to an XFRM socket ([`NETLINK_XFRM`]): the database of
+    /// security associations and policies, which is empty and stays so. `admin`: whether the
+    /// writer holds `CAP_NET_ADMIN`, which every message needs (`EPERM`). A flush is taken; a
+    /// dump of either kind answers `NLMSG_DONE` alone, whatever its body; a get of one by its
+    /// key finds none (`ESRCH`, from knowledge, unchecked); the counts are answered
+    /// (`xfrm_info`); a message that would add or change state, or ask for a key, is
+    /// `EOPNOTSUPP`: this kernel has no IPsec transform (Linux checks such a message's length
+    /// first, and was seen to answer `EINVAL` for a short `XFRM_MSG_NEWSA`). A type outside the
+    /// family's, or a body shorter than its type's structure, is `EINVAL`. A message is
+    /// acknowledged only when it asks (`NLM_F_ACK`) or fails, as Linux 6.12 was seen to. `Err`
+    /// only for a write too short to hold a header.
+    pub fn xfrm_request(&mut self, data: &[u8], admin: bool) -> Result<(), Errno> {
+        if data.len() < 16 {
+            return Err(Errno::EINVAL);
+        }
+        let mut at = 0;
+        while data.len() - at >= 16 {
+            let h = &data[at..];
+            let ty = u16::from_le_bytes([h[4], h[5]]);
+            let flags = u16::from_le_bytes([h[6], h[7]]);
+            let seq = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
+            let Some(len) = message_len(h) else {
+                self.error(seq, &h[..16], Errno::EINVAL);
+                break;
+            };
+            let body = len - 16;
+            let answer = match xfrm_kind(ty) {
+                None => Err(Errno::EINVAL),
+                Some(_) if !admin => Err(Errno::EPERM),
+                // A dump takes any body (Linux 6.12 was seen to dump on an empty one).
+                Some((_, XfrmKind::Dump)) if flags & NLM_F_DUMP == NLM_F_DUMP => {
+                    self.queue.push_back(message(
+                        NLMSG_DONE,
+                        NLM_F_MULTI,
+                        seq,
+                        self.port,
+                        &0i32.to_le_bytes(),
+                    ));
+                    Ok(false)
+                }
+                Some((min, _)) if body < min => Err(Errno::EINVAL),
+                // One of each kind is asked for by its key: there is none.
+                Some((_, XfrmKind::Dump)) => Err(Errno::ESRCH),
+                Some((_, XfrmKind::Flush)) => Ok(true),
+                Some((_, XfrmKind::Info(reply))) => {
+                    let mut b = 0u32.to_le_bytes().to_vec();
+                    xfrm_info(&mut b, reply);
+                    self.queue.push_back(message(reply, 0, seq, self.port, &b));
+                    Ok(false)
+                }
+                Some((_, XfrmKind::Refused)) => Err(Errno::EOPNOTSUPP),
+            };
+            match answer {
+                Err(e) => self.error(seq, &h[..16], e),
+                Ok(true) if flags & NLM_F_ACK != 0 => self.ack(seq, &h[..16]),
+                Ok(_) => {}
+            }
+            at += message_advance(len, h.len());
+        }
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// Queues the acknowledgement asked for (`NLM_F_ACK`) of the request whose header is
+    /// `header`: an `NLMSG_ERROR` of 0.
+    fn ack(&mut self, seq: u32, header: &[u8]) {
+        let mut body = 0i32.to_le_bytes().to_vec();
+        body.extend_from_slice(header);
+        self.queue
+            .push_back(message(NLMSG_ERROR, 0, seq, self.port, &body));
     }
 
     /// Queues an `NLMSG_ERROR` for the request whose header is `header`.

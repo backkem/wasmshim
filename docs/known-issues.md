@@ -51,6 +51,9 @@ compares the two can tell ([cpu.md](design/cpu.md)).
 - **`/sys/class/net` has no `statistics/`** and its attributes are read-only: root's write of
   `mtu` and the other settings is `EACCES`, where Linux changes the interface
   ([personality.md](design/personality.md#devices-in-sys-and-their-uevents)).
+- **XFRM keeps no security association or policy:** a message that would add one is
+  `EOPNOTSUPP` ([personality.md](design/personality.md#sockets)), even one too short, which
+  Linux refuses `EINVAL`.
 - **`/proc` is found only by a path that names it from the root** (or from an open `/proc`
   directory). A relative path that reaches it from the VFS (`proc/self/status` with the working
   directory at `/`, or `..` back up out of a directory reached through `/proc/self/fd/<n>/`) is

@@ -93,6 +93,9 @@ Version 20 keeps `kernel.dmesg_restrict` after the other settings and, after the
 the reading position `/proc/kmsg` and `syslog(2)` share (refused past the log's end) and the
 oldest record whole-log reads give; `dmesg_restrict` and `/proc/kmsg` are settings an open file
 may name. The console's level is the embedder's and is not kept.
+A netlink socket of a protocol other than route is one descriptor kind that names its protocol
+and holds its port, groups and queue: a uevent socket, and, in a body of version 20 or later, an XFRM
+socket (a kind a body without one never holds, so it raised no version).
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 
@@ -102,7 +105,7 @@ Host stdio; VFS files and directories; pipes; `/proc` files (their generated con
 timerfds, epoll sets, signalfds, pidfds, userfaultfds, inotify instances and watches; every address
 space; private file mappings (replayed from the restored filesystem); shared anonymous memory, files
 mapped shared and memfds (including ones unlinked while mapped); SysV shared memory; native AIO
-contexts; file locks; netlink sockets (route and uevent); binder devices with everything the driver
+contexts; file locks; netlink sockets (route, uevent and XFRM); binder devices with everything the driver
 holds (with the `binder` feature); SELinux's policy, contexts, selinuxfs and its open files (with
 the `selinux` feature); the DRM display with its device's state, buffers, dma-bufs and sync files
 (with the `drm` feature); bpf(2)'s maps, programs, BTF, descriptors and pins (with the `bpf`

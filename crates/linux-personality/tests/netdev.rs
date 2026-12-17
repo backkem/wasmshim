@@ -289,3 +289,130 @@ fn sys_class_net_shows_the_interfaces() {
     });
     assert_eq!(out.status.shell_code(), 0);
 }
+
+/// One netlink message: header and body.
+fn nlmsg(ty: u16, flags: u16, seq: u32, body: &[u8]) -> Vec<u8> {
+    let mut m = ((16 + body.len()) as u32).to_le_bytes().to_vec();
+    m.extend(ty.to_le_bytes());
+    m.extend(flags.to_le_bytes());
+    m.extend(seq.to_le_bytes());
+    m.extend(0u32.to_le_bytes());
+    m.extend(body);
+    m.resize((m.len() + 3) & !3, 0);
+    m
+}
+
+/// Sends `m` on `s` and reads back each datagram it brings: `(type, seq, error)` for each
+/// message, the error being `NLMSG_ERROR`'s code (0 an acknowledgement).
+fn exchange(g: &mut Guest, s: i64, m: &[u8]) -> Vec<(u16, u32, Option<i32>)> {
+    let p = g.put(m);
+    assert_eq!(g.write(s, p, m.len() as u64), m.len() as i64);
+    let buf = g.alloc(8192);
+    let mut out = Vec::new();
+    loop {
+        let n = g.read(s, buf, 8192);
+        if n < 0 {
+            assert_eq!(n, -11);
+            return out;
+        }
+        let d = g.bytes(buf, n);
+        let mut at = 0;
+        while at + 16 <= d.len() {
+            let len = u32::from_le_bytes(d[at..at + 4].try_into().unwrap()) as usize;
+            let ty = u16::from_le_bytes([d[at + 4], d[at + 5]]);
+            let seq = u32::from_le_bytes(d[at + 8..at + 12].try_into().unwrap());
+            let err =
+                (ty == 2).then(|| i32::from_le_bytes(d[at + 16..at + 20].try_into().unwrap()));
+            out.push((ty, seq, err));
+            at += (len + 3) & !3;
+        }
+    }
+}
+
+/// An XFRM socket (`NETLINK_XFRM`), as a network service opens one to clear the database of
+/// security associations and policies at its start: the flushes taken, acknowledged only when
+/// asked; dumps empty; the counts answered; a new association refused (no IPsec transform);
+/// every message refused without `CAP_NET_ADMIN`.
+#[test]
+fn an_xfrm_socket_sees_an_empty_database() {
+    const AF_NETLINK: u64 = 16;
+    const SOCK_RAW: u64 = 3;
+    const SOCK_NONBLOCK: u64 = 0o4000;
+    const NETLINK_XFRM: u64 = 6;
+    const ACK: u16 = 1 | 4;
+    const DUMP: u16 = 1 | 0x300;
+    let out = run(|g| {
+        let s = g.syscall(
+            Sysno::socket,
+            &[AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_XFRM],
+        );
+        assert!(s >= 0, "{s}");
+        assert_eq!(
+            exchange(g, s, &nlmsg(28, ACK, 1, &[255])),
+            [(2, 1, Some(0))]
+        );
+        assert_eq!(exchange(g, s, &nlmsg(28, 1, 2, &[255])), []);
+        assert_eq!(exchange(g, s, &nlmsg(29, ACK, 3, &[])), [(2, 3, Some(0))]);
+        assert_eq!(exchange(g, s, &nlmsg(29, 1, 4, &[])), []);
+        // A flush shorter than its structure.
+        assert_eq!(
+            exchange(g, s, &nlmsg(28, ACK, 13, &[])),
+            [(2, 13, Some(-22))]
+        );
+        // Dumps, of any body, hold nothing; a get by key finds nothing.
+        assert_eq!(exchange(g, s, &nlmsg(18, DUMP, 5, &[])), [(3, 5, None)]);
+        assert_eq!(exchange(g, s, &nlmsg(21, DUMP, 6, &[])), [(3, 6, None)]);
+        assert_eq!(
+            exchange(g, s, &nlmsg(18, ACK, 14, &[0; 24])),
+            [(2, 14, Some(-3))]
+        );
+        // The counts, byte for byte as Linux 6.12 gave them at boot.
+        let counts = |g: &mut Guest, ty: u16| {
+            let m = nlmsg(ty, 1, 7, &[0; 4]);
+            let p = g.put(&m);
+            assert_eq!(g.write(s, p, m.len() as u64), m.len() as i64);
+            let buf = g.alloc(256);
+            let n = g.read(s, buf, 256);
+            assert!(n > 16, "{n}");
+            let d = g.bytes(buf, n);
+            (u16::from_le_bytes([d[4], d[5]]), d[16..].to_vec())
+        };
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let (ty, sad) = counts(g, 35);
+        assert_eq!(
+            (ty, hex(&sad)),
+            (
+                34,
+                "0000000008000100000000000c0002000800000000001000".to_string()
+            )
+        );
+        let (ty, spd) = counts(g, 37);
+        assert_eq!(
+            (ty, hex(&spd)),
+            (
+                36,
+                "000000001c000100000000000000000000000000000000000000000000000000\
+                 0c000200070000000000100006000300202000000600040080800000"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            exchange(g, s, &nlmsg(16, ACK, 9, &[0; 8])),
+            [(2, 9, Some(-95))]
+        );
+        assert_eq!(
+            exchange(g, s, &nlmsg(99, ACK, 10, &[])),
+            [(2, 10, Some(-22))]
+        );
+        assert_eq!(g.syscall(Sysno::setresuid, &[65534, 65534, 65534]), 0);
+        assert_eq!(
+            exchange(g, s, &nlmsg(28, ACK, 11, &[255])),
+            [(2, 11, Some(-1))]
+        );
+        assert_eq!(
+            exchange(g, s, &nlmsg(18, DUMP, 12, &[0; 24])),
+            [(2, 12, Some(-1))]
+        );
+    });
+    assert_eq!(out.status.shell_code(), 0);
+}

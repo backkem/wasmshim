@@ -431,6 +431,17 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
   `Config::interfaces`: the node's `--iface`, or its socket provider's (`SocketExt::interfaces`).
   `NETLINK_KOBJECT_UEVENT` sockets bound to their one group hear the uevents ([`/sys` and
   uevents](#devices-in-sys-and-their-uevents)). What is written to one is dropped.
+  `NETLINK_XFRM` sockets see a database of security associations and policies that is empty
+  and stays so: `XFRM_MSG_FLUSHSA` and `XFRM_MSG_FLUSHPOLICY` are taken, dumps of either hold
+  nothing whatever their body, a get of one by its key is `ESRCH`, `XFRM_MSG_GETSADINFO` and
+  `XFRM_MSG_GETSPDINFO` answer counts of zero with the hash settings Linux 6.12 has at boot; a
+  message that would add or change an association or a policy, or ask for a key, is
+  `EOPNOTSUPP` (this kernel has no IPsec transform, and keeping one would say traffic is
+  protected; Linux checks such a message's length first, `EINVAL` for a short one), and a type
+  outside the family's, or a body shorter than its structure, is `EINVAL`. Every message needs
+  `CAP_NET_ADMIN` (`EPERM`). A message is acknowledged only when it asks (`NLM_F_ACK`) or fails.
+  The flushes, the dumps, the counts, the acknowledgements and `EPERM` were compared with Linux
+  6.12; `ESRCH` and the structures' sizes are from general knowledge, not checked.
 
 `SOCK_RAW` is `EPERM`; other families are `EAFNOSUPPORT`.
 

@@ -11,7 +11,7 @@ use wasmshim_linux_abi::consts::open;
 use super::SysResult;
 use crate::fd::{FileKind, open_file};
 use crate::kernel::{Kernel, Tid};
-use crate::objects::netlink::{NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, Netlink};
+use crate::objects::netlink::{NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, NETLINK_XFRM, Netlink};
 use crate::uaccess::read_bytes;
 
 pub(super) const AF_NETLINK: u16 = 16;
@@ -46,7 +46,7 @@ impl Kernel {
         if !matches!(ty & SOCK_TYPE_MASK, SOCK_DGRAM | SOCK_RAW) {
             return Err(Errno::ESOCKTNOSUPPORT);
         }
-        if proto != NETLINK_ROUTE && proto != NETLINK_KOBJECT_UEVENT {
+        if ![NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT, NETLINK_XFRM].contains(&proto) {
             return Err(Errno::EPROTONOSUPPORT);
         }
         let s = Rc::new(RefCell::new(Netlink {
@@ -145,10 +145,14 @@ impl Kernel {
         self.netlink_autobind(tid, n);
         let id = {
             let mut s = n.borrow_mut();
-            if s.protocol == NETLINK_KOBJECT_UEVENT {
-                return Ok(data.len());
+            match s.protocol {
+                NETLINK_KOBJECT_UEVENT => return Ok(data.len()),
+                NETLINK_XFRM => s.xfrm_request(
+                    data,
+                    self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_NET_ADMIN),
+                )?,
+                _ => s.request(data, &self.cfg.interfaces)?,
             }
-            s.request(data, &self.cfg.interfaces)?;
             s.id
         };
         self.object_changed(id);
