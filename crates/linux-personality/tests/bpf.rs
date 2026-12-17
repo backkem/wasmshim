@@ -318,3 +318,27 @@ fn the_settings_under_proc_sys() {
         g.exit(0);
     });
 }
+
+#[cfg(feature = "bpf")]
+#[test]
+fn the_kernels_limit_bounds_the_objects() {
+    let base = Machine::default();
+    let machine = Machine {
+        config: wasmshim_linux::Config {
+            limits: wasmshim_linux::Limits {
+                bpf_bytes: 64 << 10,
+                ..wasmshim_linux::Limits::default()
+            },
+            ..base.config
+        },
+        ..base
+    };
+    machine.run(|g| {
+        let small = array(g, 16);
+        assert!(small >= 0, "{small}");
+        assert_eq!(array(g, 1 << 12), -ENOMEM);
+        g.close(small);
+        assert!(array(g, 256) >= 0, "room given back");
+        g.exit(0);
+    });
+}

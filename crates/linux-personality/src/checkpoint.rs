@@ -1699,7 +1699,7 @@ impl Kernel {
         let bpf = self.bpf.encode();
         #[cfg(feature = "bpf")]
         let held = held
-            | if bpf != crate::bpf::new_bpf().encode() {
+            | if bpf != crate::bpf::new_bpf(self.cfg.limits.bpf_bytes).encode() {
                 BODY_BPF
             } else {
                 0
@@ -2583,8 +2583,11 @@ impl Kernel {
         #[cfg(feature = "bpf")]
         {
             if held & BODY_BPF != 0 {
-                k.bpf = wasmshim_linux_bpf::Bpf::decode(r.bytes()?, crate::bpf::limits())
-                    .map_err(|e| CkptError(format!("bpf(2)'s objects: {}", e.0)))?;
+                k.bpf = wasmshim_linux_bpf::Bpf::decode(
+                    r.bytes()?,
+                    crate::bpf::limits(k.cfg.limits.bpf_bytes),
+                )
+                .map_err(|e| CkptError(format!("bpf(2)'s objects: {}", e.0)))?;
             }
             for raw in l.bpf_files.iter().copied().chain(l.vfs.pins()) {
                 let obj = wasmshim_linux_bpf::ObjId(raw);

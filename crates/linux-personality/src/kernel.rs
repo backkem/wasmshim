@@ -156,6 +156,10 @@ pub struct Limits {
     /// mounted ([`crate::vfs::Vfs::written_bytes`]). Growing a file past it fails with
     /// `ENOSPC`. Files only read stay in the image and do not count.
     pub total_file_bytes: u64,
+    /// Bytes bpf(2)'s objects may hold in all (with the feature `bpf`): each map charged at
+    /// creation for its elements at their most, each program and BTF for its bytes. A map or
+    /// load past it fails with `ENOMEM`.
+    pub bpf_bytes: u64,
 }
 
 impl Default for Limits {
@@ -164,6 +168,7 @@ impl Default for Limits {
             tasks: 4096,
             file_bytes: 1 << 30,
             total_file_bytes: 2 << 30,
+            bpf_bytes: 256 << 20,
         }
     }
 }
@@ -500,6 +505,8 @@ impl Kernel {
             ns_per_insn: cfg.ns_per_insn,
             trace: cfg.trace,
         };
+        #[cfg(feature = "bpf")]
+        let bpf_bytes = cfg.limits.bpf_bytes;
         Self {
             cfg,
             arch,
@@ -548,7 +555,7 @@ impl Kernel {
             #[cfg(feature = "drm")]
             drm: None,
             #[cfg(feature = "bpf")]
-            bpf: crate::bpf::new_bpf(),
+            bpf: crate::bpf::new_bpf(bpf_bytes),
         }
     }
 
