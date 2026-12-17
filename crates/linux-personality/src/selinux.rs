@@ -1419,7 +1419,8 @@ impl Kernel {
 
 /// The kernel log's check (class `system`, of the caller against the kernel): reading the whole
 /// log or its size is `syslog_read`, the console's three actions `syslog_console`, every other
-/// action (`/proc/kmsg`'s open and reads among them) `syslog_mod` (gk: the hook `syslog`).
+/// action (`/proc/kmsg`'s open and reads among them) `syslog_mod`, as Linux's `syslog` hook is
+/// known to ask (not seen on a machine with SELinux).
 impl Kernel {
     pub(crate) fn sel_syslog(
         &mut self,
