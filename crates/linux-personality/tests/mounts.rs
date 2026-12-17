@@ -159,7 +159,8 @@ fn mount_and_umount_refuse() {
         assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, "huge=always"), -22);
         assert_eq!(mount(g, "x", "/data/m", "tmpfs", 0, "size=12q"), -22);
         assert_eq!(mount(g, "x", "/data/m", "proc", 0, "hidepid=3"), -22);
-        assert_eq!(mount(g, "x", "/data/m", "tmpfs", MS_BIND, ""), -22);
+        // A move (`MS_MOVE`) is not made here.
+        assert_eq!(mount(g, "/data/m", "/data/m", "", 8192, ""), -22);
         assert_eq!(umount(g, "/data/m", 0), -22);
         assert_eq!(umount(g, "/", 0), -16);
         assert_eq!(umount(g, "/data/m", 16), -22);

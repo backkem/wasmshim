@@ -49,7 +49,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 |---|---|
 | `openat` | `O_TMPFILE` is `EOPNOTSUPP`. Paths under `/proc` and `/sys` are generated, not read from the VFS; a path through one of `/proc`'s magic links (`/proc/self/fd/<n>/name`) goes on in the file the link stands for, in this call and every other that takes a path ([personality.md](design/personality.md#proc-and-sys)). |
 | `openat2` | Its `RESOLVE_*` rules hold for the whole walk, in `/proc` and `/sys` as in the VFS ([personality.md](design/personality.md#proc-and-sys)). |
-| `mount`, `umount2` | `tmpfs`, `proc`, `sysfs`, `devpts`, `cgroup2` ([design/cgroup.md](design/cgroup.md)), and with their features binderfs ([design/binder.md](design/binder.md)) and selinuxfs ([design/selinux.md](design/selinux.md)); `MS_BIND`, `MS_MOVE` and propagation are `EINVAL` ([personality.md](design/personality.md#files-and-the-vfs)). |
+| `mount`, `umount2` | `tmpfs`, `proc`, `sysfs`, `devpts`, `cgroup2` ([design/cgroup.md](design/cgroup.md)), and with their features binderfs ([design/binder.md](design/binder.md)), selinuxfs ([design/selinux.md](design/selinux.md)) and `ext4`, read-only from a loop device; `MS_BIND` of a directory, with `MS_REC` the mounts under it; `MS_MOVE` and propagation are `EINVAL` ([personality.md](design/personality.md#files-and-the-vfs)). |
 | `close` | |
 | `close_range` | `CLOSE_RANGE_CLOEXEC` honoured; other flags ignored. |
 | `read`, `write`, `readv`, `writev` | |

@@ -30,6 +30,8 @@ pub mod devices;
 #[cfg(feature = "drm")]
 mod drm;
 mod exec;
+#[cfg(feature = "ext4")]
+mod ext4;
 mod fd;
 mod host;
 mod ipc;

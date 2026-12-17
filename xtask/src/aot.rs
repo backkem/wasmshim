@@ -38,8 +38,9 @@ use wasmshim_linux_elf::{Elf, PT_LOAD};
 use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entries};
 
 /// The usage of `cargo xtask aot`.
-pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] [--selinux] | \
-     cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] [--binder] [--selinux]";
+pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] [--selinux] \
+     [--ext4] | cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] [--binder] \
+     [--selinux] [--ext4]";
 
 /// Where the pages to translate come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,9 +80,10 @@ impl Request {
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--profile" => profiles = true,
-                // The node with Linux's binder driver, with SELinux (as `cargo xtask build`'s).
+                // The node with Linux's binder driver, with SELinux, with ext4 (as `cargo xtask build`'s).
                 "--binder" => features.push("binder".to_owned()),
                 "--selinux" => features.push("selinux".to_owned()),
+                "--ext4" => features.push("ext4".to_owned()),
                 "--max-pages" => {
                     let n = it.next().context("--max-pages needs a number")?;
                     let n: usize = n.parse().with_context(|| format!("--max-pages {n}"))?;

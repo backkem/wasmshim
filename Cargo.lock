@@ -1575,6 +1575,7 @@ dependencies = [
  "wasmshim-linux-cgroup",
  "wasmshim-linux-drm",
  "wasmshim-linux-elf",
+ "wasmshim-linux-ext4",
  "wasmshim-linux-seccomp",
  "wasmshim-linux-selinux",
  "wasmshim-snapshot",

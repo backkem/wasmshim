@@ -110,6 +110,8 @@ fn save_data(d: &FileData, w: &mut Writer) -> Result<(), CkptError> {
             2u8.save(w);
             (mem.id, *len).save(w);
         }
+        // A checkpoint is refused while a disk is mounted (its loop device is in use).
+        FileData::Disk { .. } => return Err(CkptError::new("a file of a mounted disk")),
     }
     Ok(())
 }

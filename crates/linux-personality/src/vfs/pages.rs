@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use wasmshim_cpu::{PAGE_SIZE, PageRef, PageSource, PageSourceError};
+use wasmshim_linux_abi::Errno;
 
 use crate::host::Blob;
 
@@ -23,6 +24,12 @@ pub enum FileContents {
     },
     /// An in-memory file's contents (a later write to the file copies it first).
     Mem(Rc<Vec<u8>>),
+    /// A file of a disk's file system, read through its reader.
+    Disk {
+        disk: super::disk::Disk,
+        file: u32,
+        len: u64,
+    },
 }
 
 impl FileContents {
@@ -31,7 +38,32 @@ impl FileContents {
         match self {
             Self::Image { len, .. } => *len,
             Self::Mem(v) => v.len() as u64,
+            Self::Disk { len, .. } => *len,
         }
+    }
+
+    /// Reads bytes at `offset` into `buf`: how many (fewer at the end).
+    pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        let len = self.len();
+        if offset >= len {
+            return Ok(0);
+        }
+        let n = buf.len().min((len - offset) as usize);
+        let buf = &mut buf[..n];
+        match self {
+            Self::Image { blob, base, .. } => blob
+                .try_borrow_mut()
+                .map_err(|_| Errno::EIO)?
+                .read_at(base + offset, buf)
+                .map_err(|_| Errno::EIO)?,
+            Self::Mem(v) => buf.copy_from_slice(&v[offset as usize..offset as usize + n]),
+            Self::Disk { disk, file, .. } => {
+                if disk.read(*file, offset, buf)? != n {
+                    return Err(Errno::EIO);
+                }
+            }
+        }
+        Ok(n)
     }
 
     /// `true` for an empty file.
@@ -68,16 +100,9 @@ impl PageSource for FilePages {
         let to = from.saturating_add(PAGE_SIZE).min(self.end);
         if from < to {
             let n = (to - from) as usize;
-            match &self.data {
-                FileContents::Image { blob, base, .. } => blob
-                    .try_borrow_mut()
-                    .map_err(|_| PageSourceError)?
-                    .read_at(base + from, &mut page[..n])
-                    .map_err(|_| PageSourceError)?,
-                FileContents::Mem(v) => {
-                    page[..n].copy_from_slice(&v[from as usize..to as usize]);
-                }
-            }
+            self.data
+                .read_at(from, &mut page[..n])
+                .map_err(|_| PageSourceError)?;
         }
         Ok(Rc::new(page))
     }

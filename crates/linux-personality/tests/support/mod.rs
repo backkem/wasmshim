@@ -1348,4 +1348,5 @@ errnos!(
     ENOPROTOOPT,
     EOPNOTSUPP,
     ENXIO,
+    ENOTBLK,
 );

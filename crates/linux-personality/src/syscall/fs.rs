@@ -26,6 +26,7 @@ const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
 /// statfs(2)'s `f_type` of selinuxfs and binderfs.
 const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
 const BINDERFS_SUPER_MAGIC: u64 = 0x6c6f_6f70;
+const EXT4_SUPER_MAGIC: u64 = 0xef53;
 /// `ST_VALID`: `f_flags` holds the mount's flags (statfs(2)).
 const ST_VALID: u64 = 0x20;
 
@@ -1766,6 +1767,28 @@ impl Kernel {
             (FsKind::Selinuxfs, _) => none(SELINUX_MAGIC),
             (FsKind::Binderfs, _) => none(BINDERFS_SUPER_MAGIC),
             (FsKind::Cgroup2, _) => none(crate::cgroupfs::CGROUP2_SUPER_MAGIC),
+            // In blocks of 4096 bytes, as `f_bsize` says.
+            (
+                FsKind::Ext4,
+                &SbOpts::Ext4 {
+                    block_size,
+                    blocks,
+                    free_blocks,
+                    inodes,
+                    free_inodes,
+                    ..
+                },
+            ) => {
+                let pages = |b: u64| b.saturating_mul(u64::from(block_size)) / 4096;
+                FsStat {
+                    magic: EXT4_SUPER_MAGIC,
+                    blocks: pages(blocks),
+                    bfree: pages(free_blocks),
+                    files: u64::from(inodes),
+                    ffree: u64::from(free_inodes),
+                    flags: f,
+                }
+            }
             _ => FsStat {
                 magic: TMPFS_MAGIC,
                 blocks: 1 << 20,

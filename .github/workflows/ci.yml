@@ -66,6 +66,14 @@ jobs:
           cargo test -p wasmshim-linux-node --features drm --lib
           cargo xtask build --binder --selinux --drm
         shell: bash
+      # ext4 from loop devices is off by default too: alone, and with all the others.
+      - name: The personality and the node with ext4
+        run: |
+          cargo clippy -p wasmshim-linux --features ext4 --all-targets -- -D warnings
+          cargo clippy -p wasmshim-linux --features binder,selinux,drm,ext4 --all-targets -- -D warnings
+          cargo test -p wasmshim-linux --features ext4
+          cargo xtask build --binder --selinux --drm --ext4
+        shell: bash
       - name: Docs
         run: cargo doc --no-deps --workspace
         env:

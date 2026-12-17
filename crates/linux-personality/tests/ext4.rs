@@ -1,0 +1,260 @@
+//! ext4 mounted read-only from a loop device (the `ext4` feature), and bind mounts.
+
+#![cfg(feature = "ext4")]
+
+mod support;
+
+use support::*;
+use wasmshim_linux_abi::Sysno;
+use wasmshim_linux_abi::consts::mode::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFREG};
+use wasmshim_linux_abi::consts::open::*;
+
+const LOOP_SET_FD: u64 = 0x4c00;
+const LOOP_CTL_GET_FREE: u64 = 0x4c82;
+const MS_RDONLY: u64 = 1;
+const MS_BIND: u64 = 4096;
+const MS_REC: u64 = 16384;
+const MNT_DETACH: u64 = 2;
+
+/// The ext4 reader's fixture of 1 KiB blocks (`crates/linux-ext4/tests/fixtures/make.sh`):
+/// `EXT4FIXT`, its size, then its non-zero 1 KiB blocks by index.
+fn plain1k() -> Vec<u8> {
+    let kept = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../linux-ext4/tests/fixtures/plain1k.blocks"
+    ))
+    .unwrap();
+    assert_eq!(&kept[..8], b"EXT4FIXT");
+    let size = u64::from_le_bytes(kept[8..16].try_into().unwrap()) as usize;
+    let mut out = vec![0u8; size];
+    for rec in kept[16..].as_chunks::<{ 4 + 1024 }>().0 {
+        let at = u32::from_le_bytes(rec[..4].try_into().unwrap()) as usize * 1024;
+        out[at..at + 1024].copy_from_slice(&rec[4..]);
+    }
+    out
+}
+
+fn mknod(g: &mut Guest, path: &str, mode: u32, major: u64, minor: u64) -> i64 {
+    let p = g.cstr(path);
+    let dev = (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12);
+    g.syscall(Sysno::mknodat, &[-100i64 as u64, p, u64::from(mode), dev])
+}
+
+fn mount(g: &mut Guest, source: &str, target: &str, ty: &str, flags: u64, data: &str) -> i64 {
+    let s = g.cstr(source);
+    let t = g.cstr(target);
+    let ty = if ty.is_empty() { 0 } else { g.cstr(ty) };
+    let d = if data.is_empty() { 0 } else { g.cstr(data) };
+    g.syscall(Sysno::mount, &[s, t, ty, flags, d])
+}
+
+fn umount(g: &mut Guest, target: &str, flags: u64) -> i64 {
+    let t = g.cstr(target);
+    g.syscall(Sysno::umount2, &[t, flags])
+}
+
+fn read_file(g: &mut Guest, path: &str) -> Vec<u8> {
+    let fd = g.open(path, O_RDONLY);
+    assert!(fd >= 0, "{path}: {fd}");
+    let mut out = Vec::new();
+    loop {
+        let got = g.read_vec(fd, 4096);
+        if got.is_empty() {
+            break;
+        }
+        out.extend(got);
+    }
+    g.close(fd);
+    out
+}
+
+fn getxattr(g: &mut Guest, path: &str, name: &str) -> (i64, Vec<u8>) {
+    let (p, n, buf) = (g.cstr(path), g.cstr(name), g.alloc(256));
+    let r = g.syscall(Sysno::getxattr, &[p, n, buf, 256]);
+    let v = if r > 0 {
+        g.bytes(buf, r as usize)
+    } else {
+        Vec::new()
+    };
+    (r, v)
+}
+
+fn statfs(g: &mut Guest, path: &str) -> (i64, u64, u64) {
+    let (p, buf) = (g.cstr(path), g.alloc(120));
+    let r = g.syscall(Sysno::statfs, &[p, buf]);
+    (r, g.u64_at(buf), g.u64_at(buf + 16))
+}
+
+/// The loop device of the image, written to `/data/e4.img`, bound read-only: its node.
+fn image_on_loop(g: &mut Guest, image: &[u8]) -> String {
+    let fd = g.openat(AT_FDCWD, "/data/e4.img", O_CREAT | O_RDWR, 0o644);
+    for chunk in image.chunks(64 * 1024) {
+        assert_eq!(g.write_all(fd, chunk), chunk.len() as i64);
+    }
+    g.close(fd);
+    assert_eq!(mknod(g, "/data/loop-control", S_IFCHR | 0o600, 10, 237), 0);
+    let ctl = g.open("/data/loop-control", O_RDWR);
+    let n = g.syscall(Sysno::ioctl, &[ctl as u64, LOOP_CTL_GET_FREE, 0]);
+    assert!(n >= 0, "{n}");
+    g.close(ctl);
+    let node = format!("/data/loop{n}");
+    assert_eq!(mknod(g, &node, S_IFBLK | 0o600, 7, n as u64), 0);
+    let dev = g.open(&node, O_RDONLY);
+    let file = g.open("/data/e4.img", O_RDONLY);
+    assert_eq!(
+        g.syscall(Sysno::ioctl, &[dev as u64, LOOP_SET_FD, file as u64]),
+        0
+    );
+    g.close(file);
+    g.close(dev);
+    node
+}
+
+/// The tree mke2fs and debugfs made reads back through the VFS: names, hard links, symbolic
+/// links, device nodes, owners, modes, times, contents and extended attributes; `statfs`
+/// says ext4; nothing is written; `mountinfo` shows the device.
+#[test]
+fn an_ext4_image_mounts_from_a_loop_device() {
+    let image = plain1k();
+    run(move |g| {
+        let dev = image_on_loop(g, &image);
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        // Not read-only, not a block device, an option it does not take.
+        assert_eq!(mount(g, &dev, "/data/m", "ext4", 0, ""), -EACCES);
+        assert_eq!(
+            mount(g, "/data/e4.img", "/data/m", "ext4", MS_RDONLY, ""),
+            -ENOTBLK
+        );
+        assert_eq!(
+            mount(g, &dev, "/data/m", "ext4", MS_RDONLY, "bogus"),
+            -EINVAL
+        );
+        assert_eq!(
+            mount(g, &dev, "/data/m", "ext4", MS_RDONLY, "noload,errors=panic"),
+            0
+        );
+
+        let (r, st) = g.stat("/data/m/a");
+        assert_eq!(r, 0);
+        assert_eq!((st.kind(), st.mode & 0o7777), (S_IFREG, 0o644));
+        assert_eq!((st.uid, st.gid, st.nlink, st.size), (1001, 1001, 122, 3));
+        // The device's number.
+        assert_eq!((st.dev >> 8) & 0xfff, 7);
+        assert_eq!(g.stat("/data/m/hard").1.ino, st.ino);
+        assert_eq!(
+            g.stat("/data/m/many/a-name-long-enough-to-fill-blocks-77")
+                .1
+                .ino,
+            st.ino
+        );
+        assert_eq!(read_file(g, "/data/m/a"), b"hi\n");
+        let blob: Vec<u8> = (0..300)
+            .flat_map(|i| format!("line {i:04} of a file of a few blocks\n").into_bytes())
+            .collect();
+        assert_eq!(read_file(g, "/data/m/d/blob"), blob);
+        assert_eq!(g.stat("/data/m/d").1.kind(), S_IFDIR);
+        assert_eq!(g.readlink("/data/m/fast"), (5, b"short".to_vec()));
+        assert_eq!(g.stat_at(AT_FDCWD, "/data/m/slow", 0x100).1.kind(), S_IFLNK);
+        assert_eq!(g.readlink("/data/m/slow").1, vec![b'x'; 200]);
+        let (r, st) = g.stat("/data/m/loop300");
+        assert_eq!((r, st.kind(), st.mode & 0o777), (0, S_IFBLK, 0o660));
+        assert_eq!(st.rdev, (300 & 0xff) | (7 << 8) | ((300 & !0xff) << 12));
+        assert_eq!(
+            getxattr(g, "/data/m/a", "security.selinux"),
+            (26, b"u:object_r:system_file:s0\0".to_vec())
+        );
+        assert_eq!(getxattr(g, "/data/m/a", "user.two"), (3, b"two".to_vec()));
+        let fd = g.open("/data/m/many", O_RDONLY | O_DIRECTORY);
+        assert_eq!(g.list_dir(fd).len(), 120 + 2);
+        g.close(fd);
+        let (r, magic, blocks) = statfs(g, "/data/m");
+        assert_eq!((r, magic), (0, 0xef53));
+        assert_eq!(blocks, 2048 * 1024 / 4096);
+
+        // Read-only.
+        assert_eq!(g.open("/data/m/a", O_WRONLY), -EROFS);
+        assert_eq!(
+            g.openat(AT_FDCWD, "/data/m/new", O_CREAT | O_WRONLY, 0o644),
+            -EROFS
+        );
+        assert_eq!(g.mkdir("/data/m/new", 0o755), -EROFS);
+        let mounts = read_file(g, "/proc/self/mountinfo");
+        let line = String::from_utf8_lossy(&mounts)
+            .lines()
+            .find(|l| l.contains(" /data/m "))
+            .unwrap()
+            .to_owned();
+        assert!(line.contains(&format!(" - ext4 {dev} ro")), "{line}");
+
+        // The device is in use while mounted, and free after.
+        let ctl = g.open("/data/loop-control", O_RDWR);
+        let n: i64 = dev.trim_start_matches("/data/loop").parse().unwrap();
+        assert_ne!(
+            g.syscall(Sysno::ioctl, &[ctl as u64, LOOP_CTL_GET_FREE, 0]),
+            n
+        );
+        assert_eq!(umount(g, "/data/m", 0), 0);
+        assert_eq!(g.stat("/data/m/a").0, -ENOENT);
+        g.exit(0);
+    });
+}
+
+/// A bind mount shows a directory again at another place, with the mount's flags; its
+/// `mountinfo` root is the directory; `MS_REC` takes the mounts under it along.
+#[test]
+fn a_bind_mount_shows_a_directory_again() {
+    let image = plain1k();
+    run(move |g| {
+        let dev = image_on_loop(g, &image);
+        for d in ["/data/m", "/data/b", "/data/r", "/data/r/top", "/data/s"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, &dev, "/data/m", "ext4", MS_RDONLY, ""), 0);
+        assert_eq!(mount(g, "/data/m/d", "/data/b", "", MS_BIND, ""), 0);
+        assert_eq!(read_file(g, "/data/b/blob").len(), 10800);
+        assert_eq!(g.stat("/data/b/blob").1.ino, g.stat("/data/m/d/blob").1.ino);
+        assert_eq!(g.open("/data/b/blob", O_WRONLY), -EROFS);
+        // `..` of the bind mount's root leads out of it.
+        let (r, st) = g.stat("/data/b/..");
+        assert_eq!((r, st.ino), (0, g.stat("/data").1.ino));
+        let info = String::from_utf8(read_file(g, "/proc/self/mountinfo")).unwrap();
+        let line = info.lines().find(|l| l.contains(" /data/b ")).unwrap();
+        assert!(line.contains(" /d /data/b "), "{line}");
+        assert!(line.contains(&format!(" - ext4 {dev} ")), "{line}");
+        // A file, a generated directory and nothing are not bound here.
+        assert_eq!(mount(g, "/data/m/a", "/data/s", "", MS_BIND, ""), -EINVAL);
+        assert_eq!(mount(g, "/proc/self", "/data/s", "", MS_BIND, ""), -EINVAL);
+        assert_eq!(mount(g, "/data/none", "/data/s", "", MS_BIND, ""), -ENOENT);
+
+        // A tmpfs with the ext4 under it, bound with and without the mounts under it.
+        assert_eq!(mount(g, "x", "/data/r/top", "tmpfs", 0, ""), 0);
+        assert_eq!(g.mkdir("/data/r/top/e", 0o755), 0);
+        assert_eq!(mount(g, &dev, "/data/r/top/e", "ext4", MS_RDONLY, ""), 0);
+        assert_eq!(mount(g, "/data/r", "/data/s", "", MS_BIND | MS_REC, ""), 0);
+        assert_eq!(read_file(g, "/data/s/top/e/a"), b"hi\n");
+        assert_eq!(umount(g, "/data/s/top/e", 0), 0);
+        assert_eq!(g.stat("/data/s/top/e/a").0, -ENOENT);
+        assert_eq!(read_file(g, "/data/r/top/e/a"), b"hi\n");
+        assert_eq!(g.mkdir("/data/t", 0o755), 0);
+        assert_eq!(mount(g, "/data/r", "/data/t", "", MS_BIND, ""), 0);
+        // Without them: the directory the tmpfs is mounted on, empty.
+        assert_eq!(g.stat("/data/t/top").0, 0);
+        assert_eq!(g.stat("/data/t/top/e").0, -ENOENT);
+        // A source under its own target.
+        assert_eq!(
+            mount(g, "/data/r", "/data/r/top/e", "", MS_BIND | MS_REC, ""),
+            0
+        );
+        assert_eq!(read_file(g, "/data/r/top/e/top/e/a"), b"hi\n");
+        for m in [
+            "/data/r/top/e",
+            "/data/t",
+            "/data/s",
+            "/data/b",
+            "/data/r/top/e",
+        ] {
+            assert_eq!(umount(g, m, MNT_DETACH), 0, "{m}");
+        }
+        g.exit(0);
+    });
+}

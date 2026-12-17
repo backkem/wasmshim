@@ -13,6 +13,9 @@
 //! inode.
 
 pub(crate) mod ckpt;
+// Its makers are the file systems of features (`ext4`).
+#[cfg_attr(not(feature = "ext4"), allow(dead_code))]
+pub(crate) mod disk;
 pub mod index;
 pub mod mounts;
 mod pages;
@@ -166,6 +169,13 @@ pub enum FileData {
     /// `MAP_SHARED` (or for a memfd), so its shared mappings and `read`/`write` see the same
     /// bytes. `len` is the file's length; the object is zero past it.
     Pages { mem: crate::shm::MemRef, len: u64 },
+    /// On a block device a file system was mounted from: its number there (`file`), read
+    /// through the file system's reader, and its size.
+    Disk {
+        disk: disk::Disk,
+        file: u32,
+        len: u64,
+    },
 }
 
 /// What an inode is.
@@ -1287,6 +1297,7 @@ impl Vfs {
             Node::File(FileData::Image { len, .. }) => *len,
             Node::File(FileData::Mem(v)) => v.len() as u64,
             Node::File(FileData::Pages { len, .. }) => *len,
+            Node::File(FileData::Disk { len, .. }) => *len,
             Node::Symlink(t) => t.len() as u64,
             Node::Dir(_) => 4096,
             _ => 0,
@@ -1324,6 +1335,13 @@ impl Vfs {
                     .map_err(|_| Errno::EIO)?;
                 Ok(n)
             }
+            Node::File(FileData::Disk { disk, file, len }) => {
+                if offset >= *len {
+                    return Ok(0);
+                }
+                let n = buf.len().min((len - offset) as usize);
+                disk.read(*file, offset, &mut buf[..n])
+            }
             Node::Dir(_) => Err(Errno::EISDIR),
             _ => Err(Errno::EINVAL),
         }
@@ -1343,6 +1361,11 @@ impl Vfs {
             Node::File(FileData::Pages { .. }) => {
                 Ok(FileContents::Mem(Rc::new(self.read_all(ino)?)))
             }
+            Node::File(FileData::Disk { disk, file, len }) => Ok(FileContents::Disk {
+                disk: disk.clone(),
+                file: *file,
+                len: *len,
+            }),
             Node::Dir(_) => Err(Errno::EISDIR),
             _ => Err(Errno::EINVAL),
         }
@@ -1598,9 +1621,11 @@ impl Vfs {
         self.mounts.drop_superblock(sb);
     }
 
-    /// Copies an image file into memory so it can be modified.
+    /// Copies a file of the image or of a disk into memory so it can be modified.
     fn copy_up(&mut self, ino: Ino) -> Result<&mut Vec<u8>, Errno> {
-        if let Node::File(FileData::Image { len, .. }) = self.inode(ino).node {
+        if let Node::File(FileData::Image { len, .. } | FileData::Disk { len, .. }) =
+            self.inode(ino).node
+        {
             self.charge(ino, len)?;
             let sb = self.inode(ino).sb;
             let data = match self.read_all(ino) {
@@ -1876,6 +1901,40 @@ impl Vfs {
                 mnt: at.mnt,
                 ino: parent,
             });
+        }
+        if parts.is_empty() {
+            return b"/".to_vec();
+        }
+        let mut out = Vec::new();
+        for p in parts.iter().rev() {
+            out.push(b'/');
+            out.extend_from_slice(p);
+        }
+        out
+    }
+}
+
+impl Vfs {
+    /// The path of directory `dir` from its superblock's root (`/` for the root): a bind
+    /// mount's root as mountinfo shows it.
+    pub(crate) fn path_in_sb(&self, mut dir: Ino, names: &mut Names) -> Vec<u8> {
+        let mut parts = Vec::new();
+        loop {
+            let parent = self.inode(dir).parent;
+            if parent == dir {
+                break;
+            }
+            let Node::Dir(entries) = &self.inode(parent).node else {
+                break;
+            };
+            let of_parent = names
+                .entry(parent)
+                .or_insert_with(|| entries.iter().map(|(n, &i)| (i, n.clone())).collect());
+            match of_parent.get(&dir) {
+                Some(name) => parts.push(name.clone()),
+                None => break,
+            }
+            dir = parent;
         }
         if parts.is_empty() {
             return b"/".to_vec();

@@ -1,8 +1,9 @@
 //! `mount(2)` and `umount2(2)` on the mount table ([`crate::vfs::mounts`]).
 //!
-//! New mounts of `tmpfs`, `proc`, `sysfs` and `devpts`, remounts (of a superblock, and of one
-//! mount's flags with `MS_BIND`), and unmounts, lazy ones included. Bind and move mounts and
-//! propagation changes are `EINVAL` for now.
+//! New mounts of `tmpfs`, `proc`, `sysfs` and `devpts` (and `ext4` from a loop device, with the
+//! `ext4` feature), bind mounts of directories, remounts (of a superblock, and of one mount's
+//! flags with `MS_BIND`), and unmounts, lazy ones included. Move mounts and propagation changes
+//! are `EINVAL` for now.
 
 use std::collections::BTreeSet;
 
@@ -30,6 +31,7 @@ const MS_NOATIME: u64 = 1024;
 const MS_NODIRATIME: u64 = 2048;
 const MS_BIND: u64 = 4096;
 const MS_MOVE: u64 = 8192;
+const MS_REC: u64 = 16384;
 const MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
 const MS_RELATIME: u64 = 1 << 21;
 const MS_STRICTATIME: u64 = 1 << 24;
@@ -260,6 +262,10 @@ impl Kernel {
             .collect();
         for m in idle {
             if let Some(sb) = self.vfs.mounts.forget(m) {
+                #[cfg(feature = "ext4")]
+                if let Some(opts) = self.vfs.mounts.sbs.get(&sb).map(|s| s.opts.clone()) {
+                    self.ext4_freed(&opts);
+                }
                 self.vfs.free_superblock(sb);
             }
         }
@@ -351,8 +357,12 @@ impl Kernel {
             let data = read(self, data)?;
             return self.remount(tid, target, flags, &data);
         }
+        if flags & MS_BIND != 0 && flags & (MS_MOVE | MS_PROPAGATION) == 0 {
+            let source = read(self, source)?;
+            return self.bind_mount(tid, &source, target, flags & MS_REC != 0);
+        }
         if flags & (MS_BIND | MS_MOVE | MS_PROPAGATION) != 0 {
-            // Bind and move mounts and propagation: not yet (one mount namespace, no peers).
+            // Move mounts and propagation: not yet (one mount namespace, no peers).
             return Err(Errno::EINVAL);
         }
         // A new mount names its type (EINVAL); an unknown one is ENODEV below.
@@ -369,6 +379,20 @@ impl Kernel {
             return Err(Errno::ENOSPC);
         }
         let ro = flags & MS_RDONLY != 0;
+        #[cfg(feature = "ext4")]
+        if kind == FsKind::Ext4 {
+            let n = self.ext4_source(tid, &source)?;
+            if !options(&data).all(|(k, v)| crate::ext4::takes_option(k, v)) {
+                return Err(Errno::EINVAL);
+            }
+            // Nothing is written to a device here: a mount must say it is read-only.
+            if !ro {
+                return Err(Errno::EACCES);
+            }
+            let made = self.ext4_mount(n, now)?;
+            self.attach_new(at, made, mount_flags(flags), &source);
+            return Ok(0);
+        }
         let mut opts = match kind {
             FsKind::Tmpfs => SbOpts::Tmpfs {
                 size: TMPFS_SIZE,
@@ -423,17 +447,110 @@ impl Kernel {
                 made
             }
         };
-        let mnt = match at {
-            Target::Loc(at) => self.vfs.mounts.attach(at, sb, root, mount_flags(flags)),
-            Target::Key(g) => {
-                self.vfs
-                    .mounts
-                    .attach_key(g.mnt, &g.key, sb, root, mount_flags(flags))
-            }
-        };
-        self.vfs.mounts.set_source(mnt, &source);
-        self.object_changed(crate::objects::MOUNT_TABLE);
+        self.attach_new(at, (sb, root), mount_flags(flags), &source);
         Ok(0)
+    }
+
+    /// Attaches a new mount of `sb` from `root` at `at`, with `flags` (the table's) and
+    /// `source`.
+    fn attach_new(
+        &mut self,
+        at: Target,
+        (sb, root): (crate::vfs::mounts::SbId, crate::vfs::Ino),
+        flags: u32,
+        source: &[u8],
+    ) -> MntId {
+        let mnt = match at {
+            Target::Loc(at) => self.vfs.mounts.attach(at, sb, root, flags),
+            Target::Key(g) => self.vfs.mounts.attach_key(g.mnt, &g.key, sb, root, flags),
+        };
+        self.vfs.mounts.set_source(mnt, source);
+        self.object_changed(crate::objects::MOUNT_TABLE);
+        mnt
+    }
+
+    /// `MS_BIND`: the directory `source` names, mounted again at `target` with its mount's
+    /// flags and source (the call's other flags are a remount's to change), and with
+    /// `MS_REC` the mounts under it too. A source in a generated file system (`/proc`,
+    /// `/sys`), out of the tree, or no directory is `EINVAL` here.
+    fn bind_mount(&mut self, tid: Tid, source: &[u8], target: u64, rec: bool) -> SysResult {
+        let at = self.mount_target(tid, target)?;
+        if source.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        let place = self.find_at(tid, at::AT_FDCWD as u64, source, true)?;
+        let from = self.loc_of(&place).ok_or(Errno::EINVAL)?;
+        let m = &self.vfs.mounts;
+        if !m.attached(from.mnt)
+            || m.generated(from.mnt).is_some()
+            || !self.vfs.inode(from.ino).is_dir()
+        {
+            return Err(Errno::EINVAL);
+        }
+        // The mounts to copy, each after the one it is under, found before any is made (the
+        // new mount may be under the source).
+        let mut under = Vec::new();
+        if rec {
+            let mut todo: Vec<MntId> = self
+                .vfs
+                .mounts
+                .children(from.mnt)
+                .filter(|&c| self.mount_under(c, from.ino))
+                .collect();
+            todo.reverse();
+            while let Some(c) = todo.pop() {
+                under.push(c);
+                let mut next: Vec<MntId> = self.vfs.mounts.children(c).collect();
+                next.reverse();
+                todo.extend(next);
+            }
+        }
+        let attached = self.vfs.mounts.count() - self.vfs.mounts.detached_count();
+        if (attached + 1 + under.len()) as u64 > self.vfs.mount_max {
+            return Err(Errno::ENOSPC);
+        }
+        let Some(m) = self.vfs.mounts.get(from.mnt).cloned() else {
+            return Err(Errno::EINVAL);
+        };
+        let top = self.attach_new(at, (m.sb, from.ino), m.flags, &m.source);
+        let mut copies = std::collections::BTreeMap::from([(from.mnt, top)]);
+        for c in under {
+            let Some(cm) = self.vfs.mounts.get(c).cloned() else {
+                continue;
+            };
+            let (Some(&parent), crate::vfs::mounts::Point::Ino(point)) =
+                (copies.get(&cm.parent), cm.point)
+            else {
+                continue;
+            };
+            let at = Target::Loc(Loc {
+                mnt: parent,
+                ino: point,
+            });
+            let copy = self.attach_new(at, (cm.sb, cm.root), cm.flags, &cm.source);
+            copies.insert(c, copy);
+        }
+        Ok(0)
+    }
+
+    /// Whether mount `mnt` is attached at a place under directory `dir` of its parent's
+    /// superblock (`dir` itself included).
+    fn mount_under(&self, mnt: MntId, dir: crate::vfs::Ino) -> bool {
+        let Some(crate::vfs::mounts::Point::Ino(mut ino)) =
+            self.vfs.mounts.get(mnt).map(|m| m.point.clone())
+        else {
+            return false;
+        };
+        loop {
+            if ino == dir {
+                return true;
+            }
+            let parent = self.vfs.inode(ino).parent;
+            if parent == ino {
+                return false;
+            }
+            ino = parent;
+        }
     }
 
     /// What a new superblock of `kind` holds from the start: binderfs's devices; selinuxfs

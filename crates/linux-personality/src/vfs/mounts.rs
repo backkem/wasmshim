@@ -77,6 +77,8 @@ pub enum FsKind {
     Binderfs,
     /// `cgroup2`: the cgroup v2 hierarchy (one instance, whatever mounts it).
     Cgroup2,
+    /// `ext4`, read-only, from a loop device (the `ext4` feature).
+    Ext4,
 }
 
 impl FsKind {
@@ -89,7 +91,7 @@ impl FsKind {
             // A key of its own: sysfs's `fs/selinux` is an empty directory, mounted on or not.
             Self::Selinuxfs => Some(b"/selinuxfs"),
             Self::Cgroup2 => Some(crate::cgroupfs::ROOT_KEY),
-            Self::Rootfs | Self::Tmpfs | Self::Devpts | Self::Binderfs => None,
+            Self::Rootfs | Self::Tmpfs | Self::Devpts | Self::Binderfs | Self::Ext4 => None,
         }
     }
 
@@ -104,6 +106,7 @@ impl FsKind {
             Self::Selinuxfs => "selinuxfs",
             Self::Binderfs => "binder",
             Self::Cgroup2 => "cgroup2",
+            Self::Ext4 => "ext4",
         }
     }
 
@@ -119,6 +122,8 @@ impl FsKind {
             #[cfg(feature = "binder")]
             b"binder" => Self::Binderfs,
             b"cgroup2" => Self::Cgroup2,
+            #[cfg(feature = "ext4")]
+            b"ext4" => Self::Ext4,
             _ => return None,
         })
     }
@@ -133,6 +138,7 @@ impl FsKind {
             Self::Selinuxfs => 5,
             Self::Binderfs => 6,
             Self::Cgroup2 => 7,
+            Self::Ext4 => 8,
         }
     }
 
@@ -146,6 +152,7 @@ impl FsKind {
             5 => Self::Selinuxfs,
             6 => Self::Binderfs,
             7 => Self::Cgroup2,
+            8 => Self::Ext4,
             _ => return None,
         })
     }
@@ -243,6 +250,16 @@ pub enum SbOpts {
     /// binderfs: the most binder devices it holds (`max`, if named) and whether it shows the
     /// driver's statistics (`stats=global`).
     Binderfs { max: Option<u32>, stats: bool },
+    /// ext4: the loop device it was mounted from, and what its superblock says of its size
+    /// (its blocks and inodes, and how many are free).
+    Ext4 {
+        device: u32,
+        block_size: u32,
+        blocks: u64,
+        free_blocks: u64,
+        inodes: u32,
+        free_inodes: u32,
+    },
 }
 
 /// A file system instance.
@@ -872,6 +889,8 @@ impl SbOpts {
                 max.save(w);
                 stats.save(w);
             }
+            // Never saved: a checkpoint is refused while its loop device is in use.
+            Self::Ext4 { .. } => 5u8.save(w),
         }
     }
 
@@ -898,6 +917,7 @@ impl SbOpts {
                 max: Ckpt::load(r)?,
                 stats: Ckpt::load(r)?,
             },
+            5 => return Err(CkptError::new("an ext4 superblock")),
             _ => return Err(CkptError::new("bad superblock options")),
         })
     }
@@ -1189,6 +1209,7 @@ fn type_opts(out: &mut Vec<u8>, opts: &SbOpts) {
             }
             s
         }
+        SbOpts::Ext4 { .. } => String::new(),
     };
     out.extend_from_slice(s.as_bytes());
 }
@@ -1223,7 +1244,10 @@ impl super::Vfs {
             if info {
                 let parent = if id == ROOT_MNT { id } else { m.parent };
                 let (major, minor) = super::decode_dev(sb.dev as u32);
-                out.extend_from_slice(format!("{id} {parent} {major}:{minor} / ").as_bytes());
+                out.extend_from_slice(format!("{id} {parent} {major}:{minor} ").as_bytes());
+                let root = self.path_in_sb(m.root, &mut names);
+                escaped(&mut out, &root);
+                out.push(b' ');
                 escaped(&mut out, &point);
                 out.push(b' ');
                 mount_opts(&mut out, m.flags, m.flags & flags::RDONLY != 0);

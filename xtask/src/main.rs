@@ -1,7 +1,7 @@
 //! `cargo xtask` for this workspace (run from its root).
 //!
 //! ```text
-//! cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm]]
+//! cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm] [--ext4]]
 //!                              build the plain node (components/linux-node, wasm32-wasip2,
 //!                              release) and `wasm-tools validate` it; --jit the node with the
 //!                              run-time tier (feature `jit`) into target/jit/ and prints what
@@ -10,22 +10,24 @@
 //!                              `jit-model`) into target/jit-model/; --profiler the profiling
 //!                              node (feature `profile-out`), --binder with Linux's binder
 //!                              driver (feature `binder`), --selinux with SELinux (feature
-//!                              `selinux`), --drm with a DRM/KMS display (feature `drm`), in any
-//!                              combination and order, into
-//!                              target/<profiler-binder-selinux-drm>/, the names in that order
+//!                              `selinux`), --drm with a DRM/KMS display (feature `drm`), --ext4
+//!                              with ext4 from loop devices (feature `ext4`), in any combination
+//!                              and order, into target/<profiler-binder-selinux-drm-ext4>/, the
+//!                              names in that order
 //!                              (target/binder/, target/profiler-selinux/, ...)
 //! cargo xtask image <recipe>   fetch, verify and assemble images/<recipe>.tar from
 //!                              images/<recipe>.toml into target/images/ (downloads cached in
 //!                              .cache/artifacts)
-//! cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] [--selinux]
+//! cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] [--selinux] [--ext4]
 //! cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] [--binder] [--selinux]
+//!                   [--ext4]
 //!                              translate the code of the image's programs (all of them, or the
 //!                              files at PATH), or the hot code of profile files (the N hottest
 //!                              pages), ahead of time and build a node with the translations
 //!                              linked in: target/aot/<recipe>/ for the sweep,
 //!                              target/aot/<recipe>-profile/ for profiles, or DIR (see `aot.rs`);
-//!                              --binder, --selinux: the node with Linux's binder driver, with
-//!                              SELinux (as `build`'s)
+//!                              --binder, --selinux, --ext4: the node with Linux's binder driver,
+//!                              with SELinux, with ext4 (as `build`'s)
 //! cargo xtask census [--opts LIST] (--profile FILE... [--max-pages N] | --pages DIR)
 //!                              what the Wasm bytes of a translation are made of: bytes per guest
 //!                              instruction, function sizes, bytes by what they do, for profile
@@ -170,20 +172,21 @@ fn build_node_with(root: &Path, aot: Option<&Path>, features: &[&str]) -> Result
 }
 
 /// The usage of `cargo xtask build`.
-const BUILD_USAGE: &str =
-    "usage: cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm]]";
+const BUILD_USAGE: &str = "usage: cargo xtask build [--jit | --jit-model | [--profiler] \
+     [--binder] [--selinux] [--drm] [--ext4]]";
 
-/// The flavour of node `--profiler`, `--binder`, `--selinux` and `--drm` ask for, each at most
-/// once and in any order: its directory under `target/` (the names in that order, joined by
-/// `-`) and its features. `None` for anything else, or for none of them.
+/// The flavour of node `--profiler`, `--binder`, `--selinux`, `--drm` and `--ext4` ask for, each
+/// at most once and in any order: its directory under `target/` (the names in that order, joined
+/// by `-`) and its features. `None` for anything else, or for none of them.
 fn node_flavour(flags: &[String]) -> Option<(String, Vec<&'static str>)> {
-    const FLAVOURS: [(&str, &str); 4] = [
+    const FLAVOURS: [(&str, &str); 5] = [
         ("profiler", "profile-out"),
         ("binder", "binder"),
         ("selinux", "selinux"),
         ("drm", "drm"),
+        ("ext4", "ext4"),
     ];
-    let mut given = [false; 4];
+    let mut given = [false; 5];
     for f in flags {
         let i = FLAVOURS
             .iter()
@@ -372,10 +375,11 @@ fn main() -> ExitCode {
         Some("check-deps") => check_deps(&args[1..]),
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
-            "usage: cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm]] | \
+            "usage: cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm] \
+             [--ext4]] | \
              cargo xtask image <recipe> | \
              cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] [--binder] \
-             [--selinux] | \
+             [--selinux] [--ext4] | \
              cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build] | \
              cargo xtask bench [--check] [--no-build] [--first N] [--later N] \
              [--node NAME=PATH]... [WORKLOAD...] | cargo xtask check-deps | \
@@ -427,6 +431,13 @@ mod tests {
             (
                 "binder-selinux-drm".into(),
                 vec!["binder", "selinux", "drm"]
+            )
+        );
+        assert_eq!(
+            flavour(&["--ext4", "--drm", "--selinux", "--binder"]).unwrap(),
+            (
+                "binder-selinux-drm-ext4".into(),
+                vec!["binder", "selinux", "drm", "ext4"]
             )
         );
         for bad in [
