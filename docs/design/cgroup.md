@@ -2,7 +2,7 @@
 
 The cgroup v2 hierarchy as Linux has it (cgroups(7), the kernel's
 `Documentation/admin-guide/cgroup-v2.rst`): a tree of groups made with `mkdir`, the group of each
-process, the interface files that show and change them, and one controller, `pids`.
+process, the interface files that show and change them, one controller, `pids`, and freezing.
 
 The crate keeps the hierarchy; the personality mounts it as `cgroup2`, keeps it as processes and
 threads are made and end, and carries out what its files ask ([In the personality](#in-the-personality)).
@@ -23,6 +23,8 @@ threads only as numbers, and files only as the `File` it names. It has one `Hier
   `AttachThread(tid)` (0 is the writer) or `Kill`, which `subtree_procs` gives the processes for;
 - `entries`, `has_file`, `path`, `child`, `parent`, `group_of`: what a directory listing, a
   lookup and `/proc/<pid>/cgroup` need;
+- `frozen`, `task_frozen` and `any_frozen`: whether a group or a thread is frozen, and whether
+  any group is (one number, for a caller that asks before every run of a thread);
 - `meta` and `set_meta`, the owner, mode and security label of each directory and file, kept as
   given and enforced by the personality, not here;
 - `take_changes`, the files changed in a way Linux announces since the last call, and
@@ -56,7 +58,8 @@ count not moved, a number read as the wrong width) each fail a law or an example
 - No rule of "no internal processes": it binds the domain controllers (`memory`, `io`), and
   `pids` is a threaded one, so a group that gives `pids` to its children still holds processes,
   and a group that holds one may give it (as Linux 6.12 did).
-- The root has no `cgroup.events`, `cgroup.type`, `cgroup.kill` or controller files.
+- The root has no `cgroup.events`, `cgroup.freeze`, `cgroup.type`, `cgroup.kill` or controller
+  files.
 
 ## The files
 
@@ -66,7 +69,8 @@ count not moved, a number read as the wrong width) each fail a law or an example
 | `cgroup.threads` | the group's threads, ascending | a tid: `AttachThread` |
 | `cgroup.controllers` | `pids` where the parent enables it (always at the root) | `EINVAL` |
 | `cgroup.subtree_control` | the controllers enabled for the children | `+pids`, `-pids`, separated by spaces |
-| `cgroup.events` | `populated 0` or `1`, `frozen 0` | `EINVAL` |
+| `cgroup.events` | `populated 0` or `1`; `frozen 1` while the group or one above it is frozen, else `frozen 0` | `EINVAL` |
+| `cgroup.freeze` | `0` or `1`, the group's own setting | an `int`, `0` or `1`; another number `ERANGE`, anything else `EINVAL` |
 | `cgroup.type` | `domain` | `EINVAL` (above) |
 | `cgroup.kill` | `EINVAL` | `1`: `Kill`; another number, one past an `int` among them, `ERANGE`; else `EINVAL` |
 | `cgroup.stat` | `nr_descendants`; `nr_subsys_pids`, the groups of the subtree with `pids` (the root always has it); `nr_dying_descendants 0`; `nr_dying_subsys_pids 0` (the form of Linux 6.11 and later) | `EINVAL` |
@@ -95,7 +99,8 @@ subtree over its limit, and a limit can be set below the count. A refused `fork`
 
 Linux sends a "file modified" event when `cgroup.events` or `pids.events` changes, which wakes
 `poll` and `select` waiting for `POLLPRI` on the file. The crate collects each such change
-(`populated` changing in either direction, a refusal counted in `pids.events` or `pids.events.local`) and
+(`populated` or `frozen` changing in either direction, a refusal counted in `pids.events` or
+`pids.events.local`) and
 `take_changes` gives them to the personality, which wakes the waiters. inotify does not see
 these changes.
 
@@ -145,6 +150,14 @@ shows it as the file system `cgroup2`:
   owners and modes are not enforced ([personality.md](personality.md)): any process may write
   any interface file, and Linux's rule for moving a process (the writer can write `cgroup.procs`
   of the common ancestor of the two groups) is not kept.
+- Freezing (cgroup-v2.rst, `cgroup.freeze`): a thread of a frozen group stops before it runs
+  on (it is parked, and `/proc` shows it sleeping); a thread that freezes its own group stops as
+  its `write` returns. A thread waiting in a call (a futex, a read, `epoll_wait`, a sleep) stays
+  in it; when the call ends while the group is frozen, its result is kept and the thread stops
+  before it runs on. Writing `0`, or moving a process out of the frozen group, runs it again
+  from where it stopped. A fatal signal ends a frozen process when it is sent (`SIGKILL`,
+  `cgroup.kill`); a signal it handles waits for the thaw. While no group is frozen, the cost is
+  one test of a number before a thread runs.
 - With the feature `selinux`, each directory and file is labelled from the policy by its path
   (`genfscon cgroup2`), as `/sys` is.
 
@@ -152,7 +165,15 @@ shows it as the file system `cgroup2`:
 
 - **One controller.** `pids` alone; `memory`, `cpu`, `io`, `cpuset`, `hugetlb`, `rdma`, `misc`
   and the rest are not there, nor their files.
-- **No freezer** yet: `cgroup.freeze` is not there and `frozen` is always 0.
+- **A frozen thread waiting in a call stays in it.** Linux takes it out (the freezer's wake is
+  a signal's) and runs the call again after the thaw, as for a stop signal (signal(7),
+  "Interruption of system calls and library functions by stop signals"). So here a futex wait
+  woken while frozen returns 0 after the thaw, where Linux's waiter was out of the queue and
+  checks the word again (`EAGAIN` if it changed; a `FUTEX_WAKE` here counts the frozen waiter,
+  Linux's does not); and `epoll_wait`, which Linux ends with `EINTR` after a stop, returns when
+  its file is ready. Both are answers a program must take from Linux too.
+- **`frozen 1` at once.** Linux reports it once every thread has stopped; here no thread runs
+  from the write on, so the two are one instant.
 - **No threaded groups**, so `cgroup.threads` moves nothing and `cgroup.type` stays `domain`;
   writing `threaded` is `EOPNOTSUPP`, where Linux 6.12 took it.
 - **Not there:** `cgroup.max.depth`, `cgroup.max.descendants`, `cgroup.pressure`, `cpu.stat`
@@ -187,14 +208,16 @@ not have, a process without a thread, a thread with another process's id, a chil
 its parent has, more local refusals than refusals, a peak below the count, more than 4096 groups, bytes left over. Changes not yet
 taken are not kept.
 
-A checkpoint of the machine (version 14) holds the hierarchy's bytes and how many events each
-file has had, and each open interface file's group, file and the events it had seen. On load,
-the hierarchy must hold exactly the threads of the machine of each process it holds, every
-thread of the right process, and an event count must be of a file that is there.
+A checkpoint of the machine (version 14) holds the hierarchy's bytes (each group's
+`cgroup.freeze` among them) and how many events each file has had, each open interface file's
+group, file and the events it had seen, and with each thread its park when a freeze stopped it.
+On load, the hierarchy must hold exactly the threads of the machine of each process it holds,
+every thread of the right process, an event count must be of a file that is there, and a thread
+stopped by a freeze must be in a frozen group.
 
 ## Sources
 
-Written from cgroups(7), clone(2) (`CLONE_INTO_CGROUP`) and the kernel's
+Written from cgroups(7), clone(2) (`CLONE_INTO_CGROUP`), signal(7) and the kernel's
 `Documentation/admin-guide/cgroup-v2.rst`. The errors of `mkdir` and `rmdir`, of
 `cgroup.subtree_control`, `cgroup.type` and `cgroup.threads`, `cgroup.kill`'s `ERANGE`,
 `kstrtoll`'s and `kstrtoint`'s forms and errors, which files read a number as an `int`, `E2BIG` past 4096 bytes, `pids.peak`, the hierarchical `pids.events` and `pids.events.local`, a `mkdir` of a file's name the group does not have, the default modes (`0644` for files that are
@@ -225,4 +248,8 @@ limit; `cgroup.stat`'s per-controller lines. What still differs is under "Where 
 Linux's". Not checked: the root's mode, the umask in a new group's mode, the owner of a group
 made by a user other than root, a write to a file that takes none after opening it (`EINVAL`
 assumed), `select`, a poller woken while it waits, `pids.events` changes waking a poller,
-`unlink` in the hierarchy, the read-only mount, and the SELinux labels.
+`unlink` in the hierarchy, the read-only mount, the SELinux labels, and freezing: that a
+frozen thread is woken out of its call and the call run again after the thaw, which calls end
+in `EINTR` instead, how a frozen thread reads in `/proc`, and `cgroup.freeze`'s errors came
+from general knowledge of the kernel and signal(7)'s list for stop signals, and were not run
+on Linux.

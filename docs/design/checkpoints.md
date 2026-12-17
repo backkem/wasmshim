@@ -66,7 +66,8 @@ hold, and before the network provider's record each thread's seccomp mode and fi
 filter once however many threads share it, every program checked again as `seccomp(2)` checks
 it and the chain held to its length ([capabilities.md](capabilities.md), [seccomp.md](seccomp.md)). Version 14
 keeps, after the seccomp filters, the cgroup hierarchy, how many events each of its files has
-had, and each open interface file's group, file and events seen ([cgroup.md](cgroup.md#checkpoints)). With the
+had, each open interface file's group, file and events seen, and the park of a thread a freeze
+stopped ([cgroup.md](cgroup.md#checkpoints)). With the
 `binder` feature the body holds, after the framebuffers, the binder driver's state, the descriptions it holds in
 flight, the processes' areas and the binderfs instances ([binder.md](binder.md)).
 With the `selinux` feature it holds SELinux's section after that ([selinux.md](selinux.md#checkpoints)).
