@@ -93,11 +93,12 @@ The new context is the `exec` attribute, or else the policy's transition from th
 label: the first file, so a script's rather than its interpreter's. Then:
 
 - If the context stays, `exec` asks `file:execute_no_trans`.
-- From a `nosuid` mount, a change needs the policy capability `nnp_nosuid_transition` and
-  `process2:nosuid_transition`. Without either, a domain the task asked for (its `exec`
-  attribute) is `EACCES`, and the policy's own transition falls back to the old domain, the
-  `exec` going on as one without a transition. A new domain bounded by the old is no
-  exception here, as it is on Linux.
+- Under `no_new_privs`, or from a `nosuid` mount, a change needs the policy capability
+  `nnp_nosuid_transition` and `process2:nnp_transition`, `process2:nosuid_transition`, or both
+  when both apply. Without them, a domain the task asked for (its `exec` attribute) is `EPERM`
+  under `no_new_privs` and `EACCES` from a `nosuid` mount, and the policy's own transition
+  falls back to the old domain, the `exec` going on as one without a transition. A new domain
+  bounded by the old is no exception here, as it is on Linux.
 - Then it asks `process:transition` and `file:entrypoint`, then `process:noatsecure`,
   `process:siginh` and `process:rlimitinh`. These three are logged as any check is (a policy's
   `dontaudit` is what quiets them), and their refusal changes what passes rather than
@@ -231,8 +232,7 @@ The crate states these as laws:
 - **The threads of a process share its SIDs.** Writing `current` in a process of more than one
   thread is `EPERM`. Linux allows it there when the policy bounds the new domain by the old.
 - **exec**:
-  - `no_new_privs` is not considered (`process2:nnp_transition`), and a bounded domain is no
-    exception for a `nosuid` mount;
+  - a bounded domain is no exception under `no_new_privs` or for a `nosuid` mount;
   - `process:share` and `process:ptrace` are not asked;
   - descriptors the new domain may not use are not closed (Linux's
     `flush_unauthorized_files`);
@@ -307,3 +307,6 @@ document or a running kernel:
   `fs_use` context, a `/proc/<pid>` labelled by its process;
 - `EPERM` for writing `current` in a process of more than one thread, and `EACCES` for
   `removexattr` of a label.
+- at `exec` under `no_new_privs`: `process2:nnp_transition` asked with `nosuid_transition` as
+  one check when both apply, and `EPERM` for a domain asked for (`EACCES` from a `nosuid`
+  mount alone).

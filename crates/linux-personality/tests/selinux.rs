@@ -742,3 +742,66 @@ fn selinuxfs_on_a_read_only_sys_is_writable() {
         g.exit(0);
     });
 }
+
+/// Under `no_new_privs`, `exec` changes domain only where the policy has the capability
+/// `nnp_nosuid_transition` and allows `process2:nnp_transition` (with `nosuid_transition` too
+/// from a `nosuid` mount). Otherwise the policy's own transition falls back to the old domain,
+/// and a domain the task asked for is `EPERM`.
+#[test]
+fn no_new_privs_holds_back_a_transition() {
+    const PR_SET_NO_NEW_PRIVS: u64 = 38;
+    const MS_REMOUNT: u64 = 32;
+    const MS_NOSUID: u64 = 2;
+    let remount = |g: &mut Guest, flags: u64| {
+        let (none, root) = (g.cstr(""), g.cstr("/"));
+        g.syscall(Sysno::mount, &[none, root, none, MS_REMOUNT | flags, 0])
+    };
+    run(move |g| {
+        assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), 0);
+        // The kernel's domain may also run init_exec without a transition.
+        let mut s = spec();
+        for r in &mut s.rules {
+            if (r.0, r.1, r.2, r.3) == (1, 3, 3, 1) {
+                r.4 |= 1 << 6;
+            }
+        }
+        load_policy(g, &write(&s));
+        label(g, "/bin/prog", "u:object_r:init_exec:s0");
+        assert_eq!(
+            g.syscall(Sysno::prctl, &[PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0]),
+            0
+        );
+        g.execve("/bin/prog", &["prog"], move |g| {
+            assert_eq!(read_all(g, "/proc/self/attr/current"), b"u:r:kernel:s0\0");
+            assert_eq!(put(g, "/proc/self/attr/exec", b"u:r:init:s0"), 11);
+            assert_eq!(g.execve("/bin/prog", &["prog"], |g| g.exit(9)), EPERM);
+            // The capability, and `nosuid_transition` alone: not enough under no_new_privs.
+            s.polcaps.push(5);
+            s.classes.push((
+                "process2",
+                0,
+                vec!["nnp_transition", "nosuid_transition"],
+                vec![],
+            ));
+            let class = s.classes.len() as u16;
+            s.rules.push((1, 2, class, 1, 0b10));
+            load_policy(g, &write(&s));
+            assert_eq!(g.execve("/bin/prog", &["prog"], |g| g.exit(9)), EPERM);
+            // `nnp_transition` too: on a plain mount, enough.
+            if let Some(r) = s.rules.last_mut() {
+                r.4 = 0b01;
+            }
+            load_policy(g, &write(&s));
+            // From a nosuid mount, both are needed.
+            assert_eq!(remount(g, MS_NOSUID), 0);
+            assert_eq!(g.execve("/bin/prog", &["prog"], |g| g.exit(9)), EPERM);
+            assert_eq!(remount(g, 0), 0);
+            g.execve("/bin/prog", &["prog"], |g| {
+                assert_eq!(read_all(g, "/proc/self/attr/current"), b"u:r:init:s0\0");
+                g.exit(0);
+            });
+            unreachable!();
+        });
+        unreachable!();
+    });
+}

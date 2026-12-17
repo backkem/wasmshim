@@ -179,7 +179,12 @@ impl Kernel {
         // of the process changes.
         #[cfg(feature = "selinux")]
         let sel = match first_ino {
-            Some(ino) => self.sel_exec_check(caller, pid, ino, nosuid.unwrap_or(false), host)?,
+            Some(ino) => {
+                let nnp = caller
+                    .and_then(|t| self.core.tasks.get(&t))
+                    .is_some_and(|t| t.no_new_privs);
+                self.sel_exec_check(caller, pid, ino, nosuid.unwrap_or(false), nnp, host)?
+            }
             None => return Err(Errno::ENOENT),
         };
         #[cfg(feature = "selinux")]

@@ -404,38 +404,41 @@ impl Kernel {
 
     // ---- exec ----
 
-    /// Whether the policy lets a program of a `nosuid` mount move a task from `old` to `new`.
-    fn sel_nosuid_transition(
+    /// Whether the policy lets a task under `no_new_privs` (`nnp`), or a program of a `nosuid`
+    /// mount, move from `old` to `new`: the policy capability `nnp_nosuid_transition` and
+    /// `process2:nnp_transition`, `process2:nosuid_transition` or both, as the two apply.
+    fn sel_nnp_nosuid_transition(
         &mut self,
         tid: Option<Tid>,
-        old: u32,
-        new: u32,
+        (old, new): (u32, u32),
+        (nnp, nosuid): (bool, bool),
         host: &mut dyn Host,
     ) -> bool {
+        let mut perms = 0;
+        if nnp {
+            perms |= bit(Class::Process2, "nnp_transition");
+        }
+        if nosuid {
+            perms |= bit(Class::Process2, "nosuid_transition");
+        }
         self.selinux
             .server
             .policycap(POLICYCAP_NNP_NOSUID_TRANSITION)
             && self
-                .sel_check(
-                    tid,
-                    (old, new),
-                    Class::Process2,
-                    bit(Class::Process2, "nosuid_transition"),
-                    "",
-                    host,
-                )
+                .sel_check(tid, (old, new), Class::Process2, perms, "", host)
                 .is_ok()
     }
 
     /// The checks of an `exec` of the file `ino` (`selinux_bprm_creds_for_exec`), before
-    /// anything of the process changes. A bounded type is no exception to the rule of a
-    /// `nosuid` mount here.
+    /// anything of the process changes; `nnp`: the task has `no_new_privs`. A bounded type is no
+    /// exception to the rule of `no_new_privs` or of a `nosuid` mount here.
     pub(crate) fn sel_exec_check(
         &mut self,
         tid: Option<Tid>,
         pid: Pid,
         ino: Ino,
         nosuid: bool,
+        nnp: bool,
         host: &mut dyn Host,
     ) -> Result<ExecSel, Errno> {
         let t = self.sel_task(pid);
@@ -449,13 +452,18 @@ impl Kernel {
                 .server
                 .compute_sid(old, file, Class::Process, Kind::Transition, None)?
         };
-        // From a `nosuid` mount, a change of domain needs the policy capability
-        // `nnp_nosuid_transition` and `process2:nosuid_transition`. Without them a domain the
-        // task asked for is `EACCES`; the policy's own transition falls back to the old
-        // domain, and the program runs as one without a transition.
-        if nosuid && new != old && !self.sel_nosuid_transition(tid, old, new, host) {
+        // Under `no_new_privs`, or from a `nosuid` mount, a change of domain needs the policy
+        // capability `nnp_nosuid_transition` and `process2:nnp_transition` or
+        // `process2:nosuid_transition` (both, when both apply). Without them a domain the task
+        // asked for is refused, `EPERM` under `no_new_privs` and else `EACCES`; the policy's own
+        // transition falls back to the old domain, and the program runs as one without a
+        // transition.
+        if (nnp || nosuid)
+            && new != old
+            && !self.sel_nnp_nosuid_transition(tid, (old, new), (nnp, nosuid), host)
+        {
             if asked {
-                return Err(Errno::EACCES);
+                return Err(if nnp { Errno::EPERM } else { Errno::EACCES });
             }
             new = old;
         }
