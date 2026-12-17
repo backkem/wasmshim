@@ -5,12 +5,13 @@
 //!
 //! **Saved:** host stdio; VFS files and directories (image files as references into the image);
 //! pipes; `/proc` files; eventfds, timerfds, epoll sets, signalfds, pidfds and userfaultfds
-//! (a range registered with one keeps its missing pages); inotify instances
-//! and their watches; netlink sockets; every address space (private file mappings are replayed
+//! (a range registered with one keeps its missing pages); inotify instances and their watches;
+//! netlink sockets (route and uevent); every address space (private file mappings are replayed
 //! from the restored filesystem; only pages that differ are stored); memory objects (shared
 //! anonymous memory, files mapped shared and memfds, also ones unlinked while mapped); SysV
 //! shared memory segments; native AIO contexts; file locks (POSIX, open-file-description and
-//! `flock`); HID devices and framebuffers with the frames not taken yet; local sockets (AF_UNIX,
+//! `flock`); HID devices and framebuffers with the frames not taken yet; the DRM display (its
+//! device's whole state, its buffers, dma-bufs and sync files); local sockets (AF_UNIX,
 //! and AF_INET/AF_INET6 ones on the in-kernel loopback) unconnected, listening or connected, with
 //! their queued bytes, datagrams and connections not accepted yet; and the network provider's
 //! idle or listening sockets with nothing queued, with the provider's own records.
@@ -66,6 +67,9 @@ pub const SNAPSHOT_VERSION: u64 = 14;
 const BODY_BINDER: u64 = 1;
 /// The body holds SELinux's section (a build with the feature `selinux` writes it).
 const BODY_SELINUX: u64 = 2;
+/// The body holds the DRM display's section (a build with the feature `drm` writes it once a
+/// display is attached).
+const BODY_DRM: u64 = 4;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
@@ -746,10 +750,19 @@ impl Saver<'_> {
                 11u8.save(w);
                 self.unix_socket(w, u)?;
             }
+            // Another protocol's socket (a uevent socket) says its protocol; a route socket's
+            // record is the one it always was.
             FileKind::Netlink(n)
                 if n.borrow().protocol != crate::objects::netlink::NETLINK_ROUTE =>
             {
-                return Err(unsupported("a uevent socket"));
+                18u8.save(w);
+                self.rc(w, n, |_, w| {
+                    let n = n.borrow();
+                    ((n.id, n.port), (n.groups, n.protocol)).save(w);
+                    n.queue.save(w);
+                    n.generation.save(w);
+                    Ok(())
+                })?;
             }
             FileKind::Netlink(n) => {
                 12u8.save(w);
@@ -768,9 +781,22 @@ impl Saver<'_> {
                 self.net_socket(w, sock)?;
             }
             FileKind::Tty { .. } => return Err(unsupported("a terminal")),
+            // The display's files name the device's own (its section has them); a dma-buf is its
+            // buffer's object, shared with the device and every mapping of it.
             #[cfg(feature = "drm")]
-            FileKind::Drm { .. } | FileKind::DmaBuf(_) | FileKind::SyncFile { .. } => {
-                return Err(unsupported("a DRM display"));
+            FileKind::Drm { id, ino } => {
+                19u8.save(w);
+                (*id, *ino).save(w);
+            }
+            #[cfg(feature = "drm")]
+            FileKind::DmaBuf(mem) => {
+                20u8.save(w);
+                self.mem_object(w, mem)?;
+            }
+            #[cfg(feature = "drm")]
+            FileKind::SyncFile { at } => {
+                21u8.save(w);
+                at.save(w);
             }
             FileKind::Userfaultfd(u) => {
                 15u8.save(w);
@@ -913,7 +939,7 @@ impl Saver<'_> {
     }
 
     /// A shared memory object: an anonymous one (`MAP_SHARED | MAP_ANONYMOUS`, a
-    /// fixed size) by identity, with its pages that are not zero. A file's page cache, a memfd
+    /// fixed size) or a device's buffer by identity, with its pages that are not zero. A file's page cache, a memfd
     /// or a `/dev/shm` file (no fixed size) is refused.
     fn mem_object(&mut self, w: &mut Writer, obj: &crate::shm::MemRef) -> Result<(), CkptError> {
         self.rc(w, obj, |s, w| match obj.size {
@@ -939,7 +965,8 @@ impl Saver<'_> {
                 "a shared mapping of a file outside the filesystem",
             )),
             Some(size) => {
-                (0u8, obj.id).save(w);
+                // A device's buffer (its mappings cannot grow) is told apart by its tag.
+                (if obj.dont_expand { 3u8 } else { 0u8 }, obj.id).save(w);
                 size.save(w);
                 let out = ObjectPages {
                     next: &mut s.obj_spaces,
@@ -1298,6 +1325,36 @@ impl Loader<'_> {
                     crate::objects::userfaultfd::Userfaultfd { id, mm, features },
                 )))
             })?),
+            18 => FileKind::Netlink(self.rc(r, |_, r| {
+                use crate::objects::netlink::{NETLINK_KOBJECT_UEVENT, Netlink};
+                let ((id, port), (groups, protocol)) = Ckpt::load(r)?;
+                if protocol != NETLINK_KOBJECT_UEVENT || groups > 1 {
+                    return Err(CkptError::new("bad netlink socket"));
+                }
+                Ok(Rc::new(RefCell::new(Netlink {
+                    id,
+                    port,
+                    groups,
+                    protocol,
+                    queue: Ckpt::load(r)?,
+                    generation: Ckpt::load(r)?,
+                })))
+            })?),
+            #[cfg(feature = "drm")]
+            19 => {
+                let (id, ino) = Ckpt::load(r)?;
+                FileKind::Drm { id, ino }
+            }
+            #[cfg(feature = "drm")]
+            20 => {
+                let mem = self.mem_object(r)?;
+                if !mem.dont_expand {
+                    return Err(CkptError::new("a dma-buf of no device's buffer"));
+                }
+                FileKind::DmaBuf(mem)
+            }
+            #[cfg(feature = "drm")]
+            21 => FileKind::SyncFile { at: Ckpt::load(r)? },
             _ => return Err(CkptError::new("bad file kind")),
         })
     }
@@ -1427,13 +1484,16 @@ impl Loader<'_> {
                     dont_expand: false,
                 }));
             }
+            if tag > 3 {
+                return Err(CkptError::new("bad memory object"));
+            }
             let size = u64::load(r)?;
             let pages = load_object_pages(s.frontend, size, None, &mut s.pages, r)?;
             Ok(Rc::new(crate::shm::MemObject {
                 id,
                 pages,
                 size: Some(size),
-                dont_expand: false,
+                dont_expand: tag == 3,
             }))
         })
     }
@@ -1543,6 +1603,9 @@ impl Kernel {
             } else {
                 0
             };
+        // The DRM display is held once it is attached.
+        #[cfg(feature = "drm")]
+        let held = held | if self.drm.is_some() { BODY_DRM } else { 0 };
         held.save(&mut w);
         self.boot_id.save(&mut w);
         // The kernel's log.
@@ -1773,6 +1836,23 @@ impl Kernel {
                 (*id, *sid).save(&mut w);
             }
         }
+        // The DRM display (with the feature, as the word says): its number and mode, the device's
+        // state, the memory objects of its buffers (by identity: dma-bufs and mappings share
+        // them) and the picture last shown.
+        #[cfg(feature = "drm")]
+        if held & BODY_DRM != 0
+            && let Some(d) = &self.drm
+        {
+            let m = d.mode;
+            (d.index, (m.width, m.height), (m.refresh_num, m.refresh_den)).save(&mut w);
+            w.bytes(&d.drm.save());
+            (d.bufs.len() as u64).save(&mut w);
+            for (id, mem) in &d.bufs {
+                id.save(&mut w);
+                s.mem_object(&mut w, mem)?;
+            }
+            w.bytes(&d.shown);
+        }
         w.bytes(&seccomp);
         w.bytes(&cgroups);
         // The provider's own record, required once a provider socket was saved.
@@ -1849,7 +1929,6 @@ impl Kernel {
             (!self.sem.objs.is_empty(), "SysV semaphores"),
             (!self.msg.objs.is_empty(), "SysV message queues"),
             (!self.mqueues.is_empty(), "POSIX message queues"),
-            (self.drm_attached(), "a DRM display"),
         ] {
             if bad {
                 add(what);
@@ -1929,7 +2008,7 @@ impl Kernel {
         let r = &mut Reader::new(&snap.body);
         read_header(r)?;
         let held = u64::load(r)?;
-        if held & !(BODY_BINDER | BODY_SELINUX) != 0 {
+        if held & !(BODY_BINDER | BODY_SELINUX | BODY_DRM) != 0 {
             return Err(CkptError(format!(
                 "a checkpoint holding features this build does not know ({held:#x})"
             )));
@@ -1944,6 +2023,12 @@ impl Kernel {
             return Err(CkptError::new(
                 "a checkpoint holding SELinux, which this build does not have (the feature \
                  `selinux`)",
+            ));
+        }
+        if held & BODY_DRM != 0 && !cfg!(feature = "drm") {
+            return Err(CkptError::new(
+                "a checkpoint holding a DRM display, which this build does not have (the feature \
+                 `drm`)",
             ));
         }
         k.boot_id = Ckpt::load(r)?;
@@ -2297,6 +2382,59 @@ impl Kernel {
                 pending: Vec::new(),
             };
         }
+        // The DRM display: its device, its buffers' objects (every buffer the device holds has
+        // its own), the picture shown; the framebuffers' display numbers make room for its own.
+        #[cfg(feature = "drm")]
+        if held & BODY_DRM != 0 {
+            let (index, (width, height), (refresh_num, refresh_den)): (u32, (u32, u32), _) =
+                Ckpt::load(r)?;
+            let drm =
+                wasmshim_linux_drm::Drm::load(r.bytes()?).map_err(|e| CkptError(e.to_string()))?;
+            let m = drm.mode();
+            if (m.width, m.height, (m.refresh_num, m.refresh_den))
+                != (width, height, (refresh_num, refresh_den))
+                || index as usize > k.fbs.len()
+            {
+                return Err(CkptError::new("a DRM display of another mode or number"));
+            }
+            let mut bufs = BTreeMap::new();
+            for _ in 0..u64::load(r)? {
+                let id = u64::load(r)?;
+                let mem = l.mem_object(r)?;
+                if mem.id != id
+                    || !mem.dont_expand
+                    || bufs.last_key_value().is_some_and(|(last, _)| *last >= id)
+                {
+                    return Err(CkptError::new("a DRM buffer's object"));
+                }
+                bufs.insert(id, mem);
+            }
+            if !drm.buffers().all(|b| bufs.contains_key(&b)) {
+                return Err(CkptError::new("a DRM buffer without its object"));
+            }
+            let shown = r.bytes()?.to_vec();
+            if shown.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+                return Err(CkptError::new("a DRM display's picture of another size"));
+            }
+            for fb in &mut k.fbs {
+                if fb.display >= index {
+                    fb.display += 1;
+                }
+            }
+            let mode = crate::devices::FbMode {
+                width,
+                height,
+                refresh_num,
+                refresh_den,
+            };
+            k.drm = Some(crate::drm::Display {
+                drm,
+                index,
+                mode,
+                bufs,
+                shown,
+            });
+        }
         if !l.pages.is_empty() {
             return Err(CkptError::new(
                 "pages of an address space or object the snapshot does not have",
@@ -2639,7 +2777,7 @@ pub(crate) mod tests {
         assert_eq!(restored(&plain).unwrap().boot_id, None);
         k.boot_id = Some([7; 16]);
         assert_eq!(restored(&saved(&mut k)).unwrap().boot_id, Some([7; 16]));
-        let e = restored(&with_held(&plain, 4)).err().unwrap();
+        let e = restored(&with_held(&plain, 8)).err().unwrap();
         assert!(
             e.to_string().contains("features this build does not know"),
             "{e}"
@@ -2651,6 +2789,10 @@ pub(crate) mod tests {
         if !cfg!(feature = "selinux") {
             let e = restored(&with_held(&plain, BODY_SELINUX)).err().unwrap();
             assert!(e.to_string().contains("holding SELinux"), "{e}");
+        }
+        if !cfg!(feature = "drm") {
+            let e = restored(&with_held(&plain, BODY_DRM)).err().unwrap();
+            assert!(e.to_string().contains("holding a DRM display"), "{e}");
         }
     }
 
@@ -3562,6 +3704,209 @@ pub(crate) mod tests {
         assert_eq!(
             outcomes[0], outcomes[1],
             "the same read and the same machine after"
+        );
+    }
+
+    /// A display with a commit to show, its out-fence and flip event, a dma-buf descriptor of
+    /// its buffer and a uevent socket: a checkpoint keeps them all, and the restored machine
+    /// shows the same frame at the vblank, reads the same event and saves the same bytes.
+    #[cfg(feature = "drm")]
+    #[test]
+    fn a_display_with_a_commit_in_flight_goes_on_after_a_restore() {
+        use crate::objects::netlink::{NETLINK_KOBJECT_UEVENT, Netlink};
+        use wasmshim_linux_drm::uapi::{atomic as fl, drm_iowr, format, nr, size};
+
+        // Process 1's memory (`machine` maps it), and where its buffer is mapped.
+        const S: u64 = 0x10000;
+        const PIXELS: u64 = 0x30_0000;
+        const VBLANK_1: u64 = 16_666_667;
+        let (w, h) = (16u32, 8u32);
+        fn le32(v: &[u32]) -> Vec<u8> {
+            v.iter().flat_map(|x| x.to_le_bytes()).collect()
+        }
+        fn le64(v: &[u64]) -> Vec<u8> {
+            v.iter().flat_map(|x| x.to_le_bytes()).collect()
+        }
+        fn call(k: &mut Kernel, id: u64, n: u32, sz: usize, arg: &[u8]) -> Vec<u8> {
+            let mut a = arg.to_vec();
+            a.resize(sz, 0);
+            let mm = k.procs[&1].mm.clone();
+            mm.borrow_mut().mem.write(S, &a).unwrap();
+            let req = u64::from(drm_iowr(n, sz));
+            assert_eq!(k.drm_ioctl(1, id, req, S), Ok(0), "request {n:#x}");
+            let mut back = vec![0; sz];
+            mm.borrow().mem.read(S, &mut back).unwrap();
+            back
+        }
+        let r32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+
+        let mut k = machine();
+        let mode = crate::devices::FbMode {
+            width: w,
+            height: h,
+            refresh_num: 60,
+            refresh_den: 1,
+        };
+        k.attach_drm(mode, 0).unwrap();
+        let FileKind::Drm { id, ino } = k.drm_open(false, 0).unwrap() else {
+            unreachable!()
+        };
+        let card = open_file(FileKind::Drm { id, ino }, 2, b"/dev/dri/card0");
+        k.procs[&1]
+            .fds
+            .borrow_mut()
+            .insert_at(20, card, true)
+            .unwrap();
+        call(
+            &mut k,
+            id,
+            nr::SET_CLIENT_CAP,
+            size::SET_CLIENT_CAP,
+            &le64(&[3, 1]),
+        );
+        let b = call(
+            &mut k,
+            id,
+            nr::MODE_CREATE_DUMB,
+            size::CREATE_DUMB,
+            &le32(&[h, w, 32]),
+        );
+        let (handle, pitch) = (r32(&b, 16), r32(&b, 20));
+        // Pixels written through a mapping of the buffer's object.
+        let obj = k
+            .drm
+            .as_ref()
+            .unwrap()
+            .bufs
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        {
+            let mut mm = k.procs[&1].mm.borrow_mut();
+            mm.map_shared(
+                PIXELS,
+                PIXELS + 4096,
+                Perms::RW,
+                &obj,
+                0,
+                b"/dev/dri/card0".to_vec(),
+                true,
+            )
+            .unwrap();
+            mm.mem
+                .write(PIXELS + u64::from(pitch) * 3, &[0x40; 8])
+                .unwrap();
+        }
+        let mut a = le32(&[0, w, h, format::XRGB8888, 0, handle, 0, 0, 0, pitch]);
+        a.resize(size::FB_CMD2, 0);
+        let fb = r32(&call(&mut k, id, nr::MODE_ADDFB2, size::FB_CMD2, &a), 0);
+        let mut modeinfo = [0u8; size::MODEINFO];
+        modeinfo[4..6].copy_from_slice(&(w as u16).to_le_bytes());
+        modeinfo[14..16].copy_from_slice(&(h as u16).to_le_bytes());
+        k.procs[&1]
+            .mm
+            .borrow_mut()
+            .mem
+            .write(S + 0x800, &modeinfo)
+            .unwrap();
+        let mut a = le64(&[S + 0x800]);
+        a.extend(le32(&[size::MODEINFO as u32]));
+        let blob = r32(
+            &call(&mut k, id, nr::MODE_CREATEPROPBLOB, size::CREATE_BLOB, &a),
+            12,
+        );
+        // The modeset: the CRTC (32) on with the mode, the connector (34) on it, the plane (31)
+        // showing the framebuffer, an out-fence written at S + 0xf00; with its flip event.
+        let (plane, crtc, conn) = (31u32, 32u32, 34u32);
+        let sets: [(u32, u32, u64); 14] = [
+            (crtc, 13, 1),
+            (crtc, 14, u64::from(blob)),
+            (crtc, 15, S + 0xf00),
+            (conn, 3, u64::from(crtc)),
+            (plane, 2, u64::from(fb)),
+            (plane, 3, u64::from(crtc)),
+            (plane, 4, 0),
+            (plane, 5, 0),
+            (plane, 6, u64::from(w)),
+            (plane, 7, u64::from(h)),
+            (plane, 8, 0),
+            (plane, 9, 0),
+            (plane, 10, u64::from(w) << 16),
+            (plane, 11, u64::from(h) << 16),
+        ];
+        let objs = le32(&[crtc, conn, plane]);
+        let counts = le32(&[3, 1, 10]);
+        let props: Vec<u32> = sets.iter().map(|s| s.1).collect();
+        let vals: Vec<u64> = sets.iter().map(|s| s.2).collect();
+        {
+            let mut mm = k.procs[&1].mm.borrow_mut();
+            mm.mem.write(S + 0x400, &objs).unwrap();
+            mm.mem.write(S + 0x480, &counts).unwrap();
+            mm.mem.write(S + 0x500, &le32(&props)).unwrap();
+            mm.mem.write(S + 0x600, &le64(&vals)).unwrap();
+        }
+        let flags = fl::ALLOW_MODESET | fl::NONBLOCK | fl::PAGE_FLIP_EVENT;
+        let mut a = le32(&[flags, 3]);
+        a.extend(le64(&[
+            S + 0x400,
+            S + 0x480,
+            S + 0x500,
+            S + 0x600,
+            0,
+            0x5eed,
+        ]));
+        call(&mut k, id, nr::MODE_ATOMIC, size::ATOMIC, &a);
+        // A dma-buf of the buffer, and a uevent socket.
+        call(
+            &mut k,
+            id,
+            nr::PRIME_HANDLE_TO_FD,
+            size::PRIME_HANDLE,
+            &le32(&[handle, 0o2]),
+        );
+        let sock = Netlink {
+            id: 900,
+            port: 1,
+            groups: 1,
+            protocol: NETLINK_KOBJECT_UEVENT,
+            queue: Default::default(),
+            generation: 0,
+        };
+        let sock = open_file(
+            FileKind::Netlink(Rc::new(RefCell::new(sock))),
+            2,
+            b"socket:[netlink]",
+        );
+        k.procs[&1]
+            .fds
+            .borrow_mut()
+            .insert_at(30, sock, true)
+            .unwrap();
+
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let mut outcomes = Vec::new();
+        for m in [&mut k, &mut r] {
+            let fence = m.procs[&1].mm.borrow().mem.read_u32(S + 0xf00).unwrap() as i32;
+            let f = m.procs[&1].fds.borrow().get(fence).unwrap();
+            assert!(matches!(
+                f.borrow().kind,
+                FileKind::SyncFile { at: VBLANK_1 }
+            ));
+            m.core.slice_now = VBLANK_1;
+            m.expire_drm(VBLANK_1);
+            let frames = m.take_frames();
+            assert_eq!((frames.len(), frames[0].y, frames[0].height), (1, 3, 1));
+            let mut ev = [0u8; 64];
+            assert_eq!(m.drm_read(id, &mut ev, true), Ok(32));
+            assert_eq!(u64::from_le_bytes(ev[8..16].try_into().unwrap()), 0x5eed);
+            outcomes.push((frames, ev, saved(m)));
+        }
+        assert_eq!(
+            outcomes[0], outcomes[1],
+            "the same frame, event and machine after"
         );
     }
 }

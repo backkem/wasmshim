@@ -532,14 +532,6 @@ impl Kernel {
         n
     }
 
-    /// Whether the DRM display is attached.
-    pub(crate) fn drm_attached(&self) -> bool {
-        #[cfg(feature = "drm")]
-        return self.drm.is_some();
-        #[cfg(not(feature = "drm"))]
-        false
-    }
-
     /// The DRM display's next vblank that shows something new (a kernel deadline).
     pub(crate) fn next_display(&self) -> Option<u64> {
         #[cfg(feature = "drm")]

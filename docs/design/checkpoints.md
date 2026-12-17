@@ -55,7 +55,7 @@ process reads the same `/proc/self/maps`. A pipe keeps the capacity `F_SETPIPE_S
 pages, the pages that hold nothing, and the userfaultfd its features (version 8). Version 10
 puts after the header a word saying which of the build's features the body holds (bit 0: the
 binder driver; bit 1, added later with no new version as a body without it is unchanged:
-SELinux) and the boot's id (`/proc/sys/kernel/random/boot_id`, if it was read), and is
+SELinux; bit 2, the same way: the DRM display) and the boot's id (`/proc/sys/kernel/random/boot_id`, if it was read), and is
 the one version of every build: a build without a feature refuses a body that holds it, in
 words; a build with it loads a body without it, the feature's state empty. Version 11 keeps
 the kernel's log (`/dev/kmsg`'s records) after the boot's id. Version 12 keeps the mount table
@@ -71,6 +71,15 @@ stopped ([cgroup.md](cgroup.md#checkpoints)). With the
 `binder` feature the body holds, after the framebuffers, the binder driver's state, the descriptions it holds in
 flight, the processes' areas and the binderfs instances ([binder.md](binder.md)).
 With the `selinux` feature it holds SELinux's section after that ([selinux.md](selinux.md#checkpoints)).
+With the `drm` feature and a display attached it holds the display's section after that: its
+number and mode, the device's state (`wasmshim-linux-drm`'s own versioned encoding, checked whole
+as it loads: every name names something, framebuffers fit their buffers, the modesetting state
+passes the atomic check), the memory objects of its buffers and the picture last shown. The
+display's files, dma-bufs (a buffer's memory object, shared with the device and its mappings),
+sync files and uevent sockets are descriptor kinds and a device's buffer a memory object of a
+tag of their own, which a body without them never holds, so the version stays. A thread in a
+blocking commit waits as any thread waits (it returns 0 at the vblank, the commit made); one in
+`WAIT_VBLANK` runs its call again, the device's note of the call kept with its state.
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 
@@ -80,10 +89,10 @@ Host stdio; VFS files and directories; pipes; `/proc` files (their generated con
 eventfds, timerfds, epoll sets, signalfds, pidfds, userfaultfds, inotify instances and watches; every
 address space; private file mappings (replayed from the restored filesystem); shared anonymous
 memory, files mapped shared and memfds (including ones unlinked while mapped); SysV shared
-memory; native AIO contexts; file locks; netlink sockets; binder devices with everything the
+memory; native AIO contexts; file locks; netlink sockets (route and uevent); binder devices with everything the
 driver holds (with the `binder` feature); SELinux's policy, contexts, selinuxfs and its open files (with the
-`selinux` feature); HID devices and framebuffers with
-their pending frames; local sockets (`AF_UNIX`, and loopback `AF_INET`/`AF_INET6`) unconnected,
+`selinux` feature); the DRM display with its device's state, buffers, dma-bufs and sync files (with the `drm`
+feature); HID devices and framebuffers with their pending frames; local sockets (`AF_UNIX`, and loopback `AF_INET`/`AF_INET6`) unconnected,
 listening or connected, with queued bytes, datagrams and unaccepted connections; and provider
 sockets that are idle or listening with nothing queued, together with the provider's own
 record (`Network::checkpoint`, `checkpoint_provider`).

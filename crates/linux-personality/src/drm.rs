@@ -18,6 +18,8 @@
 //! * Sync files (out-fences): signalled at their vblank; `poll` reads them, and
 //!   `SYNC_IOC_FILE_INFO` and `SYNC_IOC_MERGE` are taken.
 //! * The heap: `DMA_HEAP_IOCTL_ALLOC` makes a buffer and gives its dma-buf descriptor.
+//! * A checkpoint keeps the display: its device's state, buffers, dma-bufs and sync files
+//!   (`docs/design/checkpoints.md`).
 //!
 //! A blocking commit waits for its vblank with signals held off (Linux waits for it
 //! uninterruptibly); `WAIT_VBLANK`'s wait ends `EINTR` at a signal, whatever `SA_RESTART`
