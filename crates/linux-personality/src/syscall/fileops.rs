@@ -5,6 +5,7 @@
 //! attributes are kept per inode, `fallocate` supports allocating and punching holes only.
 
 use wasmshim_linux_abi::Errno;
+use wasmshim_linux_abi::consts::capability::CAP_SYS_ADMIN;
 use wasmshim_linux_abi::consts::{at, open};
 use wasmshim_linux_abi::structs::Timespec;
 
@@ -145,19 +146,18 @@ impl Kernel {
 
     /// Checks an attribute name and the caller's right to it on `ino`, like Linux's
     /// `xattr_permission` with tmpfs's handlers.
-    fn xattr_check(&self, tid: Tid, ino: Ino, name: &[u8], write: bool) -> Result<(), Errno> {
+    fn xattr_check(&mut self, tid: Tid, ino: Ino, name: &[u8], write: bool) -> Result<(), Errno> {
         if name.is_empty() || name.len() > XATTR_NAME_MAX {
             return Err(Errno::ERANGE);
         }
-        let inode = self.vfs.inode(ino);
         if name.starts_with(b"user.") {
-            let plain = matches!(inode.node, Node::File(_) | Node::Dir(_));
+            let plain = matches!(self.vfs.inode(ino).node, Node::File(_) | Node::Dir(_));
             if !plain {
                 return Err(if write { Errno::EPERM } else { Errno::ENODATA });
             }
             Ok(())
         } else if name.starts_with(b"trusted.") {
-            if self.creds(tid).euid != 0 {
+            if !self.capable(tid, CAP_SYS_ADMIN) {
                 return Err(if write { Errno::EPERM } else { Errno::ENODATA });
             }
             Ok(())
@@ -207,6 +207,7 @@ impl Kernel {
             _ => return Err(special_xattr(&name, true)),
         };
         self.xattr_check(tid, ino, &name, true)?;
+        self.security_xattr_write(tid, &name, Some(&data))?;
         #[cfg(feature = "selinux")]
         let data = if name == crate::selinux::XATTR_NAME {
             self.sel_setxattr(tid, ino, &data, host)?.unwrap_or(data)
@@ -294,7 +295,7 @@ impl Kernel {
         let XattrTarget::Inode { ino, .. } = target? else {
             return Ok(0);
         };
-        let root = self.creds(tid).euid == 0;
+        let root = self.capable_noaudit(tid, CAP_SYS_ADMIN);
         let mut out = Vec::new();
         // tmpfs lists in descending name order (what Linux 6.18 does).
         for name in self.vfs.inode(ino).xattrs.keys().rev() {
@@ -330,6 +331,7 @@ impl Kernel {
             _ => return Err(special_xattr(&name, true)),
         };
         self.xattr_check(tid, ino, &name, true)?;
+        self.security_xattr_write(tid, &name, None)?;
         #[cfg(feature = "selinux")]
         if name == crate::selinux::XATTR_NAME {
             self.sel_removexattr()?;

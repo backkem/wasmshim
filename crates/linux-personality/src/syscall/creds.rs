@@ -1,12 +1,14 @@
 //! Credentials: real/effective/saved/filesystem user and group ids and supplementary groups.
 //!
 //! Tracked per process (musl and glibc apply `setuid` and friends to every thread anyway) and
-//! reported faithfully (`getuid`, `/proc/<pid>/status`, `capget`), but **not enforced**: file
+//! reported faithfully (`getuid`, `/proc/<pid>/status`), but **not enforced on files**: file
 //! permissions are never checked, so a process that drops root (nginx's workers
-//! run as `nginx`) keeps working on the in-memory overlay. Changing ids follows Linux's rules
-//! for privileged and unprivileged callers, so programs that check for `EPERM` see it.
+//! run as `nginx`) keeps working on the in-memory overlay. Changing ids follows Linux's rules:
+//! beyond its own ids a caller needs `CAP_SETUID` (`CAP_SETGID` for group ids), and a change of
+//! user ids moves the capability sets of the process's threads (`caps`).
 
 use wasmshim_linux_abi::Errno;
+use wasmshim_linux_abi::consts::capability::{CAP_SETGID, CAP_SETUID};
 
 use super::SysResult;
 use crate::kernel::{Kernel, Tid};
@@ -29,15 +31,13 @@ pub(crate) struct Creds {
     pub groups: Vec<u32>,
 }
 
-impl Creds {
-    /// Has `CAP_SETUID`/`CAP_SETGID`: root keeps its capabilities while its effective uid is 0.
-    pub fn privileged(&self) -> bool {
-        self.euid == 0
-    }
-}
-
 /// `-1` (as `u32`) leaves an id unchanged in the `setre*`/`setres*` calls.
 const KEEP: u32 = u32::MAX;
+
+/// The capability that changing user (`group` false) or group ids beyond one's own needs.
+fn setid_cap(group: bool) -> u32 {
+    if group { CAP_SETGID } else { CAP_SETUID }
+}
 
 impl Kernel {
     fn creds_mut(&mut self, tid: Tid) -> &mut Creds {
@@ -48,6 +48,15 @@ impl Kernel {
     /// The caller's credentials.
     pub(crate) fn creds(&self, tid: Tid) -> &Creds {
         &self.procs[&self.pid_of(tid)].creds
+    }
+
+    /// After the caller's process changed its ids from `old`: a change of user ids moves its
+    /// threads' capability sets.
+    fn after_setid(&mut self, tid: Tid, old: &Creds, group: bool) {
+        if !group {
+            let pid = self.pid_of(tid);
+            self.caps_after_setuid(pid, old);
+        }
     }
 
     pub(super) fn sys_getid(&mut self, tid: Tid, which: wasmshim_linux_abi::Sysno) -> SysResult {
@@ -83,15 +92,16 @@ impl Kernel {
         Ok(0)
     }
 
-    /// `setuid`/`setgid`: privileged callers set all three ids, others only the effective
-    /// one, and only to their real or saved id.
+    /// `setuid`/`setgid`: with `CAP_SETUID` (`CAP_SETGID`) all three ids, otherwise only the
+    /// effective one, and only to the real or saved id.
     pub(super) fn sys_setid(&mut self, tid: Tid, id: u64, group: bool) -> SysResult {
         let id = id as u32;
         if id == KEEP {
             return Err(Errno::EINVAL);
         }
+        let privileged = self.capable(tid, setid_cap(group));
+        let old = self.creds(tid).clone();
         let c = self.creds_mut(tid);
-        let privileged = c.privileged();
         let (r, e, s, fs) = if group {
             (&mut c.rgid, &mut c.egid, &mut c.sgid, &mut c.fsgid)
         } else {
@@ -105,25 +115,30 @@ impl Kernel {
             return Err(Errno::EPERM);
         }
         *fs = *e;
+        self.after_setid(tid, &old, group);
         Ok(0)
     }
 
     /// `setreuid`/`setregid`.
     pub(super) fn sys_setreid(&mut self, tid: Tid, ruid: u64, euid: u64, group: bool) -> SysResult {
         let (nr, ne) = (ruid as u32, euid as u32);
+        let old = self.creds(tid).clone();
+        let (r, e, s) = if group {
+            (old.rgid, old.egid, old.sgid)
+        } else {
+            (old.ruid, old.euid, old.suid)
+        };
+        let beyond =
+            (nr != KEEP && nr != r && nr != e) || (ne != KEEP && ne != r && ne != e && ne != s);
+        if beyond && !self.capable(tid, setid_cap(group)) {
+            return Err(Errno::EPERM);
+        }
         let c = self.creds_mut(tid);
-        let privileged = c.privileged();
         let (r, e, s, fs) = if group {
             (&mut c.rgid, &mut c.egid, &mut c.sgid, &mut c.fsgid)
         } else {
             (&mut c.ruid, &mut c.euid, &mut c.suid, &mut c.fsuid)
         };
-        if !privileged
-            && ((nr != KEEP && nr != *r && nr != *e)
-                || (ne != KEEP && ne != *r && ne != *e && ne != *s))
-        {
-            return Err(Errno::EPERM);
-        }
         let old_r = *r;
         if nr != KEEP {
             *r = nr;
@@ -137,6 +152,7 @@ impl Kernel {
             *s = *e;
         }
         *fs = *e;
+        self.after_setid(tid, &old, group);
         Ok(0)
     }
 
@@ -150,17 +166,22 @@ impl Kernel {
         group: bool,
     ) -> SysResult {
         let new = [nr as u32, ne as u32, ns as u32];
+        let old = self.creds(tid).clone();
+        let allowed = if group {
+            [old.rgid, old.egid, old.sgid]
+        } else {
+            [old.ruid, old.euid, old.suid]
+        };
+        let beyond = new.iter().any(|&id| id != KEEP && !allowed.contains(&id));
+        if beyond && !self.capable(tid, setid_cap(group)) {
+            return Err(Errno::EPERM);
+        }
         let c = self.creds_mut(tid);
-        let privileged = c.privileged();
         let (r, e, s, fs) = if group {
             (&mut c.rgid, &mut c.egid, &mut c.sgid, &mut c.fsgid)
         } else {
             (&mut c.ruid, &mut c.euid, &mut c.suid, &mut c.fsuid)
         };
-        let allowed = [*r, *e, *s];
-        if !privileged && new.iter().any(|&id| id != KEEP && !allowed.contains(&id)) {
-            return Err(Errno::EPERM);
-        }
         if new[0] != KEEP {
             *r = new[0];
         }
@@ -171,22 +192,32 @@ impl Kernel {
             *s = new[2];
         }
         *fs = *e;
+        self.after_setid(tid, &old, group);
         Ok(0)
     }
 
     /// `setfsuid`/`setfsgid`: always returns the previous value.
     pub(super) fn sys_setfsid(&mut self, tid: Tid, id: u64, group: bool) -> SysResult {
         let id = id as u32;
-        let c = self.creds_mut(tid);
-        let privileged = c.privileged();
-        let (r, e, s, fs) = if group {
-            (c.rgid, c.egid, c.sgid, &mut c.fsgid)
+        let c = self.creds(tid);
+        let (r, e, s, old) = if group {
+            (c.rgid, c.egid, c.sgid, c.fsgid)
         } else {
-            (c.ruid, c.euid, c.suid, &mut c.fsuid)
+            (c.ruid, c.euid, c.suid, c.fsuid)
         };
-        let old = *fs;
-        if id != KEEP && (privileged || [r, e, s, old].contains(&id)) {
-            *fs = id;
+        if id == KEEP
+            || !([r, e, s, old].contains(&id) || self.capable(tid, setid_cap(group)))
+            || id == old
+        {
+            return Ok(u64::from(old));
+        }
+        let c = self.creds_mut(tid);
+        if group {
+            c.fsgid = id;
+        } else {
+            c.fsuid = id;
+            let pid = self.pid_of(tid);
+            self.caps_after_setfsuid(pid, old);
         }
         Ok(u64::from(old))
     }
@@ -204,12 +235,13 @@ impl Kernel {
         Ok(groups.len() as u64)
     }
 
+    /// `setgroups`: `CAP_SETGID` first, then the size.
     pub(super) fn sys_setgroups(&mut self, tid: Tid, size: u64, list: u64) -> SysResult {
+        if !self.capable(tid, CAP_SETGID) {
+            return Err(Errno::EPERM);
+        }
         if size > NGROUPS_MAX {
             return Err(Errno::EINVAL);
-        }
-        if !self.creds(tid).privileged() {
-            return Err(Errno::EPERM);
         }
         let bytes = crate::uaccess::read_bytes(
             self.mm(tid).borrow_mut().mem.as_mut(),

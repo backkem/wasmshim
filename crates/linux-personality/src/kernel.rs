@@ -249,6 +249,11 @@ pub(crate) struct LinuxThread {
     /// The thread's name (`PR_SET_NAME`), its creator's until it sets one. The first thread's
     /// is the process's `comm`; [`Kernel::thread_name`] reads either.
     pub name: Vec<u8>,
+    /// The thread's capability sets and securebits (capabilities(7)): its creator's, the
+    /// first thread's every capability.
+    pub caps: crate::caps::Caps,
+    /// `PR_SET_NO_NEW_PRIVS`: set once, kept by `clone`, `fork` and `execve`.
+    pub no_new_privs: bool,
 }
 
 impl LinuxThread {
@@ -264,6 +269,8 @@ impl LinuxThread {
             altstack: [0, 0, 2],
             tagged_addr: false,
             name: Vec::new(),
+            caps: crate::caps::Caps::INIT,
+            no_new_privs: false,
         }
     }
 }
@@ -646,9 +653,12 @@ impl Kernel {
             },
         );
         let mut cpu = self.frontend.new_cpu();
-        self.exec_image(pid, None, &mut cpu, spawn.clone(), None, host)
+        let caps = self
+            .exec_image(pid, None, &mut cpu, spawn.clone(), None, host)
             .map_err(SpawnError)?;
-        self.add_thread(Thread::new(pid, cpu, 0, LinuxThread::new(pid, 0)));
+        let mut ext = LinuxThread::new(pid, 0);
+        ext.caps = caps;
+        self.add_thread(Thread::new(pid, cpu, 0, ext));
         Ok(pid)
     }
 

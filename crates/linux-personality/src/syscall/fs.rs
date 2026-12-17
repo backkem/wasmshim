@@ -1294,7 +1294,7 @@ impl Kernel {
                     FileKind::Pipe { pipe, .. } => pipe.clone(),
                     _ => return Err(Errno::EBADF),
                 };
-                self.pipe_set_size(&pipe, arg)
+                self.pipe_set_size(tid, &pipe, arg)
             }
             fcntl::F_ADD_SEALS => self.add_seals(&file, arg),
             fcntl::F_GET_SEALS => self.get_seals(&file),

@@ -292,7 +292,12 @@ impl Kernel {
             ipc::IPC_SET => {
                 let b = read_bytes(mm.borrow_mut().mem.as_mut(), buf, MSQID_DS_SIZE)?;
                 let qbytes = u64::from_le_bytes(b[88..96].try_into().unwrap_or_default());
-                if qbytes > MSGMNB && self.creds(tid).euid != 0 {
+                if qbytes > MSGMNB
+                    && !self.capable(
+                        tid,
+                        wasmshim_linux_abi::consts::capability::CAP_SYS_RESOURCE,
+                    )
+                {
                     return Err(Errno::EPERM);
                 }
                 let now = now_s(host);

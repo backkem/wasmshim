@@ -67,7 +67,8 @@ impl Kernel {
         );
         if let Some(thread) = self.core.tasks.get_mut(&tid) {
             thread.cpu = cpu;
-            if result.is_ok() {
+            if let Ok(caps) = result {
+                thread.caps = caps;
                 // A fresh CPU (counter 0): keep the work done before the exec.
                 thread.retired_base = 0;
                 self.core.retired_dead += before;
@@ -78,7 +79,7 @@ impl Kernel {
             }
         }
         match result {
-            Ok(()) => Flow::Exec,
+            Ok(_) => Flow::Exec,
             Err(e) => Flow::Ret(e.ret()),
         }
     }
@@ -185,9 +186,15 @@ impl Kernel {
             prctl::PR_SET_VMA => self.set_vma_anon_name(tid, arg, args[1], args[2], args[3]),
             prctl::PR_SET_PDEATHSIG | prctl::PR_SET_DUMPABLE => Ok(0),
             prctl::PR_GET_DUMPABLE => Ok(1),
-            // Every capability is in every bounding set: nothing here drops one.
-            prctl::PR_CAPBSET_READ if arg <= prctl::CAP_LAST_CAP => Ok(1),
-            prctl::PR_CAPBSET_READ => Err(Errno::EINVAL),
+            prctl::PR_CAPBSET_READ
+            | prctl::PR_CAPBSET_DROP
+            | prctl::PR_GET_KEEPCAPS
+            | prctl::PR_SET_KEEPCAPS
+            | prctl::PR_GET_SECUREBITS
+            | prctl::PR_SET_SECUREBITS
+            | prctl::PR_CAP_AMBIENT
+            | prctl::PR_GET_NO_NEW_PRIVS
+            | prctl::PR_SET_NO_NEW_PRIVS => self.prctl_caps(tid, option, args),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -430,44 +437,6 @@ impl Kernel {
             if let Some(t) = self.core.tasks.get_mut(&tid) {
                 t.altstack = [sp, size, u64::from(flags)];
             }
-        }
-        Ok(0)
-    }
-}
-
-impl Kernel {
-    /// `capget(hdr, data)`: the guest runs as root with every capability (no user namespaces
-    /// or capability checks exist here).
-    pub(super) fn sys_capget(&mut self, tid: Tid, hdr: u64, data: u64) -> SysResult {
-        const V1: u32 = 0x1998_0330;
-        const V2: u32 = 0x2007_1026;
-        const V3: u32 = 0x2008_0522;
-        // Root's capabilities: effective while the effective uid is 0, permitted while any of
-        // the real, effective or saved uids is 0 (Linux's rules when dropping root).
-        let c = self.creds(tid);
-        let effective = c.euid == 0;
-        let permitted = [c.ruid, c.euid, c.suid].contains(&0);
-        let mm = self.mm(tid);
-        let mut mm = mm.borrow_mut();
-        let version = mm.mem.read_u32(hdr).map_err(|_| Errno::EFAULT)?;
-        let words = match version {
-            V1 => 1,
-            V2 | V3 => 2,
-            _ => {
-                write_u32(mm.mem.as_mut(), hdr, V3)?;
-                return if data == 0 { Ok(0) } else { Err(Errno::EINVAL) };
-            }
-        };
-        if data != 0 {
-            // { effective, permitted, inheritable } per 32-bit word; CAP_LAST_CAP is 40.
-            let full = [u32::MAX, (1 << 9) - 1];
-            let mut out = Vec::new();
-            for &word in &full[..words] {
-                out.extend_from_slice(&(if effective { word } else { 0 }).to_le_bytes());
-                out.extend_from_slice(&(if permitted { word } else { 0 }).to_le_bytes());
-                out.extend_from_slice(&0u32.to_le_bytes());
-            }
-            write_bytes(mm.mem.as_mut(), data, &out)?;
         }
         Ok(0)
     }

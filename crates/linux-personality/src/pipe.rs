@@ -23,6 +23,9 @@ use crate::vfs::{Ino, Loc};
 pub(crate) const PIPE_CAPACITY: usize = 65536;
 /// The page a capacity is counted in.
 const PAGE: usize = 4096;
+/// `/proc/sys/fs/pipe-max-size`: the largest capacity a pipe grows to without
+/// `CAP_SYS_RESOURCE`.
+const PIPE_MAX_SIZE: usize = 1 << 20;
 /// Writes up to this size are atomic.
 pub(crate) const PIPE_BUF: usize = 4096;
 
@@ -167,14 +170,24 @@ impl Kernel {
 
     /// `fcntl(fd, F_SETPIPE_SZ, size)` (fs/pipe.c, `pipe_set_size`): the size, an `unsigned int`,
     /// rounded up to a power of two pages and to one page at least; `EINVAL` above 2 GiB, and
-    /// `EBUSY` when the pipe holds more pages than that. The guest has every capability, so the
-    /// bound `/proc/sys/fs/pipe-max-size` puts on others never applies. Returns the size.
-    pub(crate) fn pipe_set_size(&mut self, pipe: &PipeRef, size: u64) -> SysResult {
+    /// `EBUSY` when the pipe holds more pages than that. Growing it past
+    /// `/proc/sys/fs/pipe-max-size` (1 MiB) needs `CAP_SYS_RESOURCE` (`EPERM`). The per-user
+    /// bounds on pipe buffers (`pipe-user-pages-hard`, `-soft`) are not kept. Returns the size.
+    pub(crate) fn pipe_set_size(&mut self, tid: Tid, pipe: &PipeRef, size: u64) -> SysResult {
         let size = size as u32 as usize;
         if size > 1 << 31 {
             return Err(Errno::EINVAL);
         }
         let size = size.max(PAGE).next_power_of_two();
+        if size > pipe.borrow().capacity
+            && size > PIPE_MAX_SIZE
+            && !self.capable(
+                tid,
+                wasmshim_linux_abi::consts::capability::CAP_SYS_RESOURCE,
+            )
+        {
+            return Err(Errno::EPERM);
+        }
         let id = {
             let mut p = pipe.borrow_mut();
             if p.buf.len().div_ceil(PAGE) > size / PAGE {

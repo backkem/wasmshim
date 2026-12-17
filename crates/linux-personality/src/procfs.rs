@@ -712,19 +712,13 @@ impl Kernel {
                 let vsize: u64 = p.mm.borrow().vmas().map(|v| v.end - v.start).sum::<u64>() / 1024;
                 let c = &p.creds;
                 let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
-                let cap = |on: bool| {
-                    if on {
-                        "000001ffffffffff"
-                    } else {
-                        "0000000000000000"
-                    }
-                };
-                let cap_eff = cap(c.euid == 0);
-                let cap_prm = cap([c.ruid, c.euid, c.suid].contains(&0));
+                // The thread's sets, or for a process the first live thread's.
+                let caps_of = t.or_else(|| p.threads.first().and_then(|f| self.core.tasks.get(f)));
+                let (caps, nnp) = caps_of.map_or((crate::caps::Caps::NONE, false), |t| (t.caps, t.no_new_privs));
                 let mut s = String::new();
                 let _ = write!(
                     s,
-                    "Name:\t{}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{id}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\nVmPeak:\t{vsize} kB\nVmSize:\t{vsize} kB\nVmRSS:\t{vsize} kB\nThreads:\t{}\nSigQ:\t0/15000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{sigmask:016x}\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t{cap_prm}\nCapEff:\t{cap_eff}\nCapBnd:\t000001ffffffffff\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n",
+                    "Name:\t{}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{id}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\nVmPeak:\t{vsize} kB\nVmSize:\t{vsize} kB\nVmRSS:\t{vsize} kB\nThreads:\t{}\nSigQ:\t0/15000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{sigmask:016x}\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n",
                     String::from_utf8_lossy(&self.thread_name(id)),
                     p.umask,
                     p.ppid,
@@ -739,6 +733,12 @@ impl Kernel {
                     p.threads.len(),
                     t.map_or(0, |t| t.pending.set),
                     p.pending.set,
+                    caps.inheritable(),
+                    caps.permitted(),
+                    caps.effective(),
+                    caps.bounding(),
+                    caps.ambient(),
+                    u8::from(nnp),
                 );
                 file(s)
             }

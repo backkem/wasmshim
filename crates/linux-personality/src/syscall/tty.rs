@@ -742,8 +742,10 @@ impl Kernel {
                 let pgid = p.pgid;
                 let owner = tty.borrow().session;
                 if owner.is_some() {
-                    // Stealing another session's terminal needs `arg == 1` (and root).
-                    if arg != 1 {
+                    // Stealing another session's terminal needs `arg == 1` and `CAP_SYS_ADMIN`.
+                    if arg != 1
+                        || !self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_SYS_ADMIN)
+                    {
                         return Err(Errno::EPERM);
                     }
                 }

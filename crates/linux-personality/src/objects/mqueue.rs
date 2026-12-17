@@ -146,7 +146,10 @@ impl Kernel {
                         i64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or_default())
                     };
                     let (maxmsg, msgsize) = (word(1), word(2));
-                    let root = self.creds(tid).euid == 0;
+                    let root = self.capable(
+                        tid,
+                        wasmshim_linux_abi::consts::capability::CAP_SYS_RESOURCE,
+                    );
                     let (lm, ls) = if root {
                         (HARD_MSGMAX, HARD_MSGSIZEMAX)
                     } else {

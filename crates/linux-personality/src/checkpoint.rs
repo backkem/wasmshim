@@ -55,9 +55,9 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// header, a word saying which of the build's features the body holds (bit 0: the binder
 /// driver), then the boot's id; 11: the kernel's log after the boot's id; 12: the mount table
 /// after the filesystem's counters, the mount each open file and working directory was reached
-/// through, and a reboot asked for after the status process 1 ended with. One version for every
-/// build.
-pub const SNAPSHOT_VERSION: u64 = 12;
+/// through, and a reboot asked for after the status process 1 ended with; 13: each thread's
+/// capability sets, securebits and `no_new_privs`. One version for every build.
+pub const SNAPSHOT_VERSION: u64 = 13;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -113,6 +113,8 @@ impl Ckpt for LinuxThread {
         self.altstack.save(w);
         self.tagged_addr.save(w);
         self.name.save(w);
+        crate::caps::save_caps(&self.caps, w);
+        self.no_new_privs.save(w);
     }
     fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
         Ok(Self {
@@ -125,6 +127,8 @@ impl Ckpt for LinuxThread {
             altstack: Ckpt::load(r)?,
             tagged_addr: Ckpt::load(r)?,
             name: Ckpt::load(r)?,
+            caps: crate::caps::load_caps(r)?,
+            no_new_privs: Ckpt::load(r)?,
         })
     }
 }

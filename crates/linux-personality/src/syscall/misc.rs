@@ -281,7 +281,7 @@ impl Kernel {
         host: &mut dyn Host,
     ) -> SysResult {
         use crate::kernel::Reboot;
-        if self.creds(tid).euid != 0 {
+        if !self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_SYS_BOOT) {
             return Err(Errno::EPERM);
         }
         if magic1 as u32 != reboot::MAGIC1 || !reboot::MAGIC2.contains(&(magic2 as u32)) {

@@ -56,7 +56,8 @@ impl Kernel {
     /// Loads `path` into a fresh address space for `pid` and points `cpu` at its entry.
     /// On error nothing about the process has changed. On success the process gets a new
     /// address space and handler table, close-on-exec descriptors are closed, other threads
-    /// are gone, and a `vfork` parent is released.
+    /// are gone, and a `vfork` parent is released. Returns the capability sets the calling
+    /// thread runs the program with.
     pub(crate) fn exec_image(
         &mut self,
         pid: Pid,
@@ -65,7 +66,7 @@ impl Kernel {
         program: Spawn,
         start: Option<ExecStart>,
         host: &mut dyn Host,
-    ) -> Result<(), Errno> {
+    ) -> Result<crate::caps::Caps, Errno> {
         let cwd = self.procs.get(&pid).map_or(ROOT_LOC, |p| p.cwd);
         let mut start = start;
         let mut exe_name = None;
@@ -90,6 +91,8 @@ impl Kernel {
         #[cfg(feature = "selinux")]
         let mut nosuid = None;
         let mut looked_up;
+        // The file that runs (not a script: its interpreter), whose mode and capabilities count.
+        let mut exec_ino;
         loop {
             let lookup = alias.take().unwrap_or_else(|| path.clone());
             looked_up = lookup.clone();
@@ -125,6 +128,7 @@ impl Kernel {
             {
                 return Err(Errno::EACCES);
             }
+            exec_ino = ino;
             #[cfg(feature = "selinux")]
             first_ino.get_or_insert(ino);
             #[cfg(feature = "selinux")]
@@ -262,6 +266,10 @@ impl Kernel {
             .poke(SIGTRAMP, self.arch.sigreturn_trampoline())
             .map_err(|_| Errno::ENOMEM)?;
 
+        // The ids and capabilities the program runs with, and whether that is secure.
+        let creds = self.exec_creds(caller, pid, exec_ino)?;
+        let secure = secure | u64::from(creds.secure);
+        let c = &creds.creds;
         let mut random = [0u8; 16];
         host.random(&mut random);
         let aux = [
@@ -274,10 +282,10 @@ impl Kernel {
             (auxv::AT_BASE, base),
             (auxv::AT_FLAGS, 0),
             (auxv::AT_ENTRY, image.entry),
-            (auxv::AT_UID, 0),
-            (auxv::AT_EUID, 0),
-            (auxv::AT_GID, 0),
-            (auxv::AT_EGID, 0),
+            (auxv::AT_UID, u64::from(c.ruid)),
+            (auxv::AT_EUID, u64::from(c.euid)),
+            (auxv::AT_GID, u64::from(c.rgid)),
+            (auxv::AT_EGID, u64::from(c.egid)),
             (auxv::AT_SECURE, secure),
             (auxv::AT_HWCAP2, 0),
             (auxv::AT_MINSIGSTKSZ, crate::signal::SIGFRAME_SIZE),
@@ -306,6 +314,7 @@ impl Kernel {
         fresh.set_sp(sp);
         *cpu = fresh;
         let exe = canonical;
+        let crate::caps::ExecCreds { creds, caps, .. } = creds;
         let mut closed = Vec::new();
         let mut vfork_parent = None;
         let mut others = Vec::new();
@@ -323,6 +332,7 @@ impl Kernel {
             p.environ = nul_join(&envp);
             p.auxv = aux_bytes.clone();
             p.timers = Default::default();
+            p.creds = creds;
             // Handlers are reset to default on exec; ignored signals stay ignored.
             let mut actions = *p.sigactions.borrow();
             for a in actions.iter_mut() {
@@ -353,7 +363,7 @@ impl Kernel {
         if let Some(parent) = vfork_parent {
             self.finish_vfork(parent, pid);
         }
-        Ok(())
+        Ok(caps)
     }
 }
 

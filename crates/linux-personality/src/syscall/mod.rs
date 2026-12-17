@@ -384,7 +384,7 @@ impl Kernel {
             // One scheduling class (SCHED_OTHER, priority 0): green threads are scheduled by
             // retired-instruction quanta, so policies and priorities are accepted and ignored.
             Sysno::capget => self.sys_capget(tid, a[0], a[1]),
-            Sysno::capset => Ok(0),
+            Sysno::capset => self.sys_capset(tid, a[0], a[1]),
             Sysno::sched_getscheduler => Ok(0),
             Sysno::sched_getparam => {
                 crate::uaccess::write_u32(self.mm(tid).borrow_mut().mem.as_mut(), a[1], 0)

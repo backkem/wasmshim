@@ -21,6 +21,7 @@
 mod arch;
 #[cfg(feature = "binder")]
 mod binder;
+mod caps;
 mod checkpoint;
 pub mod debug;
 pub mod devices;
