@@ -2380,6 +2380,14 @@ impl Kernel {
         let kind = match node {
             // `O_PATH` follows a link as any open does; only `O_NOFOLLOW` stops at it.
             ProcNode::Link(target) if flags & open::O_NOFOLLOW == 0 => {
+                // A link in a `nosymfollow` mount is not followed (mount(2)).
+                if self
+                    .vfs
+                    .mounts
+                    .has_flag(g.mnt, crate::vfs::mounts::flags::NOSYMFOLLOW)
+                {
+                    return Err(Errno::ELOOP);
+                }
                 if let Some(file) = self.proc_fd_description(&path) {
                     // `/proc/<pid>/fd/<n>` reopens that file.
                     #[cfg(feature = "binder")]
@@ -2514,6 +2522,13 @@ impl Kernel {
                     dev,
                     ..node.stat(&g.key)
                 });
+            }
+            if self
+                .vfs
+                .mounts
+                .has_flag(g.mnt, crate::vfs::mounts::flags::NOSYMFOLLOW)
+            {
+                return Err(Errno::ELOOP);
             }
             if let Some(file) = self.proc_fd_description(&g.key) {
                 return Ok(self.file_stat(&file));

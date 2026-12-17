@@ -920,3 +920,36 @@ fn a_tmpfs_of_size_zero_is_unbounded() {
         g.exit(0);
     });
 }
+
+/// A symbolic link met in a `nosymfollow` mount is not followed (mount(2): `ELOOP`), in the
+/// middle of a path or at its end, nor are proc's links; reading one still works.
+#[test]
+fn a_nosymfollow_mount_follows_no_link() {
+    const MS_NOSYMFOLLOW: u64 = 256;
+    run(|g| {
+        for d in ["/data/z", "/data/p"] {
+            assert_eq!(g.mkdir(d, 0o755), 0);
+        }
+        assert_eq!(mount(g, "x", "/data/z", "tmpfs", MS_NOSYMFOLLOW, ""), 0);
+        assert_eq!(g.mkdir("/data/z/dir", 0o755), 0);
+        assert_eq!(write_file(g, "/data/z/dir/f", "x"), 0);
+        assert_eq!(g.symlink("dir", "/data/z/rel"), 0);
+        assert_eq!(g.symlink("/data/z/dir/f", "/data/z/abs"), 0);
+        assert_eq!(g.open("/data/z/abs", O_RDONLY), -ELOOP);
+        assert_eq!(g.open("/data/z/rel/f", O_RDONLY), -ELOOP);
+        let buf = g.alloc(64);
+        let p = g.cstr("/data/z/abs");
+        assert_eq!(
+            g.syscall(Sysno::readlinkat, &[-100i64 as u64, p, buf, 64]),
+            13
+        );
+        // A link elsewhere into the mount is followed: what counts is where the link is.
+        assert_eq!(g.symlink("/data/z/dir/f", "/data/l"), 0);
+        assert!(g.open("/data/l", O_RDONLY) >= 0);
+        assert_eq!(mount(g, "proc", "/data/p", "proc", MS_NOSYMFOLLOW, ""), 0);
+        assert_eq!(g.open("/data/p/self/status", O_RDONLY), -ELOOP);
+        assert_eq!(g.open("/data/p/1/fd/0", O_RDONLY), -ELOOP);
+        assert!(g.open("/data/p/1/status", O_RDONLY) >= 0);
+        g.exit(0);
+    });
+}

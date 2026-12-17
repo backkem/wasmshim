@@ -21,6 +21,7 @@ use wasmshim_linux_abi::consts::at;
 use crate::fd::FileKind;
 use crate::kernel::{Kernel, Tid};
 use crate::vfs::mounts::MntId;
+use crate::vfs::mounts::flags::NOSYMFOLLOW;
 use crate::vfs::{Loc, Node, PATH_MAX, ROOT_LOC, Restrict};
 
 /// Most symlinks one walk follows (path_resolution(7)).
@@ -339,8 +340,10 @@ impl Kernel {
         let trailing_slash = path.ends_with(b"/");
         let mut todo: VecDeque<Vec<u8>> = components(path).map(<[u8]>::to_vec).collect();
         let mut links = 0;
-        let link = |n: &mut u32, symlink: bool| -> Result<(), Errno> {
-            if symlink && r.no_symlinks {
+        // A link met in a `nosymfollow` mount is not followed (mount(2): `ELOOP`), as
+        // `RESOLVE_NO_SYMLINKS` follows none.
+        let link = |n: &mut u32, symlink: bool, mnt: MntId| -> Result<(), Errno> {
+            if (symlink && r.no_symlinks) || self.vfs.mounts.has_flag(mnt, NOSYMFOLLOW) {
                 return Err(Errno::ELOOP);
             }
             *n += 1;
@@ -384,7 +387,7 @@ impl Kernel {
                         if let Node::Symlink(target) = &self.vfs.inode(at.ino).node
                             && (!is_last || follow || trailing_slash)
                         {
-                            link(&mut links, true)?;
+                            link(&mut links, true, at.mnt)?;
                             if target.first() == Some(&b'/') {
                                 restart(&mut stack, &mut cur)?;
                             }
@@ -405,7 +408,7 @@ impl Kernel {
                         && g.key == b"/proc"
                         && (name == b"self" || name == b"thread-self")
                     {
-                        link(&mut links, true)?;
+                        link(&mut links, true, g.mnt)?;
                         let pid = self.pid_of(tid).to_string().into_bytes();
                         let target = if name == b"self" {
                             vec![pid]
@@ -429,7 +432,7 @@ impl Kernel {
                                 if confined {
                                     return Err(Errno::EXDEV);
                                 }
-                                link(&mut links, false)?;
+                                link(&mut links, false, g.mnt)?;
                                 let to = match found? {
                                     MagicLink::Dir(at) => self.place(at),
                                     MagicLink::Root => self.place(ROOT_LOC),
