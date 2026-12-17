@@ -269,8 +269,8 @@ impl Kernel {
     /// `getsockopt` with programs attached for it: the kernel's own answer, then the programs
     /// on it (`Documentation/bpf/prog_cgroup_sockopt.rst`). They see at most a page of the
     /// caller's buffer, the length and the kernel's error, and may change all three; a length
-    /// past the caller's buffer is `EFAULT`. With a buffer larger than a page and the length
-    /// left as it was, the kernel's answer stands as it was written.
+    /// past the caller's buffer is `EFAULT`. With a length of 0, or a buffer larger than a page
+    /// and the length left as it was, the kernel's answer stands as it was written.
     pub(crate) fn bpf_getsockopt(
         &mut self,
         tid: Tid,
@@ -319,7 +319,8 @@ impl Kernel {
         let Context::Sockopt(o) = ctx else {
             return Err(Errno::EPERM);
         };
-        if max as usize > PAGE && o.optlen == optlen {
+        // A length of 0, or one left as it was past a page: the kernel's answer stands.
+        if o.optlen == 0 || (max as usize > PAGE && o.optlen == optlen) {
             return Ok(0);
         }
         let len = usize::try_from(o.optlen).map_err(|_| Errno::EFAULT)?;
@@ -337,8 +338,8 @@ impl Kernel {
     /// with what they left (`Documentation/bpf/prog_cgroup_sockopt.rst`). They see at most a
     /// page of the value and may change the level, the name, the value and its length; a
     /// length of -1 skips the kernel's own and answers 0, one past what they saw is `EFAULT`.
-    /// With a value larger than a page and the length left as it was, the kernel reads the
-    /// caller's value.
+    /// With a length of 0, or a value larger than a page and the length left as it was, the
+    /// kernel reads the caller's value.
     pub(crate) fn bpf_setsockopt(
         &mut self,
         tid: Tid,
@@ -385,7 +386,8 @@ impl Kernel {
         if o.optlen == -1 {
             return Ok(0);
         }
-        if optlen as usize > PAGE && o.optlen == optlen {
+        // A length of 0, or one left as it was past a page: the caller's value.
+        if o.optlen == 0 || (optlen as usize > PAGE && o.optlen == optlen) {
             return self.setsockopt_own(tid, fd, level, opt, &user, len);
         }
         let n = usize::try_from(o.optlen).map_err(|_| Errno::EFAULT)?;
@@ -719,5 +721,21 @@ mod tests {
         assert_eq!(k.bpf_socks.values().next(), Some(&GroupId::ROOT));
         assert_eq!(getopt(&mut k, s, SOL_SOCKET, SO_KEEPALIVE, 4).0, 0);
         assert_eq!(k.bpf_hook_runs, 1);
+    }
+
+    #[test]
+    fn an_option_program_that_leaves_no_length_keeps_the_callers_value_and_the_kernels_answer() {
+        let (mut k, cg) = with_cgroups();
+        let none = [ins(0x62, 1, 0, 32, 0), RET1[0], RET1[1]];
+        let set = load(&mut k, 25, 22, &none);
+        let get = load(&mut k, 25, 21, &none);
+        let s = tcp(&mut k);
+        assert_eq!(attach(&mut k, cg, set, 22, 0), 0);
+        assert_eq!(setopt(&mut k, s, SOL_SOCKET, SO_KEEPALIVE, 1), 0);
+        assert_eq!(attach(&mut k, cg, get, 21, 0), 0);
+        assert_eq!(
+            getopt(&mut k, s, SOL_SOCKET, SO_KEEPALIVE, 16),
+            (0, 4, vec![1, 0, 0, 0])
+        );
     }
 }

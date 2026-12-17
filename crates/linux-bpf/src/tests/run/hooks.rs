@@ -215,7 +215,8 @@ fn attach_flags_are_kept_as_the_header_says() {
         w.attach_replacing(10, p2, CREATE, MULTI | REPLACE, p3),
         Err(Errno::EEXIST)
     );
-    assert_eq!(w.detach(10, 0, CREATE), Err(Errno::ENOENT));
+    // With no program named, a group of many is EINVAL (seen).
+    assert_eq!(w.detach(10, 0, CREATE), Err(Errno::EINVAL));
     // Below a group of many, any flags.
     w.attach(11, p4, CREATE, OVERRIDE).unwrap();
     w.attach(12, p1, CREATE, 0).unwrap();
@@ -255,11 +256,12 @@ fn attaching_is_asked_of_the_right_program_and_group() {
         .load_as(ADDR, 8, &[ins(MOV_K, 0, 0, 0, 1), exit()])
         .unwrap();
     assert_eq!(w.attach(10, bind, 8, 0), Err(Errno::EOPNOTSUPP));
-    // Who may.
+    // Who may: attach and detach whoever holds the descriptors, query only with
+    // CAP_NET_ADMIN (seen).
     w.m.who.net_admin = false;
-    assert_eq!(w.attach(10, get, GETSOCKOPT, 0), Err(Errno::EPERM));
-    assert_eq!(w.detach(10, get, GETSOCKOPT), Err(Errno::EPERM));
+    assert_eq!(w.attach(10, get, GETSOCKOPT, 0), Ok(0));
     assert_eq!(w.query(10, GETSOCKOPT, false, 1).0, Err(Errno::EPERM));
+    assert_eq!(w.detach(10, get, GETSOCKOPT), Ok(0));
     w.m.who.net_admin = true;
     // Ordering by another program is not a cgroup's.
     let a = Attr8::new(32)
@@ -385,4 +387,19 @@ fn an_option_hook_carries_retval_from_program_to_program() {
     w.detach(10, answer, GETSOCKOPT).unwrap();
     assert_eq!(run(&mut w), -92, "an error already there is kept");
     w.checkpoint();
+}
+
+#[test]
+fn a_group_above_takes_a_program_whatever_its_descendants_hold() {
+    // Linux 6.12 seen: only the groups above the one attached to are asked.
+    let mut w = five_deep();
+    let ps: Vec<u32> = (1..=3)
+        .map(|d| w.load_as(9, CREATE, &marker(d, 1)).unwrap())
+        .collect();
+    w.attach(12, ps[0], CREATE, 0).unwrap();
+    assert_eq!(w.attach(11, ps[1], CREATE, 0), Ok(0));
+    // The group below keeps its own, which runs alone; one below it is refused.
+    assert_eq!(w.create(12).1, 1);
+    assert_eq!(w.attach(13, ps[2], CREATE, 0), Err(Errno::EPERM));
+    assert_eq!(w.create(11).1, 2);
 }

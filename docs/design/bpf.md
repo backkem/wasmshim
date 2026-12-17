@@ -205,7 +205,7 @@ Everything else is refused:
 |---|---|
 | A point that does not exist here (a tracepoint name) | `ENOENT`, as a kernel without that event |
 | A hook that exists here and would run the program (a cgroup's bind, connect, post-bind, sendmsg, recvmsg, release and the others; `SO_ATTACH_BPF` and `SO_ATTACH_REUSEPORT_EBPF` on a socket of any family) | `EOPNOTSUPP` |
-| A program of the wrong type for the hook, or (socket, address and option programs) loaded for another attach type (gk) | `EINVAL` |
+| A program of the wrong type for the hook, or (socket, address and option programs) loaded for another attach type (seen for an option program) | `EINVAL` |
 | `LINK_CREATE` for a cgroup hook that takes the program | `EOPNOTSUPP`: programs are attached by `PROG_ATTACH` here |
 
 `PROG_ATTACH`, `PROG_DETACH` and `PROG_QUERY` (the module `cgroup`) follow the uapi header's
@@ -213,22 +213,26 @@ comment on the attach flags:
 
 - The target is a descriptor of a directory of a cgroup2 file system (`EBADF` else). The
   personality gives the group and its ancestors (`Env::cgroup`).
-- Each needs `CAP_NET_ADMIN` (`EPERM`; gk).
-- With no flag, a group keeps one program, and no group below it may have programs of the type
-  (`EPERM`). With `BPF_F_ALLOW_OVERRIDE`, one program, which a group below may put its own in
-  place of. With `BPF_F_ALLOW_MULTI`, up to 64 (gk: `E2BIG` past it), each once (`EEXIST`).
+- `PROG_QUERY` needs `CAP_NET_ADMIN` (`EPERM`). `PROG_ATTACH` and `PROG_DETACH` need no
+  capability: whoever holds the program's descriptor and the group's may (Linux 6.12 seen;
+  loading the program is what is guarded).
+- With no flag, a group keeps one program, and no group below it may be given programs of the
+  type afterwards (`EPERM`). With `BPF_F_ALLOW_OVERRIDE`, one program, which a group below may put
+  its own in place of. With `BPF_F_ALLOW_MULTI`, up to 64 (`E2BIG` past it), each once
+  (`EEXIST`).
 - Attaching again with no flag or with `BPF_F_ALLOW_OVERRIDE` puts the new program in the old
   one's place; the same program again is taken. A group's flags must be given again as they are
-  (`EPERM`).
+  (`EPERM`, the same program or another).
 - `BPF_F_REPLACE` with `BPF_F_ALLOW_MULTI` puts the program in the place of the one
   `replace_bpf_fd` names (`ENOENT` if it is not there); without `BPF_F_ALLOW_MULTI`, and both
   `ALLOW` flags together, are `EINVAL`, as is any other flag, `relative_fd` or
   `expected_revision` (gk).
-- Whether a group below may have programs is said by the nearest group above that has programs of
-  the type (gk).
+- Whether a group may be given programs is said by the nearest group above it that has programs
+  of the type. The groups below are not asked: a group above may be given a program with any
+  flags while groups below it hold theirs, which they keep and run as before (Linux 6.12 seen).
 - `PROG_DETACH` takes away the program `attach_bpf_fd` names. When that is no program of the type,
-  it takes away the group's one program if the group allows no others (gk). What is not there is
-  `ENOENT`.
+  it takes away the group's one program if the group allows no others, and is `EINVAL` if it
+  does (seen). What is not there is `ENOENT`.
 - `PROG_QUERY` gives the group's flags and its programs' ids, or with `BPF_F_QUERY_EFFECTIVE` the
   ids of the programs that run for it, in their order, and flags 0. Each program's flags are given
   where `prog_attach_flags` asks (`EINVAL` with `BPF_F_QUERY_EFFECTIVE`, gk). Fewer places than
@@ -248,17 +252,21 @@ The personality runs the programs at three hooks (`bpf_hooks.rs`), each by `Bpf:
 - **`socket()`** of an `AF_INET` or `AF_INET6` socket: the programs of `INET_SOCK_CREATE`, before
   the descriptor is made. A refusal is the call's error and the socket is gone. The `mark`,
   `priority` and `bound_dev_if` they set are the socket's `SO_MARK`, `SO_PRIORITY` and
-  `SO_BINDTOIFINDEX`. A local socket, an accepted one and a pair are no program's here.
+  `SO_BINDTOIFINDEX`. A local socket, an accepted one and a pair are no program's here. A socket
+  that reaches another host is made here first, and given its half in the host's network later
+  under the same cookie and group, so its creation runs the programs as any other's; one
+  accepted from the host's network runs none, as an accepted socket.
 - **`getsockopt`**, of any socket (local, network and netlink sockets), after the kernel's own
   answer, as `Documentation/bpf/prog_cgroup_sockopt.rst` says. The programs see at most a page of
   the caller's buffer as the kernel left it, the length it wrote, and `retval`, the kernel's
   error or 0. They may change all three. A length past the caller's buffer, or past what they
-  saw, is `EFAULT`. With a buffer larger than a page and the length left as it was, the kernel's
-  answer stands as it was written.
+  saw, is `EFAULT`. With a length of 0, or a buffer larger than a page and the length left as it
+  was, the kernel's answer stands as it was written (Linux 6.12 seen for 0).
 - **`setsockopt`**, of any socket, before the kernel's own. The programs see at most a page of
   the value and its length, and may change the level, the name, the value and the length. A length
-  of -1 skips the kernel's own and answers 0. Past what they saw is `EFAULT`. With a value larger
-  than a page and the length left as it was, the kernel reads the caller's value.
+  of -1 skips the kernel's own and answers 0. Past what they saw is `EFAULT`. With a length of 0,
+  or a value larger than a page and the length left as it was, the kernel reads the caller's value
+  and length, at the level and name the programs left (seen for 0).
 
 At each hook:
 
@@ -281,7 +289,10 @@ At each hook:
 
 A socket's programs are its group's. Its group is the one its maker was in at `socket()` if a
 program that runs was attached anywhere then. Otherwise it is the group of the first caller a
-program ran for, kept from then on (Linux's socket keeps its maker's group in every case). A
+program ran for, kept from then on; Linux's socket keeps its maker's group in every case, so a
+socket made before anything was attached and handed to a process of another group runs that
+group's programs here and its maker's on Linux. (Keeping the group at every `socket()` would cost
+every socket a lookup and an entry while nothing is attached.) A
 group removed leaves its sockets' programs those of its parent, and lets go of its own; Linux
 keeps a removed group's programs running for its sockets until they are gone. The group is let go
 of at the socket's last close, with its socket storage.

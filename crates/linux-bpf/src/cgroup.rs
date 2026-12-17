@@ -272,9 +272,8 @@ impl Bpf {
         {
             return Err(Errno::EINVAL);
         }
-        if !env.caller().net_admin {
-            return Err(Errno::EPERM);
-        }
+        // No capability is asked: whoever holds the program's descriptor and the group's may
+        // (Linux 6.12 seen).
         let prog = self.prog_of(env, prog_fd)?;
         self.admit_cgroup(prog, attach_type)?;
         let chain = Self::chain_of(env, target)?;
@@ -420,13 +419,12 @@ impl Bpf {
     }
 
     /// `BPF_PROG_DETACH` from a cgroup: the program `attach_bpf_fd` names; when it names
-    /// none, the group's one program if it allows no others (gk).
+    /// none, the group's one program if it allows no others, and `EINVAL` if it does (Linux
+    /// 6.12 seen). As attaching, it needs no capability: the program's descriptor and the
+    /// group's are what it takes (seen).
     pub(crate) fn prog_detach(&mut self, a: &Attr, env: &mut dyn Env) -> Result<Outcome, Errno> {
         a.fields_end(32)?;
         let (target, prog_fd, attach_type) = (a.u32(0), a.u32(4), a.u32(8));
-        if !env.caller().net_admin {
-            return Err(Errno::EPERM);
-        }
         let Some(ptype) = attach::cgroup_prog_type(attach_type) else {
             return Err(Errno::EINVAL);
         };
@@ -440,7 +438,7 @@ impl Bpf {
         let at = match prog {
             Some(p) => level.progs.iter().position(|a| a.prog == p),
             None if level.flags & F_ALLOW_MULTI == 0 => Some(0),
-            None => None,
+            None => return Err(Errno::EINVAL),
         }
         .ok_or(Errno::ENOENT)?;
         let gone = level.progs.remove(at).prog;
