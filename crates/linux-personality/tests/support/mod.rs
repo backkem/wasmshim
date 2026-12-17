@@ -97,6 +97,9 @@ pub struct Console {
     pub drain: (usize, u64),
 }
 
+/// What a [`Machine`] does to its kernel before the program starts.
+pub type Setup = Box<dyn FnOnce(&mut Kernel)>;
+
 /// A machine to run one program on.
 pub struct Machine {
     pub config: Config,
@@ -109,6 +112,8 @@ pub struct Machine {
     pub console: Option<Console>,
     /// The console log level (`Kernel::set_console_loglevel`): 0, none, by default.
     pub console_loglevel: u32,
+    /// Runs on the kernel before the program starts, at [`START_NS`]: devices to attach.
+    pub setup: Option<Setup>,
 }
 
 impl Default for Machine {
@@ -125,6 +130,7 @@ impl Default for Machine {
             network: None,
             console: None,
             console_loglevel: 0,
+            setup: None,
         }
     }
 }
@@ -144,6 +150,9 @@ impl Machine {
         kernel.set_console_loglevel(self.console_loglevel);
         if let Some(net) = self.network {
             kernel.set_network(net);
+        }
+        if let Some(setup) = self.setup {
+            setup(&mut kernel);
         }
         let mut host = TestHost::new(self.seed, self.stdin);
         let mut console = self.console;

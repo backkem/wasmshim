@@ -85,6 +85,20 @@ enum Backing {
     /// selinuxfs's `status`: its one page, read-only.
     #[cfg(feature = "selinux")]
     SelinuxStatus { path: Vec<u8> },
+    /// A DRM buffer by its map offset on open card `id`, resolved with the length.
+    #[cfg(feature = "drm")]
+    Drm {
+        id: u64,
+        path: Vec<u8>,
+        may_write: bool,
+    },
+    /// A dma-buf: its buffer.
+    #[cfg(feature = "drm")]
+    DmaBuf {
+        mem: crate::shm::MemRef,
+        path: Vec<u8>,
+        may_write: bool,
+    },
     /// A regular file: its inode, the path `/proc/<pid>/maps` shows, and whether a shared
     /// mapping of it may ever be writable (`VM_MAYWRITE`).
     File {
@@ -176,6 +190,32 @@ impl Kernel {
                     path: f.path.clone(),
                 });
             }
+            // A shared writable mapping needs a writable description (`do_mmap`); the buffers
+            // refuse a private one (`EINVAL`, from knowledge of the shmem helpers, unchecked).
+            #[cfg(feature = "drm")]
+            FileKind::Drm { .. } | FileKind::DmaBuf(_) => {
+                let may_write = f.flags & open::O_ACCMODE == open::O_RDWR;
+                if shared && prot_ & prot::PROT_WRITE != 0 && !may_write {
+                    return Err(Errno::EACCES);
+                }
+                if !shared {
+                    return Err(Errno::EINVAL);
+                }
+                let path = f.path.clone();
+                return Ok(match f.kind {
+                    FileKind::Drm { id, .. } => Backing::Drm {
+                        id,
+                        path,
+                        may_write,
+                    },
+                    FileKind::DmaBuf(ref mem) => Backing::DmaBuf {
+                        mem: mem.clone(),
+                        path,
+                        may_write,
+                    },
+                    _ => return Err(Errno::ENODEV),
+                });
+            }
             #[cfg(feature = "binder")]
             FileKind::Binder { id, .. } => {
                 self.binder_mmap_check(tid, &file, id, prot_)?;
@@ -263,7 +303,26 @@ impl Kernel {
             return Err(Errno::EOVERFLOW);
         }
         // Objects first (they need `self`), then the address space.
+        #[cfg_attr(not(feature = "drm"), allow(unused_mut, unused_variables))]
+        let mut map_off = off;
         let object = match &backing {
+            #[cfg(feature = "drm")]
+            Backing::Drm { id, .. } => {
+                let (obj, at) = self.drm_map(*id, off, len)?;
+                map_off = at;
+                Some(obj)
+            }
+            // `dma_buf_mmap_internal`: within the buffer.
+            #[cfg(feature = "drm")]
+            Backing::DmaBuf { mem, .. } => {
+                if off
+                    .checked_add(len)
+                    .is_none_or(|e| e > mem.size.unwrap_or(0))
+                {
+                    return Err(Errno::EINVAL);
+                }
+                Some(mem.clone())
+            }
             Backing::Anon if shared => Some(self.new_mem_object(None, Some(len))?),
             Backing::File { ino, .. } if shared => Some(self.file_object(*ino)?),
             #[cfg(feature = "binder")]
@@ -353,6 +412,18 @@ impl Kernel {
             }
             #[cfg(feature = "selinux")]
             (Backing::SelinuxStatus { .. }, None) => return Err(Errno::ENODEV),
+            #[cfg(feature = "drm")]
+            (
+                Backing::Drm {
+                    path, may_write, ..
+                }
+                | Backing::DmaBuf {
+                    path, may_write, ..
+                },
+                Some(obj),
+            ) => mm.map_shared(start, end, perms, &obj, map_off, path, may_write)?,
+            #[cfg(feature = "drm")]
+            (Backing::Drm { .. } | Backing::DmaBuf { .. }, None) => return Err(Errno::ENODEV),
             (
                 Backing::File {
                     path, may_write, ..

@@ -20,6 +20,7 @@ wasmshim-linux-cgroup.workspace = true
 thiserror.workspace = true
 wasmshim-linux-binder = { workspace = true, optional = true }
 wasmshim-linux-selinux = { workspace = true, optional = true }
+wasmshim-linux-drm = { workspace = true, optional = true }
 
 [features]
 # Linux's binder driver (drivers/android) and binderfs: `mount -t binder`, its devices and
@@ -30,6 +31,9 @@ binder = ["dep:wasmshim-linux-binder"]
 # files, and the checks of exec, of selinuxfs itself and (with `binder`) of binder. Off by
 # default and independent of `binder`; with it off its code is compiled out.
 selinux = ["dep:wasmshim-linux-selinux"]
+# A DRM/KMS display (drivers/gpu/drm, as vkms has it) with dma-bufs, sync files and a DMA-BUF
+# heap: `Kernel::attach_drm`. Off by default; with it off its code is compiled out.
+drm = ["dep:wasmshim-linux-drm"]
 
 [lints]
 workspace = true

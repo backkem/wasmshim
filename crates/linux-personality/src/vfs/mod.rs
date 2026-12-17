@@ -98,6 +98,15 @@ pub enum Device {
     /// A binderfs instance's `binder-control`, by its minor number.
     #[cfg(feature = "binder")]
     BinderControl(u32),
+    /// `/dev/dri/card0`: the DRM display's primary node.
+    #[cfg(feature = "drm")]
+    DrmCard,
+    /// `/dev/dri/renderD128`: its render node.
+    #[cfg(feature = "drm")]
+    DrmRender,
+    /// `/dev/dma_heap/system`: the DMA-BUF system heap.
+    #[cfg(feature = "drm")]
+    DmaHeap,
 }
 
 /// A device number as `stat` gives it, Linux's 32-bit `dev_t` (the minor number's low 8 bits,
@@ -129,6 +138,12 @@ impl Device {
             // binderfs's major is allocated at boot on Linux; this is a fixed stand-in.
             #[cfg(feature = "binder")]
             Self::Binder(n) | Self::BinderControl(n) => (crate::binder::MAJOR, n),
+            #[cfg(feature = "drm")]
+            Self::DrmCard => (crate::drm::MAJOR, 0),
+            #[cfg(feature = "drm")]
+            Self::DrmRender => (crate::drm::MAJOR, crate::drm::RENDER_MINOR),
+            #[cfg(feature = "drm")]
+            Self::DmaHeap => (crate::drm::HEAP_MAJOR, 0),
         }
     }
 }
@@ -1030,11 +1045,26 @@ impl Vfs {
         Ok(ino)
     }
 
-    /// Adds a device node `/dev/<name>` (an embedder attaching hardware: hidraw, fb).
+    /// Adds a device node `/dev/<name>` (an embedder attaching hardware: hidraw, fb). A name
+    /// with `/` makes the directories before its last part (`dri/card0`), as devtmpfs does.
     pub fn add_device(&mut self, name: &[u8], d: Device, perm: u32) {
-        let Ok(Loc { ino: dir, .. }) = self.resolve(ROOT_LOC, b"/dev", true) else {
+        let Ok(Loc { ino: mut dir, .. }) = self.resolve(ROOT_LOC, b"/dev", true) else {
             return;
         };
+        let mut parts: Vec<&[u8]> = name.split(|&c| c == b'/').collect();
+        let Some(name) = parts.pop() else {
+            return;
+        };
+        for part in parts {
+            dir = match self.lookup(dir, part) {
+                Ok(ino) if self.inode(ino).is_dir() => ino,
+                Ok(_) => return,
+                Err(_) => match self.mkdir_at(dir, part, 0o755, Timespec::default()) {
+                    Ok(ino) => ino,
+                    Err(_) => return,
+                },
+            };
+        }
         if self.lookup(dir, name).is_ok() {
             return;
         }

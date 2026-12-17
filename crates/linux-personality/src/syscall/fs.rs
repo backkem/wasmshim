@@ -254,6 +254,28 @@ impl Kernel {
             FileKind::Stdio(s) => stdio_stat(s),
             #[cfg(feature = "binder")]
             FileKind::Binder { ino, .. } => self.vfs.stat(ino),
+            #[cfg(feature = "drm")]
+            FileKind::Drm { ino, .. } => self.vfs.stat(ino),
+            // The dma-buf filesystem's inode of the buffer: its own number, the buffer's size.
+            #[cfg(feature = "drm")]
+            FileKind::DmaBuf(ref mem) => Stat {
+                dev: 0xd,
+                ino: mem.id,
+                mode: 0o600,
+                nlink: 1,
+                size: mem.size.unwrap_or(0) as i64,
+                blksize: 4096,
+                ..Stat::default()
+            },
+            #[cfg(feature = "drm")]
+            FileKind::SyncFile { .. } => Stat {
+                dev: 0xe,
+                ino: 1,
+                mode: 0o600,
+                nlink: 1,
+                blksize: 4096,
+                ..Stat::default()
+            },
             FileKind::HidRaw(ref h) => self.vfs.stat(h.borrow().ino),
             FileKind::Tty { ino, ref tty, .. } => {
                 if self.vfs.exists(ino) {
@@ -389,6 +411,14 @@ impl Kernel {
             // No `read` in its file operations.
             #[cfg(feature = "binder")]
             FileKind::Binder { .. } => Err(Errno::EINVAL),
+            #[cfg(feature = "drm")]
+            FileKind::Drm { id, .. } => {
+                let nonblock = f.flags & open::O_NONBLOCK != 0;
+                drop(f);
+                self.drm_read(id, buf, nonblock).map(|n| n as usize)
+            }
+            #[cfg(feature = "drm")]
+            FileKind::DmaBuf(_) | FileKind::SyncFile { .. } => Err(Errno::EINVAL),
             FileKind::PidFd { .. } => Err(Errno::EINVAL),
             FileKind::MQueue(q) => {
                 let data = q.borrow().status();
@@ -498,6 +528,10 @@ impl Kernel {
                 Device::Binder(_) => return Err(Errno::EBADF),
                 #[cfg(feature = "binder")]
                 Device::BinderControl(_) => return Err(Errno::EINVAL),
+                #[cfg(feature = "drm")]
+                Device::DrmCard | Device::DrmRender => return Err(Errno::EBADF),
+                #[cfg(feature = "drm")]
+                Device::DmaHeap => return Err(Errno::EINVAL),
             }),
             FileKind::Inode {
                 ino, device: None, ..
@@ -567,6 +601,10 @@ impl Kernel {
             | FileKind::PidFd { .. } => Err(Errno::EINVAL),
             #[cfg(feature = "binder")]
             FileKind::Binder { .. } => Err(Errno::EINVAL),
+            #[cfg(feature = "drm")]
+            FileKind::Drm { .. } | FileKind::DmaBuf(_) | FileKind::SyncFile { .. } => {
+                Err(Errno::EINVAL)
+            }
             FileKind::Unix(s) => {
                 if at_offset.is_some() {
                     return Err(Errno::ESPIPE);
@@ -904,6 +942,14 @@ impl Kernel {
             | FileKind::Tty { .. } => return Err(Errno::ESPIPE),
             #[cfg(feature = "binder")]
             FileKind::Binder { .. } => return Err(Errno::ESPIPE),
+            #[cfg(feature = "drm")]
+            FileKind::Drm { .. } | FileKind::SyncFile { .. } => return Err(Errno::ESPIPE),
+            #[cfg(feature = "drm")]
+            FileKind::DmaBuf(ref mem) => {
+                let mem = mem.clone();
+                drop(f);
+                return Kernel::dmabuf_llseek(&mem, offset, whence);
+            }
             FileKind::Proc { ref data, .. } => data.len() as u64,
             #[cfg(feature = "selinux")]
             FileKind::Selinux(ref s) => s.data.len() as u64,
@@ -1171,6 +1217,12 @@ impl Kernel {
             }
             #[cfg(feature = "binder")]
             Some(Device::BinderControl(_)) => None,
+            #[cfg(feature = "drm")]
+            Some(Device::DrmCard) if flags & open::O_PATH == 0 => Some(self.drm_open(false, ino)?),
+            #[cfg(feature = "drm")]
+            Some(Device::DrmRender) if flags & open::O_PATH == 0 => Some(self.drm_open(true, ino)?),
+            #[cfg(feature = "drm")]
+            Some(Device::DmaHeap) => None,
             Some(d) if flags & open::O_PATH == 0 => self.tty_open(tid, d, ino, flags, now)?,
             _ => None,
         }
@@ -1357,6 +1409,17 @@ impl Kernel {
                     device: Some(Device::Fb(n)),
                     ..
                 } => return self.fb_ioctl(tid, n, req, arg),
+                #[cfg(feature = "drm")]
+                FileKind::Drm { id, .. } => return self.drm_ioctl(tid, id, req, arg),
+                #[cfg(feature = "drm")]
+                FileKind::DmaBuf(_) => return self.dmabuf_ioctl(tid, req, arg),
+                #[cfg(feature = "drm")]
+                FileKind::SyncFile { at, .. } => return self.sync_file_ioctl(tid, at, req, arg),
+                #[cfg(feature = "drm")]
+                FileKind::Inode {
+                    device: Some(Device::DmaHeap),
+                    ..
+                } => return self.heap_ioctl(tid, req, arg),
                 _ => {}
             }
         }
@@ -2481,6 +2544,8 @@ impl Kernel {
             FileKind::Userfaultfd(u) => self.userfaultfd_closed(&u),
             #[cfg(feature = "binder")]
             FileKind::Binder { id, ino } => self.binder_release(id, ino),
+            #[cfg(feature = "drm")]
+            FileKind::Drm { id, ino } => self.drm_release(id, ino),
             FileKind::Proc { .. } | FileKind::ProcDir { .. } if self.unhold_mount(file) => {
                 self.reap_mounts();
             }
@@ -2539,18 +2604,15 @@ impl Kernel {
                 }
                 if let Some(file) = self.proc_fd_description(&path) {
                     // `/proc/<pid>/fd/<n>` reopens that file.
-                    #[cfg(feature = "binder")]
-                    let kind = match file.borrow().kind {
-                        FileKind::Binder { ino, .. } => Some(ino),
-                        _ => None,
+                    // A device with files of its own opens a new one.
+                    let old = file.borrow().kind.clone();
+                    let kind = match old {
+                        #[cfg(feature = "binder")]
+                        FileKind::Binder { ino, .. } => self.binder_reopen(tid, ino)?,
+                        #[cfg(feature = "drm")]
+                        FileKind::Drm { ino, .. } => self.drm_reopen(ino)?,
+                        ref k => self.reopen_kind(k),
                     };
-                    #[cfg(feature = "binder")]
-                    let kind = match kind {
-                        Some(ino) => self.binder_reopen(tid, ino)?,
-                        None => self.reopen_kind(&file.borrow().kind),
-                    };
-                    #[cfg(not(feature = "binder"))]
-                    let kind = self.reopen_kind(&file.borrow().kind);
                     let p = file.borrow().path.clone();
                     let new = open_file(
                         kind,

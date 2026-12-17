@@ -209,6 +209,13 @@ pub(crate) enum LinuxKey {
     /// The other end of a named FIFO came, or an opener of it went (an open waiting for its
     /// partner, fifo(7)).
     Fifo(crate::vfs::Ino),
+    /// A blocking commit of the DRM display waits for its vblank (a signal waits too).
+    #[cfg(feature = "drm")]
+    DrmCommit,
+    /// `WAIT_VBLANK` waits for its vblank (a signal ends it `EINTR`; the CRTC turned off ends
+    /// it).
+    #[cfg(feature = "drm")]
+    DrmVblank,
 }
 
 /// Linux's own parking reasons: woken only explicitly, never by a deadline.
@@ -421,6 +428,9 @@ pub struct Kernel {
     /// SELinux: the security server, selinuxfs and the processes' contexts.
     #[cfg(feature = "selinux")]
     pub(crate) selinux: crate::selinux::Selinux,
+    /// The DRM display, once attached.
+    #[cfg(feature = "drm")]
+    pub(crate) drm: Option<crate::drm::Display>,
 }
 
 impl Kernel {
@@ -500,6 +510,8 @@ impl Kernel {
             binder: crate::binder::Binders::default(),
             #[cfg(feature = "selinux")]
             selinux: crate::selinux::Selinux::default(),
+            #[cfg(feature = "drm")]
+            drm: None,
         }
     }
 
@@ -892,6 +904,8 @@ impl wasmshim_kernel::Personality for Machine<'_> {
         self.0.expire_itimers(now);
         self.0.expire_posix_timers(now);
         self.0.expire_vblanks(now);
+        #[cfg(feature = "drm")]
+        self.0.expire_drm(now);
     }
 
     fn next_deadline(&self) -> Option<u64> {
@@ -900,6 +914,7 @@ impl wasmshim_kernel::Personality for Machine<'_> {
             .into_iter()
             .chain(self.0.next_posix_timer())
             .chain(self.0.next_vblank())
+            .chain(self.0.next_display())
             .min()
     }
 

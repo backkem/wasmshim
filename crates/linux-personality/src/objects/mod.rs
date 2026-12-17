@@ -100,6 +100,13 @@ impl Kernel {
             FileKind::HidRaw(h) => h.borrow().events(),
             #[cfg(feature = "binder")]
             FileKind::Binder { id, .. } => self.binder_events(*id),
+            #[cfg(feature = "drm")]
+            FileKind::Drm { id, .. } => self.drm_events(*id, now),
+            // Readable and writable: no device fence is ever waited for (`dma_buf_poll`).
+            #[cfg(feature = "drm")]
+            FileKind::DmaBuf(_) => (EPOLLIN | EPOLLOUT, 0),
+            #[cfg(feature = "drm")]
+            FileKind::SyncFile { at } => Kernel::sync_file_events(*at, now),
             FileKind::Tty { tty, master, .. } => Kernel::tty_events(&tty.borrow(), *master),
             FileKind::Epoll(e) => (
                 if depth > 0
@@ -157,6 +164,10 @@ impl Kernel {
     pub(crate) fn object_deadline_nested(&self, file: &FileRef, depth: u32) -> Option<u64> {
         match &file.borrow().kind {
             FileKind::TimerFd(t) => t.borrow().next_expiry(),
+            #[cfg(feature = "drm")]
+            FileKind::Drm { id, .. } => self.drm_deadline(*id),
+            #[cfg(feature = "drm")]
+            FileKind::SyncFile { at } => Some(*at),
             FileKind::Epoll(e) if depth > 0 => self.epoll_deadline(&e.borrow(), depth - 1),
             _ => None,
         }

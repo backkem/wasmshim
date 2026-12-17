@@ -192,6 +192,8 @@ impl Kernel {
             #[cfg(feature = "binder")]
             self.binder_wait_ended(key, tid);
             self.fifo_wait_ended(key, tid);
+            #[cfg(feature = "drm")]
+            self.drm_wait_ended(key, tid);
         }
         if let Some(p) = self.procs.get_mut(&t.pid) {
             p.threads.remove(&tid);

@@ -77,6 +77,10 @@ impl Ckpt for LinuxKey {
             Self::Children(p) => (0u8, *p).save(w),
             Self::Signals(p) => (1u8, *p).save(w),
             Self::Fifo(ino) => (2u8, *ino).save(w),
+            #[cfg(feature = "drm")]
+            Self::DrmCommit => (3u8, 0u32).save(w),
+            #[cfg(feature = "drm")]
+            Self::DrmVblank => (4u8, 0u32).save(w),
         }
     }
     fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
@@ -84,6 +88,10 @@ impl Ckpt for LinuxKey {
             0 => Ok(Self::Children(Pid::load(r)?)),
             1 => Ok(Self::Signals(Pid::load(r)?)),
             2 => Ok(Self::Fifo(Ckpt::load(r)?)),
+            #[cfg(feature = "drm")]
+            3 => u32::load(r).map(|_| Self::DrmCommit),
+            #[cfg(feature = "drm")]
+            4 => u32::load(r).map(|_| Self::DrmVblank),
             _ => Err(CkptError::new("bad wait key")),
         }
     }
@@ -755,6 +763,10 @@ impl Saver<'_> {
                 self.net_socket(w, sock)?;
             }
             FileKind::Tty { .. } => return Err(unsupported("a terminal")),
+            #[cfg(feature = "drm")]
+            FileKind::Drm { .. } | FileKind::DmaBuf(_) | FileKind::SyncFile { .. } => {
+                return Err(unsupported("a DRM display"));
+            }
             FileKind::Userfaultfd(u) => {
                 15u8.save(w);
                 self.rc(w, u, |_, w| {
@@ -1828,6 +1840,7 @@ impl Kernel {
             (!self.sem.objs.is_empty(), "SysV semaphores"),
             (!self.msg.objs.is_empty(), "SysV message queues"),
             (!self.mqueues.is_empty(), "POSIX message queues"),
+            (self.drm_attached(), "a DRM display"),
         ] {
             if bad {
                 add(what);
@@ -2164,6 +2177,8 @@ impl Kernel {
             let scratch = vec![0; shown.len()];
             k.fbs.push(crate::devices::Framebuffer {
                 id,
+                // A machine with framebuffers only: the display numbers are theirs.
+                display: k.fbs.len() as u32,
                 mode: crate::devices::FbMode {
                     width,
                     height,

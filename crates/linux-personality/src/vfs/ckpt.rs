@@ -42,6 +42,12 @@ impl Ckpt for Device {
             Self::Binder(n) => (10, *n),
             #[cfg(feature = "binder")]
             Self::BinderControl(n) => (11, *n),
+            #[cfg(feature = "drm")]
+            Self::DrmCard => (13, 0),
+            #[cfg(feature = "drm")]
+            Self::DrmRender => (14, 0),
+            #[cfg(feature = "drm")]
+            Self::DmaHeap => (15, 0),
         };
         tag.save(w);
         n.save(w);
@@ -65,6 +71,12 @@ impl Ckpt for Device {
             10 => Self::Binder(n),
             #[cfg(feature = "binder")]
             11 => Self::BinderControl(n),
+            #[cfg(feature = "drm")]
+            13 => Self::DrmCard,
+            #[cfg(feature = "drm")]
+            14 => Self::DrmRender,
+            #[cfg(feature = "drm")]
+            15 => Self::DmaHeap,
             _ => return Err(CkptError::new("bad device")),
         })
     }

@@ -85,6 +85,16 @@ pub enum FileKind {
     /// inode `ino`.
     #[cfg(feature = "binder")]
     Binder { id: u64, ino: Ino },
+    /// An open DRM card or render node: the device's file `id` (also its wait key), opened
+    /// through inode `ino`.
+    #[cfg(feature = "drm")]
+    Drm { id: u64, ino: Ino },
+    /// A dma-buf: a buffer's memory object (its `size` the buffer's).
+    #[cfg(feature = "drm")]
+    DmaBuf(crate::shm::MemRef),
+    /// A sync file: a fence signalled at `at`.
+    #[cfg(feature = "drm")]
+    SyncFile { at: u64 },
     /// A file of selinuxfs, or a process's attribute, that takes writes or is mapped.
     #[cfg(feature = "selinux")]
     Selinux(crate::selinux::SelFile),

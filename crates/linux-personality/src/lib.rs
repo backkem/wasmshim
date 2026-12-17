@@ -26,6 +26,8 @@ mod cgroupfs;
 mod checkpoint;
 pub mod debug;
 pub mod devices;
+#[cfg(feature = "drm")]
+mod drm;
 mod exec;
 mod fd;
 mod host;

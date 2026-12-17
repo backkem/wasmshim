@@ -217,6 +217,18 @@ impl Kernel {
         let ThreadState::Blocked(b) = t.state else {
             return;
         };
+        // A blocking DRM commit waits for its vblank whatever comes (Linux waits
+        // uninterruptibly): the signal is handled when the call has returned.
+        #[cfg(feature = "drm")]
+        if matches!(
+            b,
+            Blocker::Restart {
+                key: WaitKey::Personal(LinuxKey::DrmCommit),
+                ..
+            }
+        ) {
+            return;
+        }
         t.timed = None;
         // An interrupted `rt_sigtimedwait` is over (it is never restarted).
         let sigwait = t.sigwait.take().is_some();
@@ -232,6 +244,9 @@ impl Kernel {
                 // epoll_wait: the only calls that wait on `AnyIo`) and the calls that end in
                 // EAGAIN at a deadline (socket calls with SO_RCVTIMEO/SO_SNDTIMEO, semop).
                 let never = key == WaitKey::AnyIo || timeout_result == Some(Errno::EAGAIN.ret());
+                // `WAIT_VBLANK` ends `EINTR` whatever `SA_RESTART` says (libdrm calls it again).
+                #[cfg(feature = "drm")]
+                let never = never || key == WaitKey::Personal(LinuxKey::DrmVblank);
                 if !restart || sigwait || never {
                     t.cpu.set_pc(resume_pc);
                     t.cpu.set_syscall_result(Errno::EINTR.ret());
@@ -259,6 +274,8 @@ impl Kernel {
             #[cfg(feature = "binder")]
             self.binder_wait_ended(key, tid);
             self.fifo_wait_ended(key, tid);
+            #[cfg(feature = "drm")]
+            self.drm_wait_ended(key, tid);
         }
         self.make_runnable(tid);
     }

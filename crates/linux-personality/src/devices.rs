@@ -161,7 +161,8 @@ pub struct FbMode {
 /// row-major without padding: `pixels.len() == width * height * 4`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FbFrame {
-    /// `/dev/fb<index>`.
+    /// The display's number: displays count from 0 in the order they were attached, framebuffers
+    /// and the DRM display alike. With framebuffers only, `/dev/fb<index>`.
     pub index: u32,
     /// The vblank's virtual time (ns).
     pub at: u64,
@@ -175,6 +176,8 @@ pub struct FbFrame {
 #[derive(Debug)]
 pub(crate) struct Framebuffer {
     pub(crate) id: u64,
+    /// Its display number ([`FbFrame::index`]).
+    pub(crate) display: u32,
     pub(crate) mode: FbMode,
     /// Bytes per row (`line_length`).
     pub(crate) stride: u32,
@@ -317,6 +320,8 @@ impl Kernel {
             (136, n) if self.ptys.contains_key(&n) => Device::Pts(n),
             (29, n) if (n as usize) < self.fbs.len() => Device::Fb(n),
             (241, n) if (n as usize) < self.hid.len() => Device::HidRaw(n),
+            #[cfg(feature = "drm")]
+            (m, n) if self.drm_char_device(m, n).is_some() => return self.drm_char_device(m, n),
             _ => return None,
         })
     }
@@ -464,6 +469,7 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let n = self.fbs.len() as u32;
+        let display = self.displays();
         let stride = mode.width * 4;
         let bytes = u64::from(stride) * u64::from(mode.height);
         let size = bytes.div_ceil(4096) * 4096;
@@ -473,6 +479,7 @@ impl Kernel {
             .add_device(format!("fb{n}").as_bytes(), Device::Fb(n), 0o660);
         self.fbs.push(Framebuffer {
             id,
+            display,
             mode,
             stride,
             size,
@@ -502,19 +509,43 @@ impl Kernel {
     /// screens do not, such as a machine restored from a checkpoint: vblanks only
     /// send the rows that change, so it presents these once. Takes nothing and changes nothing.
     pub fn fb_screens(&self, now: u64) -> Vec<FbFrame> {
-        self.fbs
-            .iter()
-            .enumerate()
-            .filter(|(_, fb)| !fb.blank)
-            .map(|(index, fb)| FbFrame {
-                index: index as u32,
-                at: now,
-                vblank: fb.next.saturating_sub(1),
-                y: 0,
-                height: fb.mode.height,
-                pixels: fb.shown.clone(),
-            })
-            .collect()
+        let screens = self.fbs.iter().filter(|fb| !fb.blank).map(|fb| FbFrame {
+            index: fb.display,
+            at: now,
+            vblank: fb.next.saturating_sub(1),
+            y: 0,
+            height: fb.mode.height,
+            pixels: fb.shown.clone(),
+        });
+        #[cfg(feature = "drm")]
+        let screens = screens.chain(self.drm_screen(now));
+        let mut screens: Vec<FbFrame> = screens.collect();
+        screens.sort_by_key(|f| f.index);
+        screens
+    }
+
+    /// How many displays are attached: the next one's number.
+    pub(crate) fn displays(&self) -> u32 {
+        let n = self.fbs.len() as u32;
+        #[cfg(feature = "drm")]
+        let n = n + u32::from(self.drm.is_some());
+        n
+    }
+
+    /// Whether the DRM display is attached.
+    pub(crate) fn drm_attached(&self) -> bool {
+        #[cfg(feature = "drm")]
+        return self.drm.is_some();
+        #[cfg(not(feature = "drm"))]
+        false
+    }
+
+    /// The DRM display's next vblank that shows something new (a kernel deadline).
+    pub(crate) fn next_display(&self) -> Option<u64> {
+        #[cfg(feature = "drm")]
+        return self.next_drm();
+        #[cfg(not(feature = "drm"))]
+        None
     }
 
     /// The earliest next vblank (a kernel deadline while a framebuffer is attached).
@@ -525,7 +556,7 @@ impl Kernel {
     /// Takes frames for every vblank due at `now` (one frame per framebuffer however many
     /// vblanks passed: a busy machine misses vblanks, as a real one would drop frames).
     pub(crate) fn expire_vblanks(&mut self, now: u64) {
-        for (index, fb) in self.fbs.iter_mut().enumerate() {
+        for fb in self.fbs.iter_mut() {
             let due = fb.vblank_time(fb.next);
             if due > now {
                 continue;
@@ -578,7 +609,7 @@ impl Kernel {
             }
             let span = first * row..(last + 1) * row;
             self.fb_frames.push(FbFrame {
-                index: index as u32,
+                index: fb.display,
                 at: due,
                 vblank: k - 1,
                 y: first as u32,
