@@ -263,5 +263,5 @@ here, answers the same in all but the lines this note names as different:
   the values it takes, and 1 kept once written;
 - record locks on two descriptors of maps and of eventfds, on the same range.
 
-What it could not check, because Linux runs or attaches the program, are the attaches, a test run
-and the raw tracepoint.
+Where Linux takes a program (a cgroup attach, `SO_ATTACH_BPF`, a raw tracepoint, a test run), this
+kernel refuses, as above.
