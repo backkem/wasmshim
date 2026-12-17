@@ -185,10 +185,10 @@ fn with_nul(mut c: Vec<u8>) -> Vec<u8> {
     c
 }
 
-/// The bit of permission `name` of `class` (named by this kernel; never missing).
 /// The policy capability `nnp_nosuid_transition` (its number in a policy's capabilities).
 const POLICYCAP_NNP_NOSUID_TRANSITION: u32 = 5;
 
+/// The bit of permission `name` of `class` (named by this kernel; never missing).
 fn bit(class: Class, name: &str) -> u32 {
     class.bit(name).unwrap_or(0)
 }
@@ -407,10 +407,32 @@ impl Kernel {
 
     // ---- exec ----
 
+    /// Whether the policy lets a program of a `nosuid` mount move a task from `old` to `new`.
+    fn sel_nosuid_transition(
+        &mut self,
+        tid: Option<Tid>,
+        old: u32,
+        new: u32,
+        host: &mut dyn Host,
+    ) -> bool {
+        self.selinux
+            .server
+            .policycap(POLICYCAP_NNP_NOSUID_TRANSITION)
+            && self
+                .sel_check(
+                    tid,
+                    (old, new),
+                    Class::Process2,
+                    bit(Class::Process2, "nosuid_transition"),
+                    "",
+                    host,
+                )
+                .is_ok()
+    }
+
     /// The checks of an `exec` of the file `ino` (`selinux_bprm_creds_for_exec`), before
-    /// anything of the process changes. From a `nosuid` mount, a change of domain needs the
-    /// policy capability `nnp_nosuid_transition` and `process2:nosuid_transition` (`EACCES`
-    /// otherwise; a bounded type is not an exception here).
+    /// anything of the process changes. A bounded type is no exception to the rule of a
+    /// `nosuid` mount here.
     pub(crate) fn sel_exec_check(
         &mut self,
         tid: Option<Tid>,
@@ -422,13 +444,24 @@ impl Kernel {
         let t = self.sel_task(pid);
         let old = t.sid;
         let file = self.sel_inode_sid(ino);
-        let new = if t.exec != 0 {
+        let asked = t.exec != 0;
+        let mut new = if asked {
             t.exec
         } else {
             self.selinux
                 .server
                 .compute_sid(old, file, Class::Process, Kind::Transition, None)?
         };
+        // From a `nosuid` mount, a change of domain needs the policy capability
+        // `nnp_nosuid_transition` and `process2:nosuid_transition`. Without them a domain the
+        // task asked for is `EACCES`; the policy's own transition falls back to the old
+        // domain, and the program runs as one without a transition.
+        if nosuid && new != old && !self.sel_nosuid_transition(tid, old, new, host) {
+            if asked {
+                return Err(Errno::EACCES);
+            }
+            new = old;
+        }
         let fields = self.sel_file_fields(ino);
         if new == old {
             let perm = bit(Class::File, "execute_no_trans");
@@ -439,18 +472,6 @@ impl Kernel {
                 secure: false,
                 siginh: true,
             });
-        }
-        if nosuid {
-            if !self
-                .selinux
-                .server
-                .policycap(POLICYCAP_NNP_NOSUID_TRANSITION)
-            {
-                return Err(Errno::EACCES);
-            }
-            let perm = bit(Class::Process2, "nosuid_transition");
-            self.sel_check(tid, (old, new), Class::Process2, perm, "", host)
-                .map_err(|_| Errno::EACCES)?;
         }
         let transition = bit(Class::Process, "transition");
         self.sel_check(tid, (old, new), Class::Process, transition, "", host)?;

@@ -91,9 +91,11 @@ The new context is the `exec` attribute, or else the policy's transition from th
 label: the first file, so a script's rather than its interpreter's. Then:
 
 - If the context stays, `exec` asks `file:execute_no_trans`.
-- Otherwise, from a `nosuid` mount, the change needs the policy capability
-  `nnp_nosuid_transition` and `process2:nosuid_transition`: without either the `exec` is
-  `EACCES` (a new domain bounded by the old is no exception here, as it is on Linux).
+- From a `nosuid` mount, a change needs the policy capability `nnp_nosuid_transition` and
+  `process2:nosuid_transition`. Without either, a domain the task asked for (its `exec`
+  attribute) is `EACCES`, and the policy's own transition falls back to the old domain, the
+  `exec` going on as one without a transition. A new domain bounded by the old is no
+  exception here, as it is on Linux.
 - Then it asks `process:transition` and `file:entrypoint`, then `process:noatsecure`,
   `process:siginh` and `process:rlimitinh`. These three are logged as any check is (a policy's
   `dontaudit` is what quiets them), and their refusal changes what passes rather than
