@@ -28,7 +28,6 @@ const EBUSY: i64 = -(Errno::EBUSY.0 as i64);
 const EINVAL: i64 = -(Errno::EINVAL.0 as i64);
 const ESRCH: i64 = -(Errno::ESRCH.0 as i64);
 const EAGAIN: i64 = -(Errno::EAGAIN.0 as i64);
-const EACCES: i64 = -(Errno::EACCES.0 as i64);
 const ENODEV: i64 = -(Errno::ENODEV.0 as i64);
 const ERANGE: i64 = -(Errno::ERANGE.0 as i64);
 
@@ -265,9 +264,21 @@ fn processes_move_and_start_in_their_makers_group() {
             assert_eq!(write(g, &format!("{a}/cgroup.procs"), text), want, "{text}");
         }
         assert_eq!(write(g, &format!("{a}/cgroup.kill"), "2"), ERANGE);
-        // Files that take no write are not opened for one; cgroup.kill is not opened to read.
-        assert_eq!(g.open(&format!("{a}/cgroup.events"), O_WRONLY), EACCES);
-        assert_eq!(g.open(&format!("{a}/cgroup.kill"), O_RDONLY), EACCES);
+        // Every file opens for reading and writing; what a file has no use for is EINVAL
+        // (Linux 6.12: cgroup.kill read, cgroup.events opened for writing).
+        let fd = g.open(&format!("{a}/cgroup.kill"), O_RDONLY);
+        assert!(fd >= 0, "{fd}");
+        let buf = g.alloc(16);
+        assert_eq!(g.read(fd, buf, 16), EINVAL);
+        g.close(fd);
+        let fd = g.open(&format!("{a}/cgroup.events"), O_WRONLY);
+        assert!(fd >= 0, "{fd}");
+        let p = g.put(b"1");
+        assert_eq!(g.write(fd, p, 1), EINVAL);
+        g.close(fd);
+        // A write of no bytes is 0 and changes nothing.
+        assert_eq!(write(g, &format!("{a}/cgroup.procs"), ""), 0);
+        assert_eq!(write(g, &format!("{a}/cgroup.kill"), ""), 0);
         g.exit(0);
     });
 }

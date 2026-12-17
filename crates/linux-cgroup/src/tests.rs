@@ -62,14 +62,8 @@ fn check(h: &Hierarchy) {
             assert_eq!(h.groups[c].parent, Some(id));
             assert_eq!(&h.groups[c].name, name);
         }
-        // Controllers come from the parent; no internal process below the root.
+        // Controllers come from the parent.
         assert_eq!(g.subtree_control & !h.controllers(id), 0);
-        if g.parent.is_some() && g.subtree_control != 0 {
-            assert!(
-                g.procs.is_empty(),
-                "a process in {id:?}, which enables controllers"
-            );
-        }
         if h.has_pids(id) {
             assert!(g.pids_peak >= g.subtree_tasks, "the peak of {id:?}");
             assert!(g.pids_events_local_max <= g.pids_events_max);
@@ -166,16 +160,12 @@ fn step(h: &mut Hierarchy, r: &mut Rng, next_id: &mut u32) {
             let fit = fits(h, g);
             let local = local_events(h);
             let got = h.new_process(id, g);
-            if h.may_hold_procs(g).is_ok() {
-                assert_eq!(got.is_ok(), fit, "pids.max decides a new process");
-                if got.is_ok() {
-                    *next_id += 1;
-                } else {
-                    assert_eq!(got, Err(Errno::EAGAIN));
-                    assert_eq!(local_events(h), local + 1, "one group's limit refused it");
-                }
+            assert_eq!(got.is_ok(), fit, "pids.max decides a new process");
+            if got.is_ok() {
+                *next_id += 1;
             } else {
-                assert_eq!(got, Err(Errno::EBUSY));
+                assert_eq!(got, Err(Errno::EAGAIN));
+                assert_eq!(local_events(h), local + 1, "one group's limit refused it");
             }
         }
         5 => {
@@ -417,8 +407,23 @@ fn files_read_as_linux_writes_them() {
     assert_eq!(text(&h, a, File::Type), "domain\n");
     assert_eq!(
         text(&h, GroupId::ROOT, File::Stat),
-        "nr_descendants 2\nnr_dying_descendants 0\n"
+        "nr_descendants 2\nnr_subsys_pids 1\nnr_dying_descendants 0\nnr_dying_subsys_pids 0\n"
     );
+    h.write(GroupId::ROOT, File::SubtreeControl, b"+pids")
+        .unwrap();
+    h.write(a, File::SubtreeControl, b"+pids").unwrap();
+    // Each group with the controller counts, the root always (Linux 6.12, since 6.11).
+    assert_eq!(
+        text(&h, GroupId::ROOT, File::Stat),
+        "nr_descendants 2\nnr_subsys_pids 3\nnr_dying_descendants 0\nnr_dying_subsys_pids 0\n"
+    );
+    assert_eq!(
+        text(&h, a, File::Stat),
+        "nr_descendants 1\nnr_subsys_pids 2\nnr_dying_descendants 0\nnr_dying_subsys_pids 0\n"
+    );
+    h.write(a, File::SubtreeControl, b"-pids").unwrap();
+    h.write(GroupId::ROOT, File::SubtreeControl, b"-pids")
+        .unwrap();
     assert_eq!(h.read(a, File::Kill), Err(Errno::EINVAL));
     h.write(GroupId::ROOT, File::SubtreeControl, b"+pids")
         .unwrap();
@@ -469,30 +474,31 @@ fn subtree_control_takes_pids_alone() {
     );
     h.write(b, File::SubtreeControl, b"-pids").unwrap();
     h.write(a, File::SubtreeControl, b"-pids").unwrap();
-    // A group with a process enables nothing; the root may.
+    // `pids` is a threaded controller: a group with a process gives it out (Linux 6.12).
     h.new_process(1, a).unwrap();
-    assert_eq!(
-        h.write(a, File::SubtreeControl, b"+pids"),
-        Err(Errno::EBUSY)
-    );
+    h.write(a, File::SubtreeControl, b"+pids").unwrap();
     h.new_process(2, r).unwrap();
     h.write(r, File::SubtreeControl, b"-pids +pids").unwrap();
 }
 
 #[test]
-fn no_process_where_controllers_are_given_out() {
+fn processes_where_pids_is_given_out() {
+    // "No internal processes" binds domain controllers alone; `pids` is threaded, so a group
+    // that gives it out still takes processes (Linux 6.12).
     let mut h = Hierarchy::new();
     let a = h.mkdir(GroupId::ROOT, b"a").unwrap();
     let b = h.mkdir(a, b"b").unwrap();
     h.write(GroupId::ROOT, File::SubtreeControl, b"+pids")
         .unwrap();
     h.write(a, File::SubtreeControl, b"+pids").unwrap();
-    assert_eq!(h.new_process(1, a), Err(Errno::EBUSY));
-    h.new_process(1, b).unwrap();
-    assert_eq!(h.attach(1, a), Err(Errno::EBUSY));
-    h.new_process(2, GroupId::ROOT).unwrap();
-    h.attach(2, b).unwrap();
-    h.attach(2, GroupId::ROOT).unwrap();
+    h.new_process(1, a).unwrap();
+    h.new_process(2, b).unwrap();
+    h.attach(2, a).unwrap();
+    h.attach(1, b).unwrap();
+    assert_eq!(text(&h, a, File::Procs), "2\n");
+    h.take_changes();
+    let back = Hierarchy::decode(&h.encode()).unwrap();
+    assert_eq!(back, h);
 }
 
 #[test]
@@ -526,7 +532,8 @@ fn pids_max_refuses_past_it_and_counts() {
     assert_eq!(text(&h, b, File::PidsEvents), "max 1\n");
     assert_eq!(text(&h, a, File::PidsEvents), "max 3\n");
     assert_eq!(text(&h, a, File::PidsEventsLocal), "max 2\n");
-    assert_eq!(text(&h, b, File::PidsPeak), "2\n");
+    // The refusals by `a`'s limit raised `b`'s peak; its own limit refused before it.
+    assert_eq!(text(&h, b, File::PidsPeak), "3\n");
     h.take_changes();
     // A move is never refused: the count may stand above the limit.
     h.new_process(5, GroupId::ROOT).unwrap();
@@ -542,24 +549,21 @@ fn pids_max_refuses_past_it_and_counts() {
     assert_eq!(text(&h, b, File::PidsMax), "8\n");
     h.write(b, File::PidsMax, b"max").unwrap();
     assert_eq!(text(&h, b, File::PidsMax), "max\n");
-    for bad in [
-        &b"-1"[..],
-        b"",
-        b"1x",
-        b"MAX",
-        b"4194305",
-        b"99999999999999999999x",
-    ] {
+    for bad in [&b"-1"[..], b"\n", b"1x", b"MAX", b"4194305"] {
         assert_eq!(
             h.write(b, File::PidsMax, bad),
             Err(Errno::EINVAL),
             "{bad:?}"
         );
     }
-    assert_eq!(
-        h.write(b, File::PidsMax, b"99999999999999999999"),
-        Err(Errno::ERANGE)
-    );
+    // The overflow is found before what follows the digits (Linux 6.12).
+    for big in [&b"99999999999999999999"[..], b"99999999999999999999x"] {
+        assert_eq!(
+            h.write(b, File::PidsMax, big),
+            Err(Errno::ERANGE),
+            "{big:?}"
+        );
+    }
     h.write(b, File::PidsMax, b"4194304").unwrap();
     // `a` gives pids to `b`, so the root cannot take it away; `a` can, processes or not.
     assert_eq!(
@@ -612,7 +616,7 @@ fn writes_to_procs_and_threads_are_commands() {
         h.write(a, File::Threads, b"7"),
         Ok(Command::AttachThread(7))
     );
-    for bad in [&b""[..], b"x", b"-1", b"4294967296", b"2147483648", b"1 2"] {
+    for bad in [&b"x"[..], b"-1", b"4294967296", b"2147483648", b"1 2"] {
         assert_eq!(h.write(a, File::Procs, bad), Err(Errno::EINVAL), "{bad:?}");
     }
     h.new_process(1, a).unwrap();
@@ -775,20 +779,13 @@ fn numbers_are_read_as_kstrtoll_reads_them() {
     assert_eq!(kstrtoll(b"-5"), Ok(-5));
     assert_eq!(kstrtoll(b"9223372036854775807"), Ok(i64::MAX));
     assert_eq!(kstrtoll(b"-9223372036854775808"), Ok(i64::MIN));
-    for bad in [
-        &b""[..],
-        b"-",
-        b"0x",
-        b"08",
-        b"1 ",
-        b" 1",
-        b"1e3",
-        b"99999999999999999999x",
-    ] {
+    for bad in [&b""[..], b"-", b"0x", b"08", b"1 ", b" 1", b"1e3"] {
         assert_eq!(kstrtoll(bad), Err(Errno::EINVAL), "{bad:?}");
     }
     for big in [
         &b"9223372036854775808"[..],
+        b"99999999999999999999x",
+        b"99999999999999999999x9",
         b"-9223372036854775809",
         b"0x8000000000000000",
     ] {
@@ -865,4 +862,69 @@ fn ids_and_files_have_numbers_that_name_them_again() {
     let gone = GroupId::from_raw(a.raw() + 1);
     assert!(!h.exists(gone));
     assert_eq!(h.read(gone, File::Procs), Err(Errno::ENOENT));
+}
+
+#[test]
+fn a_refused_task_counts_in_the_peaks_below_the_limit() {
+    // Linux charges from the task's group up and stops at the limit that refuses it: the
+    // groups below that limit saw the task in their peak (Linux 6.12: b's peak 3, a's 2).
+    let mut h = Hierarchy::new();
+    h.write(GroupId::ROOT, File::SubtreeControl, b"+pids")
+        .unwrap();
+    let a = h.mkdir(GroupId::ROOT, b"a").unwrap();
+    h.write(a, File::SubtreeControl, b"+pids").unwrap();
+    let b = h.mkdir(a, b"b").unwrap();
+    h.write(a, File::PidsMax, b"2").unwrap();
+    h.new_process(1, b).unwrap();
+    h.new_thread(2, 1).unwrap();
+    assert_eq!(h.new_process(3, b), Err(Errno::EAGAIN));
+    assert_eq!(text(&h, b, File::PidsPeak), "3\n");
+    assert_eq!(text(&h, a, File::PidsPeak), "2\n");
+    assert_eq!(text(&h, b, File::PidsCurrent), "2\n");
+    assert_eq!(h.new_thread(3, 1), Err(Errno::EAGAIN));
+    assert_eq!(text(&h, b, File::PidsPeak), "3\n");
+}
+
+#[test]
+fn a_write_of_no_bytes_changes_nothing() {
+    // Linux 6.12 answered 0 for an empty write to cgroup.procs, cgroup.kill and pids.max.
+    let mut h = Hierarchy::new();
+    h.write(GroupId::ROOT, File::SubtreeControl, b"+pids")
+        .unwrap();
+    let a = h.mkdir(GroupId::ROOT, b"a").unwrap();
+    h.write(a, File::PidsMax, b"8").unwrap();
+    let before = h.encode();
+    for f in [
+        File::Procs,
+        File::Threads,
+        File::Kill,
+        File::PidsMax,
+        File::SubtreeControl,
+    ] {
+        assert_eq!(h.write(a, f, b""), Ok(Command::Done), "{f:?}");
+    }
+    assert_eq!(h.encode(), before);
+    assert_eq!(h.write(GroupId::ROOT, File::Kill, b""), Err(Errno::ENOENT));
+}
+
+#[test]
+fn an_owner_on_every_file_round_trips() {
+    let mut h = Hierarchy::new();
+    h.write(GroupId::ROOT, File::SubtreeControl, b"+pids")
+        .unwrap();
+    let a = h.mkdir(GroupId::ROOT, b"a").unwrap();
+    let meta = Meta {
+        uid: 1000,
+        gid: 1000,
+        mode: 0o600,
+        label: None,
+    };
+    h.set_meta(a, None, meta.clone()).unwrap();
+    for f in FILES {
+        h.set_meta(a, Some(f), meta.clone()).unwrap();
+    }
+    let bytes = h.encode();
+    let back = Hierarchy::decode(&bytes).unwrap();
+    assert_eq!(back, h);
+    assert_eq!(back.encode(), bytes);
 }

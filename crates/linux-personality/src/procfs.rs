@@ -135,12 +135,14 @@ impl Kernel {
     }
 
     /// Whether `tid` may open generated file `ctl` with access `acc` (`O_ACCMODE`): any file
-    /// for reading, a setting for writing as root, a cgroup interface file as it is read and
-    /// written. `EACCES` else.
+    /// for reading, a setting for writing as root, a cgroup interface file for either. `EACCES` else.
     pub(crate) fn ctl_may_open(&self, tid: Tid, ctl: Option<Ctl>, acc: u64) -> Result<(), Errno> {
         use wasmshim_linux_abi::consts::open::O_RDONLY;
         match ctl {
-            Some(Ctl::Cgroup { file, .. }) => Self::cgroup_may_open(file, acc),
+            // cgroup gives every interface file a read and a write, which answer EINVAL for a
+            // file without that use (Linux 6.12: cgroup.kill opened to read, cgroup.events to
+            // write). Modes are not enforced here, as for every file.
+            Some(Ctl::Cgroup { .. }) => Ok(()),
             _ if acc == O_RDONLY => Ok(()),
             Some(Ctl::MountMax) if self.creds(tid).euid == 0 => Ok(()),
             _ => Err(Errno::EACCES),

@@ -46,16 +46,16 @@ count not moved, a number read as the wrong width) each fail a law or an example
   `EEXIST`. The name of a file the group does not have (`pids.max` where the parent does not
   enable `pids`) makes a group; enabling `pids` there afterwards is then `EEXIST`, as the group's
   file and the child would have one name. A thread's id is never another process's id; an empty name or one with `/`, a newline or a zero byte is
-  `EINVAL`; past 255 bytes `ENAMETOOLONG`.
+  `EINVAL`; past 255 bytes `ENAMETOOLONG` (Linux takes a longer name: below).
 - `rmdir` of the root, of a group with children and of a group holding a task is `EBUSY`. Ids are
   never given again within a hierarchy.
 - Every group is a domain group: a thread is in its process's group. `cgroup.type` reads
   `domain`; writing `threaded` is `EOPNOTSUPP`, anything else `EINVAL`. `cgroup.threads` lists the
   group's threads; writing a thread of a process in the group does nothing, of a process
   elsewhere `EOPNOTSUPP`.
-- "No internal processes": a group other than the root that enables a controller for its
-  children holds no process. A process put there (`new_process`, `attach`) is `EBUSY`, and so is
-  enabling a controller in a group that holds one.
+- No rule of "no internal processes": it binds the domain controllers (`memory`, `io`), and
+  `pids` is a threaded one, so a group that gives `pids` to its children still holds processes,
+  and a group that holds one may give it (as Linux 6.12 did).
 - The root has no `cgroup.events`, `cgroup.type`, `cgroup.kill` or controller files.
 
 ## The files
@@ -64,20 +64,22 @@ count not moved, a number read as the wrong width) each fail a law or an example
 |---|---|---|
 | `cgroup.procs` | the group's processes, one per line, ascending | a pid, an `int` (`kstrtoint`'s forms; 0 the writer): `Attach`; anything else, a negative number or one past 2^31-1 `EINVAL` |
 | `cgroup.threads` | the group's threads, ascending | a tid: `AttachThread` |
-| `cgroup.controllers` | `pids` where the parent enables it (always at the root) | refused |
+| `cgroup.controllers` | `pids` where the parent enables it (always at the root) | `EINVAL` |
 | `cgroup.subtree_control` | the controllers enabled for the children | `+pids`, `-pids`, separated by spaces |
-| `cgroup.events` | `populated 0` or `1`, `frozen 0` | refused |
-| `cgroup.type` | `domain` | refused (above) |
-| `cgroup.kill` | not readable | `1`: `Kill`; another number, one past an `int` among them, `ERANGE`; else `EINVAL` |
-| `cgroup.stat` | `nr_descendants`, `nr_dying_descendants 0` | refused |
-| `pids.max` | `max` or the limit | `max` or 0 to 4194304; a number past 64 bits `ERANGE`, another out of range `EINVAL` |
-| `pids.current` | the subtree's tasks | refused |
-| `pids.peak` | the most tasks the subtree has held since `pids` was enabled for it | refused |
-| `pids.events` | `max <n>`, the refusals in the subtree: made by this group's limit or one below it | refused |
-| `pids.events.local` | `max <n>`, the refusals this group's own limit made | refused |
+| `cgroup.events` | `populated 0` or `1`, `frozen 0` | `EINVAL` |
+| `cgroup.type` | `domain` | `EINVAL` (above) |
+| `cgroup.kill` | `EINVAL` | `1`: `Kill`; another number, one past an `int` among them, `ERANGE`; else `EINVAL` |
+| `cgroup.stat` | `nr_descendants`; `nr_subsys_pids`, the groups of the subtree with `pids` (the root always has it); `nr_dying_descendants 0`; `nr_dying_subsys_pids 0` (the form of Linux 6.11 and later) | `EINVAL` |
+| `pids.max` | `max` or the limit | `max` or 0 to 4194304; a number past 64 bits `ERANGE` (whatever follows its digits), another out of range `EINVAL` |
+| `pids.current` | the subtree's tasks | `EINVAL` |
+| `pids.peak` | the most tasks the subtree has held since `pids` was enabled for it, a refused one among them (below) | `EINVAL` |
+| `pids.events` | `max <n>`, the refusals in the subtree: made by this group's limit or one below it | `EINVAL` |
+| `pids.events.local` | `max <n>`, the refusals this group's own limit made | `EINVAL` |
 
-A write past 4096 bytes is `E2BIG`. White space around a write is dropped. The files a group
-does not have are `ENOENT`.
+A write past 4096 bytes is `E2BIG`; a write of no bytes is taken (0) and changes nothing. White
+space around a write is dropped. The files a group does not have are `ENOENT`. A number is read
+as `kstrtoll` reads it: its digits, then its size (`ERANGE`), then what follows them (`EINVAL`),
+so `99999999999999999999x` is `ERANGE` and `1x` `EINVAL`.
 
 `cgroup.subtree_control` takes the whole write or none of it. A word without `+` or `-`, or a
 controller other than `pids` (`memory`, `cpu`, `io`, `cpuset` and every other name) is
@@ -87,7 +89,7 @@ is turned on or off for a group's children, their `pids.max`, `pids.peak` and bo
 
 `pids.max` is kept when a task is made, never when one is moved: as on Linux, `attach` can put a
 subtree over its limit, and a limit can be set below the count. A refused `fork` or `clone` is
-`EAGAIN`, counted in the `pids.events.local` of the group whose limit refused it and in the `pids.events` of that group and of every group above it that has `pids` (as Linux 6.11 and later count them by default; before, `pids.events` counted only the group's own refusals).
+`EAGAIN`, counted in the `pids.events.local` of the group whose limit refused it and in the `pids.events` of that group and of every group above it that has `pids` (as Linux 6.11 and later count them by default; before, `pids.events` counted only the group's own refusals). Linux charges a new task from its group upwards and takes the charge back at the limit that refuses it, so each group below that limit counts the refused task in its `pids.peak`, and the groups from the limit up do not.
 
 ## Events
 
@@ -118,8 +120,9 @@ shows it as the file system `cgroup2`:
   `AT_REMOVEDIR` removes one (`EBUSY` while a mount is on it); `unlink` of a group is `EISDIR`,
   of a file `EPERM`; `rmdir` of a file `ENOTDIR`. On a read-only mount each is `EROFS`. A
   `rename` in the hierarchy is refused (`EPERM`), as for any generated file here.
-- An interface file opened for writing that takes no write, or for reading that cannot be read
-  (`cgroup.kill`), is `EACCES`. A read at offset 0 gives the contents of the moment, as seq_file
+- Every interface file opens for reading and for writing, as cgroup gives each a read and a
+  write: reading `cgroup.kill` is `EINVAL`, and so is writing a file that takes no write. A read
+  at offset 0 gives the contents of the moment, as seq_file
   starts again there; a read further on goes on in what the first gave. One `write(2)` is one
   command, whatever its offset. A write's `Command` is carried out: `Attach` takes a thread's id
   for its process (0 is the writer) and is `ESRCH` for an id no thread has; `AttachThread` takes
@@ -150,10 +153,15 @@ shows it as the file system `cgroup2`:
 - **One controller.** `pids` alone; `memory`, `cpu`, `io`, `cpuset`, `hugetlb`, `rdma`, `misc`
   and the rest are not there, nor their files.
 - **No freezer** yet: `cgroup.freeze` is not there and `frozen` is always 0.
-- **No threaded groups**, so `cgroup.threads` moves nothing and `cgroup.type` stays `domain`.
-- **Not there:** `cgroup.max.depth`, `cgroup.max.descendants`, `cgroup.pressure`, the
-  `*.pressure` files, `rename` of a group, delegation's mount options (`nsdelegate`), cgroup
-  namespaces, and v1 hierarchies.
+- **No threaded groups**, so `cgroup.threads` moves nothing and `cgroup.type` stays `domain`;
+  writing `threaded` is `EOPNOTSUPP`, where Linux 6.12 took it.
+- **Not there:** `cgroup.max.depth`, `cgroup.max.descendants`, `cgroup.pressure`, `cpu.stat`
+  and `cpu.stat.local` (which Linux gives every group), the `*.pressure` files, `rename` of a
+  group, delegation's mount options (`nsdelegate`), cgroup namespaces, and v1 hierarchies.
+  `cgroup.stat` counts `pids` alone, where Linux lists every controller it was built with.
+- **A group's name is at most 255 bytes.** The walk here refuses a longer name for every file
+  system (`ENAMETOOLONG`); Linux 6.12 made a group of a 256-byte name, kernfs setting no bound of
+  its own.
 - **A directory lists its entries by name.** Linux lists a cgroup directory in its own hash order.
 - **No `pids_localevents`**, the mount option that makes `pids.events` count only the group's own refusals.
 - **No dying groups**: a removed group is gone at once, so `nr_dying_descendants` is 0.
@@ -174,7 +182,7 @@ shows it as the file system `cgroup2`:
 `encode` gives the hierarchy as bytes, canonical: one encoding for each hierarchy. `decode`
 reads them as untrusted and refuses anything no hierarchy has: a group before its parent, two
 children of one name, a name `mkdir` refuses, a controller the parent does not enable, a process
-where none may be, controller state without the controller, an owner of a file the group does
+in a group that is not there, controller state without the controller, an owner of a file the group does
 not have, a process without a thread, a thread with another process's id, a child named as a file
 its parent has, more local refusals than refusals, a peak below the count, more than 4096 groups, bytes left over. Changes not yet
 taken are not kept.
@@ -194,15 +202,27 @@ written, `0444` for those only read, `0200` for `cgroup.kill`), the order of a d
 entries, `pids.max`'s upper bound and that a move is never refused by it came from general
 knowledge of the kernel. So did the personality's side: kernfs's `ENODEV` and `POLLERR | POLLPRI` for a removed
 node, its `poll` mask and the count of events an open file keeps from its last read, seq_file
-starting again at offset 0, `EACCES` for opening a file for an access it has no operation for,
+starting again at offset 0, `EINVAL` for a read or write a file has no use for,
 the owner (the maker's file-system ids) and mode (asked less the umask) of a group made by
-`mkdir`, the root's `0555`, and the errors of `unlink` and `rmdir` in the hierarchy. None of
-this page has been checked against Linux yet.
+`mkdir`, the root's `0555`, and the errors of `unlink` and `rmdir` in the hierarchy.
 
-To check against Linux, with a probe in a group of its own: every
-`mkdir` and `rmdir` refusal above; each file's contents, mode and owner; every write in the
-table, with its error; `cgroup.subtree_control`'s whole-or-nothing and `EBUSY`s;
-`pids.max` refusing `fork` and a thread, `pids.events`, a move over the limit; `cgroup.kill`;
-`POLLPRI` on `cgroup.events` when a group empties and fills, and on `pids.events`;
-`CLONE_INTO_CGROUP`; `/proc/self/cgroup`; and, under SELinux, the labels of a group made by
-`mkdir`.
+Checked against Linux 6.12 (Debian's 6.12.111 for arm64, under QEMU), by a probe run as root in
+a group of its own and in this personality, its answers compared line by line: the `mkdir`
+refusals (`.`, `..`, a file's name, a name with a newline, a controller's file the group does or
+does not have, enabling `pids` over a child of a file's name), the `rmdir` refusals (a group with
+a child, the root); each file's mode, owner and contents; the writes of `cgroup.procs`,
+`cgroup.threads`, `cgroup.type`, `cgroup.kill` and `pids.max` with their errors, `E2BIG` past
+4096 bytes, `cgroup.subtree_control`'s forms, whole-or-nothing and `ENOENT`; `pids.max` refusing
+`fork` (`EAGAIN`) at a limit above and at the group's own, `pids.current`, `pids.events` and
+`pids.events.local`, a move over the limit; `cgroup.kill`; `poll` and `epoll` on
+`cgroup.events` (the masks before an event, after it, after a read from offset 0, after the
+group's removal, and `ENODEV` for a read and a write then); `chown` and `chmod`; and
+`/proc/self/cgroup`. These were found different and are now as Linux answered: a group that
+holds a process giving `pids` and taking a process while it does (there was an `EBUSY`); every
+file opening for reading and writing (there was `EACCES`); a write of no bytes (there was
+`EINVAL`); `ERANGE` before trailing characters; `pids.peak` counting a refused task below the
+limit; `cgroup.stat`'s per-controller lines. What still differs is under "Where it is not
+Linux's". Not checked: the root's mode, the umask in a new group's mode, the owner of a group
+made by a user other than root, a write to a file that takes none after opening it (`EINVAL`
+assumed), `select`, a poller woken while it waits, `pids.events` changes waking a poller,
+`unlink` in the hierarchy, the read-only mount, and the SELinux labels.

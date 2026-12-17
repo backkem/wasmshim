@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use wasmshim_kernel::checkpoint::{Ckpt, CkptError, Reader, Writer};
 use wasmshim_linux_abi::Errno;
-use wasmshim_linux_abi::consts::{dtype, mode, open, signal as sig};
+use wasmshim_linux_abi::consts::{dtype, mode, signal as sig};
 use wasmshim_linux_abi::structs::Stat;
 use wasmshim_linux_cgroup::{Command, File, GroupId, Hierarchy, Meta};
 
@@ -201,17 +201,6 @@ impl Kernel {
             return Err(Errno::EROFS);
         }
         Ok(Some(node))
-    }
-
-    /// The access an `open` asks of interface file `f`: kernfs refuses to open for writing a
-    /// file that takes no write, and for reading one that cannot be read (`EACCES`).
-    pub(crate) fn cgroup_may_open(f: File, acc: u64) -> Result<(), Errno> {
-        let reads = acc != open::O_WRONLY;
-        let writes = acc != open::O_RDONLY;
-        if (reads && !f.readable()) || (writes && !f.writable()) {
-            return Err(Errno::EACCES);
-        }
-        Ok(())
     }
 
     /// `poll` of an open interface file: kernfs's default mask, with `POLLERR | POLLPRI` once
