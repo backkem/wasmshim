@@ -439,6 +439,9 @@ struct Screen {
     pixels: Vec<u8>,
     height: usize,
     frames: u64,
+    /// Whether the display has shown something: frames carry only rows that changed, so a
+    /// display lit black makes none, and its picture is taken whole once, when it lights.
+    lit: bool,
     out: Option<String>,
 }
 
@@ -467,6 +470,7 @@ impl Screen {
             height,
             pixels: vec![0; width * height * 4],
             frames: 0,
+            lit: false,
             out,
         })
     }
@@ -493,6 +497,20 @@ impl Screen {
                     f.y,
                     f.y + f.height
                 ));
+            }
+        }
+        if !self.lit
+            && let Some(s) = kernel
+                .fb_screens(device_now())
+                .into_iter()
+                .find(|s| s.index == self.index)
+            && s.pixels.len() == self.pixels.len()
+        {
+            self.pixels = s.pixels;
+            self.lit = true;
+            changed = true;
+            if stats {
+                host.diag(&format!("display {}: lit at {} ns", s.index, s.at));
             }
         }
         if changed
