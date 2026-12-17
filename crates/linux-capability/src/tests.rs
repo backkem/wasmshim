@@ -234,7 +234,11 @@ fn file_capabilities_are_read_by_revision() {
     let v2 = words(0x0200_0001, &[1, 2, 3, 4]);
     assert_eq!(stored(&v2), Some(v2.clone()));
     let other = words(0x0300_0001, &[1, 2, 3, 4, 1000]);
-    assert_eq!(stored(&other), Some(other.clone()), "another root's is kept");
+    assert_eq!(
+        stored(&other),
+        Some(other.clone()),
+        "another root's is kept"
+    );
     // Root id 0 is this namespace's own root: stored as revision 2.
     assert_eq!(stored(&words(0x0300_0001, &[1, 2, 3, 4, 0])), Some(v2));
     assert_eq!(stored(&words(0x0100_0000, &[0; 2])), None);
