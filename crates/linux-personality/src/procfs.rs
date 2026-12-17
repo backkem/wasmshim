@@ -47,7 +47,6 @@ pub(crate) enum Ctl {
 }
 
 impl Ctl {
-    /// The setting generated file `key` is, if it is one.
     /// Whether a /proc file by `key` (or the path it was opened by) is a process's `mounts`
     /// or `mountinfo`, whose `poll` reports the mount table's changes (proc(5)).
     pub(crate) fn watches_mounts(key: &[u8]) -> bool {
@@ -55,6 +54,7 @@ impl Ctl {
         last == b"mounts" || last == b"mountinfo"
     }
 
+    /// The setting generated file `key` is, if it is one.
     pub(crate) fn of(key: &[u8]) -> Option<Self> {
         match key {
             b"/proc/sys/fs/mount-max" => Some(Self::MountMax),

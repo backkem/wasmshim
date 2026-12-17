@@ -246,6 +246,7 @@ impl Kernel {
             self.fifo_forget_if_unused(at.ino);
         }
     }
+
     /// Opens FIFO `at` (fifo(7)): for reading, writing, or both (`O_RDWR`, which never waits).
     /// An open for reading waits for a writer, and one for writing for a reader; with
     /// `O_NONBLOCK` the first returns at once and the second is `ENXIO` with no reader. As in
