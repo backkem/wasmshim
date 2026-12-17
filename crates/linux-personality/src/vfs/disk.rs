@@ -21,12 +21,26 @@ pub trait DiskFiles {
 
 /// The reader of one mounted file system, shared by its files.
 #[derive(Clone)]
-pub struct Disk(pub(crate) Rc<dyn DiskFiles>);
+pub struct Disk {
+    files: Rc<dyn DiskFiles>,
+    /// How many disks its reads pass through, its own included: one more than the disk its
+    /// device's file is on, if it is on one.
+    depth: u32,
+}
 
 impl Disk {
+    pub(crate) fn new(files: Rc<dyn DiskFiles>, depth: u32) -> Self {
+        Self { files, depth }
+    }
+
     /// Reads file `file` of the disk at `offset`.
     pub fn read(&self, file: u32, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
-        self.0.read(file, offset, buf)
+        self.files.read(file, offset, buf)
+    }
+
+    /// How many disks its reads pass through, its own included.
+    pub fn depth(&self) -> u32 {
+        self.depth
     }
 }
 
@@ -38,7 +52,7 @@ impl fmt::Debug for Disk {
 
 impl PartialEq for Disk {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Rc::ptr_eq(&self.files, &other.files)
     }
 }
 

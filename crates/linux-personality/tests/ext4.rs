@@ -93,6 +93,11 @@ fn image_on_loop(g: &mut Guest, image: &[u8]) -> String {
     }
     g.close(fd);
     assert_eq!(mknod(g, "/data/loop-control", S_IFCHR | 0o600, 10, 237), 0);
+    loop_on(g, "/data/e4.img")
+}
+
+/// A free loop device bound read-only to `file` (`/data/loop-control` made): its node.
+fn loop_on(g: &mut Guest, file: &str) -> String {
     let ctl = g.open("/data/loop-control", O_RDWR);
     let n = g.syscall(Sysno::ioctl, &[ctl as u64, LOOP_CTL_GET_FREE, 0]);
     assert!(n >= 0, "{n}");
@@ -100,7 +105,8 @@ fn image_on_loop(g: &mut Guest, image: &[u8]) -> String {
     let node = format!("/data/loop{n}");
     assert_eq!(mknod(g, &node, S_IFBLK | 0o600, 7, n as u64), 0);
     let dev = g.open(&node, O_RDONLY);
-    let file = g.open("/data/e4.img", O_RDONLY);
+    let file = g.open(file, O_RDONLY);
+    assert!(file >= 0, "{file}");
     assert_eq!(
         g.syscall(Sysno::ioctl, &[dev as u64, LOOP_SET_FD, file as u64]),
         0
@@ -108,6 +114,28 @@ fn image_on_loop(g: &mut Guest, image: &[u8]) -> String {
     g.close(file);
     g.close(dev);
     node
+}
+
+/// `plain1k` with `/d/blob` (inode 14) made the image itself: one extent of all its 2048
+/// blocks from block 0, and the image's size. Mounted, its `/d/blob` holds the same file system.
+fn image_in_itself() -> Vec<u8> {
+    let mut image = plain1k();
+    // The group descriptors follow the superblock's block (block 2 with 1 KiB blocks); the
+    // first one's inode table is at its offset 8.
+    let table = u32::from_le_bytes(image[2048 + 8..2048 + 12].try_into().unwrap()) as usize;
+    let inode = table * 1024 + 13 * 128;
+    let field = |at: usize| inode + at;
+    image[field(0x4)..field(0x8)].copy_from_slice(&(2048u32 * 1024).to_le_bytes());
+    image[field(0x6c)..field(0x70)].copy_from_slice(&0u32.to_le_bytes());
+    image[field(0x20)..field(0x24)].copy_from_slice(&0x8_0000u32.to_le_bytes());
+    // The extent tree's root: its header (magic, one entry of four, depth 0, a generation),
+    // then the extent (logical 0, 2048 blocks, from physical block 0).
+    let mut root = Vec::new();
+    for h in [0xf30au16, 1, 4, 0, 0, 0, 0, 0, 2048, 0, 0, 0] {
+        root.extend(h.to_le_bytes());
+    }
+    image[field(0x28)..field(0x28) + root.len()].copy_from_slice(&root);
+    image
 }
 
 /// The tree mke2fs and debugfs made reads back through the VFS: names, hard links, symbolic
@@ -254,6 +282,38 @@ fn a_bind_mount_shows_a_directory_again() {
             "/data/r/top/e",
         ] {
             assert_eq!(umount(g, m, MNT_DETACH), 0, "{m}");
+        }
+        g.exit(0);
+    });
+}
+
+/// An image whose file is an image whose file is an image, and so on: eight mount one within
+/// another and read, the ninth is `ELOOP` (each read, and the last drop, passes through all).
+#[test]
+fn images_within_images_are_bounded() {
+    let image = image_in_itself();
+    run(move |g| {
+        let mut dev = image_on_loop(g, &image);
+        for level in 1..=9 {
+            let dir = format!("/data/m{level}");
+            assert_eq!(g.mkdir(&dir, 0o755), 0);
+            let r = mount(g, &dev, &dir, "ext4", MS_RDONLY, "");
+            if level == 9 {
+                assert_eq!(r, -ELOOP);
+                break;
+            }
+            assert_eq!(r, 0, "level {level}");
+            assert_eq!(read_file(g, &format!("{dir}/a")), b"hi\n");
+            // Its file is the image again (its first blocks read; the arena holds no more).
+            let blob = format!("{dir}/d/blob");
+            assert_eq!(g.stat(&blob).1.size, image.len() as i64);
+            let fd = g.open(&blob, O_RDONLY);
+            assert_eq!(g.read_vec(fd, 4096), image[..4096]);
+            g.close(fd);
+            dev = loop_on(g, &blob);
+        }
+        for level in (1..=8).rev() {
+            assert_eq!(umount(g, &format!("/data/m{level}"), MNT_DETACH), 0);
         }
         g.exit(0);
     });

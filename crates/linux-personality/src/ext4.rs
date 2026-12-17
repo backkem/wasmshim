@@ -20,6 +20,10 @@ use crate::vfs::disk::{Disk, DiskFiles, DiskInode, DiskNode};
 use crate::vfs::mounts::{FsKind, SbId, SbOpts, flags};
 use crate::vfs::{Device, FileContents, Ino, encode_dev};
 
+/// How many file systems may be mounted one within another's file (an image on an image):
+/// past it, `ELOOP`. Ours; Linux stacks loop devices without a bound of this kind.
+const MAX_DEPTH: u32 = 8;
+
 /// A loop device's bytes as they were when it was mounted.
 struct Window {
     data: FileContents,
@@ -121,6 +125,15 @@ impl Kernel {
         // An unbound device has no bytes: no file system is found on it.
         let (file, base, size) = self.loop_window(n).ok_or(Errno::EINVAL)?;
         let data = self.vfs.file_contents(file)?;
+        // Each disk the device's file is on is one more call deep on every read (and on the
+        // last drop): a bound of ours, not Linux's.
+        let depth = match &data {
+            FileContents::Disk { disk, .. } => disk.depth().saturating_add(1),
+            _ => 1,
+        };
+        if depth > MAX_DEPTH {
+            return Err(Errno::ELOOP);
+        }
         let fs = ext4::Ext4::open(Window { data, base, size }).map_err(errno)?;
         let u = fs.usage();
         let opts = SbOpts::Ext4 {
@@ -132,7 +145,7 @@ impl Kernel {
             free_inodes: u.free_inodes,
         };
         let files = Rc::new(Files(fs));
-        let disk = Disk(files.clone());
+        let disk = Disk::new(files.clone(), depth);
         let dev = encode_dev((crate::block::LOOP_MAJOR, n));
         let (sb, root) =
             self.vfs

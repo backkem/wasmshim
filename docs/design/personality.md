@@ -160,13 +160,15 @@ VFS at once: names, hard links, symbolic links, device and FIFO nodes, owners, m
 times and extended attributes (`security.selinux` among them); each directory is read once (one
 reached twice fails the mount), and the directories together hold at most as many bytes as the
 device, so a damaged image costs at most work and memory in proportion to its size. A regular file's
-bytes stay on the device and are read at each `read` and page fault. Its files report the loop
-device's number as `st_dev`, and `statfs` gives `EXT4_SUPER_MAGIC` (0xEF53) and the superblock's
-counts in 4096-byte blocks. The device counts as open while the superblock lives: an autoclear
-device is cleared once it is unmounted and closed. Not modelled: writing, the journal (an image that
-needs recovery is refused), and a later write to the loop's file showing in the mount. A checkpoint
-is refused while it is mounted (its loop device is in use). The errors are from general knowledge of
-Linux 6.12, not checked.
+bytes stay on the device and are read at each `read` and page fault. A file system mounted from a
+file of another (an image within an image) is one more level for every read of it: at most eight
+levels, the ninth mount `ELOOP`, a bound of ours (Linux stacks loop devices without one). Its files
+report the loop device's number as `st_dev`, and `statfs` gives `EXT4_SUPER_MAGIC` (0xEF53) and the
+superblock's counts in 4096-byte blocks. The device counts as open while the superblock lives: an
+autoclear device is cleared once it is unmounted and closed. Not modelled: writing, the journal (an
+image that needs recovery is refused), and a later write to the loop's file showing in the mount. A
+checkpoint is refused while it is mounted (its loop device is in use). The errors are from general
+knowledge of Linux 6.12, not checked.
 
 ### Loop devices
 
