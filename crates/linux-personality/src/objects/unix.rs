@@ -86,6 +86,10 @@ pub(crate) struct UnixSocket {
     pub peer_gone: bool,
     /// The creating process (`SO_PEERCRED`).
     pub owner: Pid,
+    /// Its SELinux label: its maker's `sockcreate` attribute or context (0 without SELinux).
+    pub sid: u32,
+    /// Its peer's label as of connection (`SO_PEERSEC`; 0 for none).
+    pub peer_sid: u32,
     /// `IPV6_V6ONLY` (an AF_INET6 socket that does not accept IPv4).
     pub v6only: bool,
     /// An ICMP echo ("ping") socket (`SOCK_DGRAM` + `IPPROTO_ICMP[V6]`): its
@@ -132,6 +136,8 @@ impl UnixSocket {
             write_shut: false,
             peer_gone: false,
             owner,
+            sid: 0,
+            peer_sid: 0,
             v6only: false,
             icmp: false,
             last_hops: None,

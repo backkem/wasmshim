@@ -64,7 +64,8 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// cgroup hierarchy the processes whose root or mount namespace is not the first's. 16: after the
 /// boot's id the settings `vm.mmap_rnd_bits` and `kernel.kptr_restrict`, after each process's
 /// `SEM_UNDO` adjustments its `oom_score_adj` and that value's floor, and an open `oom_score_adj`
-/// file's process. One version for every build.
+/// file's process, and after each local socket's reset its label and its peer's. One version for
+/// every build.
 pub const SNAPSHOT_VERSION: u64 = 16;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
@@ -919,6 +920,7 @@ impl Saver<'_> {
             (b.rcvtimeo, b.sndtimeo, b.nodelay).save(w);
             b.opts.save(w);
             (b.reset, b.reset_pending).save(w);
+            (b.sid, b.peer_sid).save(w);
             match &b.net {
                 Some(n) => {
                     true.save(w);
@@ -1446,6 +1448,7 @@ impl Loader<'_> {
             let (rcvtimeo, sndtimeo, nodelay) = Ckpt::load(r)?;
             let opts = Ckpt::load(r)?;
             let (reset, reset_pending) = Ckpt::load(r)?;
+            let (sid, peer_sid) = Ckpt::load(r)?;
             let net = if bool::load(r)? {
                 Some(s.net_socket(r)?)
             } else {
@@ -1481,6 +1484,7 @@ impl Loader<'_> {
             (u.rcvtimeo, u.sndtimeo, u.nodelay) = (rcvtimeo, sndtimeo, nodelay);
             u.opts = opts;
             (u.reset, u.reset_pending) = (reset, reset_pending);
+            (u.sid, u.peer_sid) = (sid, peer_sid);
             u.net = net;
             let u = Rc::new(RefCell::new(u));
             if let Some(key) = reg {

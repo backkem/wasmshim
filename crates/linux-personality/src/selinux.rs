@@ -1363,6 +1363,23 @@ impl Kernel {
         }
     }
 
+    /// The label a new socket made by `tid` gets: its `sockcreate` attribute, else its context.
+    /// Linux asks the policy for a transition from that context to itself in the socket's
+    /// class; here no transition of a socket class is looked up.
+    pub(crate) fn sel_socket_sid(&self, tid: Tid) -> Sid {
+        let t = self.sel_task(self.pid_of(tid));
+        if t.sockcreate != 0 {
+            t.sockcreate
+        } else {
+            t.sid
+        }
+    }
+
+    /// The context of `sid` as the kernel hands it out: with its NUL.
+    pub(crate) fn sel_context(&self, sid: Sid) -> Vec<u8> {
+        with_nul(self.selinux.server.sid_to_context(sid))
+    }
+
     /// `removexattr(security.selinux)`: no one may remove a label once a policy is loaded.
     pub(crate) fn sel_removexattr(&self) -> Result<(), Errno> {
         if self.selinux.server.initialized() {

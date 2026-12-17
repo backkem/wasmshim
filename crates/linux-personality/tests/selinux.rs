@@ -670,6 +670,76 @@ fn a_tmpfs_made_before_the_policy_is_labelled_when_it_loads() {
     });
 }
 
+/// `getsockopt(SO_PEERSEC)` of `fd` with a buffer of `cap` bytes: the label, or the error and
+/// the length `optlen` says.
+fn peersec(g: &mut Guest, fd: i64, cap: u32) -> Result<Vec<u8>, (i64, u32)> {
+    const SOL_SOCKET: u64 = 1;
+    const SO_PEERSEC: u64 = 31;
+    let (buf, len) = (g.alloc(256), g.put(&cap.to_le_bytes()));
+    let r = g.syscall(
+        Sysno::getsockopt,
+        &[fd as u64, SOL_SOCKET, SO_PEERSEC, buf, len],
+    );
+    let n = g.u32_at(len);
+    if r < 0 {
+        Err((r, n))
+    } else {
+        Ok(g.bytes(buf, n as usize))
+    }
+}
+
+/// A connected AF_UNIX stream socket's `SO_PEERSEC` is its peer's label, with its NUL
+/// (socket(7)): a socket is labelled with its maker's context, a connection's server end with
+/// its listener's; a short buffer is `ERANGE` with the length needed. A datagram socket and an
+/// unconnected one have none (`ENOPROTOOPT`). A pair made before the policy carries the
+/// kernel's initial SID, whose context the policy gives once loaded.
+#[test]
+fn a_stream_socket_knows_its_peers_label() {
+    const AF_UNIX: u64 = 1;
+    const SOCK_STREAM: u64 = 1;
+    const SOCK_DGRAM: u64 = 2;
+    let pair = |g: &mut Guest, ty: u64| {
+        let sv = g.alloc(8);
+        assert_eq!(g.syscall(Sysno::socketpair, &[AF_UNIX, ty, 0, sv]), 0);
+        (i64::from(g.i32_at(sv)), i64::from(g.i32_at(sv + 4)))
+    };
+    let addr = |g: &mut Guest| {
+        let mut a = vec![0u8; 110];
+        a[..2].copy_from_slice(&1u16.to_le_bytes());
+        a[2..9].copy_from_slice(b"/data/l");
+        (g.put(&a), 10u64)
+    };
+    run(move |g| {
+        let (early, _) = pair(g, SOCK_STREAM);
+        assert_eq!(peersec(g, early, 256), Ok(b"kernel\0".to_vec()));
+        loaded(g);
+        assert_eq!(peersec(g, early, 256), Ok(b"u:r:kernel:s0\0".to_vec()));
+        let (a, b) = pair(g, SOCK_STREAM);
+        assert_eq!(peersec(g, b, 256), Ok(b"u:r:kernel:s0\0".to_vec()));
+        assert_eq!(peersec(g, a, 4), Err((-ERANGE, 14)));
+        let (d, _) = pair(g, SOCK_DGRAM);
+        assert_eq!(peersec(g, d, 256), Err((-ENOPROTOOPT, 256)));
+        let lone = g.syscall(Sysno::socket, &[AF_UNIX, SOCK_STREAM, 0]);
+        assert_eq!(peersec(g, lone, 256), Err((-ENOPROTOOPT, 256)));
+        let (sa, len) = addr(g);
+        assert_eq!(g.syscall(Sysno::bind, &[lone as u64, sa, len]), 0);
+        assert_eq!(g.syscall(Sysno::listen, &[lone as u64, 1]), 0);
+        let child = g.fork(move |c| {
+            assert_eq!(put(c, "/proc/self/attr/current", b"u:r:sm:s0"), 9);
+            let s = c.syscall(Sysno::socket, &[AF_UNIX, SOCK_STREAM, 0]);
+            let (sa, len) = addr(c);
+            assert_eq!(c.syscall(Sysno::connect, &[s as u64, sa, len]), 0);
+            assert_eq!(peersec(c, s, 256), Ok(b"u:r:kernel:s0\0".to_vec()));
+            c.exit(0);
+        });
+        let conn = g.syscall(Sysno::accept4, &[lone as u64, 0, 0, 0]);
+        assert!(conn >= 0, "{conn}");
+        assert_eq!(peersec(g, conn, 256), Ok(b"u:r:sm:s0\0".to_vec()));
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        g.exit(0);
+    });
+}
+
 #[test]
 fn generated_files_are_labelled_by_genfscon() {
     run(|g| {

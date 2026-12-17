@@ -143,6 +143,17 @@ Once a policy is loaded:
 Before a policy, the attribute is stored and read as it is, as Linux reads it from the file
 system then.
 
+### Sockets
+
+An AF_UNIX socket is labelled as it is made: its maker's `sockcreate` attribute, or else its
+maker's context. A pair's ends know each other's label; at a connection the server's end takes its
+listener's label, and each end knows the other's. `getsockopt(SO_PEERSEC)` of a connected stream
+or seqpacket socket answers its peer's label with its NUL (socket(7)), `ERANGE` with the length it
+needs in `optlen` for a shorter buffer; a datagram socket, one not connected, an AF_INET or
+AF_INET6 socket and a machine without the feature answer `ENOPROTOOPT`. A socket made before a
+policy has the kernel's initial SID, whose context the policy gives once it is loaded. A checkpoint
+keeps both labels.
+
 ### binder
 
 With `binder` as well, each process of the driver (each open of a device) has its opener's SID,
@@ -232,6 +243,8 @@ The crate states these as laws:
   - the policy's `fs_use` lines are consulted only for labelling by transition (above); a file
     system of another behaviour keeps its labels in its files' attributes (`fs_use_xattr`);
   - the `context=` mount options are not modelled;
+  - a socket's label is not looked up as the policy's transition from its maker's context in
+    the socket's class, and no check of a socket is made;
   - a binderfs file's label is looked up by its path each time it is asked, not given once
     at its making.
 - **Generated files**: every file under `/proc/<pid>` is labelled with the process's context,
@@ -312,6 +325,9 @@ document or a running kernel:
   are audited (from a policy's own `dontaudit` lines for them);
 - the labels of new files: `fscreate` before the transition, devpts's transition from its
   `fs_use` context, a `/proc/<pid>` labelled by its process;
+- the value of `SO_PEERSEC` (31), that its length counts the NUL, that the server's end of a
+  connection takes its listener's label (Linux takes the level of the connecting socket's), and
+  that before a policy a socket's label reads as `kernel`;
 - that a file system set up before the policy is labelled when it loads (the SELinux Notebook
   says what a file system's labelling behaviour is; the order of the work, the kernel's context
   as the maker of what was there before, and a root mounted after taking its mounter's

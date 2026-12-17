@@ -86,6 +86,8 @@ const SO_SNDTIMEO: u64 = 21;
 const SO_RCVTIMEO_NEW: u64 = 66;
 const SO_SNDTIMEO_NEW: u64 = 67;
 const SO_PEERCRED: u64 = 17;
+/// `SO_PEERSEC` (socket(7); the value from knowledge, unchecked).
+const SO_PEERSEC: u64 = 31;
 const SO_ACCEPTCONN: u64 = 30;
 const SO_PROTOCOL: u64 = 38;
 const SO_DOMAIN: u64 = 39;
@@ -644,6 +646,9 @@ impl Kernel {
         }
         let id = self.new_object_id();
         let mut sock = UnixSocket::new(id, family, kind, self.pid_of(tid));
+        if family == AF_UNIX {
+            sock.sid = self.socket_sid(tid);
+        }
         sock.icmp = icmp;
         self.install_sock(tid, Rc::new(RefCell::new(sock)), ty)
     }
@@ -664,6 +669,12 @@ impl Kernel {
         let (ia, ib) = (self.new_object_id(), self.new_object_id());
         let a = Rc::new(RefCell::new(UnixSocket::new(ia, AF_UNIX, kind, pid)));
         let b = Rc::new(RefCell::new(UnixSocket::new(ib, AF_UNIX, kind, pid)));
+        // Both ends have the maker's label, and each knows the other's.
+        let sid = self.socket_sid(tid);
+        for s in [&a, &b] {
+            let mut s = s.borrow_mut();
+            (s.sid, s.peer_sid) = (sid, sid);
+        }
         Self::unix_pair(&a, &b);
         let fa = self.install_sock(tid, a, ty)? as i32;
         let fb = self.install_sock(tid, b, ty)? as i32;
@@ -908,11 +919,18 @@ impl Kernel {
         // The server side of the connection, waiting in the listener's queue. Its local name
         // is the address the client actually reached.
         let id = self.new_object_id();
-        let (owner, tfamily, tname) = {
+        let (owner, tfamily, tname, tsid) = {
             let t = target.borrow();
-            (t.owner, t.family, t.name.clone())
+            (t.owner, t.family, t.name.clone(), t.sid)
         };
         let server = Rc::new(RefCell::new(UnixSocket::new(id, tfamily, ty, owner)));
+        // The server's end has the listener's label; each end's peer label is the other's.
+        {
+            let (mut sv, mut cl) = (server.borrow_mut(), s.borrow_mut());
+            sv.sid = tsid;
+            sv.peer_sid = cl.sid;
+            cl.peer_sid = tsid;
+        }
         server.borrow_mut().name = match (&tname, &name) {
             (Some(SockName::Inet(l)), SockName::Inet(dst)) => {
                 let ip = if dst.ip().is_unspecified() {
@@ -1724,6 +1742,7 @@ impl Kernel {
                         int(u32::from(if n.v6 { AF_INET6 } else { AF_INET }))
                     }
                     (SOL_SOCKET, SO_PROTOCOL) => int(6),
+                    (SOL_SOCKET, SO_PEERSEC) => return Err(Errno::ENOPROTOOPT),
                     (IPPROTO_TCP, TCP_NODELAY) => int(u32::from(n.nodelay)),
                     (SOL_SOCKET, SO_RCVTIMEO | SO_RCVTIMEO_NEW) => timeval(n.rcvtimeo),
                     (SOL_SOCKET, SO_SNDTIMEO | SO_SNDTIMEO_NEW) => timeval(n.sndtimeo),
@@ -1753,6 +1772,11 @@ impl Kernel {
                         (_, SockType::Dgram) => 17,
                         _ => 6,
                     }),
+                    (SOL_SOCKET, SO_PEERSEC) => {
+                        let context = self.peer_context(&b)?;
+                        drop(b);
+                        return self.put_peersec(tid, val, len, &context);
+                    }
                     (SOL_SOCKET, SO_PEERCRED) => {
                         // struct ucred { pid, uid, gid }
                         let pid = b.peer.upgrade().map_or(0, |p| p.borrow().owner);
@@ -1773,6 +1797,48 @@ impl Kernel {
         };
         self.put_sockopt(tid, level, val, len, &bytes)?;
         Ok(0)
+    }
+
+    /// The label of `s`'s peer, as `SO_PEERSEC` gives it: its context and a NUL. A connected
+    /// AF_UNIX stream or seqpacket socket has one (both ends of a pair, the ends of a
+    /// connection); anything else, or a machine without SELinux, is `ENOPROTOOPT`.
+    fn peer_context(&self, s: &UnixSocket) -> Result<Vec<u8>, Errno> {
+        if s.family != AF_UNIX || s.ty == SockType::Dgram || s.peer_sid == 0 {
+            return Err(Errno::ENOPROTOOPT);
+        }
+        #[cfg(feature = "selinux")]
+        return Ok(self.sel_context(s.peer_sid));
+        #[cfg(not(feature = "selinux"))]
+        Err(Errno::ENOPROTOOPT)
+    }
+
+    /// Copies a peer's label out as socket(7) says of `SO_PEERSEC`: a buffer shorter than the
+    /// label is `ERANGE`, and `*optlen` says the length it needs.
+    fn put_peersec(&self, tid: Tid, val: u64, lenp: u64, context: &[u8]) -> SysResult {
+        let mm = self.mm(tid);
+        let mut mm = mm.borrow_mut();
+        let cap = mm.mem.read_u32(lenp).map_err(|_| Errno::EFAULT)? as i32;
+        let cap = usize::try_from(cap).map_err(|_| Errno::EINVAL)?;
+        let n = context.len() as u32;
+        if cap < context.len() {
+            write_u32(mm.mem.as_mut(), lenp, n)?;
+            return Err(Errno::ERANGE);
+        }
+        write_bytes(mm.mem.as_mut(), val, context)?;
+        write_u32(mm.mem.as_mut(), lenp, n)?;
+        Ok(0)
+    }
+
+    /// The label a new AF_UNIX socket of `tid` gets: its `sockcreate` attribute, else its
+    /// context (0 without SELinux).
+    fn socket_sid(&self, tid: Tid) -> u32 {
+        #[cfg(feature = "selinux")]
+        return self.sel_socket_sid(tid);
+        #[cfg(not(feature = "selinux"))]
+        {
+            let _ = tid;
+            0
+        }
     }
 
     /// Copies an option's value out like Linux: `*optlen` (an int; negative is EINVAL) caps the
