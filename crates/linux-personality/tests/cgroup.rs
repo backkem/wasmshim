@@ -195,6 +195,10 @@ fn groups_are_made_and_removed() {
         assert_eq!(g.unlinkat(-100, &format!("{a}/cgroup.procs"), 0), EPERM);
         assert_eq!(g.unlinkat(-100, &a, 0), EISDIR);
         assert_eq!(rmdir(g, &format!("{a}/nothing")), ENOENT);
+        // A group below a group that is not there: the walk ends there (`ENOENT`), as for a
+        // directory of any file system.
+        assert_eq!(g.mkdir(&format!("{a}/nothing/b"), 0o755), ENOENT);
+        assert_eq!(rmdir(g, &format!("{a}/nothing/b")), ENOENT);
         assert_eq!(g.mkdir(&format!("{a}/b"), 0o755), 0);
         assert_eq!(rmdir(g, &a), EBUSY, "a group with a child");
         assert_eq!(rmdir(g, &format!("{a}/b")), 0);

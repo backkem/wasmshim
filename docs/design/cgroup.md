@@ -51,10 +51,11 @@ width) each fail a law or an example.
 ## Groups
 
 - `mkdir` of `.`, `..`, a child's name or the name of an interface file the group has now is
-  `EEXIST`. The name of a file the group does not have (`pids.max` where the parent does not
-  enable `pids`) makes a group; enabling `pids` there afterwards is then `EEXIST`, as the group's
-  file and the child would have one name. An empty name or one with `/`, a newline or a zero byte is
-  `EINVAL`; past 255 bytes `ENAMETOOLONG` (Linux takes a longer name: below).
+  `EEXIST`. The name of a file the group does not have (`pids.max` where the parent does not enable
+  `pids`) makes a group; enabling `pids` there afterwards is then `EEXIST`, as the group's file and
+  the child would have one name. An empty name or one with `/`, a newline or a zero byte is
+  `EINVAL`; past 255 bytes `ENAMETOOLONG` (Linux takes a longer name: below). A group below one that
+  is not there is `ENOENT`, as the walk ends there.
 - `rmdir` of the root, of a group with children and of a group holding a task is `EBUSY`. Ids are
   never given again within a hierarchy.
 - Every group is a domain group: a thread is in its process's group. `cgroup.type` reads

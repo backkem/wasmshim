@@ -547,6 +547,11 @@ impl Kernel {
             }
             Place::Gen(g) => {
                 let proc = self.vfs.mounts.generated(g.mnt) == Some(&b"/proc"[..]);
+                // A name in a directory that is not there (a group of cgroup2 or a directory of /sys
+                // that has none of that name): the walk ends at the directory, as on Linux.
+                if !proc && self.proc_lookup(&g.key, 0, 0).is_err() {
+                    return Err(Errno::ENOENT);
+                }
                 let exists = matches!(name, b"." | b"..")
                     || (proc && g.key == b"/proc" && matches!(name, b"self" | b"thread-self"))
                     || self.proc_lookup(&child_key(&g.key, name), 0, 0).is_ok();
