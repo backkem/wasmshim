@@ -47,6 +47,9 @@ pub enum FileKind {
         data: std::rc::Rc<Vec<u8>>,
         /// The setting a write changes, if it is one.
         ctl: Option<crate::procfs::Ctl>,
+        /// For a process's `mounts` and `mountinfo`: the mount table's change count this
+        /// description last reported to `poll` (proc(5): `POLLPRI | POLLERR` once per change).
+        watch: Option<Rc<std::cell::Cell<u64>>>,
     },
     /// A `/proc` directory (by normalised path).
     ProcDir {

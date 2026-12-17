@@ -431,6 +431,7 @@ impl Kernel {
             }
         };
         self.vfs.mounts.set_source(mnt, &source);
+        self.object_changed(crate::objects::MOUNT_TABLE);
         Ok(0)
     }
 
@@ -516,6 +517,7 @@ impl Kernel {
             }
         }
         self.vfs.mounts.set_flags(at.mnt, new);
+        self.object_changed(crate::objects::MOUNT_TABLE);
         Ok(0)
     }
 
@@ -554,6 +556,7 @@ impl Kernel {
         }
         self.vfs.mounts.detach(at.mnt);
         self.reap_mounts();
+        self.object_changed(crate::objects::MOUNT_TABLE);
         Ok(0)
     }
 }

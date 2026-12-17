@@ -324,6 +324,10 @@ pub struct Mounts {
     /// How many open file descriptions were opened through each mount, and how many of
     /// those for writing (not saved: a restore counts them again as it loads them).
     uses: BTreeMap<MntId, (u64, u64)>,
+    /// How often the tree changed: a mount attached or detached, or its flags set (Linux's
+    /// namespace event, which `/proc/<pid>/mounts` and `mountinfo` report to `poll`). Not
+    /// saved: a restored machine counts from 0, and its open files of the table with it.
+    pub(crate) event: u64,
 }
 
 impl Default for Mounts {
@@ -385,6 +389,7 @@ impl Mounts {
             out_of_tree: BTreeSet::new(),
             sb_mounts: BTreeMap::new(),
             uses: BTreeMap::new(),
+            event: 0,
         };
         for s in t.sbs.values() {
             *t.dev_users.entry(s.dev).or_default() += 1;
@@ -632,6 +637,7 @@ impl Mounts {
         );
         *self.sb_mounts.entry(sb).or_default() += 1;
         self.next_seq = self.next_seq.saturating_add(1);
+        self.event = self.event.wrapping_add(1);
         self.index(id, parent, point);
         id
     }
@@ -660,6 +666,7 @@ impl Mounts {
         if let Some(m) = self.mounts.get_mut(&mnt) {
             m.flags = flags;
         }
+        self.event = self.event.wrapping_add(1);
     }
 
     /// The superblock `sb`, to change its options.
@@ -670,6 +677,7 @@ impl Mounts {
     /// Takes mount `mnt` out of the tree, and with it every mount under it: each becomes its
     /// own parent, kept while something uses it ([`Mounts::forget`]). Returns them.
     pub(crate) fn detach(&mut self, mnt: MntId) -> Vec<MntId> {
+        self.event = self.event.wrapping_add(1);
         let mut todo = vec![mnt];
         let mut out = Vec::new();
         while let Some(id) = todo.pop() {
@@ -1248,6 +1256,14 @@ mod tests {
         }
     }
 
+    /// `m` as a restore gives it back: its count of changes is not saved.
+    fn as_restored(m: &Mounts) -> Mounts {
+        Mounts {
+            event: 0,
+            ..m.clone()
+        }
+    }
+
     fn saved(m: &Mounts) -> Vec<u8> {
         let mut w = Writer::new();
         m.save(&mut w);
@@ -1288,7 +1304,7 @@ mod tests {
         let bytes = saved(&m);
         let back = load(&bytes, &[ROOT, 5, 100, 101]).unwrap();
         assert_eq!(back.in_order(), m.in_order());
-        assert_eq!(back, m);
+        assert_eq!(back, as_restored(&m));
         assert_eq!(
             saved(&Mounts::new()),
             saved(&load(&saved(&Mounts::new()), &[ROOT]).unwrap())
@@ -1330,7 +1346,7 @@ mod tests {
         // A detached mount is its own parent.
         let mut m = fine();
         m.detach(2);
-        assert_eq!(load(&saved(&m), &known), Ok(m.clone()));
+        assert_eq!(load(&saved(&m), &known), Ok(as_restored(&m)));
         // Nothing is mounted in a detached mount.
         let mut child = m.mounts[&2].clone();
         child.parent = 2;
@@ -1434,6 +1450,6 @@ mod tests {
         let loaded = Mounts::load(&mut Reader::new(&bytes), u64::MAX, |i| {
             [ROOT, 5, 100].contains(&i)
         });
-        assert_eq!(loaded, Ok(m));
+        assert_eq!(loaded, Ok(as_restored(&m)));
     }
 }

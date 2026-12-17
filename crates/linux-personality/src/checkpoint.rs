@@ -648,7 +648,8 @@ impl Saver<'_> {
                     Ok(())
                 })?;
             }
-            FileKind::Proc { mnt, data, ctl } => {
+            // A watch of the mount table is not saved: the loader starts it again.
+            FileKind::Proc { mnt, data, ctl, .. } => {
                 3u8.save(w);
                 mnt.save(w);
                 w.bytes(data);
@@ -1050,6 +1051,17 @@ impl Loader<'_> {
                 owner: Ckpt::load(r)?,
                 dir_cursor: Ckpt::load(r)?,
             }));
+            // A process's mounts or mountinfo watches the table again, from its count now.
+            {
+                let mut f = file.borrow_mut();
+                let watches = crate::procfs::Ctl::watches_mounts(&f.path);
+                if let FileKind::Proc { mnt, watch, .. } = &mut f.kind
+                    && watches
+                    && s.vfs.mounts.generated(*mnt) == Some(&b"/proc"[..])
+                {
+                    *watch = Some(Rc::new(std::cell::Cell::new(s.vfs.mounts.event)));
+                }
+            }
             // Each description counts against its mount as it did when it was opened.
             if let Some((mnt, write)) = Kernel::file_mount(&file) {
                 s.vfs.mounts.hold(mnt, write);
@@ -1126,7 +1138,12 @@ impl Loader<'_> {
                             .ok_or_else(|| CkptError::new("a bad setting"))?,
                     ),
                 };
-                FileKind::Proc { mnt, data, ctl }
+                FileKind::Proc {
+                    mnt,
+                    data,
+                    ctl,
+                    watch: None,
+                }
             }
             4 => {
                 let mnt = Ckpt::load(r)?;

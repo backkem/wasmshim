@@ -296,6 +296,11 @@ them; empty unless set), `mounts`, `sys/fs/mount-max`, `sys/kernel/*`, `sys/vm/*
 `cmdline`, `comm`, `environ`, `auxv`, `maps`, `mounts`, `mountinfo`, `stat`, `statm`, `status`, `limits`, `exe`, `cwd`, `root`, `fd/`, `task/`; and
 `net/dev`, `net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`;
 the counters are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`).
+A process's `mounts` and `mountinfo` report a change of the mount table (a mount, an unmount,
+a remount) to `poll` and `epoll` as Linux does (proc(5)): readable always, and `POLLPRI |
+POLLERR` once per description after each change; a call that waits for it wakes. Of /proc's
+files only those two are taken by `epoll` (the others are `EPERM`, as regular files are). That
+a remount counts as a change is from general knowledge, not checked.
 `sys/kernel/random/boot_id` is a version 4 UUID made from the host's entropy at its first read
 and the same for the life of the machine (a checkpoint keeps it); `sys/kernel/random/uuid` is a
 new one at each open. A machine that opens neither draws no entropy for them, so its runs are
@@ -380,3 +385,9 @@ expiry, and lock deadlock detection. Unimplemented calls return `ENOSYS`;
 - proc's `self` and `thread-self` are expanded as the last component too: `lstat` of
   `/proc/self` shows the process's directory, and `readlink` of it is `EINVAL`.
 - A working directory in proc or sysfs can only be a mount's root; `chdir` deeper is `ENOENT`.
+- An open of a FIFO that waits looks its path up again when it wakes, as every waiting call
+  here runs again: a FIFO renamed or removed meanwhile is not the one it opens (Linux opens the
+  one it found). A checkpoint does not keep such waits: a restored opener counts again when its
+  open runs again, and one whose partner came and went before the checkpoint waits for the
+  next. Nor does it keep the mount table's changes not yet polled: a restored machine starts
+  their count again, and its open `mounts` files with it.

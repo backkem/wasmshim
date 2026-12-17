@@ -190,10 +190,10 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 
 | Call | Note |
 |---|---|
-| `ppoll` | |
+| `ppoll` | `revents` is what was asked for, and `POLLERR` and `POLLHUP` always (`POLLPRI` and the `RDNORM`-style bits included). |
 | `pselect6` | No exceptional conditions are reported (`exceptfds` comes back empty); `nfds` at most 1024. |
 | `epoll_create1` | |
-| `epoll_ctl` | Regular files are `EPERM`. |
+| `epoll_ctl` | Regular files are `EPERM`, and of `/proc`'s files all but a process's `mounts` and `mountinfo`. |
 | `epoll_pwait` | |
 | `epoll_pwait2` | |
 | `eventfd2` | |

@@ -40,7 +40,6 @@ struct FsStat {
     flags: u64,
 }
 const POLLIN: u16 = 0x1;
-const POLLOUT: u16 = 0x4;
 const POLLERR: u16 = 0x8;
 const POLLHUP: u16 = 0x10;
 const POLLNVAL: u16 = 0x20;
@@ -2269,12 +2268,12 @@ impl Kernel {
             } else {
                 match self.fds(tid).borrow().get(fd) {
                     Ok(file) => {
-                        let (r, w, hup, err) = self.readiness(&file, now);
+                        // poll(2): what it asked for, and errors and hang-ups always (the poll
+                        // bits are epoll's low ones).
+                        let (ev, _) = self.poll_events(&file, now);
+                        let r = ev & crate::objects::EPOLLIN != 0;
                         wait.watch(self, &file, now, !r && events & POLLIN != 0);
-                        (if r { events & POLLIN } else { 0 })
-                            | (if w { events & POLLOUT } else { 0 })
-                            | if hup { POLLHUP } else { 0 }
-                            | if err { POLLERR } else { 0 }
+                        (ev as u16) & (events | POLLERR | POLLHUP)
                     }
                     Err(_) => POLLNVAL,
                 }
@@ -2536,10 +2535,13 @@ impl Kernel {
                 if flags & open::O_DIRECTORY != 0 {
                     return Err(Errno::ENOTDIR);
                 }
+                let watch = crate::procfs::Ctl::watches_mounts(&g.key)
+                    .then(|| std::rc::Rc::new(std::cell::Cell::new(self.vfs.mounts.event)));
                 FileKind::Proc {
                     mnt: g.mnt,
                     data: std::rc::Rc::new(data),
                     ctl,
+                    watch,
                 }
             }
             ProcNode::Dir(_) => {
@@ -2602,6 +2604,22 @@ impl Kernel {
                 if let Some(at) = fifo {
                     self.vfs.retain(at.ino);
                 }
+            }
+            // A new description has seen the table as it is now.
+            FileKind::Proc {
+                mnt,
+                data,
+                ctl,
+                watch: Some(_),
+            } => {
+                return FileKind::Proc {
+                    mnt: *mnt,
+                    data: data.clone(),
+                    ctl: *ctl,
+                    watch: Some(std::rc::Rc::new(std::cell::Cell::new(
+                        self.vfs.mounts.event,
+                    ))),
+                };
             }
             _ => {}
         }

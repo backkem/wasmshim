@@ -84,9 +84,10 @@ impl Kernel {
         }
         if matches!(
             file.borrow().kind,
-            FileKind::Inode { .. } | FileKind::Proc { .. } | FileKind::ProcDir { .. }
+            FileKind::Inode { .. } | FileKind::Proc { watch: None, .. } | FileKind::ProcDir { .. }
         ) {
-            // Regular files and directories cannot be polled by epoll.
+            // Regular files and directories cannot be polled by epoll; of /proc's files, a
+            // process's mounts and mountinfo can.
             return Err(Errno::EPERM);
         }
         // epoll_ctl(2), ELOOP: adding an epoll instance must not close a loop of instances

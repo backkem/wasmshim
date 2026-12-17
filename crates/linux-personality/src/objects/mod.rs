@@ -38,6 +38,9 @@ pub(crate) const EPOLLEXCLUSIVE: u32 = 1 << 28;
 pub(crate) const EPOLLWAKEUP: u32 = 1 << 29;
 pub(crate) const EPOLLONESHOT: u32 = 1 << 30;
 pub(crate) const EPOLLET: u32 = 1 << 31;
+/// The object id that stands for the mount table: a change to it wakes the callers that poll
+/// (object ids count from 1).
+pub(crate) const MOUNT_TABLE: u64 = 0;
 /// Linux's `EP_MAX_NESTS`: how deep epoll instances may nest (fs/eventpoll.c).
 pub(crate) const EP_MAX_NESTS: u32 = 4;
 
@@ -120,6 +123,19 @@ impl Kernel {
                     _ => 0,
                 };
                 (ev, self.kmsg.next)
+            }
+            // proc(5): a process's `mounts` and `mountinfo` are readable, and report a change of
+            // the mount table once, to the first poll after it.
+            FileKind::Proc {
+                watch: Some(seen), ..
+            } => {
+                let event = self.vfs.mounts.event;
+                let mut ev = EPOLLIN | EPOLLRDNORM;
+                if seen.get() != event {
+                    seen.set(event);
+                    ev |= EPOLLERR | EPOLLPRI;
+                }
+                (ev, event)
             }
             // Regular files, devices, /proc and the host's streams never block.
             _ => (EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM, 0),

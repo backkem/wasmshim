@@ -1,6 +1,7 @@
 //! Pipes and polling: `pipe2`, end of file and `EPIPE`, non-blocking reads, a blocking read
 //! woken by another thread's or process's write, `ppoll`, `epoll_create1`/`epoll_ctl`/
-//! `epoll_pwait` (level- and edge-triggered, timeouts, errors) and `eventfd2`.
+//! `epoll_pwait` (level- and edge-triggered, timeouts, errors), `eventfd2`, and the mount table's
+//! changes as `/proc/self/mounts` reports them.
 
 mod support;
 
@@ -429,5 +430,72 @@ fn a_blocking_eventfd_read_waits_for_a_write() {
         let buf = g.alloc(8);
         assert_eq!(g.read(efd, buf, 8), 8);
         assert_eq!(g.u64_at(buf), 9);
+    });
+}
+
+/// proc(5): `/proc/self/mounts` and `mountinfo` are readable, and report each change of the
+/// mount table once with `POLLPRI | POLLERR`, to the first `poll` or `epoll_wait` after it;
+/// epoll takes them, though not another /proc file or a regular one (`EPERM`). The lines
+/// are those of Linux 6.12 running the same calls.
+#[test]
+fn the_mount_table_s_changes_are_polled() {
+    const POLLPRI: u16 = 0x2;
+    const EPOLLPRI: u32 = 0x2;
+    const EPOLLERR: u32 = 0x8;
+    fn mount(g: &mut Guest, target: &str) -> i64 {
+        let (s, t, ty) = (g.cstr("x"), g.cstr(target), g.cstr("tmpfs"));
+        g.syscall(Sysno::mount, &[s, t, ty, 0, 0])
+    }
+    fn umount(g: &mut Guest, target: &str) -> i64 {
+        let t = g.cstr(target);
+        g.syscall(Sysno::umount2, &[t, 0])
+    }
+    run(|g| {
+        let fd = g.open("/proc/self/mounts", O_RDONLY);
+        assert!(fd >= 0, "{fd}");
+        let wanted = POLLPRI | POLLIN;
+        assert_eq!(ppoll(g, &[(fd, wanted)], Some(0)), (1, vec![POLLIN]));
+        let ep = g.syscall(Sysno::epoll_create1, &[0]);
+        assert_eq!(
+            epoll_ctl(g, ep, EPOLL_CTL_ADD, fd, EPOLLPRI | EPOLLERR, 7),
+            0
+        );
+        assert_eq!(epoll_wait(g, ep, 0).0, 0, "at rest");
+        assert_eq!(g.mkdir("/data/m", 0o755), 0);
+        assert_eq!(mount(g, "/data/m"), 0);
+        assert_eq!(
+            epoll_wait(g, ep, 0),
+            (1, vec![(EPOLLPRI | EPOLLERR, 7)]),
+            "after a mount"
+        );
+        assert_eq!(epoll_wait(g, ep, 0).0, 0, "once");
+        assert_eq!(umount(g, "/data/m"), 0);
+        assert_eq!(
+            ppoll(g, &[(fd, wanted)], Some(0)),
+            (1, vec![POLLIN | POLLPRI | POLLERR])
+        );
+        assert_eq!(ppoll(g, &[(fd, wanted)], Some(0)), (1, vec![POLLIN]));
+        let mi = g.open("/proc/self/mountinfo", O_RDONLY);
+        assert_eq!(
+            epoll_ctl(g, ep, EPOLL_CTL_ADD, mi, EPOLLPRI | EPOLLERR, 8),
+            0
+        );
+        let st = g.open("/proc/self/status", O_RDONLY);
+        assert_eq!(epoll_ctl(g, ep, EPOLL_CTL_ADD, st, EPOLLIN, 9), -EPERM);
+        let file = g.open("/etc/hostname", O_RDONLY);
+        assert_eq!(epoll_ctl(g, ep, EPOLL_CTL_ADD, file, EPOLLIN, 10), -EPERM);
+
+        // A poll that waits wakes for another process's mount.
+        let child = g.fork(|c| {
+            c.nanosleep(1_000_000);
+            assert_eq!(mount(c, "/data/m"), 0);
+        });
+        assert_eq!(
+            ppoll(g, &[(fd, POLLPRI)], None),
+            (1, vec![POLLPRI | POLLERR])
+        );
+        assert_eq!(g.wait4(child, 0).0, child);
+        // mountinfo's description saw the mount too, on its own.
+        assert_eq!(epoll_wait(g, ep, 0), (1, vec![(EPOLLPRI | EPOLLERR, 8)]));
     });
 }
