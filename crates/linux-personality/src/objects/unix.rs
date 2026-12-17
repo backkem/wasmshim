@@ -13,7 +13,7 @@ use wasmshim_linux_abi::Errno;
 
 use super::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP, EPOLLRDNORM, EPOLLWRNORM};
 use crate::fd::FileRef;
-use crate::kernel::{Kernel, Pid, Tid};
+use crate::kernel::{Kernel, Tid};
 
 /// The address family of local sockets.
 const AF_UNIX: u16 = 1;
@@ -90,8 +90,10 @@ pub(crate) struct UnixSocket {
     pub write_shut: bool,
     /// The peer is gone.
     pub peer_gone: bool,
-    /// The creating process (`SO_PEERCRED`).
-    pub owner: Pid,
+    /// Its peer's credentials (`SO_PEERCRED`), with the effective user and group, as of the
+    /// pair's making or the connection; a listener's are its own as of its `listen`. `None` for
+    /// a socket never connected so, a datagram socket's among them (Linux 6.18 seen).
+    pub peer_cred: Option<Ucred>,
     /// Its SELinux label: its maker's `sockcreate` attribute or context (0 without SELinux).
     pub sid: u32,
     /// Its peer's label as of connection (`SO_PEERSEC`; 0 for none).
@@ -134,6 +136,13 @@ pub(crate) struct Ucred {
 }
 
 impl Ucred {
+    /// What `SO_PEERCRED` gives a socket with no peer's credentials: no process, ids -1.
+    pub(crate) const NO_PEER: Self = Self {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+
     /// All zero: what a message from the kernel carries (a netlink socket's), and what a stream's
     /// end of file is told (Linux 6.18 seen).
     pub(crate) const ZERO: Self = Self {
@@ -182,7 +191,7 @@ pub(crate) struct UnixMsg {
 }
 
 impl UnixSocket {
-    pub(crate) fn new(id: u64, family: u16, ty: SockType, owner: Pid) -> Self {
+    pub(crate) fn new(id: u64, family: u16, ty: SockType) -> Self {
         Self {
             id,
             ty,
@@ -201,7 +210,7 @@ impl UnixSocket {
             read_shut: false,
             write_shut: false,
             peer_gone: false,
-            owner,
+            peer_cred: None,
             sid: 0,
             peer_sid: 0,
             v6only: false,
@@ -643,6 +652,17 @@ impl Kernel {
             touch(self, s);
         }
         Ok(result)
+    }
+
+    /// Thread `tid`'s credentials as a peer's are kept (`SO_PEERCRED`): its process, and its
+    /// effective user and group.
+    pub(crate) fn peer_ucred(&self, tid: Tid) -> Ucred {
+        let c = self.creds(tid);
+        Ucred {
+            pid: self.pid_of(tid),
+            uid: c.euid,
+            gid: c.egid,
+        }
     }
 
     /// Thread `tid`'s credentials as a message carries them: its process, and its real user and

@@ -75,7 +75,8 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// record whole-log reads give, and `dmesg_restrict` and `/proc/kmsg` as an open file's. 21:
 /// after a local socket's labels its `SO_PASSCRED`, after its queued stream bytes the
 /// credentials they carry, and after each queued message's sender the credentials it carries.
-/// One version for every build.
+/// A local socket's peer's credentials replace the process that made it. One version for
+/// every build.
 pub const SNAPSHOT_VERSION: u64 = 21;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
@@ -951,7 +952,7 @@ impl Saver<'_> {
             save_unix_name(&b.reg, w);
             save_sock_name(&b.peer_name, w);
             (b.rx_read, (b.read_shut, b.write_shut, b.peer_gone)).save(w);
-            (b.owner, b.v6only, b.generation).save(w);
+            (b.peer_cred.map(ucred), b.v6only, b.generation).save(w);
             (b.rcvtimeo, b.sndtimeo, b.nodelay).save(w);
             b.opts.save(w);
             (b.reset, b.reset_pending).save(w);
@@ -1520,7 +1521,8 @@ impl Loader<'_> {
             let reg = load_unix_name(r)?;
             let peer_name = load_sock_name(r)?;
             let (rx_read, (read_shut, write_shut, peer_gone)) = Ckpt::load(r)?;
-            let (owner, v6only, generation) = Ckpt::load(r)?;
+            let (peer_cred, v6only, generation): (Option<(u32, u32, u32)>, bool, u64) =
+                Ckpt::load(r)?;
             let (rcvtimeo, sndtimeo, nodelay) = Ckpt::load(r)?;
             let opts = Ckpt::load(r)?;
             let (reset, reset_pending) = Ckpt::load(r)?;
@@ -1531,7 +1533,8 @@ impl Loader<'_> {
             } else {
                 None
             };
-            let mut u = UnixSocket::new(id, family, ty, owner);
+            let mut u = UnixSocket::new(id, family, ty);
+            u.peer_cred = peer_cred.map(load_ucred);
             let mut queue = std::collections::VecDeque::new();
             if state & QUEUED != 0 {
                 u.rx = r.bytes()?.iter().copied().collect();
@@ -3574,8 +3577,9 @@ pub(crate) mod tests {
             uid: 1000,
             gid: 3000,
         };
-        let mut d = UnixSocket::new(k.new_object_id(), 1, SockType::Dgram, pid);
+        let mut d = UnixSocket::new(k.new_object_id(), 1, SockType::Dgram);
         d.passcred = true;
+        d.peer_cred = Some(c);
         for creds in [Some(c), None] {
             d.msgs.push_back(UnixMsg {
                 data: b"m".to_vec(),
@@ -3584,7 +3588,7 @@ pub(crate) mod tests {
                 creds,
             });
         }
-        let mut s = UnixSocket::new(k.new_object_id(), 1, SockType::Stream, pid);
+        let mut s = UnixSocket::new(k.new_object_id(), 1, SockType::Stream);
         s.rx_read = 5;
         s.rx.extend(b"abcdef");
         s.rx_creds.push_back((5, 7, c));
@@ -3612,6 +3616,7 @@ pub(crate) mod tests {
         let (d, s) = (unix(20), unix(21));
         let d = d.borrow();
         assert!(d.passcred);
+        assert_eq!(d.peer_cred, Some(c));
         let creds: Vec<_> = d.msgs.iter().map(|m| m.creds).collect();
         assert_eq!(creds, [Some(c), None]);
         let s = s.borrow();

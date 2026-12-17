@@ -14,6 +14,7 @@
 //! * A socket that asks and has no name gets an abstract one when it connects or sends a
 //!   datagram; an accepted socket asks as its listener did when the connection was made.
 //! * A stream's end of file is told credentials of zeros.
+//! * `SO_PEERCRED` names the peer's process and effective ids as of the connection.
 
 mod support;
 
@@ -26,6 +27,7 @@ const SOCK_DGRAM: u64 = 2;
 const SOCK_SEQPACKET: u64 = 5;
 const SOL_SOCKET: u64 = 1;
 const SO_PASSCRED: u64 = 16;
+const SO_PEERCRED: u64 = 17;
 const SCM_RIGHTS: u32 = 1;
 const SCM_CREDENTIALS: u32 = 2;
 const MSG_PEEK: u64 = 0x2;
@@ -452,6 +454,96 @@ fn only_local_sockets_take_the_option() {
             &[s as u64, SOL_SOCKET, SO_PASSCRED, v, 4],
         );
         assert_eq!(r, -EOPNOTSUPP);
+    });
+}
+
+/// `SO_PEERCRED`: the peer's process and effective ids.
+fn peercred(g: &mut Guest, fd: i64) -> Ucred {
+    let v = g.alloc(12);
+    let len = g.put(&12u32.to_le_bytes());
+    let r = g.syscall(
+        Sysno::getsockopt,
+        &[fd as u64, SOL_SOCKET, SO_PEERCRED, v, len],
+    );
+    assert_eq!(r, 0);
+    (g.u32_at(v), g.u32_at(v + 4), g.u32_at(v + 8))
+}
+
+/// A `struct sockaddr_un` for `path`, and its length.
+fn path_addr(g: &mut Guest, path: &[u8]) -> (u64, u64) {
+    let mut a = (AF_UNIX as u16).to_le_bytes().to_vec();
+    a.extend(path);
+    a.push(0);
+    (g.put(&a), a.len() as u64)
+}
+
+#[test]
+fn the_peers_credentials_are_its_effective_ids_as_of_the_connection() {
+    run(|g| {
+        const NO_PEER: Ucred = (0, u32::MAX, u32::MAX);
+        for ty in [SOCK_STREAM, SOCK_DGRAM] {
+            let s = g.syscall(Sysno::socket, &[AF_UNIX, ty, 0]);
+            assert_eq!(
+                peercred(g, s),
+                NO_PEER,
+                "an unconnected socket of type {ty}"
+            );
+        }
+        let (rx, rxlen) = path_addr(g, b"/tmp/dgram");
+        let d = g.syscall(Sysno::socket, &[AF_UNIX, SOCK_DGRAM, 0]);
+        assert_eq!(g.syscall(Sysno::bind, &[d as u64, rx, rxlen]), 0);
+        let c = g.syscall(Sysno::socket, &[AF_UNIX, SOCK_DGRAM, 0]);
+        assert_eq!(g.syscall(Sysno::connect, &[c as u64, rx, rxlen]), 0);
+        assert_eq!(peercred(g, c), NO_PEER, "a connected datagram socket");
+
+        in_child(g, |g| {
+            assert_eq!(g.syscall(Sysno::setresgid, &[3000, 4000, 5000]), 0);
+            assert_eq!(g.syscall(Sysno::setresuid, &[1000, 2000, 2500]), 0);
+            let pid = getpid(g);
+            for ty in [SOCK_STREAM, SOCK_DGRAM] {
+                let (a, b) = pair(g, ty);
+                assert_eq!(
+                    (peercred(g, a), peercred(g, b)),
+                    ((pid, 2000, 4000), (pid, 2000, 4000))
+                );
+            }
+            let (a, _b) = pair(g, SOCK_STREAM);
+            let (l, llen) = path_addr(g, b"/tmp/listener");
+            let s = g.syscall(Sysno::socket, &[AF_UNIX, SOCK_STREAM, 0]);
+            assert_eq!(g.syscall(Sysno::bind, &[s as u64, l, llen]), 0);
+            assert_eq!(g.syscall(Sysno::listen, &[s as u64, 4]), 0);
+            assert_eq!(peercred(g, s), (pid, 2000, 4000), "a listener's own");
+
+            // Changed after: what was kept stays.
+            assert_eq!(g.syscall(Sysno::setresuid, &[u64::MAX, 2500, u64::MAX]), 0);
+            assert_eq!(peercred(g, a), (pid, 2000, 4000));
+            let c = g.syscall(Sysno::socket, &[AF_UNIX, SOCK_STREAM, 0]);
+            assert_eq!(g.syscall(Sysno::connect, &[c as u64, l, llen]), 0);
+            assert_eq!(
+                peercred(g, c),
+                (pid, 2000, 4000),
+                "the listener's as of listen"
+            );
+            let srv = g.syscall(Sysno::accept4, &[s as u64, 0, 0, 0]);
+            assert_eq!(
+                peercred(g, srv),
+                (pid, 2500, 4000),
+                "the client's as of connect"
+            );
+        });
+
+        // A peer that has exited and been reaped is still named.
+        let (l, llen) = path_addr(g, b"/tmp/gone");
+        let s = g.syscall(Sysno::socket, &[AF_UNIX, SOCK_STREAM, 0]);
+        assert_eq!(g.syscall(Sysno::bind, &[s as u64, l, llen]), 0);
+        assert_eq!(g.syscall(Sysno::listen, &[s as u64, 4]), 0);
+        let child = g.fork(move |g| {
+            let c = g.syscall(Sysno::socket, &[AF_UNIX, SOCK_STREAM, 0]);
+            assert_eq!(g.syscall(Sysno::connect, &[c as u64, l, llen]), 0);
+        });
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        let srv = g.syscall(Sysno::accept4, &[s as u64, 0, 0, 0]);
+        assert_eq!(peercred(g, srv), (child as u32, 0, 0));
     });
 }
 

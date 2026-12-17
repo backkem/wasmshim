@@ -100,9 +100,10 @@ may name. The console's level is the embedder's and is not kept.
 A netlink socket of a protocol other than route is one descriptor kind that names its protocol
 and holds its port, groups and queue: a uevent socket, and, in a body of version 20 or later, an XFRM
 socket (a kind a body without one never holds, so it raised no version).
-Version 21 keeps a local socket's `SO_PASSCRED` after its labels, the credentials its queued
-stream bytes carry (runs of positions, each of one sender's) after those bytes, and the
-credentials each queued message carries after its sender; queued messages are saved whatever
+Version 21 keeps a local socket's peer's credentials (`SO_PEERCRED`) in place of the process
+that made it, its `SO_PASSCRED` after its labels, the credentials its queued stream bytes carry
+(runs of positions, each of one sender's) after those bytes, and the credentials each queued
+message carries after its sender; queued messages are saved whatever
 they carry, as long as no description is in flight with one.
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.

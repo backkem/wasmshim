@@ -747,7 +747,7 @@ impl Kernel {
             _ => return Err(Errno::EAFNOSUPPORT),
         }
         let id = self.new_object_id();
-        let mut sock = UnixSocket::new(id, family, kind, self.pid_of(tid));
+        let mut sock = UnixSocket::new(id, family, kind);
         if family == AF_UNIX {
             sock.sid = self.socket_sid(tid);
         }
@@ -767,15 +767,16 @@ impl Kernel {
             return Err(Errno::EOPNOTSUPP);
         }
         let kind = sock_type(ty)?;
-        let pid = self.pid_of(tid);
         let (ia, ib) = (self.new_object_id(), self.new_object_id());
-        let a = Rc::new(RefCell::new(UnixSocket::new(ia, AF_UNIX, kind, pid)));
-        let b = Rc::new(RefCell::new(UnixSocket::new(ib, AF_UNIX, kind, pid)));
-        // Both ends have the maker's label, and each knows the other's.
+        let a = Rc::new(RefCell::new(UnixSocket::new(ia, AF_UNIX, kind)));
+        let b = Rc::new(RefCell::new(UnixSocket::new(ib, AF_UNIX, kind)));
+        // Both ends have the maker's label and credentials, and each knows the other's.
         let sid = self.socket_sid(tid);
+        let cred = self.peer_ucred(tid);
         for s in [&a, &b] {
             let mut s = s.borrow_mut();
             (s.sid, s.peer_sid) = (sid, sid);
+            s.peer_cred = Some(cred);
         }
         Self::unix_pair(&a, &b);
         let fa = self.install_sock(tid, a, ty)? as i32;
@@ -867,10 +868,16 @@ impl Kernel {
             self.bind_inet(&s, SocketAddr::new(wildcard(family), 0))?;
         }
         let backlog = (backlog as i32).clamp(1, 4096) as usize;
+        let cred = self.peer_ucred(tid);
         let net = {
             let mut b = s.borrow_mut();
             if b.name.is_none() || matches!(b.state, UnixState::Connected) {
                 return Err(Errno::EINVAL);
+            }
+            // A local listener's credentials are its own as of `listen`: its clients are given
+            // them (Linux 6.18 seen).
+            if family == AF_UNIX {
+                b.peer_cred = Some(cred);
             }
             if let UnixState::Listening {
                 backlog: current, ..
@@ -1031,11 +1038,17 @@ impl Kernel {
         // The server side of the connection, waiting in the listener's queue. Its local name
         // is the address the client actually reached.
         let id = self.new_object_id();
-        let (owner, tfamily, tname, tsid, tpasscred) = {
+        let (tfamily, tname, tsid, tpasscred, tcred) = {
             let t = target.borrow();
-            (t.owner, t.family, t.name.clone(), t.sid, t.passcred)
+            (t.family, t.name.clone(), t.sid, t.passcred, t.peer_cred)
         };
-        let server = Rc::new(RefCell::new(UnixSocket::new(id, tfamily, ty, owner)));
+        let server = Rc::new(RefCell::new(UnixSocket::new(id, tfamily, ty)));
+        // Each end of a local connection knows the other's credentials: the server's end the
+        // client's now, the client the listener's.
+        if tfamily == AF_UNIX {
+            server.borrow_mut().peer_cred = Some(self.peer_ucred(tid));
+            s.borrow_mut().peer_cred = tcred;
+        }
         // The server's end asks for credentials as its listener does now, at the connection,
         // whatever the listener asks later (Linux 6.18 seen): what the client sends before the
         // `accept` carries them.
@@ -1922,11 +1935,7 @@ impl Kernel {
                     }
                     (SOL_SOCKET, SO_PASSCRED) if b.family == AF_UNIX => int(u32::from(b.passcred)),
                     (SOL_SOCKET, SO_PEERCRED) => {
-                        // struct ucred { pid, uid, gid }
-                        let pid = b.peer.upgrade().map_or(0, |p| p.borrow().owner);
-                        let mut c = pid.to_le_bytes().to_vec();
-                        c.extend_from_slice(&[0; 8]);
-                        c
+                        b.peer_cred.unwrap_or(Ucred::NO_PEER).to_bytes().to_vec()
                     }
                     (IPPROTO_TCP, TCP_NODELAY) => int(u32::from(b.nodelay)),
                     (SOL_SOCKET, SO_RCVTIMEO | SO_RCVTIMEO_NEW) => timeval(b.rcvtimeo),

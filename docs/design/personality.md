@@ -427,7 +427,11 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
   picks the digits at random, here the first free ones are taken. An accepted socket asks as its
   listener did when the client connected. A sender that nobody asked pays one test of two flags.
   `SO_PASSCRED` on an IP socket is `EOPNOTSUPP`. A stream's end of file is told credentials of
-  zeros. `SO_PEERCRED` still gives the peer's process only, its ids as 0 ([known-issues.md](../known-issues.md)).
+  zeros. `SO_PEERCRED` gives the peer's process and effective user and group as of the pair's
+  making or the connection: each end of a pair the maker's, a server's end the client's, a client
+  its listener's as of `listen` (and a listener those); a socket never connected so, datagram
+  sockets among them, gets process 0 and ids -1. What was kept stays when the peer changes its
+  ids or exits.
 - **Network:** everything else goes to a [`Network`](../../crates/linux-personality/src/net.rs)
   provider the embedder attaches (`Kernel::set_network`); without one it is `ENETUNREACH`. The
   kernel owns each socket's buffers in a shared `NetSocket` and never blocks on the provider:
