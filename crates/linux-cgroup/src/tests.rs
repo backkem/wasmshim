@@ -54,6 +54,8 @@ fn check(h: &Hierarchy) {
                 assert!(p < id);
                 assert_eq!(h.groups[&p].children.get(&g.name), Some(&id));
                 assert!(valid_name(&g.name));
+                let clash = File::by_name(&g.name).is_some_and(|f| h.has_file(p, f));
+                assert!(!clash, "a group named as a file of its parent");
             }
         }
         for (name, c) in &g.children {
@@ -68,23 +70,32 @@ fn check(h: &Hierarchy) {
                 "a process in {id:?}, which enables controllers"
             );
         }
-        if !h.has_pids(id) {
-            assert_eq!((g.pids_max, g.pids_events_max), (None, 0));
+        if h.has_pids(id) {
+            assert!(g.pids_peak >= g.subtree_tasks, "the peak of {id:?}");
+            assert!(g.pids_events_local_max <= g.pids_events_max);
+        } else {
+            let state = (
+                g.pids_max,
+                g.pids_peak,
+                g.pids_events_max,
+                g.pids_events_local_max,
+            );
+            assert_eq!(state, (None, 0, 0, 0));
         }
         // Members agree with the maps.
+        let mut threads = 0;
         for p in &g.procs {
-            assert_eq!(h.procs.get(p), Some(&id));
+            assert_eq!(h.procs[p].group, id);
+            threads += h.procs[p].threads.len() as u64;
         }
-        for t in &g.threads {
-            assert_eq!(h.procs.get(&h.tasks[t]), Some(&id));
-        }
+        assert_eq!(g.threads, threads, "the threads of {id:?}");
     }
     // Each group's count is the threads of its subtree.
     let mut below: BTreeMap<GroupId, u64> = BTreeMap::new();
     for (&id, g) in &h.groups {
         let mut at = Some(id);
         while let Some(a) = at {
-            *below.entry(a).or_default() += g.threads.len() as u64;
+            *below.entry(a).or_default() += g.threads;
             at = h.parent(a);
         }
     }
@@ -92,16 +103,20 @@ fn check(h: &Hierarchy) {
         assert_eq!(g.subtree_tasks, below[&id], "the count of {id:?}");
     }
     for (&t, &p) in &h.tasks {
-        let g = h.procs[&p];
-        assert!(h.groups[&g].threads.contains(&t));
+        assert!(h.procs[&p].threads.contains(&t));
+        // An id is one task's: a thread never has another process's.
+        assert!(!h.procs.contains_key(&t) || t == p);
     }
-    for (&p, g) in &h.procs {
-        assert!(h.groups[g].procs.contains(&p));
-        assert!(
-            h.tasks.values().any(|&q| q == p),
-            "process {p} without a thread"
-        );
+    for (&p, proc_) in &h.procs {
+        assert!(h.groups[&proc_.group].procs.contains(&p));
+        assert!(!proc_.threads.is_empty(), "process {p} without a thread");
+        assert!(proc_.threads.iter().all(|t| h.tasks.get(t) == Some(&p)));
     }
+}
+
+/// Every group's `pids.events.local`, summed.
+fn local_events(h: &Hierarchy) -> u64 {
+    h.groups.values().map(|g| g.pids_events_local_max).sum()
 }
 
 /// Whether a new task in `g` fits, from the files alone.
@@ -130,8 +145,18 @@ fn step(h: &mut Hierarchy, r: &mut Rng, next_id: &mut u32) {
     h.take_changes();
     match r.below(12) {
         0 | 1 => {
-            let name = [b'a' + (r.below(6) as u8)];
-            let _ = h.mkdir(g, &name);
+            let names: [&[u8]; 8] = [
+                b"a",
+                b"b",
+                b"c",
+                b"d",
+                b"e",
+                b"f",
+                b"pids.max",
+                b"pids.peak",
+            ];
+            let name = names[r.below(names.len())];
+            let _ = h.mkdir(g, name);
         }
         2 => {
             let _ = h.rmdir(g);
@@ -139,6 +164,7 @@ fn step(h: &mut Hierarchy, r: &mut Rng, next_id: &mut u32) {
         3 | 4 => {
             let id = *next_id;
             let fit = fits(h, g);
+            let local = local_events(h);
             let got = h.new_process(id, g);
             if h.may_hold_procs(g).is_ok() {
                 assert_eq!(got.is_ok(), fit, "pids.max decides a new process");
@@ -146,6 +172,7 @@ fn step(h: &mut Hierarchy, r: &mut Rng, next_id: &mut u32) {
                     *next_id += 1;
                 } else {
                     assert_eq!(got, Err(Errno::EAGAIN));
+                    assert_eq!(local_events(h), local + 1, "one group's limit refused it");
                 }
             } else {
                 assert_eq!(got, Err(Errno::EBUSY));
@@ -282,9 +309,26 @@ fn a_group_is_made_and_removed() {
     assert_eq!(h.mkdir(a, b"b"), Err(Errno::EEXIST));
     assert_eq!(h.mkdir(a, b"."), Err(Errno::EEXIST));
     assert_eq!(h.mkdir(a, b".."), Err(Errno::EEXIST));
-    // A file's name, here or not: pids.max is not in `a`, whose parent enables nothing.
+    // A file's name is taken only where the file is: `a` has cgroup.procs, and no pids.max
+    // as its parent enables nothing. A group of that name then keeps pids from `a`'s
+    // children: their pids.max could not be made.
     assert_eq!(h.mkdir(a, b"cgroup.procs"), Err(Errno::EEXIST));
-    assert_eq!(h.mkdir(a, b"pids.max"), Err(Errno::EEXIST));
+    let odd = h.mkdir(a, b"pids.max").unwrap();
+    assert_eq!(
+        h.write(GroupId::ROOT, File::SubtreeControl, b"+pids"),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(text(&h, GroupId::ROOT, File::SubtreeControl), "\n");
+    h.rmdir(odd).unwrap();
+    h.write(GroupId::ROOT, File::SubtreeControl, b"+pids")
+        .unwrap();
+    assert_eq!(
+        h.mkdir(a, b"pids.max"),
+        Err(Errno::EEXIST),
+        "`a` has it now"
+    );
+    h.write(GroupId::ROOT, File::SubtreeControl, b"-pids")
+        .unwrap();
     assert_eq!(h.mkdir(a, b"x/y"), Err(Errno::EINVAL));
     assert_eq!(h.mkdir(a, b"x\ny"), Err(Errno::EINVAL));
     assert_eq!(h.mkdir(a, b""), Err(Errno::EINVAL));
@@ -344,7 +388,7 @@ fn a_directory_lists_its_files_and_children() {
     h.write(GroupId::ROOT, File::SubtreeControl, b"+pids")
         .unwrap();
     assert!(h.has_file(a, File::PidsMax));
-    assert_eq!(names(&h, a).len(), 11);
+    assert_eq!(names(&h, a).len(), 13);
     assert!(
         h.entries(GroupId::ROOT)
             .iter()
@@ -467,9 +511,23 @@ fn pids_max_refuses_past_it_and_counts() {
     // The limit above refuses one more anywhere below it.
     assert_eq!(h.new_thread(3, 1), Err(Errno::EAGAIN));
     assert_eq!(h.new_process(3, b), Err(Errno::EAGAIN));
+    // Counted where the limit is and above it, not in `b`, below.
     assert_eq!(text(&h, a, File::PidsEvents), "max 2\n");
+    assert_eq!(text(&h, a, File::PidsEventsLocal), "max 2\n");
     assert_eq!(text(&h, b, File::PidsEvents), "max 0\n");
-    assert_eq!(h.take_changes(), BTreeSet::from([(a, File::PidsEvents)]));
+    assert_eq!(
+        h.take_changes(),
+        BTreeSet::from([(a, File::PidsEvents), (a, File::PidsEventsLocal)])
+    );
+    // `b`'s own limit refusing: `b` counts it in both files, `a` in pids.events.
+    h.write(b, File::PidsMax, b"2").unwrap();
+    assert_eq!(h.new_thread(3, 1), Err(Errno::EAGAIN));
+    assert_eq!(text(&h, b, File::PidsEventsLocal), "max 1\n");
+    assert_eq!(text(&h, b, File::PidsEvents), "max 1\n");
+    assert_eq!(text(&h, a, File::PidsEvents), "max 3\n");
+    assert_eq!(text(&h, a, File::PidsEventsLocal), "max 2\n");
+    assert_eq!(text(&h, b, File::PidsPeak), "2\n");
+    h.take_changes();
     // A move is never refused: the count may stand above the limit.
     h.new_process(5, GroupId::ROOT).unwrap();
     h.attach(5, b).unwrap();
@@ -490,7 +548,7 @@ fn pids_max_refuses_past_it_and_counts() {
         b"1x",
         b"MAX",
         b"4194305",
-        b"99999999999999999999",
+        b"99999999999999999999x",
     ] {
         assert_eq!(
             h.write(b, File::PidsMax, bad),
@@ -498,6 +556,10 @@ fn pids_max_refuses_past_it_and_counts() {
             "{bad:?}"
         );
     }
+    assert_eq!(
+        h.write(b, File::PidsMax, b"99999999999999999999"),
+        Err(Errno::ERANGE)
+    );
     h.write(b, File::PidsMax, b"4194304").unwrap();
     // `a` gives pids to `b`, so the root cannot take it away; `a` can, processes or not.
     assert_eq!(
@@ -550,7 +612,7 @@ fn writes_to_procs_and_threads_are_commands() {
         h.write(a, File::Threads, b"7"),
         Ok(Command::AttachThread(7))
     );
-    for bad in [&b""[..], b"x", b"-1", b"4294967296", b"1 2"] {
+    for bad in [&b""[..], b"x", b"-1", b"4294967296", b"2147483648", b"1 2"] {
         assert_eq!(h.write(a, File::Procs, bad), Err(Errno::EINVAL), "{bad:?}");
     }
     h.new_process(1, a).unwrap();
@@ -578,6 +640,9 @@ fn kill_and_type() {
     assert_eq!(h.write(a, File::Kill, b"0"), Err(Errno::ERANGE));
     assert_eq!(h.write(a, File::Kill, b"2"), Err(Errno::ERANGE));
     assert_eq!(h.write(a, File::Kill, b"yes"), Err(Errno::EINVAL));
+    // An int: past it, out of range before it is compared with 1.
+    assert_eq!(h.write(a, File::Kill, b"4294967297"), Err(Errno::ERANGE));
+    assert_eq!(h.write(a, File::Kill, b"-1"), Err(Errno::ERANGE));
     assert_eq!(h.write(GroupId::ROOT, File::Kill, b"1"), Err(Errno::ENOENT));
     assert_eq!(h.write(a, File::Type, b"threaded"), Err(Errno::EOPNOTSUPP));
     assert_eq!(h.write(a, File::Type, b"domain"), Err(Errno::EINVAL));
@@ -635,7 +700,9 @@ fn events_change_when_populated_does() {
 fn owners_modes_and_labels_are_kept() {
     let mut h = Hierarchy::new();
     let a = h.mkdir(GroupId::ROOT, b"a").unwrap();
+    assert_eq!(h.meta(GroupId::ROOT, None).mode, 0o555);
     assert_eq!(h.meta(a, None).mode, 0o755);
+    assert_eq!(h.meta(a, Some(File::Kill)).mode, 0o200);
     assert_eq!(h.meta(a, Some(File::Procs)).mode, 0o644);
     assert_eq!(h.meta(a, Some(File::Events)).mode, 0o444);
     let m = Meta {
@@ -699,15 +766,15 @@ fn a_task_is_held_once() {
 
 #[test]
 fn numbers_are_read_as_kstrtoll_reads_them() {
-    assert_eq!(kstrto(b"0"), Some(0));
-    assert_eq!(kstrto(b"10"), Some(10));
-    assert_eq!(kstrto(b"010"), Some(8));
-    assert_eq!(kstrto(b"0x1f"), Some(31));
-    assert_eq!(kstrto(b"0X1F"), Some(31));
-    assert_eq!(kstrto(b"+5"), Some(5));
-    assert_eq!(kstrto(b"-5"), Some(-5));
-    assert_eq!(kstrto(b"9223372036854775807"), Some(i64::MAX));
-    assert_eq!(kstrto(b"-9223372036854775808"), Some(i64::MIN));
+    assert_eq!(kstrtoll(b"0"), Ok(0));
+    assert_eq!(kstrtoll(b"10"), Ok(10));
+    assert_eq!(kstrtoll(b"010"), Ok(8));
+    assert_eq!(kstrtoll(b"0x1f"), Ok(31));
+    assert_eq!(kstrtoll(b"0X1F"), Ok(31));
+    assert_eq!(kstrtoll(b"+5"), Ok(5));
+    assert_eq!(kstrtoll(b"-5"), Ok(-5));
+    assert_eq!(kstrtoll(b"9223372036854775807"), Ok(i64::MAX));
+    assert_eq!(kstrtoll(b"-9223372036854775808"), Ok(i64::MIN));
     for bad in [
         &b""[..],
         b"-",
@@ -715,11 +782,21 @@ fn numbers_are_read_as_kstrtoll_reads_them() {
         b"08",
         b"1 ",
         b" 1",
-        b"9223372036854775808",
         b"1e3",
+        b"99999999999999999999x",
     ] {
-        assert_eq!(kstrto(bad), None, "{bad:?}");
+        assert_eq!(kstrtoll(bad), Err(Errno::EINVAL), "{bad:?}");
     }
+    for big in [
+        &b"9223372036854775808"[..],
+        b"-9223372036854775809",
+        b"0x8000000000000000",
+    ] {
+        assert_eq!(kstrtoll(big), Err(Errno::ERANGE), "{big:?}");
+    }
+    assert_eq!(kstrtoint(b"2147483647"), Ok(i32::MAX));
+    assert_eq!(kstrtoint(b"2147483648"), Err(Errno::ERANGE));
+    assert_eq!(kstrtoint(b"x"), Err(Errno::EINVAL));
     assert_eq!(strip(b" \t\n1\n\n"), b"1");
     assert_eq!(strip(b"   "), b"");
 }
@@ -744,4 +821,48 @@ fn bytes_that_no_hierarchy_has_are_refused() {
         b[at] = name;
         assert!(Hierarchy::decode(&b).is_err(), "name {name}");
     }
+}
+
+#[test]
+fn a_thread_never_has_another_process_id() {
+    let mut h = Hierarchy::new();
+    h.new_process(1, GroupId::ROOT).unwrap();
+    h.new_process(3, GroupId::ROOT).unwrap();
+    h.new_thread(4, 3).unwrap();
+    // Process 3 lives on in thread 4 after its first thread ends; its id stays its own.
+    h.exit_task(3);
+    assert_eq!(h.group_of(3), Some(GroupId::ROOT));
+    assert_eq!(h.new_thread(3, 1), Err(Errno::EEXIST));
+    assert_eq!(h.new_process(3, GroupId::ROOT), Err(Errno::EEXIST));
+    // The same, written as bytes: a thread 3 of process 1 beside a process 3.
+    let mut h = Hierarchy::new();
+    h.new_process(1, GroupId::ROOT).unwrap();
+    h.new_process(3, GroupId::ROOT).unwrap();
+    h.new_thread(4, 3).unwrap();
+    let mut bytes = h.encode();
+    let task = [3, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0];
+    let at = bytes.len() - task.len();
+    assert_eq!(bytes[at..], task);
+    bytes[at + 4] = 1;
+    assert_eq!(
+        Hierarchy::decode(&bytes),
+        Err(DecodeError("a thread with another process's id"))
+    );
+}
+
+#[test]
+fn ids_and_files_have_numbers_that_name_them_again() {
+    let mut h = Hierarchy::new();
+    let a = h.mkdir(GroupId::ROOT, b"a").unwrap();
+    assert_eq!(GroupId::from_raw(a.raw()), a);
+    let codes: BTreeSet<u8> = FILES.into_iter().map(File::code).collect();
+    assert_eq!(codes.len(), FILES.len(), "one number per file");
+    for f in FILES {
+        assert_eq!(File::from_code(f.code()), Some(f));
+    }
+    assert_eq!(File::from_code(0), None);
+    // A number no group has answers as a removed group does.
+    let gone = GroupId::from_raw(a.raw() + 1);
+    assert!(!h.exists(gone));
+    assert_eq!(h.read(gone, File::Procs), Err(Errno::ENOENT));
 }

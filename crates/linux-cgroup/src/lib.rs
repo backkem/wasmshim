@@ -20,8 +20,9 @@
 //! * "No internal processes": a group other than the root that enables a controller for its
 //!   children holds no process.
 //! * One controller, `pids`: `pids.max` is kept at [`Hierarchy::new_process`] and
-//!   [`Hierarchy::new_thread`] (`EAGAIN`); `pids.current` and `pids.events` count. Every other
-//!   controller is unknown, as on a kernel built without it: `+memory` is `EINVAL`.
+//!   [`Hierarchy::new_thread`] (`EAGAIN`); `pids.current`, `pids.peak`, `pids.events` and
+//!   `pids.events.local` count. Every other controller is unknown, as on a kernel built without
+//!   it: `+memory` is `EINVAL`.
 //! * The owner, mode and security label of each group and file, kept and given back
 //!   ([`Hierarchy::set_meta`]); enforcing them is not this crate's.
 //! * Bytes for a checkpoint ([`Hierarchy::encode`]), read back as untrusted
@@ -31,7 +32,8 @@
 //! renaming a group, threaded groups, every other controller and its files.
 //!
 //! Nothing here panics, and nothing grows without bound: groups, names, labels and writes each
-//! have a limit. Written from cgroups(7), `cgroup-v2.rst` and clone(2).
+//! have a limit; no call walks every task. Written from cgroups(7), `cgroup-v2.rst` and
+//! clone(2).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -71,6 +73,17 @@ pub struct GroupId(u32);
 impl GroupId {
     /// The root group, the hierarchy's mount root.
     pub const ROOT: Self = Self(0);
+
+    /// The id as a number, for a checkpoint of something that names a group.
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// The id of a number [`GroupId::raw`] gave. A number no group has names a group that is
+    /// not there: every call answers for it as for a removed group.
+    pub fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
 }
 
 /// An interface file of a group.
@@ -97,12 +110,16 @@ pub enum File {
     PidsMax,
     /// `pids.current`: the subtree's tasks.
     PidsCurrent,
-    /// `pids.events`: how often `pids.max` refused a task.
+    /// `pids.peak`: the most tasks the subtree has held.
+    PidsPeak,
+    /// `pids.events`: how often a `pids.max` here or below refused a task.
     PidsEvents,
+    /// `pids.events.local`: how often this group's own `pids.max` refused a task.
+    PidsEventsLocal,
 }
 
-/// Every file, in the order a directory lists them.
-const FILES: [File; 11] = [
+/// Every file, in the order [`Hierarchy::entries`] gives them: by name.
+const FILES: [File; 13] = [
     File::Controllers,
     File::Events,
     File::Kill,
@@ -113,7 +130,9 @@ const FILES: [File; 11] = [
     File::Type,
     File::PidsCurrent,
     File::PidsEvents,
+    File::PidsEventsLocal,
     File::PidsMax,
+    File::PidsPeak,
 ];
 
 impl File {
@@ -130,7 +149,9 @@ impl File {
             Self::Stat => "cgroup.stat",
             Self::PidsMax => "pids.max",
             Self::PidsCurrent => "pids.current",
+            Self::PidsPeak => "pids.peak",
             Self::PidsEvents => "pids.events",
+            Self::PidsEventsLocal => "pids.events.local",
         }
     }
 
@@ -157,7 +178,8 @@ impl File {
         self != Self::Kill
     }
 
-    fn code(self) -> u8 {
+    /// The file's number in a checkpoint: one per file, never reused.
+    pub fn code(self) -> u8 {
         match self {
             Self::Procs => 1,
             Self::Threads => 2,
@@ -170,10 +192,13 @@ impl File {
             Self::PidsMax => 9,
             Self::PidsCurrent => 10,
             Self::PidsEvents => 11,
+            Self::PidsPeak => 12,
+            Self::PidsEventsLocal => 13,
         }
     }
 
-    fn from_code(code: u8) -> Option<Self> {
+    /// The file of a number [`File::code`] gave.
+    pub fn from_code(code: u8) -> Option<Self> {
         FILES.into_iter().find(|f| f.code() == code)
     }
 
@@ -188,7 +213,14 @@ impl File {
 
     /// Whether the file is the `pids` controller's.
     fn is_pids(self) -> bool {
-        matches!(self, Self::PidsMax | Self::PidsCurrent | Self::PidsEvents)
+        matches!(
+            self,
+            Self::PidsMax
+                | Self::PidsCurrent
+                | Self::PidsPeak
+                | Self::PidsEvents
+                | Self::PidsEventsLocal
+        )
     }
 }
 
@@ -240,12 +272,16 @@ struct Group {
     subtree_control: u8,
     /// `pids.max`: `None` is `max`.
     pids_max: Option<u64>,
-    /// `pids.events`' `max`.
+    /// `pids.peak`.
+    pids_peak: u64,
+    /// `pids.events`' `max`: refusals by this group's limit and its descendants'.
     pids_events_max: u64,
+    /// `pids.events.local`'s `max`: refusals by this group's own limit.
+    pids_events_local_max: u64,
     /// The group's processes.
     procs: BTreeSet<u32>,
-    /// The group's threads.
-    threads: BTreeSet<u32>,
+    /// The number of threads in the group.
+    threads: u64,
     /// Threads in the subtree, this group's among them.
     subtree_tasks: u64,
     /// Owners, modes and labels that were set: of the directory (`None`) and of files.
@@ -260,13 +296,31 @@ impl Group {
             children: BTreeMap::new(),
             subtree_control: 0,
             pids_max: None,
+            pids_peak: 0,
             pids_events_max: 0,
+            pids_events_local_max: 0,
             procs: BTreeSet::new(),
-            threads: BTreeSet::new(),
+            threads: 0,
             subtree_tasks: 0,
             meta: BTreeMap::new(),
         }
     }
+
+    /// Forgets the `pids` controller's state, as when it is turned off or on for the group.
+    fn reset_pids(&mut self) {
+        self.pids_max = None;
+        self.pids_peak = 0;
+        self.pids_events_max = 0;
+        self.pids_events_local_max = 0;
+        self.meta.retain(|f, _| !f.is_some_and(File::is_pids));
+    }
+}
+
+/// A process: its group and its threads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Proc {
+    group: GroupId,
+    threads: BTreeSet<u32>,
 }
 
 /// The hierarchy: its groups and the group of every process and thread.
@@ -276,8 +330,8 @@ pub struct Hierarchy {
     next: u32,
     /// Each thread's process.
     tasks: BTreeMap<u32, u32>,
-    /// Each process's group.
-    procs: BTreeMap<u32, GroupId>,
+    /// Each process.
+    procs: BTreeMap<u32, Proc>,
     /// Files changed in a way Linux announces, since the last [`Hierarchy::take_changes`].
     changes: BTreeSet<(GroupId, File)>,
 }
@@ -366,7 +420,7 @@ impl Hierarchy {
                 true
             }
             File::Events | File::Type | File::Kill => g != GroupId::ROOT,
-            File::PidsMax | File::PidsCurrent | File::PidsEvents => self.has_pids(g),
+            _ => file.is_pids() && self.has_pids(g),
         }
     }
 
@@ -386,7 +440,7 @@ impl Hierarchy {
 
     /// The group of process `pid`; `None` for a process the hierarchy does not hold.
     pub fn group_of(&self, pid: u32) -> Option<GroupId> {
-        self.procs.get(&pid).copied()
+        self.procs.get(&pid).map(|p| p.group)
     }
 
     /// The process of thread `tid`.
@@ -419,16 +473,17 @@ impl Hierarchy {
         core::mem::take(&mut self.changes)
     }
 
-    /// `mkdir`: a group `name` in `parent`. `EEXIST` for `.`, `..`, a child's name or an
-    /// interface file's (whether or not the group has the file now); `EINVAL` for an empty
-    /// name or one with a slash, a newline or a zero byte; `ENAMETOOLONG` past [`NAME_MAX`];
-    /// `EAGAIN` past [`MAX_GROUPS`]; `ENOENT` for a parent that is not there.
+    /// `mkdir`: a group `name` in `parent`. `EEXIST` for `.`, `..`, or a name an entry of the
+    /// parent has: a child's or a file's the parent has now (a controller's file it does not
+    /// have is a free name); `EINVAL` for an empty name or one with a slash, a newline or a
+    /// zero byte; `ENAMETOOLONG` past [`NAME_MAX`]; `EAGAIN` past [`MAX_GROUPS`]; `ENOENT` for a
+    /// parent that is not there.
     pub fn mkdir(&mut self, parent: GroupId, name: &[u8]) -> Result<GroupId, Errno> {
         let p = self.group(parent)?;
         if name == b"." || name == b".." || p.children.contains_key(name) {
             return Err(Errno::EEXIST);
         }
-        if File::by_name(name).is_some() {
+        if File::by_name(name).is_some_and(|f| self.has_file(parent, f)) {
             return Err(Errno::EEXIST);
         }
         if name.is_empty() || name.contains(&b'/') || name.contains(&b'\n') || name.contains(&0) {
@@ -450,7 +505,7 @@ impl Hierarchy {
         Ok(id)
     }
 
-    /// `rmdir` of `g`: `EBUSY` for the root, and for a group with children or a process.
+    /// `rmdir` of `g`: `EBUSY` for the root, and for a group with children or a task.
     pub fn rmdir(&mut self, g: GroupId) -> Result<(), Errno> {
         let group = self.group(g)?;
         let Some(parent) = group.parent else {
@@ -469,7 +524,8 @@ impl Hierarchy {
     }
 
     /// Whether one more task fits under every `pids.max` from `g` up. On a refusal the group
-    /// whose limit refused it counts the event in its `pids.events`.
+    /// whose limit refused it counts the event in `pids.events.local`, and it and each group
+    /// above it with the controller in `pids.events`.
     fn charge(&mut self, g: GroupId) -> Result<(), Errno> {
         let mut at = Some(g);
         while let Some(h) = at {
@@ -479,9 +535,21 @@ impl Hierarchy {
             let parent = group.parent;
             if self.has_pids(h) && group.pids_max.is_some_and(|m| group.subtree_tasks >= m) {
                 if let Some(group) = self.groups.get_mut(&h) {
-                    group.pids_events_max = group.pids_events_max.saturating_add(1);
+                    group.pids_events_local_max = group.pids_events_local_max.saturating_add(1);
                 }
-                self.changes.insert((h, File::PidsEvents));
+                self.changes.insert((h, File::PidsEventsLocal));
+                let mut up = Some(h);
+                while let Some(a) = up {
+                    let pids = self.has_pids(a);
+                    let Some(group) = self.groups.get_mut(&a) else {
+                        break;
+                    };
+                    up = group.parent;
+                    if pids {
+                        group.pids_events_max = group.pids_events_max.saturating_add(1);
+                        self.changes.insert((a, File::PidsEvents));
+                    }
+                }
                 return Err(Errno::EAGAIN);
             }
             at = parent;
@@ -489,11 +557,12 @@ impl Hierarchy {
         Ok(())
     }
 
-    /// One task more (`up`) or fewer in `g`'s subtree count and every one above it, noting
-    /// each group whose `populated` changes.
+    /// One task more (`up`) or fewer in `g`'s subtree count and every one above it, keeping
+    /// `pids.peak` and noting each group whose `populated` changes.
     fn count(&mut self, g: GroupId, up: bool) {
         let mut at = Some(g);
         while let Some(h) = at {
+            let pids = self.has_pids(h);
             let Some(group) = self.groups.get_mut(&h) else {
                 break;
             };
@@ -503,6 +572,9 @@ impl Hierarchy {
             } else {
                 before.saturating_sub(1)
             };
+            if pids {
+                group.pids_peak = group.pids_peak.max(group.subtree_tasks);
+            }
             let flipped = (before == 0) != (group.subtree_tasks == 0);
             at = group.parent;
             if flipped && at.is_some() {
@@ -531,27 +603,37 @@ impl Hierarchy {
             return Err(Errno::EEXIST);
         }
         self.charge(g)?;
-        self.procs.insert(pid, g);
+        self.procs.insert(
+            pid,
+            Proc {
+                group: g,
+                threads: BTreeSet::from([pid]),
+            },
+        );
         self.tasks.insert(pid, pid);
         if let Some(group) = self.groups.get_mut(&g) {
             group.procs.insert(pid);
-            group.threads.insert(pid);
+            group.threads += 1;
         }
         self.count(g, true);
         Ok(())
     }
 
     /// A new thread `tid` of process `pid`, in its process's group. `ESRCH` for a process the
-    /// hierarchy does not hold; `EAGAIN` past a `pids.max`; `EEXIST` for an id already held.
+    /// hierarchy does not hold; `EAGAIN` past a `pids.max`; `EEXIST` for an id a thread or
+    /// another process has.
     pub fn new_thread(&mut self, tid: u32, pid: u32) -> Result<(), Errno> {
         let g = self.group_of(pid).ok_or(Errno::ESRCH)?;
-        if self.tasks.contains_key(&tid) {
+        if self.tasks.contains_key(&tid) || self.procs.contains_key(&tid) {
             return Err(Errno::EEXIST);
         }
         self.charge(g)?;
         self.tasks.insert(tid, pid);
+        if let Some(p) = self.procs.get_mut(&pid) {
+            p.threads.insert(tid);
+        }
         if let Some(group) = self.groups.get_mut(&g) {
-            group.threads.insert(tid);
+            group.threads += 1;
         }
         self.count(g, true);
         Ok(())
@@ -562,18 +644,19 @@ impl Hierarchy {
         let Some(pid) = self.tasks.remove(&tid) else {
             return;
         };
-        let Some(&g) = self.procs.get(&pid) else {
+        let Some(p) = self.procs.get_mut(&pid) else {
             return;
         };
-        let last = !self.tasks.values().any(|&p| p == pid);
+        p.threads.remove(&tid);
+        let (g, last) = (p.group, p.threads.is_empty());
+        if last {
+            self.procs.remove(&pid);
+        }
         if let Some(group) = self.groups.get_mut(&g) {
-            group.threads.remove(&tid);
+            group.threads = group.threads.saturating_sub(1);
             if last {
                 group.procs.remove(&pid);
             }
-        }
-        if last {
-            self.procs.remove(&pid);
         }
         self.count(g, false);
     }
@@ -587,24 +670,19 @@ impl Hierarchy {
         if from == g {
             return Ok(());
         }
-        let threads: Vec<u32> = self
-            .tasks
-            .iter()
-            .filter(|&(_, &p)| p == pid)
-            .map(|(&t, _)| t)
-            .collect();
+        let n = self.procs.get(&pid).map_or(0, |p| p.threads.len());
+        if let Some(p) = self.procs.get_mut(&pid) {
+            p.group = g;
+        }
         if let Some(group) = self.groups.get_mut(&from) {
             group.procs.remove(&pid);
-            for t in &threads {
-                group.threads.remove(t);
-            }
+            group.threads = group.threads.saturating_sub(n as u64);
         }
         if let Some(group) = self.groups.get_mut(&g) {
             group.procs.insert(pid);
-            group.threads.extend(threads.iter().copied());
+            group.threads += n as u64;
         }
-        self.procs.insert(pid, g);
-        for _ in &threads {
+        for _ in 0..n {
             self.count(g, true);
             self.count(from, false);
         }
@@ -624,7 +702,9 @@ impl Hierarchy {
         }
     }
 
-    /// The owner, mode and label of `g`'s directory (`file` `None`) or of one of its files.
+    /// The owner, mode and label of `g`'s directory (`file` `None`) or of one of its files. Until
+    /// set: root's, `0555` for the root's directory, `0755` for another's, and for a file `0644`
+    /// if it is read and written, `0444` if only read, `0200` if only written.
     pub fn meta(&self, g: GroupId, file: Option<File>) -> Meta {
         if let Some(m) = self.groups.get(&g).and_then(|group| group.meta.get(&file)) {
             return m.clone();
@@ -632,7 +712,11 @@ impl Hierarchy {
         Meta {
             uid: 0,
             gid: 0,
-            mode: file.map_or(0o755, File::default_mode),
+            mode: match file {
+                Some(f) => f.default_mode(),
+                None if g == GroupId::ROOT => 0o555,
+                None => 0o755,
+            },
             label: None,
         }
     }
@@ -663,11 +747,6 @@ impl Hierarchy {
         }
         let group = self.group(g)?;
         let mut s = String::new();
-        let numbers = |s: &mut String, set: &BTreeSet<u32>| {
-            for n in set {
-                let _ = writeln!(s, "{n}");
-            }
-        };
         let controllers = |s: &mut String, set: u8| {
             if set & PIDS != 0 {
                 s.push_str("pids");
@@ -675,8 +754,23 @@ impl Hierarchy {
             s.push('\n');
         };
         match file {
-            File::Procs => numbers(&mut s, &group.procs),
-            File::Threads => numbers(&mut s, &group.threads),
+            File::Procs => {
+                for n in &group.procs {
+                    let _ = writeln!(s, "{n}");
+                }
+            }
+            File::Threads => {
+                let mut threads: Vec<u32> = group
+                    .procs
+                    .iter()
+                    .filter_map(|p| self.procs.get(p))
+                    .flat_map(|p| p.threads.iter().copied())
+                    .collect();
+                threads.sort_unstable();
+                for n in threads {
+                    let _ = writeln!(s, "{n}");
+                }
+            }
             File::Controllers => controllers(&mut s, self.controllers(g)),
             File::SubtreeControl => controllers(&mut s, group.subtree_control),
             File::Events => {
@@ -698,8 +792,14 @@ impl Hierarchy {
             File::PidsCurrent => {
                 let _ = writeln!(s, "{}", group.subtree_tasks);
             }
+            File::PidsPeak => {
+                let _ = writeln!(s, "{}", group.pids_peak);
+            }
             File::PidsEvents => {
                 let _ = writeln!(s, "max {}", group.pids_events_max);
+            }
+            File::PidsEventsLocal => {
+                let _ = writeln!(s, "max {}", group.pids_events_local_max);
             }
         }
         Ok(s.into_bytes())
@@ -719,7 +819,8 @@ impl Hierarchy {
 
     /// A write of `data` to `file` of `g`, as one `write(2)` call: done here, or a [`Command`]
     /// for the personality. `ENOENT` for a file the group does not have; `E2BIG` past
-    /// [`WRITE_MAX`]; `EINVAL` for a read-only file and for what a file does not take.
+    /// [`WRITE_MAX`]; `EINVAL` for a read-only file and for what a file does not take;
+    /// `ERANGE` for a number past what its file reads it as (`cgroup.kill`, `pids.max`).
     pub fn write(&mut self, g: GroupId, file: File, data: &[u8]) -> Result<Command, Errno> {
         if !self.has_file(g, file) {
             return Err(Errno::ENOENT);
@@ -730,7 +831,8 @@ impl Hierarchy {
         let text = strip(data);
         match file {
             File::Procs | File::Threads => {
-                let id = kstrto(text).ok_or(Errno::EINVAL)?;
+                // An `int`, not below 0: anything else is EINVAL, past the range too.
+                let id = kstrtoint(text).map_err(|_| Errno::EINVAL)?;
                 let id = u32::try_from(id).map_err(|_| Errno::EINVAL)?;
                 Ok(if file == File::Procs {
                     Command::Attach(id)
@@ -746,9 +848,8 @@ impl Hierarchy {
             File::Type if text == b"threaded" => Err(Errno::EOPNOTSUPP),
             File::Type => Err(Errno::EINVAL),
             File::Kill => {
-                // 1 alone: another number is out of range.
-                let n = kstrto(text).ok_or(Errno::EINVAL)?;
-                if n != 1 {
+                // An `int`, and 1 alone: another number is out of range.
+                if kstrtoint(text)? != 1 {
                     return Err(Errno::ERANGE);
                 }
                 Ok(Command::Kill)
@@ -757,7 +858,7 @@ impl Hierarchy {
                 let max = if text == b"max" {
                     None
                 } else {
-                    let n = kstrto(text).ok_or(Errno::EINVAL)?;
+                    let n = kstrtoll(text)?;
                     let n = u64::try_from(n).map_err(|_| Errno::EINVAL)?;
                     if n > PIDS_MAX_LIMIT {
                         return Err(Errno::EINVAL);
@@ -769,18 +870,15 @@ impl Hierarchy {
                 }
                 Ok(Command::Done)
             }
-            File::Controllers
-            | File::Events
-            | File::Stat
-            | File::PidsCurrent
-            | File::PidsEvents => Err(Errno::EINVAL),
+            _ => Err(Errno::EINVAL),
         }
     }
 
     /// `cgroup.subtree_control`: `+name` and `-name` separated by spaces, the last word for a
     /// name counting, all taken or none. `EINVAL` for a word without its sign or a controller
     /// there is not; `ENOENT` to enable one the group does not have; `EBUSY` to enable one in a
-    /// group other than the root that holds a process, or to disable one a child enables.
+    /// group other than the root that holds a process, or to disable one a child enables;
+    /// `EEXIST` to enable one whose files a child cannot have, as a group of that name is there.
     fn subtree_control(&mut self, g: GroupId, text: &[u8]) -> Result<(), Errno> {
         let (mut enable, mut disable) = (0u8, 0u8);
         for word in text.split(|&b| b == b' ').filter(|w| !w.is_empty()) {
@@ -811,25 +909,35 @@ impl Hierarchy {
         if turned_on != 0 && group.parent.is_some() && !group.procs.is_empty() {
             return Err(Errno::EBUSY);
         }
-        let child_uses = group
+        let children: Vec<&Group> = group
             .children
             .values()
             .filter_map(|c| self.groups.get(c))
-            .any(|c| c.subtree_control & turned_off != 0);
-        if child_uses {
+            .collect();
+        if children.iter().any(|c| c.subtree_control & turned_off != 0) {
             return Err(Errno::EBUSY);
+        }
+        let clash = |c: &&Group| {
+            c.children
+                .keys()
+                .any(|n| File::by_name(n).is_some_and(File::is_pids))
+        };
+        if turned_on & PIDS != 0 && children.iter().any(clash) {
+            return Err(Errno::EEXIST);
         }
         let children: Vec<GroupId> = group.children.values().copied().collect();
         if let Some(group) = self.groups.get_mut(&g) {
             group.subtree_control = on;
         }
-        // A child's controller starts afresh each time it is turned on or off for it.
+        // A child's controller starts afresh each time it is turned on or off for it, its peak
+        // at what it holds.
         if (turned_on | turned_off) & PIDS != 0 {
             for c in children {
                 if let Some(child) = self.groups.get_mut(&c) {
-                    child.pids_max = None;
-                    child.pids_events_max = 0;
-                    child.meta.retain(|f, _| !f.is_some_and(File::is_pids));
+                    child.reset_pids();
+                    if on & PIDS != 0 {
+                        child.pids_peak = child.subtree_tasks;
+                    }
                 }
                 self.changes.retain(|&(h, f)| !(h == c && f.is_pids()));
             }
@@ -858,7 +966,9 @@ impl Hierarchy {
                     put64(&mut w, m);
                 }
             }
+            put64(&mut w, g.pids_peak);
             put64(&mut w, g.pids_events_max);
+            put64(&mut w, g.pids_events_local_max);
             put_len(&mut w, g.meta.len());
             for (file, m) in &g.meta {
                 w.push(file.map_or(0, File::code));
@@ -876,9 +986,9 @@ impl Hierarchy {
             }
         }
         put_len(&mut w, self.procs.len());
-        for (pid, g) in &self.procs {
+        for (pid, p) in &self.procs {
             put32(&mut w, *pid);
-            put32(&mut w, g.0);
+            put32(&mut w, p.group.0);
         }
         put_len(&mut w, self.tasks.len());
         for (tid, pid) in &self.tasks {
@@ -890,10 +1000,11 @@ impl Hierarchy {
 
     /// Reads [`Hierarchy::encode`]'s bytes as untrusted. Refuses anything that is not the one
     /// encoding of a hierarchy this crate could have made: a child before its parent, two
-    /// children of one name, an invalid name, a controller the parent does not enable, a
-    /// process where none may be, controller state without the controller, an owner of a file
-    /// the group does not have, a process without a thread, a thread without a process, more
-    /// than [`MAX_GROUPS`], bytes after the end.
+    /// children of one name, a name `mkdir` refuses, a child named as a file its parent has, a
+    /// controller the parent does not enable, a process where none may be, controller state
+    /// without the controller, a peak below the count, an owner of a file the group does not
+    /// have, a process without a thread, a thread without a process, a thread with another
+    /// process's id, more than [`MAX_GROUPS`], bytes after the end.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let bad = DecodeError;
         let mut r = Reader(bytes);
@@ -952,7 +1063,12 @@ impl Hierarchy {
                 }
                 _ => return Err(bad("pids.max")),
             };
+            g.pids_peak = r.u64()?;
             g.pids_events_max = r.u64()?;
+            g.pids_events_local_max = r.u64()?;
+            if g.pids_events_local_max > g.pids_events_max {
+                return Err(bad("pids.events below pids.events.local"));
+            }
             for _ in 0..r.u32()? {
                 let code = r.u8()?;
                 let last = g.meta.keys().next_back().map(|f| f.map_or(0, File::code));
@@ -1002,11 +1118,22 @@ impl Hierarchy {
             if g.subtree_control & !h.controllers(id) != 0 {
                 return Err(bad("a controller the parent does not enable"));
             }
-            if !h.has_pids(id) && (g.pids_max.is_some() || g.pids_events_max != 0) {
+            let pids_state = g.pids_max.is_some()
+                || g.pids_peak != 0
+                || g.pids_events_max != 0
+                || g.pids_events_local_max != 0;
+            if !h.has_pids(id) && pids_state {
                 return Err(bad("pids state without pids"));
             }
             if g.meta.keys().flatten().any(|&f| !h.has_file(id, f)) {
                 return Err(bad("an owner of a file that is not there"));
+            }
+            let clash = g
+                .children
+                .keys()
+                .any(|n| File::by_name(n).is_some_and(|f| h.has_file(id, f)));
+            if clash {
+                return Err(bad("a group named as a file of its parent"));
             }
         }
         for _ in 0..r.u32()? {
@@ -1017,7 +1144,11 @@ impl Hierarchy {
             if h.may_hold_procs(g).is_err() {
                 return Err(bad("a process where none may be"));
             }
-            h.procs.insert(pid, g);
+            let p = Proc {
+                group: g,
+                threads: BTreeSet::new(),
+            };
+            h.procs.insert(pid, p);
             if let Some(group) = h.groups.get_mut(&g) {
                 group.procs.insert(pid);
             }
@@ -1027,20 +1158,36 @@ impl Hierarchy {
             if h.tasks.keys().next_back().is_some_and(|&l| l >= tid) {
                 return Err(bad("threads out of order"));
             }
-            let g = *h
+            if tid != pid && h.procs.contains_key(&tid) {
+                return Err(bad("a thread with another process's id"));
+            }
+            let p = h
                 .procs
-                .get(&pid)
+                .get_mut(&pid)
                 .ok_or(bad("a thread without its process"))?;
+            p.threads.insert(tid);
+            let g = p.group;
             h.tasks.insert(tid, pid);
             if let Some(group) = h.groups.get_mut(&g) {
-                group.threads.insert(tid);
+                group.threads += 1;
             }
-            h.count(g, true);
+            // The peak is what was saved; the count is rebuilt without touching it.
+            let mut at = Some(g);
+            while let Some(a) = at {
+                let Some(group) = h.groups.get_mut(&a) else {
+                    break;
+                };
+                group.subtree_tasks += 1;
+                at = group.parent;
+            }
         }
-        h.changes.clear();
-        let threaded: BTreeSet<u32> = h.tasks.values().copied().collect();
-        if h.procs.keys().any(|p| !threaded.contains(p)) {
+        if h.procs.values().any(|p| p.threads.is_empty()) {
             return Err(bad("a process without a thread"));
+        }
+        for (&id, g) in &h.groups {
+            if h.has_pids(id) && g.pids_peak < g.subtree_tasks {
+                return Err(bad("pids.peak below pids.current"));
+            }
         }
         if !r.0.is_empty() {
             return Err(bad("bytes after the end"));
@@ -1049,7 +1196,7 @@ impl Hierarchy {
     }
 }
 
-/// A group's name as `mkdir` takes it.
+/// A group's name as `mkdir` takes it, whatever its parent holds.
 fn valid_name(name: &[u8]) -> bool {
     !name.is_empty()
         && name.len() <= NAME_MAX
@@ -1058,7 +1205,6 @@ fn valid_name(name: &[u8]) -> bool {
         && !name.contains(&b'/')
         && !name.contains(&b'\n')
         && !name.contains(&0)
-        && File::by_name(name).is_none()
 }
 
 /// The kernel's `strstrip`: the bytes without the white space around them.
@@ -1073,8 +1219,8 @@ fn strip(data: &[u8]) -> &[u8] {
 }
 
 /// A number as the kernel's `kstrtoll` with base 0 reads one: a sign, then `0x` for hex, a
-/// leading `0` for octal, else decimal; `None` for anything else, and past `i64`.
-fn kstrto(text: &[u8]) -> Option<i64> {
+/// leading `0` for octal, else decimal. `EINVAL` for anything else, `ERANGE` past `i64`.
+fn kstrtoll(text: &[u8]) -> Result<i64, Errno> {
     let (neg, digits) = match text.split_first() {
         Some((b'-', rest)) => (true, rest),
         Some((b'+', rest)) => (false, rest),
@@ -1086,19 +1232,28 @@ fn kstrto(text: &[u8]) -> Option<i64> {
         _ => (10, digits),
     };
     if digits.is_empty() {
-        return None;
+        return Err(Errno::EINVAL);
     }
-    let mut n: i64 = 0;
+    // Every digit is checked before the size, so "99…9x" is EINVAL, not ERANGE.
+    let mut n: Option<i64> = Some(0);
     for &d in digits {
-        let v = i64::from(char::from(d).to_digit(radix)?);
-        n = n.checked_mul(i64::from(radix))?;
-        n = if neg {
-            n.checked_sub(v)?
-        } else {
-            n.checked_add(v)?
-        };
+        let v = i64::from(char::from(d).to_digit(radix).ok_or(Errno::EINVAL)?);
+        n = n
+            .and_then(|n| n.checked_mul(i64::from(radix)))
+            .and_then(|n| {
+                if neg {
+                    n.checked_sub(v)
+                } else {
+                    n.checked_add(v)
+                }
+            });
     }
-    Some(n)
+    n.ok_or(Errno::ERANGE)
+}
+
+/// `kstrtoint`: [`kstrtoll`] held to an `int` (`ERANGE` past it).
+fn kstrtoint(text: &[u8]) -> Result<i32, Errno> {
+    i32::try_from(kstrtoll(text)?).map_err(|_| Errno::ERANGE)
 }
 
 fn put32(w: &mut Vec<u8>, v: u32) {
