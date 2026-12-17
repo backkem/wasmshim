@@ -11,7 +11,7 @@
 //! Superblocks whose files are inodes of the [`super::Vfs`] (the root's, and later tmpfs,
 //! devpts and binderfs instances) keep them in the one inode map.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use wasmshim_kernel::checkpoint::{Ckpt, CkptError, Reader, Writer};
 
@@ -54,6 +54,83 @@ pub const ROOT_LOC: Loc = Loc {
 pub enum FsKind {
     /// The image and what is written over it (`rootfs`).
     Rootfs,
+    /// `proc`, generated from the kernel's state.
+    Proc,
+    /// `sysfs`, generated from the kernel's state.
+    Sysfs,
+}
+
+impl FsKind {
+    /// For a generated file system, the path its generator names its files by: a walk that
+    /// enters one goes on in the generator, as this path and the rest.
+    pub fn generated(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Rootfs => None,
+            Self::Proc => Some(b"/proc"),
+            Self::Sysfs => Some(b"/sys"),
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Rootfs => 0,
+            Self::Proc => 1,
+            Self::Sysfs => 2,
+        }
+    }
+
+    fn from_code(c: u8) -> Option<Self> {
+        Some(match c {
+            0 => Self::Rootfs,
+            1 => Self::Proc,
+            2 => Self::Sysfs,
+            _ => return None,
+        })
+    }
+}
+
+/// Ids handed out lowest free first, in logarithmic time: the ids below `next` that are free.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Ids {
+    free: BTreeSet<u32>,
+    next: u32,
+}
+
+impl Ids {
+    /// The free ids of a map whose keys are the ids in use (from 1).
+    fn of<V>(used: &BTreeMap<u32, V>) -> Self {
+        let next = used.keys().next_back().map_or(1, |&k| k.saturating_add(1));
+        let mut free = BTreeSet::new();
+        let mut want = 1;
+        for &k in used.keys() {
+            free.extend(want..k);
+            want = k.saturating_add(1);
+        }
+        Self { free, next }
+    }
+
+    fn take(&mut self) -> u32 {
+        match self.free.pop_first() {
+            Some(id) => id,
+            None => {
+                let id = self.next;
+                self.next = self.next.saturating_add(1);
+                id
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn give_back(&mut self, id: u32) {
+        if id.checked_add(1) == Some(self.next) {
+            self.next = id;
+            while self.next > 1 && self.free.remove(&(self.next - 1)) {
+                self.next -= 1;
+            }
+        } else {
+            self.free.insert(id);
+        }
+    }
 }
 
 /// A file system instance.
@@ -87,6 +164,8 @@ pub struct Mounts {
     pub(crate) mounts: BTreeMap<MntId, Mount>,
     /// The mount on top of each mountpoint, by (parent mount, inode).
     pub(crate) over: BTreeMap<(MntId, Ino), MntId>,
+    sb_ids: Ids,
+    mnt_ids: Ids,
 }
 
 impl Default for Mounts {
@@ -118,6 +197,8 @@ impl Mounts {
             },
         );
         Self {
+            sb_ids: Ids::of(&sbs),
+            mnt_ids: Ids::of(&mounts),
             sbs,
             mounts,
             over: BTreeMap::new(),
@@ -159,25 +240,30 @@ impl Mounts {
         at
     }
 
+    /// The generator's path of mount `mnt`'s file system, if it is a generated one
+    /// ([`FsKind::generated`]).
+    pub fn generated(&self, mnt: MntId) -> Option<&'static [u8]> {
+        let m = self.mounts.get(&mnt)?;
+        self.sbs.get(&m.sb)?.kind.generated()
+    }
+
     /// Whether `at` is the root of its mount.
     pub fn is_mount_root(&self, at: Loc) -> bool {
         self.mounts.get(&at.mnt).is_some_and(|m| m.root == at.ino)
     }
 
     /// Adds a superblock; its id is the lowest free one.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn add_superblock(&mut self, sb: Superblock) -> SbId {
-        let id = lowest_free(&self.sbs);
+        let id = self.sb_ids.take();
         self.sbs.insert(id, sb);
         id
     }
 
     /// Attaches superblock `sb` (from its directory `root` down) on top of what is at `at`,
     /// the mount on top of `at` first if there is one; the new mount's id is the lowest free one.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn attach(&mut self, at: Loc, sb: SbId, root: Ino) -> MntId {
         let at = self.enter(at);
-        let id = lowest_free(&self.mounts);
+        let id = self.mnt_ids.take();
         self.mounts.insert(
             id,
             Mount {
@@ -190,18 +276,6 @@ impl Mounts {
         self.over.insert((at.mnt, at.ino), id);
         id
     }
-}
-
-/// The lowest id from 1 that `map` does not hold.
-fn lowest_free<V>(map: &BTreeMap<u32, V>) -> u32 {
-    let mut id = 1;
-    for &k in map.keys() {
-        if k != id {
-            break;
-        }
-        id += 1;
-    }
-    id
 }
 
 impl Ckpt for Loc {
@@ -227,9 +301,7 @@ impl Mounts {
         (self.sbs.len() as u64).save(w);
         for (id, sb) in &self.sbs {
             id.save(w);
-            match sb.kind {
-                FsKind::Rootfs => 0u8.save(w),
-            }
+            sb.kind.code().save(w);
             sb.dev.save(w);
             sb.root.save(w);
         }
@@ -258,9 +330,8 @@ impl Mounts {
         let mut sbs = BTreeMap::new();
         for _ in 0..n {
             let id = SbId::load(r)?;
-            let kind = match u8::load(r)? {
-                0 => FsKind::Rootfs,
-                _ => return bad("bad file system type"),
+            let Some(kind) = FsKind::from_code(u8::load(r)?) else {
+                return bad("bad file system type");
             };
             let sb = Superblock {
                 kind,
@@ -298,26 +369,41 @@ impl Mounts {
             }
             _ => return bad("no root mount"),
         }
+        // Every chain of parents ends at the root mount. Each mount is walked from once: a
+        // chain stops at a mount already known to reach the root, so the whole check is
+        // linear in the mounts; a chain that comes back to a mount of its own walk is a cycle.
+        let mut reach = BTreeSet::from([ROOT_MNT]);
+        for &id in mounts.keys() {
+            let mut chain = Vec::new();
+            let mut p = id;
+            while !reach.contains(&p) {
+                if chain.len() > mounts.len() {
+                    return bad("a mount does not lead to the root mount");
+                }
+                chain.push(p);
+                p = match mounts.get(&p) {
+                    Some(m) => m.parent,
+                    None => return bad("a mount does not lead to the root mount"),
+                };
+            }
+            reach.extend(chain);
+        }
         let mut over = BTreeMap::new();
         for (&id, m) in &mounts {
             if id == ROOT_MNT {
                 continue;
             }
-            // A chain longer than the mounts there are has a cycle.
-            let mut p = m.parent;
-            let mut steps = 0;
-            while p != ROOT_MNT {
-                steps += 1;
-                match mounts.get(&p) {
-                    Some(up) if steps <= mounts.len() => p = up.parent,
-                    _ => return bad("a mount does not lead to the root mount"),
-                }
-            }
             if over.insert((m.parent, m.point), id).is_some() {
                 return bad("two mounts on one mountpoint");
             }
         }
-        Ok(Self { sbs, mounts, over })
+        Ok(Self {
+            sb_ids: Ids::of(&sbs),
+            mnt_ids: Ids::of(&mounts),
+            sbs,
+            mounts,
+            over,
+        })
     }
 }
 
@@ -420,5 +506,51 @@ mod tests {
         for n in 0..bytes.len() {
             assert!(load(&bytes[..n], &known).is_err(), "{n} bytes");
         }
+    }
+
+    /// Ids handed out and given back in any order stay the lowest free ones, and the
+    /// allocator equals one rebuilt from the ids in use.
+    #[test]
+    fn ids_are_the_lowest_free() {
+        let mut ids = Ids::of(&BTreeMap::<u32, ()>::new());
+        let mut used = BTreeMap::new();
+        let mut seed = 7u64;
+        for _ in 0..2000 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            if seed >> 62 == 0 && !used.is_empty() {
+                let nth = (seed >> 20) as usize % used.len();
+                let id = *used.keys().nth(nth).unwrap();
+                used.remove(&id);
+                ids.give_back(id);
+            } else {
+                let lowest = (1..).find(|i| !used.contains_key(i)).unwrap();
+                assert_eq!(ids.take(), lowest);
+                used.insert(lowest, ());
+            }
+            assert_eq!(ids, Ids::of(&used));
+        }
+    }
+
+    /// One long chain of mounts loads in linear time (a quadratic check would take minutes).
+    #[test]
+    fn a_long_chain_of_mounts_loads_quickly() {
+        let mut m = Mounts::new();
+        let sb = m.add_superblock(Superblock {
+            kind: FsKind::Rootfs,
+            dev: 0x99,
+            root: 100,
+        });
+        let mut at = Loc::root_fs(5);
+        for _ in 0..200_000 {
+            let id = m.attach(at, sb, 100);
+            at = Loc { mnt: id, ino: 5 };
+        }
+        let mut w = Writer::new();
+        m.save(&mut w);
+        let bytes = w.into_bytes();
+        let loaded = Mounts::load(&mut Reader::new(&bytes), |i| [ROOT, 5, 100].contains(&i));
+        assert_eq!(loaded, Ok(m));
     }
 }

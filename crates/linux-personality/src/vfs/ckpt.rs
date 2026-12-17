@@ -240,11 +240,15 @@ impl Ckpt for FsEvent {
 }
 
 /// Checks that every directory's chain of parents (`..`) is made of directories and ends at the
-/// root, as it does in a filesystem the VFS built (a removed directory still in use keeps its
+/// root of a file system (`roots`: the root, and each superblock's), as it does in a filesystem the VFS built (a removed directory still in use keeps its
 /// removed ancestors). Walks such as `getcwd` follow these chains and would never end on a
 /// cycle. Every parent is known to exist.
-fn reach_the_root(inodes: &BTreeMap<super::Ino, Inode>) -> Result<(), CkptError> {
-    let mut reach = std::collections::BTreeSet::from([super::ROOT]);
+fn reach_the_root(
+    inodes: &BTreeMap<super::Ino, Inode>,
+    roots: impl Iterator<Item = super::Ino>,
+) -> Result<(), CkptError> {
+    let mut reach: std::collections::BTreeSet<_> = roots.collect();
+    reach.insert(super::ROOT);
     for dir in inodes.values().filter(|i| i.is_dir()) {
         let mut chain = Vec::new();
         let mut d = dir;
@@ -314,7 +318,7 @@ impl Vfs {
         if !inodes.get(&super::ROOT).is_some_and(Inode::is_dir) {
             return Err(CkptError::new("no root directory"));
         }
-        reach_the_root(&inodes)?;
+        reach_the_root(&inodes, mounts.sbs.values().map(|sb| sb.root))?;
         self.inodes = inodes;
         self.written = self.recount_written();
         self.next_ino = next_ino;

@@ -34,7 +34,7 @@ pub(crate) enum ProcNode {
 }
 
 /// `st_dev` of procfs.
-const PROC_DEV: u64 = 0x16;
+pub(crate) const PROC_DEV: u64 = 0x16;
 
 /// Where a path under `/proc` leads ([`Kernel::proc_walk`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -341,6 +341,7 @@ impl Kernel {
                 _ => return None,
             }
         };
+        let from_dir = !path.starts_with(b"/");
         let trailing_slash = path.ends_with(b"/");
         let mut todo: VecDeque<Vec<u8>> = components(path).map(<[u8]>::to_vec).collect();
         let mut links = 0;
@@ -349,6 +350,13 @@ impl Kernel {
                 b"." => continue,
                 b".." => {
                     parts.pop();
+                    // Up out of the generated tree from one of its directories: on at the root.
+                    if parts.is_empty() && from_dir {
+                        return Some(Ok(ProcPath::Vfs {
+                            dir: crate::vfs::ROOT_LOC,
+                            rest: rest_of(&todo, trailing_slash),
+                        }));
+                    }
                     continue;
                 }
                 _ => {}
@@ -404,8 +412,11 @@ impl Kernel {
                 }
             }
         }
-        if !matches!(parts.first().map(Vec::as_slice), Some(b"proc" | b"sys")) {
-            return None;
+        // Taken as it is only while `/proc` (or `/sys`) shows the generated file system: once
+        // something else covers it, the path is walked as any other.
+        match parts.first() {
+            Some(top) if (top == b"proc" || top == b"sys") && self.vfs.shows_generated(top) => {}
+            _ => return None,
         }
         let mut out = Vec::new();
         for p in &parts {
@@ -635,7 +646,7 @@ impl Kernel {
                 c.push(b'\n');
                 Ok(ProcNode::File(c))
             }
-            ["mounts"] => file("rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\nsysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\ntmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\ntmpfs /tmp tmpfs rw 0 0\n".to_owned()),
+            ["mounts"] => file("rootfs / rootfs rw 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\nsysfs /sys sysfs ro,nosuid,nodev,noexec 0 0\n".to_owned()),
             ["limits"] => file(format!(
                 "Limit                     Soft Limit           Hard Limit           Units     \nMax stack size            {:<21}unlimited            bytes     \nMax open files            {:<21}{:<21}files     \n",
                 crate::mm::STACK_SIZE,

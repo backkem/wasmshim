@@ -376,6 +376,45 @@ impl Vfs {
         self.resolve(ROOT_LOC, path, follow).map(|at| at.ino)
     }
 
+    /// Mounts a generated file system of `kind` on `/<name>` at boot, making the directory
+    /// (mode 0555) where the image has none. Its root is a directory of its own that nothing
+    /// names: a walk never stands anywhere else in it ([`Vfs::resolve_escape`]).
+    pub(crate) fn mount_generated(&mut self, name: &[u8], kind: mounts::FsKind, dev: u64) {
+        let epoch = Timespec::default();
+        let point = match self.lookup(ROOT, name) {
+            Ok(ino) if self.inode(ino).is_dir() => ino,
+            Ok(_) => return,
+            Err(_) => match self.mkdir_at(ROOT, name, 0o555, epoch) {
+                Ok(ino) => ino,
+                Err(_) => return,
+            },
+        };
+        let root = self.alloc(
+            mode::S_IFDIR | 0o555,
+            ROOT,
+            Node::Dir(BTreeMap::new()),
+            epoch,
+        );
+        self.inode_mut(root).parent = root;
+        let sb = self
+            .mounts
+            .add_superblock(mounts::Superblock { kind, dev, root });
+        self.mounts.attach(Loc::root_fs(point), sb, root);
+    }
+
+    /// Whether `/<name>` shows a generated file system of path `/<name>` (`proc`, `sys`)
+    /// as the root mount's walk enters it: then an absolute path under it can be taken to the
+    /// generator as it is.
+    pub fn shows_generated(&self, name: &[u8]) -> bool {
+        let Ok(ino) = self.lookup(ROOT, name) else {
+            return false;
+        };
+        let at = self.mounts.enter(Loc::root_fs(ino));
+        self.mounts
+            .generated(at.mnt)
+            .is_some_and(|p| p.strip_prefix(b"/") == Some(name))
+    }
+
     /// One step of a walk from directory `cur`: `.`, `..` (from a mount's root, through the
     /// mountpoint it is attached at) or a name, then into what is mounted there.
     pub fn step(&self, cur: Loc, name: &[u8]) -> Result<Loc, Errno> {
@@ -388,20 +427,56 @@ impl Vfs {
         Ok(self.mounts.enter(Loc { mnt: from.mnt, ino }))
     }
 
+    /// Where a walk standing at `cur` goes on in a generator: if `cur` is on a generated file
+    /// system (`/proc`, `/sys`; its root, the only place of it a walk can stand) and `name` is
+    /// a name, the generator's path of `name` and the rest after it.
+    fn generated_rest(
+        &self,
+        cur: Loc,
+        name: &[u8],
+        todo: &VecDeque<Vec<u8>>,
+        trailing_slash: bool,
+    ) -> Option<Vec<u8>> {
+        if matches!(name, b"." | b"..") {
+            return None;
+        }
+        let mut rest = self.mounts.generated(cur.mnt)?.to_vec();
+        for c in std::iter::once(name).chain(todo.iter().map(Vec::as_slice)) {
+            rest.push(b'/');
+            rest.extend_from_slice(c);
+        }
+        if trailing_slash {
+            rest.push(b'/');
+        }
+        Some(rest)
+    }
+
     /// Resolves `path` relative to `cwd`. Symlinks in the middle are always followed; the
-    /// last component's symlink only if `follow`. A symlink into `/proc` (which is not in the
-    /// VFS) ends in `ENOENT` here; see [`Vfs::resolve_escape`].
+    /// last component's symlink only if `follow`. A path that goes on inside `/proc` or `/sys`
+    /// (generated, not in the VFS) ends in `ENOENT` here; see [`Vfs::resolve_escape`].
     pub fn resolve(&self, cwd: Loc, path: &[u8], follow: bool) -> Result<Loc, Errno> {
-        match self.resolve_escape(cwd, path, follow)? {
+        match self.walk(cwd, path, follow)? {
             Resolved::Loc(at) => Ok(at),
             Resolved::Escape(_) => Err(Errno::ENOENT),
         }
     }
 
-    /// [`Vfs::resolve`], but a followed symlink whose target is under `/proc` (generated at
-    /// the path layer, outside the VFS: `/dev/stdout`, Docker-style `access.log -> /dev/stdout`
-    /// chains end there) returns the rest of the walk as an absolute path to continue with.
+    /// [`Vfs::resolve`], but a walk that goes on inside a generated file system (`proc` or
+    /// `sysfs`, wherever it is mounted; also through a symlink such as `/dev/stdout`) returns
+    /// the rest as the generator's absolute path (`/proc/self/fd/1`) to continue with, and so
+    /// does a walk that ends at such a mount's root (`/proc`).
     pub fn resolve_escape(&self, cwd: Loc, path: &[u8], follow: bool) -> Result<Resolved, Errno> {
+        Ok(match self.walk(cwd, path, follow)? {
+            Resolved::Loc(at) => match self.mounts.generated(at.mnt) {
+                Some(prefix) => Resolved::Escape(prefix.to_vec()),
+                None => Resolved::Loc(at),
+            },
+            escape => escape,
+        })
+    }
+
+    /// [`Vfs::resolve`]'s walk, which ends at a generated mount's root when the path does.
+    fn walk(&self, cwd: Loc, path: &[u8], follow: bool) -> Result<Resolved, Errno> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -416,6 +491,9 @@ impl Vfs {
             if name.len() > NAME_MAX {
                 return Err(Errno::ENAMETOOLONG);
             }
+            if let Some(rest) = self.generated_rest(cur, &name, &todo, trailing_slash) {
+                return Ok(Resolved::Escape(rest));
+            }
             let next = self.step(cur, &name)?;
             let is_last = todo.is_empty();
             if let Node::Symlink(target) = &self.inode(next.ino).node
@@ -424,17 +502,6 @@ impl Vfs {
                 links += 1;
                 if links > MAX_SYMLINKS {
                     return Err(Errno::ELOOP);
-                }
-                if target == b"/proc" || target.starts_with(b"/proc/") {
-                    let mut rest = target.clone();
-                    for c in &todo {
-                        rest.push(b'/');
-                        rest.extend_from_slice(c);
-                    }
-                    if trailing_slash {
-                        rest.push(b'/');
-                    }
-                    return Ok(Resolved::Escape(rest));
                 }
                 if target.first() == Some(&b'/') {
                     cur = ROOT_LOC;
@@ -1906,7 +1973,8 @@ pub enum Walked {
     Entry { parent: Loc, name: Vec<u8> },
     /// The start itself (a path of only `.`/`..` components, or `/` under `RESOLVE_IN_ROOT`).
     Dir(Loc),
-    /// The walk entered `/proc` (not in the VFS): the rest, as an absolute path.
+    /// The walk went on inside a generated file system (`/proc`, `/sys`): the rest, as the
+    /// generator's absolute path.
     Proc(Vec<u8>),
 }
 
@@ -1981,16 +2049,8 @@ impl Vfs {
                 }
                 _ => {}
             }
-            // `/proc` is another filesystem, mounted on the real root.
-            if cur == ROOT_LOC && !(rules.in_root && start != ROOT_LOC) && name == b"proc" {
-                if rules.no_xdev {
-                    return Err(Errno::EXDEV);
-                }
-                let mut rest = b"/proc".to_vec();
-                for c in &todo {
-                    rest.push(b'/');
-                    rest.extend_from_slice(c);
-                }
+            // On a generated file system the generator walks the rest.
+            if let Some(rest) = self.generated_rest(cur, &name, &todo, trailing_slash) {
                 return Ok(Walked::Proc(rest));
             }
             let next = match self.step(cur, &name) {

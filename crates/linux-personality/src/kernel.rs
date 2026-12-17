@@ -402,6 +402,13 @@ pub struct Kernel {
 impl Kernel {
     /// A machine with an empty process table.
     pub fn new(cfg: Config, arch: Arch, frontend: Box<dyn Frontend>, mut vfs: Vfs) -> Self {
+        // proc and sysfs, mounted where Linux's init mounts them, after the image's files.
+        for (name, kind) in [
+            (&b"proc"[..], crate::vfs::mounts::FsKind::Proc),
+            (b"sys", crate::vfs::mounts::FsKind::Sysfs),
+        ] {
+            vfs.mount_generated(name, kind, crate::procfs::PROC_DEV);
+        }
         vfs.set_limits(crate::vfs::DataLimits {
             file_bytes: cfg.limits.file_bytes,
             total_bytes: cfg.limits.total_file_bytes,
