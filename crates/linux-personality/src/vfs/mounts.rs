@@ -516,12 +516,6 @@ impl Mounts {
             .is_some()
     }
 
-    /// Whether a mount is attached at `at` (keyed by its mount and inode: a mountpoint
-    /// reached through another mount is another place).
-    pub fn is_mountpoint(&self, at: Loc) -> bool {
-        self.over.contains_key(&(at.ino, at.mnt))
-    }
-
     /// Whether mount `mnt` has flag `flag` ([`flags`]).
     pub fn has_flag(&self, mnt: MntId, flag: u32) -> bool {
         self.mounts.get(&mnt).is_some_and(|m| m.flags & flag != 0)

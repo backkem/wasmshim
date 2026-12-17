@@ -1883,11 +1883,11 @@ impl Kernel {
 
     /// rmdir(2), unlink(2), rename(2): `EBUSY` for a name in `dir` that a mount is attached at.
     fn not_a_mountpoint(&self, dir: Loc, name: &[u8]) -> Result<(), Errno> {
+        // A mount on the inode through any mount makes it busy, as Linux's mountpoint
+        // dentry is one for every mount that shows it.
         match self.vfs.lookup(dir.ino, name) {
             Ok(ino)
-                if name != b"."
-                    && name != b".."
-                    && self.vfs.mounts.is_mountpoint(Loc { mnt: dir.mnt, ino }) =>
+                if name != b"." && name != b".." && self.vfs.mounts.is_mountpoint_inode(ino) =>
             {
                 Err(Errno::EBUSY)
             }
