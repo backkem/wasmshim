@@ -9,8 +9,10 @@
 use wasmshim_kernel::checkpoint::{Ckpt, CkptError, Reader, Writer};
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::capability::{
-    CAP_SETFCAP, CAP_SETPCAP, CAP_SYS_ADMIN, VERSION_1, VERSION_2, VERSION_3, XATTR_NAME_CAPS,
+    CAP_FSETID, CAP_SETFCAP, CAP_SETPCAP, CAP_SYS_ADMIN, VERSION_1, VERSION_2, VERSION_3,
+    XATTR_NAME_CAPS,
 };
+use wasmshim_linux_abi::consts::mode::{S_ISGID, S_ISUID};
 use wasmshim_linux_abi::consts::prctl;
 pub(crate) use wasmshim_linux_capability::Caps;
 use wasmshim_linux_capability::{ExecFile, Ids};
@@ -18,7 +20,8 @@ use wasmshim_linux_capability::{ExecFile, Ids};
 use crate::kernel::{Kernel, Pid, Tid};
 use crate::syscall::{Creds, SysResult};
 use crate::uaccess::{read_bytes, write_bytes, write_u32};
-use crate::vfs::Ino;
+use crate::vfs::{Ino, Node};
+use wasmshim_linux_abi::structs::Timespec;
 
 /// Writes a thread's sets to a checkpoint.
 pub(crate) fn save_caps(c: &Caps, w: &mut Writer) {
@@ -249,6 +252,30 @@ impl Kernel {
                 self.set_thread_caps(tid, c);
                 r
             }
+        }
+    }
+
+    /// What a write or a truncate by `tid` takes away from a regular file, as Linux's
+    /// `file_remove_privs` does: its `security.capability` attribute, and unless the writer has
+    /// `CAP_FSETID`, its set-user-ID bit and its set-group-ID bit if group execute is set (without
+    /// it, the bit marks mandatory locking and stays).
+    pub(crate) fn remove_privs(&mut self, tid: Tid, ino: Ino, now: Timespec) {
+        let i = self.vfs.inode(ino);
+        if !matches!(i.node, Node::File(_)) {
+            return;
+        }
+        let caps = !i.xattrs.is_empty() && i.xattrs.contains_key(XATTR_NAME_CAPS);
+        let mut kill = i.mode & S_ISUID;
+        const S_IXGRP: u32 = 0o010;
+        if i.mode & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP {
+            kill |= S_ISGID;
+        }
+        let perm = i.mode & 0o7777;
+        if caps {
+            self.vfs.set_xattr(ino, XATTR_NAME_CAPS, None, now);
+        }
+        if kill != 0 && !self.capable(tid, CAP_FSETID) {
+            self.vfs.chmod(ino, perm & !kill, now);
         }
     }
 

@@ -650,6 +650,9 @@ impl Kernel {
                     Some(p) => p,
                     None => f.offset,
                 };
+                if !data.is_empty() {
+                    self.remove_privs(tid, ino, now);
+                }
                 let n = self.vfs.write(ino, pos, data, now)?;
                 if at_offset.is_none() {
                     f.offset = pos + n as u64;
@@ -1123,6 +1126,7 @@ impl Kernel {
             && acc != open::O_RDONLY
             && matches!(self.vfs.inode(ino).node, Node::File(_))
         {
+            self.remove_privs(tid, ino, now);
             self.vfs.truncate(ino, 0, now)?;
         }
         let canonical = match canonical {
@@ -2138,6 +2142,7 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let now = Timespec::from_nanos(host.realtime_ns());
+        self.remove_privs(tid, ino, now);
         self.vfs.truncate(ino, len, now).map(|_| 0)
     }
 
@@ -2160,6 +2165,7 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let now = Timespec::from_nanos(host.realtime_ns());
+        self.remove_privs(tid, ino, now);
         self.vfs.truncate(ino, len, now).map(|_| 0)
     }
 

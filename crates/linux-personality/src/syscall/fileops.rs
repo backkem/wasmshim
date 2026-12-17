@@ -447,6 +447,9 @@ impl Kernel {
         let mut buf = vec![0u8; n as usize];
         let got = self.vfs.read(ino_in, pos_in, &mut buf)?;
         let now = Timespec::from_nanos(host.realtime_ns());
+        if got > 0 {
+            self.remove_privs(tid, ino_out, now);
+        }
         let put = self.vfs.write(ino_out, pos_out, &buf[..got], now)?;
         let mm = self.mm(tid);
         if off_in != 0 {

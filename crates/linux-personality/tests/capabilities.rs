@@ -709,3 +709,67 @@ fn file_capabilities_at_exec() {
         assert_eq!(setxattr(g, PROGRAM, "security.capability", &v1), -EINVAL);
     });
 }
+
+/// A write or a truncate takes a file's privileges away, as Linux's `file_remove_privs` does:
+/// its `security.capability` always, its set-user-ID bit and its set-group-ID bit (with group
+/// execute) unless the writer has `CAP_FSETID`.
+#[test]
+fn a_write_takes_privileges_away() {
+    const CAP_FSETID: u32 = 4;
+    const O_WRONLY: u64 = 1;
+    const O_CREAT: u64 = 0o100;
+    const O_TRUNC: u64 = 0o1000;
+    run(|g| {
+        let path = "/tmp/priv";
+        let make = |g: &mut Guest, mode: u64| {
+            let fd = g.openat(-100, path, O_WRONLY | O_CREAT, 0o755);
+            assert!(fd >= 0);
+            g.close(fd);
+            let p = g.cstr(path);
+            assert_eq!(g.syscall(Sysno::fchmodat, &[-100i64 as u64, p, mode]), 0);
+            assert_eq!(
+                setxattr(g, path, "security.capability", &vfs_caps(true, 1, 0)),
+                0
+            );
+        };
+        let has_caps = |g: &mut Guest| {
+            let (p, n) = (g.cstr(path), g.cstr("security.capability"));
+            g.syscall(Sysno::getxattr, &[p, n, 0, 0]) == 20
+        };
+        let mode = |g: &mut Guest| g.stat(path).1.mode & 0o7777;
+        // Root, with CAP_FSETID: the attribute goes, the bits stay.
+        make(g, 0o6755);
+        let fd = g.open(path, O_WRONLY);
+        assert_eq!(g.write_all(fd, b"x"), 1);
+        assert!(!has_caps(g));
+        assert_eq!(mode(g), 0o6755);
+        // An empty write takes nothing.
+        make(g, 0o6755);
+        assert_eq!(g.write(fd, 0, 0), 0);
+        assert!(has_caps(g));
+        g.close(fd);
+        in_child(g, move |g| {
+            lower(g, CAP_FSETID);
+            make(g, 0o6755);
+            let fd = g.open(path, O_WRONLY);
+            assert_eq!(g.write_all(fd, b"x"), 1);
+            assert!(!has_caps(g));
+            assert_eq!(mode(g), 0o755, "both bits");
+            // Set-group-ID without group execute is mandatory locking's mark, and stays.
+            make(g, 0o6745);
+            assert_eq!(g.syscall(Sysno::ftruncate, &[fd as u64, 0]), 0);
+            assert_eq!(mode(g), 0o2745);
+            assert!(!has_caps(g));
+            g.close(fd);
+            make(g, 0o4755);
+            let p = g.cstr(path);
+            assert_eq!(g.syscall(Sysno::truncate, &[p, 1]), 0);
+            assert_eq!(mode(g), 0o755);
+            make(g, 0o4755);
+            let fd = g.open(path, O_WRONLY | O_TRUNC);
+            assert_eq!(mode(g), 0o755, "open with O_TRUNC");
+            assert!(!has_caps(g));
+            g.close(fd);
+        });
+    });
+}
