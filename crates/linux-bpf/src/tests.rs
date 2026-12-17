@@ -130,8 +130,13 @@ impl World {
     fn call(&mut self, cmd: u32, attr: &[u8]) -> Result<u64, Errno> {
         let r = self.m.range(ATTR, attr.len()).unwrap();
         self.m.mem[r].copy_from_slice(attr);
+        let before = self.objects();
         let out = self.bpf.command(cmd, ATTR, attr.len() as u32, &mut self.m);
         self.m.top = BASE + 4096;
+        // A command that fails leaves the objects and their references as they were.
+        if out.is_err() {
+            assert_eq!(self.objects(), before, "command {cmd} failed with {out:?}");
+        }
         match out? {
             Outcome::Value(v) => Ok(v),
             Outcome::Fd { obj, read, write } => Ok(u64::from(self.install(obj, read, write))),
@@ -280,6 +285,16 @@ impl World {
 
     /// Every object's references are its descriptors, pins and the objects that hold it;
     /// the bytes charged are the sum of the objects'; every id names its object.
+    /// The objects, their references and charges, and what is charged in all.
+    fn objects(&self) -> (Vec<(ObjId, u32, u32, u64)>, u64) {
+        let all = self
+            .bpf
+            .objs
+            .iter()
+            .map(|(h, o)| (*h, o.id, o.refs, o.charge));
+        (all.collect(), self.bpf.used)
+    }
+
     fn check(&self) {
         let mut want: BTreeMap<ObjId, u32> = BTreeMap::new();
         for h in self.m.fds.values() {
@@ -299,6 +314,14 @@ impl World {
         }
         for h in want.keys() {
             assert!(self.bpf.objs.contains_key(h), "{h:?} held and gone");
+        }
+        for o in self.bpf.objs.values() {
+            let own = match &o.body {
+                Body::Map(m) => m.declared_bytes(),
+                Body::Prog(p) => p.bytes(),
+                Body::Btf(b) => b.raw.len() as u64,
+            };
+            assert_eq!(o.charge, own, "a charge is what its object holds");
         }
         let sum: u64 = self.bpf.objs.values().map(|o| o.charge).sum();
         assert_eq!(sum, self.bpf.used);
@@ -391,7 +414,7 @@ fn step(w: &mut World, r: &mut Rng) {
             .copied()
             .unwrap_or(99)
     };
-    match r.below(14) {
+    match r.below(15) {
         0 => {
             let ty = [1, 2, 5, 6, 9, 27][r.below(6) as usize];
             let (k, v) = match ty {
@@ -448,6 +471,22 @@ fn step(w: &mut World, r: &mut Rng) {
             let f = fd(r);
             let a = Attr8::new(4).u32(0, f);
             let _ = w.call(cmd::MAP_FREEZE, &a.0);
+        }
+        13 => {
+            // A load whose log can't be written: refused, and nothing is left of it.
+            let f = fd(r);
+            let raw: Vec<u8> = with_map(f).iter().flat_map(|i| i.to_le_bytes()).collect();
+            let p = w.m.put(&raw);
+            let lic = w.m.put(b"GPL\0");
+            let a = Attr8::new(144)
+                .u32(0, 1)
+                .u32(4, 4)
+                .u64(8, p)
+                .u64(16, lic)
+                .u32(24, 1)
+                .u32(28, 256)
+                .u64(32, 8);
+            assert!(w.call(cmd::PROG_LOAD, &a.0).is_err());
         }
         _ => w.checkpoint(),
     }
@@ -944,10 +983,10 @@ fn a_pin_holds_its_object_and_one_path_one_pin() {
 
 #[test]
 fn the_limit_counts_declared_bytes() {
-    let mut w = World::with(Limits { bytes: 10_000 });
+    let mut w = World::with(Limits { bytes: 200_000 });
     assert_eq!(w.map(2, 4, 8, 10_000, 0), Err(Errno::ENOMEM));
     let fd = w.map(2, 4, 8, 1000, 0).unwrap();
-    assert!(w.bpf.used_bytes() >= 8000);
+    assert!(w.bpf.used_bytes() >= 1000 * (map::ELEM_COST + 16));
     w.close(fd);
     assert_eq!(w.bpf.used_bytes(), 0);
 }
@@ -996,4 +1035,78 @@ fn notes_and_settings_survive_a_checkpoint() {
     b.settle();
     assert_eq!(b.len(), w.bpf.len() - 1);
     let _ = BTreeSet::<u8>::new();
+}
+
+#[test]
+fn records_keep_their_known_fields_and_no_more() {
+    let mut w = World::new();
+    let btf = load_btf(&mut w, &btf_int()).unwrap();
+    let load = |w: &mut World, rec_size: u32, cnt: u32, recs: &[u8]| {
+        let raw: Vec<u8> = ret0().iter().flat_map(|i| i.to_le_bytes()).collect();
+        let (p, lic, fi) = (w.m.put(&raw), w.m.put(b"GPL\0"), w.m.put(recs));
+        let a = Attr8::new(144)
+            .u32(0, 1)
+            .u32(4, 2)
+            .u64(8, p)
+            .u64(16, lic)
+            .u32(72, btf)
+            .u32(76, rec_size)
+            .u64(80, fi)
+            .u32(88, cnt);
+        w.call(cmd::PROG_LOAD, &a.0)
+    };
+    // One record of 16 bytes, its tail zero: kept as 8.
+    let mut rec = [0u8; 16];
+    rec[4] = 1;
+    let p = load(&mut w, 16, 1, &rec).unwrap() as u32;
+    let obj = w.m.fds[&p].obj;
+    match &w.bpf.objs[&obj].body {
+        Body::Prog(p) => assert_eq!((p.func_info.rec_size, p.func_info.bytes.len()), (8, 8)),
+        _ => unreachable!(),
+    }
+    // A tail that is not zero.
+    rec[12] = 1;
+    assert_eq!(load(&mut w, 16, 1, &rec), Err(Errno::E2BIG));
+    // More records than instructions, whatever their size: refused before anything is read.
+    assert_eq!(load(&mut w, 4096, 1_000_000, &[]), Err(Errno::EINVAL));
+    assert_eq!(load(&mut w, 8, 3, &[0; 24]), Err(Errno::EINVAL));
+}
+
+#[test]
+fn a_program_names_at_most_64_maps_and_a_bound_map_is_charged() {
+    let mut w = World::new();
+    let maps: Vec<u32> = (0..65).map(|_| w.map(2, 4, 4, 1, 0).unwrap()).collect();
+    let prog = |maps: &[u32]| {
+        let mut v = Vec::new();
+        for &m in maps {
+            v.extend([ins(LD_DW, 1, 1, 0, m as i32), 0]);
+        }
+        v.extend([ins(MOV_K, 0, 0, 0, 0), ins(EXIT, 0, 0, 0, 0)]);
+        v
+    };
+    assert_eq!(w.load(1, &prog(&maps)), Err(Errno::E2BIG));
+    let p = w.load(1, &prog(&maps[..64])).unwrap();
+    let before = w.bpf.used_bytes();
+    let a = Attr8::new(12).u32(0, p).u32(4, maps[64]);
+    w.call(cmd::PROG_BIND_MAP, &a.0).unwrap();
+    assert_eq!(w.bpf.used_bytes(), before + prog::MAP_PLACE);
+    w.check();
+}
+
+#[test]
+fn an_ordinary_caller_goes_by_its_descriptors_while_unprivileged_bpf_is_off() {
+    let mut w = World::new();
+    assert_eq!(w.bpf.unprivileged_disabled(), 2);
+    let m = w.map(2, 4, 4, 1, 0).unwrap();
+    w.pin(m, b"m").unwrap();
+    w.m.who = Caller::default();
+    // Made and loaded: not without `CAP_BPF`.
+    assert_eq!(w.map(2, 4, 4, 1, 0), Err(Errno::EPERM));
+    assert_eq!(w.load(1, &ret0()), Err(Errno::EPERM));
+    // Everything else goes by the descriptor.
+    let got = w.get(b"m", 0).unwrap() as u32;
+    assert_eq!(w.update(got, &0u32.to_le_bytes(), &[7, 0, 0, 0], 0), Ok(0));
+    assert_eq!(w.lookup(got, &0u32.to_le_bytes(), 4), Ok(vec![7, 0, 0, 0]));
+    assert!(w.info(got, 88, &[]).is_ok());
+    assert_eq!(w.pin(got, b"n"), Ok(0));
 }

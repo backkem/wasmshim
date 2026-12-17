@@ -120,6 +120,12 @@ impl MapType {
     }
 }
 
+/// What one kept element costs beside its key and value: its place in the ordered map (a
+/// node of the map holds 5 to 11 entries of two vectors, about 100 bytes an entry on a 64-bit
+/// host when half full) and the allocator's own header and rounding of the two blocks. A
+/// bound of this implementation, so that what the limit counts is what is held.
+pub(crate) const ELEM_COST: u64 = 144;
+
 /// `BPF_F_NO_PREALLOC`.
 const NO_PREALLOC: u32 = 1;
 /// `BPF_F_NO_COMMON_LRU`.
@@ -305,16 +311,19 @@ impl Map {
         })
     }
 
-    /// The bytes its elements take at their most: what it is charged.
+    /// What it is charged at creation: its elements at their most, each as it is held here
+    /// (its key, its value in a slot of 8 bytes for each CPU, and [`ELEM_COST`]) for the types
+    /// whose elements are kept, as declared (key and value) for the others, a ring buffer its
+    /// size.
     pub(crate) fn declared_bytes(&self) -> u64 {
         let n = u64::from(self.max_entries);
+        let value = round8(self.value_size).saturating_mul(u64::from(self.cpus));
         let per = match self.ty {
-            MapType::Ringbuf => return n,
-            MapType::Array | MapType::PercpuArray => round8(self.value_size),
-            _ => round8(self.key_size) + round8(self.value_size),
+            MapType::Ringbuf => return n.saturating_add(256),
+            t if t.usable() => ELEM_COST + round8(self.key_size) + value,
+            _ => round8(self.key_size) + value,
         };
-        n.saturating_mul(per.saturating_mul(u64::from(self.cpus)))
-            .saturating_add(256)
+        n.saturating_mul(per).saturating_add(256)
     }
 
     /// A value as the system calls carry it.

@@ -127,10 +127,12 @@ pub const F_WRONLY: u32 = 1 << 4;
 /// How much the objects may take ([`Bpf::new`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Bytes the objects may declare in all: each map's elements at their most (as Linux
-    /// charges a map that allocates them at creation), each program's instructions,
-    /// translation and records, each BTF's bytes. Past it, `ENOMEM`. Elements are stored only
-    /// as they are written, so a map declared large costs little memory until it is filled.
+    /// Bytes the objects may hold in all, charged when an object is made (as Linux charges a
+    /// map that allocates its elements at creation): each map's elements at their most, each
+    /// as it is held here (its key, its value and what keeping it costs), each program's
+    /// instructions, translation, records and list of maps, each BTF's bytes. Past it,
+    /// `ENOMEM`. Elements are stored only as they are written, so a map declared large costs
+    /// little memory until it is filled, and a full one no more than it was charged.
     pub bytes: u64,
 }
 
@@ -359,10 +361,6 @@ impl Bpf {
         env: &mut dyn Env,
     ) -> Result<Outcome, Errno> {
         let who = env.caller();
-        // gk: `kernel.unprivileged_bpf_disabled` is looked at first, for every command.
-        if self.unprivileged_disabled != 0 && !who.bpf {
-            return Err(Errno::EPERM);
-        }
         let a = Attr::read(uattr, size, env)?;
         match cmd {
             cmd::MAP_CREATE => self.map_create(&a, &who, env),
@@ -605,6 +603,26 @@ impl Bpf {
         }
     }
 
+    /// `kernel.unprivileged_bpf_disabled`: while it is not 0, a map is made and a program
+    /// loaded only by a caller with `CAP_BPF` (`EPERM` else). Every other command goes by the
+    /// descriptor it is given or the capability it asks for itself, as Linux's has since the
+    /// check moved out of the system call's entry (gk; the probe checks it as an ordinary user).
+    fn may_create(&self, who: &Caller) -> Result<(), Errno> {
+        if self.unprivileged_disabled != 0 && !who.bpf {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
+
+    /// `ENOMEM` unless `bytes` more fit under the limit: asked before a load reads what it
+    /// will be charged for.
+    fn room(&self, bytes: u64) -> Result<(), Errno> {
+        match self.used.checked_add(bytes) {
+            Some(u) if u <= self.limits.bytes => Ok(()),
+            _ => Err(Errno::ENOMEM),
+        }
+    }
+
     fn note(&mut self, line: String) {
         if self.notes.len() < 64 {
             self.notes.push(line);
@@ -663,6 +681,7 @@ impl Bpf {
         a.fields_end(72)?;
         let req = map::Create::from_attr(a)?;
         let ty = MapType::from_code(req.ty).ok_or(Errno::EINVAL)?;
+        self.may_create(who)?;
         if !ty.allowed(who) {
             return Err(Errno::EPERM);
         }
@@ -773,12 +792,16 @@ impl Bpf {
         if size == 0 || size > btf::MAX_SIZE {
             return Err(Errno::E2BIG);
         }
+        self.room(u64::from(size))?;
         let bytes = read_buf(env, data, size as usize)?;
         match Btf::check(bytes) {
             Ok(b) => {
                 let charge = b.raw.len() as u64;
                 let obj = self.add(Body::Btf(b), charge, who.label)?;
-                log.write(env, "", a, 28)?;
+                if let Err(e) = log.write(env, "", a, 28) {
+                    self.release(obj);
+                    return Err(e);
+                }
                 Ok(Outcome::Fd {
                     obj,
                     read: true,
@@ -796,6 +819,7 @@ impl Bpf {
         a.fields_end(144)?;
         let req = prog::Load::from_attr(a)?;
         let ty = ProgType::from_code(req.ty).ok_or(Errno::EINVAL)?;
+        self.may_create(who)?;
         if !ty.allowed(who) {
             return Err(Errno::EPERM);
         }
@@ -816,6 +840,10 @@ impl Bpf {
                 Some(h.obj)
             }
         };
+        // What it reads is no more than it will be charged, and room for it is asked first.
+        let records = u64::from(req.func_info_cnt.min(req.insn_cnt)) * 8
+            + u64::from(req.line_info_cnt.min(req.insn_cnt)) * 16;
+        self.room(u64::from(req.insn_cnt) * 8 + records)?;
         let raw = read_buf(env, req.insns, req.insn_cnt as usize * 8)?;
         let func_info = Records::read(
             env,
@@ -823,6 +851,7 @@ impl Bpf {
             req.func_info_rec_size,
             req.func_info_cnt,
             8,
+            req.insn_cnt,
         )?;
         let line_info = Records::read(
             env,
@@ -830,6 +859,7 @@ impl Bpf {
             req.line_info_rec_size,
             req.line_info_cnt,
             16,
+            req.insn_cnt,
         )?;
         if (func_info.count() > 0 || line_info.count() > 0) && btf.is_none() {
             return Err(Errno::EINVAL);
@@ -850,6 +880,7 @@ impl Bpf {
                 };
                 let index = match maps.iter().position(|&o| o == h.obj) {
                     Some(i) => i,
+                    None if maps.len() >= prog::MAX_USED_MAPS => return Err(Errno::E2BIG),
                     None => {
                         maps.push(h.obj);
                         maps.len() - 1
@@ -894,7 +925,11 @@ impl Bpf {
         };
         let charge = p.bytes();
         let obj = self.add(Body::Prog(p), charge, who.label)?;
-        log.write(env, "", a, 140)?;
+        // A log that can't be written is the load's failure: the object goes with it.
+        if let Err(e) = log.write(env, "", a, 140) {
+            self.release(obj);
+            return Err(e);
+        }
         Ok(Outcome::Fd {
             obj,
             read: true,
@@ -919,10 +954,17 @@ impl Bpf {
         if prog.maps.contains(&m) {
             return Ok(Outcome::Value(0));
         }
-        if prog.maps.len() >= MAX_OBJECTS {
-            return Err(Errno::ENOMEM);
-        }
+        // Each place is charged to the program, as its other bytes are.
+        let used = self
+            .used
+            .checked_add(prog::MAP_PLACE)
+            .filter(|&u| u <= self.limits.bytes && prog.maps.len() < MAX_OBJECTS)
+            .ok_or(Errno::ENOMEM)?;
         prog.maps.push(m);
+        self.used = used;
+        if let Some(o) = self.objs.get_mut(&p) {
+            o.charge += prog::MAP_PLACE;
+        }
         self.hold(m);
         Ok(Outcome::Value(0))
     }

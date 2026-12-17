@@ -214,8 +214,9 @@ impl Load {
     }
 }
 
-/// Function or line records a load gives with its BTF (`func_info`, `line_info`), kept as
-/// given: what `BPF_OBJ_GET_INFO_BY_FD` hands back.
+/// Function or line records a load gives with its BTF (`func_info`, `line_info`): their known
+/// fields (`bpf_func_info`'s 8 bytes, `bpf_line_info`'s 16), what `BPF_OBJ_GET_INFO_BY_FD`
+/// hands back. A larger record of the caller's must be zero past them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Records {
     pub(crate) rec_size: u32,
@@ -223,31 +224,49 @@ pub(crate) struct Records {
 }
 
 impl Records {
-    /// Reads `cnt` records of `rec_size` bytes, each at least `min` bytes and at most a page,
-    /// a multiple of 4 (`EINVAL` otherwise, gk). None when `cnt` is 0.
+    /// Reads `cnt` records of the caller's `rec_size` bytes, each at least `known` bytes and at
+    /// most a page, a multiple of 4 (`EINVAL` otherwise, gk), at most one for each of the
+    /// program's `insns` instructions (`EINVAL`). Only the `known` bytes of each are kept; the
+    /// rest must be zero (`E2BIG`, gk, as a larger attribute's tail). None when `cnt` is 0.
+    /// What is allocated is at most `known` bytes for each instruction, whatever `rec_size`.
     pub(crate) fn read(
         env: &mut dyn Env,
         addr: u64,
         rec_size: u32,
         cnt: u32,
-        min: u32,
+        known: u32,
+        insns: u32,
     ) -> Result<Self, Errno> {
         if cnt == 0 {
             return Ok(Self::default());
         }
-        if rec_size < min
+        if rec_size < known
             || u64::from(rec_size) > PAGE
             || !rec_size.is_multiple_of(4)
-            || cnt > MAX_INSNS
+            || cnt > insns
         {
             return Err(Errno::EINVAL);
         }
-        let len = (rec_size as usize)
-            .checked_mul(cnt as usize)
-            .ok_or(Errno::EINVAL)?;
+        let mut bytes = alloc::vec![0u8; known as usize * cnt as usize];
+        let mut tail = [0u8; 64];
+        let mut at = addr;
+        for rec in bytes.chunks_exact_mut(known as usize) {
+            env.read(at, rec)?;
+            let mut off = u64::from(known);
+            while off < u64::from(rec_size) {
+                let n = (u64::from(rec_size) - off).min(tail.len() as u64) as usize;
+                let part = &mut tail[..n];
+                env.read(at.checked_add(off).ok_or(Errno::EFAULT)?, part)?;
+                if part.iter().any(|&b| b != 0) {
+                    return Err(Errno::E2BIG);
+                }
+                off += n as u64;
+            }
+            at = at.checked_add(u64::from(rec_size)).ok_or(Errno::EFAULT)?;
+        }
         Ok(Self {
-            rec_size,
-            bytes: crate::read_buf(env, addr, len)?,
+            rec_size: known,
+            bytes,
         })
     }
 
@@ -299,6 +318,17 @@ pub(crate) struct Op {
 
 /// What the translation of one record takes, in bytes: what `jited_prog_len` counts.
 pub(crate) const OP_BYTES: u32 = 16;
+
+// The length reported is what the records take in memory.
+const _: () = assert!(core::mem::size_of::<Op>() == OP_BYTES as usize);
+
+/// What a place in a program's list of maps is charged: an id, and the room a growing list
+/// keeps beside it.
+pub(crate) const MAP_PLACE: u64 = 8;
+
+/// The most maps a program's instructions may name (`E2BIG` past it; gk: Linux's
+/// `MAX_USED_MAPS`).
+pub(crate) const MAX_USED_MAPS: usize = 64;
 
 /// What [`check`] makes of a program.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -725,10 +755,11 @@ impl Prog {
         gpl(&self.license)
     }
 
-    /// What it is charged: its instructions, its translation and its records.
+    /// What it is charged: its instructions, its translation, its records and its list of maps.
     pub(crate) fn bytes(&self) -> u64 {
         (self.insns.len() + self.func_info.bytes.len() + self.line_info.bytes.len()) as u64
             + u64::from(self.jited_len())
+            + self.maps.len() as u64 * MAP_PLACE
             + 256
     }
 

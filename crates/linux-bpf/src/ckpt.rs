@@ -103,19 +103,13 @@ fn put_records(w: &mut Vec<u8>, r: &Records) {
     put_bytes(w, &r.bytes);
 }
 
-fn records(r: &mut Reader<'_>, min: u32) -> Result<Records, DecodeError> {
+fn records(r: &mut Reader<'_>, known: u32, insns: usize) -> Result<Records, DecodeError> {
     let rec_size = r.u32()?;
-    let bytes = r
-        .bytes(prog::MAX_INSNS as usize * crate::PAGE as usize)?
-        .to_vec();
+    let bytes = r.bytes(insns * known as usize)?.to_vec();
     let ok = if bytes.is_empty() {
         rec_size == 0
     } else {
-        rec_size >= min
-            && u64::from(rec_size) <= crate::PAGE
-            && rec_size.is_multiple_of(4)
-            && bytes.len() % rec_size as usize == 0
-            && bytes.len() / rec_size as usize <= prog::MAX_INSNS as usize
+        rec_size == known && bytes.len().is_multiple_of(known as usize)
     };
     if !ok {
         return Err(DecodeError("bad records"));
@@ -437,6 +431,7 @@ fn read_prog(r: &mut Reader<'_>) -> Result<ProgRaw, DecodeError> {
     let name = name(r.bytes(15)?)?;
     let license = r.bytes(127)?.to_vec();
     let insns = r.bytes(prog::MAX_INSNS as usize * 8)?.to_vec();
+    let count = insns.len() / 8;
     let n = r.u32()? as usize;
     if n > MAX_OBJECTS {
         return Err(DecodeError("too many maps"));
@@ -455,8 +450,8 @@ fn read_prog(r: &mut Reader<'_>) -> Result<ProgRaw, DecodeError> {
         maps,
         used: r.u32()?,
         btf: r.opt()?,
-        func_info: records(r, 8)?,
-        line_info: records(r, 16)?,
+        func_info: records(r, 8, count)?,
+        line_info: records(r, 16, count)?,
         load_time: r.u64()?,
         uid: r.u32()?,
     })
@@ -481,6 +476,7 @@ impl ProgRaw {
         }
         let mut seen = alloc::collections::BTreeSet::new();
         if self.used as usize > self.maps.len()
+            || self.used as usize > prog::MAX_USED_MAPS
             || self
                 .maps
                 .iter()
