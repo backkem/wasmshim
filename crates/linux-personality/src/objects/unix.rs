@@ -134,8 +134,9 @@ pub(crate) struct Ucred {
 }
 
 impl Ucred {
-    /// What a message from the kernel carries (a netlink socket's).
-    pub(crate) const KERNEL: Self = Self {
+    /// All zero: what a message from the kernel carries (a netlink socket's), and what a stream's
+    /// end of file is told (Linux 6.18 seen).
+    pub(crate) const ZERO: Self = Self {
         pid: 0,
         uid: 0,
         gid: 0,
@@ -549,6 +550,10 @@ impl Kernel {
                     return Err(Errno::ECONNRESET);
                 }
                 if b.read_shut {
+                    // A stream's end of file is told credentials of zeros (Linux 6.18 seen).
+                    if b.passcred && b.ty == SockType::Stream {
+                        scm.creds = Some(Ucred::ZERO);
+                    }
                     return Ok((0, None, 0));
                 }
                 if b.ty != SockType::Dgram && !matches!(b.state, UnixState::Connected) {

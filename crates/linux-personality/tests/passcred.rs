@@ -13,6 +13,7 @@
 //! * While the receiver asks, a stream read stops where the credentials change.
 //! * A socket that asks and has no name gets an abstract one when it connects or sends a
 //!   datagram; an accepted socket asks as its listener did when the connection was made.
+//! * A stream's end of file is told credentials of zeros.
 
 mod support;
 
@@ -451,5 +452,31 @@ fn only_local_sockets_take_the_option() {
             &[s as u64, SOL_SOCKET, SO_PASSCRED, v, 4],
         );
         assert_eq!(r, -EOPNOTSUPP);
+    });
+}
+
+#[test]
+fn a_streams_end_of_file_is_told_credentials_of_zeros() {
+    run(|g| {
+        let pid = getpid(g);
+        let (a, b) = pair(g, SOCK_STREAM);
+        passcred(g, b, true);
+        assert_eq!(send(g, a, b"hi", &[]), 2);
+        g.close(a);
+        let got = recv(g, b, 0, 64).unwrap();
+        assert_eq!(
+            (got.data.as_slice(), got.creds()),
+            (&b"hi"[..], Some((pid, 0, 0)))
+        );
+        let got = recv(g, b, 0, 64).unwrap();
+        assert_eq!((got.data.len(), got.creds()), (0, Some((0, 0, 0))));
+        let (a, b) = pair(g, SOCK_STREAM);
+        g.close(a);
+        let got = recv(g, b, 0, 64).unwrap();
+        assert_eq!(
+            (got.data.len(), got.controllen),
+            (0, 0),
+            "not asked: nothing"
+        );
     });
 }

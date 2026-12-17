@@ -1772,7 +1772,7 @@ impl Kernel {
         // (Linux 6.18 seen). A netlink socket's messages come from the kernel.
         let mut ctl = ControlOut::new(&h);
         let creds = match &netlink {
-            Some(nl) => nl.borrow().passcred.then_some(Ucred::KERNEL),
+            Some(nl) => nl.borrow().passcred.then_some(Ucred::ZERO),
             None => scm.creds,
         };
         if let Some(c) = creds {
