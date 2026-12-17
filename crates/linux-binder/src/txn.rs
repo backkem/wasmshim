@@ -181,6 +181,10 @@ impl<F, A: Area> Binder<F, A> {
                 return Err(before(br::FAILED_REPLY, Errno::EINVAL));
             }
             target_proc = owner;
+            // `security_binder_transaction`: refused as `EPERM`, whatever the module said.
+            if env.may_transact(proc, target_proc).is_err() {
+                return Err(before(br::FAILED_REPLY, Errno::EPERM));
+            }
             let thread = self.threads.get(&th);
             let first_is_txn = thread
                 .and_then(|t| t.todo.front())
@@ -214,7 +218,10 @@ impl<F, A: Area> Binder<F, A> {
         let secctx = target_node
             .and_then(|n| self.nodes.get(&n))
             .is_some_and(|n| n.txn_security_ctx)
-            .then(|| self.security_context.clone());
+            .then(|| {
+                env.security_context(proc)
+                    .unwrap_or_else(|| self.security_context.clone())
+            });
         let mut extra_total = extra;
         let mut secctx_room = 0;
         if let Some(s) = &secctx {
@@ -331,10 +338,10 @@ impl<F, A: Area> Binder<F, A> {
             off_min = user_offset;
             let r = match fp.kind {
                 object::BINDER | object::WEAK_BINDER => {
-                    self.translate_binder(proc, th, target_proc, &mut fp)
+                    self.translate_binder(proc, th, target_proc, &mut fp, env)
                 }
                 object::HANDLE | object::WEAK_HANDLE => {
-                    self.translate_handle(proc, target_proc, &mut fp)
+                    self.translate_handle(proc, target_proc, &mut fp, env)
                 }
                 object::FD => {
                     let allow = match *in_reply_to {
@@ -349,11 +356,17 @@ impl<F, A: Area> Binder<F, A> {
                     if !allow {
                         Err(Errno::EPERM)
                     } else if let Some(file) = env.file(fp.handle()) {
-                        if let Some(x) = self.txns.get_mut(&t) {
-                            x.fd_fixups.push((file, object_offset + 8));
+                        // `security_binder_transfer_file`: refused as `EPERM`.
+                        if env.may_transfer_file(proc, target_proc, &file).is_err() {
+                            env.release(file);
+                            Err(Errno::EPERM)
+                        } else {
+                            if let Some(x) = self.txns.get_mut(&t) {
+                                x.fd_fixups.push((file, object_offset + 8));
+                            }
+                            fp.binder = 0;
+                            Ok(())
                         }
-                        fp.binder = 0;
-                        Ok(())
                     } else {
                         Err(Errno::EBADF)
                     }
@@ -440,16 +453,21 @@ impl<F, A: Area> Binder<F, A> {
     }
 
     /// `binder_translate_binder`: an object of the sender's own.
-    fn translate_binder(
+    fn translate_binder<E: Env<File = F>>(
         &mut self,
         proc: u64,
         th: u64,
         target_proc: u64,
         fp: &mut FlatObject,
+        env: &mut E,
     ) -> Result<(), Errno> {
         let node = self.new_node(proc, *fp);
         if self.nodes.get(&node).is_none_or(|n| n.cookie != fp.cookie) {
             return Err(Errno::EINVAL);
+        }
+        // `security_binder_transfer_binder`: refused as `EPERM`.
+        if env.may_transfer_binder(proc, target_proc).is_err() {
+            return Err(Errno::EPERM);
         }
         let strong = fp.kind == object::BINDER;
         let desc = self.inc_ref_for_node(target_proc, node, strong, Some(th))?;
@@ -464,17 +482,22 @@ impl<F, A: Area> Binder<F, A> {
     }
 
     /// `binder_translate_handle`: a handle of the sender's.
-    fn translate_handle(
+    fn translate_handle<E: Env<File = F>>(
         &mut self,
         proc: u64,
         target_proc: u64,
         fp: &mut FlatObject,
+        env: &mut E,
     ) -> Result<(), Errno> {
         let strong = fp.kind == object::HANDLE;
         let node = self
             .get_ref(proc, fp.handle(), strong)
             .map(|r| r.node)
             .ok_or(Errno::EINVAL)?;
+        // `security_binder_transfer_binder`: refused as `EPERM`.
+        if env.may_transfer_binder(proc, target_proc).is_err() {
+            return Err(Errno::EPERM);
+        }
         let (owner, ptr, cookie) = self
             .nodes
             .get(&node)

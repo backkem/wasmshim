@@ -894,3 +894,96 @@ fn a_wait_ended_by_a_signal_waits_no_more() {
         assert_eq!(p.waiting.is_empty(), interrupted);
     }
 }
+
+/// The extended error of the client's last failed call.
+fn last_error(w: &mut World) -> (u32, i32) {
+    let at = w.put(C, &[0u8; 12]);
+    w.ioctl(C, 20, ioctl::BINDER_GET_EXTENDED_ERROR, at)
+        .unwrap();
+    let ee = &w.procs[&C].mem[(at - MEM) as usize..][..12];
+    (
+        u32::from_le_bytes(ee[4..8].try_into().unwrap()),
+        i32::from_le_bytes(ee[8..12].try_into().unwrap()),
+    )
+}
+
+/// Linux's security hooks: asked where Linux asks them, with the processes that opened the
+/// device; a refusal is the module's error for the context manager and `EPERM` in a call,
+/// whatever the module said; nothing is left held. A sender's own context reaches a node
+/// that asks for one.
+#[test]
+fn the_security_hooks_are_asked_and_obeyed() {
+    let (sp, cp) = (u64::from(S) * 1000, u64::from(C) * 1000);
+    // The context manager.
+    let mut w = world();
+    w.refuse.insert("set_context_mgr");
+    let at = w.put(S, &binder_obj(0, 0, 0));
+    assert_eq!(
+        w.ioctl(S, 10, ioctl::BINDER_SET_CONTEXT_MGR_EXT, at),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(w.asked, [("set_context_mgr", sp, sp)]);
+    assert!(
+        w.b.contexts
+            .values()
+            .all(|c| c.mgr.is_none() && c.mgr_uid.is_none())
+    );
+
+    // A call, refused before anything is sent.
+    let mut w = with_mgr(flat_flags::ACCEPTS_FDS);
+    w.refuse.insert("transact");
+    let call = w.txn_cmd(C, bc::TRANSACTION, 0, 1, 0, b"abc", &[]);
+    assert_eq!(
+        w.wr(C, 20, &call),
+        vec![Ret::Noop, Ret::Error(br::FAILED_REPLY)]
+    );
+    assert_eq!(last_error(&mut w), (br::FAILED_REPLY, -1));
+    assert_eq!(w.asked.last(), Some(&("transact", cp, sp)));
+    assert_eq!(
+        w.wr_nb(S, 10, &[], 256, true).0,
+        Err(Errno::EAGAIN),
+        "nothing arrived"
+    );
+
+    // An object of the client's own, and a descriptor.
+    for (hook, obj) in [
+        ("transfer_binder", binder_obj(0x55, 0x66, 0)),
+        ("transfer_file", fd_obj(5)),
+    ] {
+        let mut w = with_mgr(flat_flags::ACCEPTS_FDS);
+        let f = w.new_file(C, 5);
+        w.refuse.insert(hook);
+        let call = w.txn_cmd(C, bc::TRANSACTION, 0, 1, 0, &obj, &[0]);
+        assert_eq!(
+            w.wr(C, 20, &call),
+            vec![Ret::Noop, Ret::Error(br::FAILED_REPLY)]
+        );
+        assert_eq!(last_error(&mut w), (br::FAILED_REPLY, -1), "{hook}");
+        assert_eq!(w.asked.last(), Some(&(hook, cp, sp)));
+        assert_eq!(w.files[&f], 1, "{hook}: the descriptor is not held");
+        laws(&w);
+    }
+
+    // Allowed: each asked once, in Linux's order, and the context is the sender's own.
+    let mut w = with_mgr(flat_flags::ACCEPTS_FDS | flat_flags::TXN_SECURITY_CTX);
+    w.contexts.insert(cp, b"u:r:client:s0\0".to_vec());
+    w.new_file(C, 5);
+    w.asked.clear();
+    let objs = [binder_obj(0x55, 0x66, 0), fd_obj(5)].concat();
+    let call = w.txn_cmd(C, bc::TRANSACTION, 0, 1, 0, &objs, &[0, 24]);
+    w.wr(C, 20, &call);
+    assert_eq!(
+        w.asked,
+        [
+            ("transact", cp, sp),
+            ("transfer_binder", cp, sp),
+            ("transfer_file", cp, sp)
+        ]
+    );
+    let got = w.wr(S, 10, &[]);
+    let Ret::Transaction(_, Some(ctx)) = got[1] else {
+        panic!("{got:?}");
+    };
+    assert_eq!(w.area_bytes(S, ctx, 14), b"u:r:client:s0\0");
+    laws(&w);
+}

@@ -2,7 +2,7 @@
 //! mapped areas, and helpers that write commands and read returns as a process would.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use wasmshim_linux_abi::Errno;
@@ -67,11 +67,31 @@ pub struct World {
     /// Each file and how many references to it there are (descriptors and the driver's).
     pub files: BTreeMap<u32, u32>,
     pub next_file: u32,
+    /// The security hooks that refuse (`"set_context_mgr"`, `"transact"`, `"transfer_binder"`,
+    /// `"transfer_file"`), each asked recorded in `asked` with the two processes' ids.
+    pub refuse: BTreeSet<&'static str>,
+    pub asked: Vec<(&'static str, u64, u64)>,
+    /// What the security hook says of each process's context, if anything.
+    pub contexts: BTreeMap<u64, Vec<u8>>,
 }
 
 struct E<'w> {
     p: &'w mut Proc,
     files: &'w mut BTreeMap<u32, u32>,
+    refuse: &'w BTreeSet<&'static str>,
+    asked: &'w mut Vec<(&'static str, u64, u64)>,
+    contexts: &'w BTreeMap<u64, Vec<u8>>,
+}
+
+impl E<'_> {
+    fn hook(&mut self, name: &'static str, from: u64, to: u64) -> Result<(), Errno> {
+        self.asked.push((name, from, to));
+        if self.refuse.contains(name) {
+            Err(Errno::EACCES)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Env for E<'_> {
@@ -132,6 +152,22 @@ impl Env for E<'_> {
             }
         }
     }
+    fn may_set_context_mgr(&mut self, mgr: u64) -> Result<(), Errno> {
+        let me = self.p.id;
+        self.hook("set_context_mgr", me, mgr)
+    }
+    fn may_transact(&mut self, from: u64, to: u64) -> Result<(), Errno> {
+        self.hook("transact", from, to)
+    }
+    fn may_transfer_binder(&mut self, from: u64, to: u64) -> Result<(), Errno> {
+        self.hook("transfer_binder", from, to)
+    }
+    fn may_transfer_file(&mut self, from: u64, to: u64, _: &u32) -> Result<(), Errno> {
+        self.hook("transfer_file", from, to)
+    }
+    fn security_context(&mut self, from: u64) -> Option<Vec<u8>> {
+        self.contexts.get(&from).cloned()
+    }
 }
 
 /// A return the driver wrote.
@@ -164,6 +200,9 @@ impl World {
             procs: BTreeMap::new(),
             files: BTreeMap::new(),
             next_file: 1,
+            refuse: BTreeSet::new(),
+            asked: Vec::new(),
+            contexts: BTreeMap::new(),
         }
     }
 
@@ -228,6 +267,9 @@ impl World {
         let mut env = E {
             p,
             files: &mut self.files,
+            refuse: &self.refuse,
+            asked: &mut self.asked,
+            contexts: &self.contexts,
         };
         self.b.ioctl(id, caller, cmd, arg, nonblock, &mut env)
     }
@@ -245,6 +287,9 @@ impl World {
         let mut env = E {
             p: &mut p,
             files: &mut self.files,
+            refuse: &self.refuse,
+            asked: &mut self.asked,
+            contexts: &self.contexts,
         };
         self.b.release(id, &mut env);
         for (_, f) in std::mem::take(&mut p.fds) {

@@ -105,6 +105,37 @@ pub trait Env {
     fn close(&mut self, fd: u32);
     /// Drops a reference to a description the driver held (`fput`).
     fn release(&mut self, file: Self::File);
+
+    // Linux's security hooks for binder (`security_binder_*`, include/linux/lsm_hook_defs.h).
+    // A process is named by the id it was opened with ([`Binder::open`]); its credentials are
+    // those of the opener. Without a security module each allows and adds nothing, as here.
+
+    /// May the caller make `mgr` its device's context manager?
+    fn may_set_context_mgr(&mut self, mgr: u64) -> Result<(), Errno> {
+        let _ = mgr;
+        Ok(())
+    }
+    /// May the caller, for process `from`, call into process `to`?
+    fn may_transact(&mut self, from: u64, to: u64) -> Result<(), Errno> {
+        let _ = (from, to);
+        Ok(())
+    }
+    /// May process `from` pass an object or a handle to process `to`?
+    fn may_transfer_binder(&mut self, from: u64, to: u64) -> Result<(), Errno> {
+        let _ = (from, to);
+        Ok(())
+    }
+    /// May process `from` pass `file` to process `to`?
+    fn may_transfer_file(&mut self, from: u64, to: u64, file: &Self::File) -> Result<(), Errno> {
+        let _ = (from, to, file);
+        Ok(())
+    }
+    /// Process `from`'s security context, with its NUL, for a node that asks for it; `None`
+    /// for the one the driver was made with ([`Binder::new`]).
+    fn security_context(&mut self, from: u64) -> Option<Vec<u8>> {
+        let _ = from;
+        None
+    }
 }
 
 /// Who calls.
@@ -510,11 +541,11 @@ impl<F, A: Area> Binder<F, A> {
                 let mut b = [0u8; uapi::FLAT_BINDER_OBJECT_SIZE];
                 env.read(arg, &mut b).map_err(|_| Errno::EINVAL)?;
                 let fbo = uapi::FlatObject::parse(&b);
-                self.set_context_mgr(id, caller.euid, Some(fbo))
+                self.set_context_mgr(id, caller.euid, Some(fbo), env)
                     .map(|_| Outcome::Done(0))
             }
             ioctl::BINDER_SET_CONTEXT_MGR => self
-                .set_context_mgr(id, caller.euid, None)
+                .set_context_mgr(id, caller.euid, None, env)
                 .map(|_| Outcome::Done(0)),
             ioctl::BINDER_THREAD_EXIT => {
                 self.thread_release(th);
@@ -703,12 +734,19 @@ impl<F, A: Area> Binder<F, A> {
     }
 
     /// `binder_ioctl_set_ctx_mgr`.
-    fn set_context_mgr(&mut self, id: u64, euid: u32, fbo: Option<uapi::FlatObject>) -> R<()> {
+    fn set_context_mgr<E: Env<File = F>>(
+        &mut self,
+        id: u64,
+        euid: u32,
+        fbo: Option<uapi::FlatObject>,
+        env: &mut E,
+    ) -> R<()> {
         let ctx = self.procs.get(&id).ok_or(Errno::EINVAL)?.ctx;
-        let c = self.contexts.get_mut(&ctx).ok_or(Errno::EINVAL)?;
-        if c.mgr.is_some() {
+        if self.contexts.get(&ctx).ok_or(Errno::EINVAL)?.mgr.is_some() {
             return Err(Errno::EBUSY);
         }
+        env.may_set_context_mgr(id)?;
+        let c = self.contexts.get_mut(&ctx).ok_or(Errno::EINVAL)?;
         match c.mgr_uid {
             Some(uid) if uid != euid => return Err(Errno::EPERM),
             Some(_) => {}
