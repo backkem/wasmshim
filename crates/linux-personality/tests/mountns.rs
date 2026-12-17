@@ -570,11 +570,11 @@ fn setns(g: &mut Guest, fd: i64, nstype: u64) -> i64 {
 fn setns_joins_a_namespace() {
     run(|g| {
         let (_, l) = g.readlink("/proc/self/ns/mnt");
-        assert_eq!(l, b"mnt:[4026531840]");
+        assert_eq!(l, b"mnt:[4026531841]");
         let first = g.open("/proc/self/ns/mnt", O_RDONLY);
         assert!(first >= 0);
         let (_, st) = g.fstat(first);
-        assert_eq!(st.ino, 4026531840);
+        assert_eq!(st.ino, 4026531841);
         let (_, r, w) = g.pipe2(0);
         let (_, back_r, back_w) = g.pipe2(0);
         let child = g.fork(move |g| {
@@ -696,6 +696,33 @@ fn exec_in_a_chroot_finds_the_program_from_the_root() {
             g.exit(1);
         });
         assert_eq!(reap(g, child), 7 << 8);
+        g.exit(0);
+    });
+}
+
+/// Unmounting the caller's own root makes its file system read-only (umount(2)); a lazy
+/// unmount detaches it, and the caller goes on in it.
+#[test]
+fn unmounting_ones_root() {
+    run(|g| {
+        assert_eq!(g.mkdir("/data/r", 0o755), 0);
+        assert_eq!(mount(g, "r", "/data/r", "tmpfs", 0), 0);
+        assert_eq!(write_file(g, "/data/r/f", "f"), 0);
+        let child = g.fork(|g| {
+            assert_eq!(unshare(g, CLONE_NEWNS), 0);
+            assert_eq!(chroot(g, "/data/r"), 0);
+            assert_eq!(g.chdir("/"), 0);
+            assert_eq!(umount(g, "/", 4), -EINVAL, "MNT_EXPIRE");
+            assert_eq!(umount(g, "/", 0), 0);
+            assert_eq!(write_file(g, "/g", "g"), -EROFS);
+            assert_eq!(umount(g, "/", MNT_DETACH), 0);
+            assert_eq!(read(g, "/f").as_deref(), Ok("f"));
+            g.exit(0);
+        });
+        assert_eq!(reap(g, child), 0);
+        // The superblock is shared: read-only here too, and still mounted here.
+        assert!(points(g).contains(&"/data/r".to_owned()));
+        assert_eq!(write_file(g, "/data/r/h", "h"), -EROFS);
         g.exit(0);
     });
 }

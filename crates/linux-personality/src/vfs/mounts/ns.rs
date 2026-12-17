@@ -12,8 +12,9 @@ use super::*;
 pub type NsId = u32;
 /// The machine's first mount namespace, whose root is [`ROOT_MNT`]; it is never freed.
 pub const INIT_NS: NsId = 1;
-/// The first namespace's inode number (`/proc/<pid>/ns/mnt`); the others follow it.
-const INUM_BASE: u32 = 0xF000_0000;
+/// The first namespace's inode number (`/proc/<pid>/ns/mnt`), the one Linux 6.12 gave it on the
+/// machine compared; the others follow it.
+const INUM_BASE: u32 = 0xF000_0001;
 
 /// One mount namespace.
 #[derive(Clone, Debug, PartialEq, Eq)]

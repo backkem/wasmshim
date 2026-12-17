@@ -684,15 +684,23 @@ impl Kernel {
         if !self.in_my_ns(tid, at.mnt) {
             return Err(Errno::EINVAL);
         }
-        // The namespace's root, and the caller's root.
         let mine = self
             .procs
             .get(&self.pid_of(tid))
             .map(|p| (p.mnt_ns, p.root.mnt));
+        // The caller's own root is not unmounted but made read-only (umount(2)), unless the
+        // unmount is lazy; it cannot expire.
+        if mine.is_some_and(|(_, root)| root == at.mnt) {
+            if flags & MNT_EXPIRE != 0 {
+                return Err(Errno::EINVAL);
+            }
+            if flags & MNT_DETACH == 0 {
+                return self.umount_root(at.mnt);
+            }
+        }
+        // A namespace's root stays (Linux detaches it lazily; docs).
         if at.mnt == ROOT_MNT
-            || mine.is_some_and(|(ns, root)| {
-                self.vfs.mounts.ns_root(ns) == Some(at.mnt) || root == at.mnt
-            })
+            || mine.is_some_and(|(ns, _)| self.vfs.mounts.ns_root(ns) == Some(at.mnt))
         {
             return Err(Errno::EBUSY);
         }
@@ -728,6 +736,26 @@ impl Kernel {
         }
         self.reap_mounts();
         self.object_changed(crate::objects::MOUNT_TABLE);
+        Ok(0)
+    }
+}
+
+impl Kernel {
+    /// `umount2` of the caller's own root: its file system remounted read-only, `EBUSY` while
+    /// a file is open for writing on it.
+    fn umount_root(&mut self, mnt: MntId) -> SysResult {
+        let Some(sb) = self.vfs.mounts.get(mnt).map(|m| m.sb) else {
+            return Err(Errno::EINVAL);
+        };
+        if self.vfs.mounts.sbs.get(&sb).is_some_and(|s| !s.ro) {
+            if self.vfs.mounts.sb_written(sb) {
+                return Err(Errno::EBUSY);
+            }
+            if let Some(s) = self.vfs.mounts.sb_mut(sb) {
+                s.ro = true;
+            }
+            self.object_changed(crate::objects::MOUNT_TABLE);
+        }
         Ok(0)
     }
 }
