@@ -154,7 +154,8 @@ const FENCE_TIMELINE: &[u8] = b"CRTC:32-crtc-0";
 
 impl Kernel {
     /// Plugs in a DRM/KMS display showing `mode`: `/dev/dri/card0`, `/dev/dri/renderD128` and
-    /// `/dev/dma_heap/system`; its vblanks count from `now`. Returns its display number.
+    /// `/dev/dma_heap/system`, root's and mode 0600 as devtmpfs makes them (the drivers name
+    /// their nodes and set no mode); its vblanks count from `now`. Returns its display number.
     /// `EBUSY` for a second one; `EINVAL` for a mode a framebuffer could not have.
     pub fn attach_drm(&mut self, mode: FbMode, now: u64) -> Result<u32, Errno> {
         if self.drm.is_some() {
@@ -164,11 +165,11 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let index = self.displays();
-        self.vfs.add_device(b"dri/card0", Device::DrmCard, 0o660);
+        self.vfs.add_device(b"dri/card0", Device::DrmCard, 0o600);
         self.vfs
-            .add_device(b"dri/renderD128", Device::DrmRender, 0o666);
+            .add_device(b"dri/renderD128", Device::DrmRender, 0o600);
         self.vfs
-            .add_device(b"dma_heap/system", Device::DmaHeap, 0o666);
+            .add_device(b"dma_heap/system", Device::DmaHeap, 0o600);
         let drm = Drm::new(
             Mode {
                 width: mode.width,
