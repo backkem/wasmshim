@@ -9,6 +9,7 @@ mod support;
 
 use support::*;
 use wasmshim_linux::ExitStatus;
+use wasmshim_linux_abi::Sysno;
 use wasmshim_linux_abi::consts::at::{AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW};
 use wasmshim_linux_abi::consts::mode::{S_IFDIR, S_IFREG, S_IFSOCK};
 use wasmshim_linux_abi::consts::open::*;
@@ -285,5 +286,34 @@ fn o_path_follows_the_link_unless_told_not_to() {
         let through = real(g, &format!("/proc/self/fd/{d}"));
         assert_eq!(through, (ino, "/tmp/d".to_owned()));
         assert_eq!(g.open("/proc/self/exe", O_RDONLY | O_NOFOLLOW), -ELOOP);
+    });
+}
+
+/// A descriptor of a generated file reads back as the file's path through the mount it was
+/// opened by, as Linux's `/proc/<pid>/fd/<n>` does: `/proc/kmsg`, a setting, and a process's file
+/// named through `self` as that process's (a program handed a descriptor checks it by this).
+#[test]
+fn a_generated_files_descriptor_names_its_path() {
+    run(|g| {
+        let pid = g.syscall(Sysno::getpid, &[]);
+        for (open, link) in [
+            ("/proc/kmsg".to_owned(), "/proc/kmsg".to_owned()),
+            (
+                "/proc/sys/kernel/dmesg_restrict".to_owned(),
+                "/proc/sys/kernel/dmesg_restrict".to_owned(),
+            ),
+            (
+                "/proc/self/status".to_owned(),
+                format!("/proc/{pid}/status"),
+            ),
+        ] {
+            let fd = g.open(&open, O_RDONLY);
+            assert!(fd >= 0, "{open}: {fd}");
+            let (n, target) = g.readlink(&format!("/proc/self/fd/{fd}"));
+            assert!(n > 0, "{open}: {n}");
+            assert_eq!(String::from_utf8(target).unwrap(), link);
+            g.close(fd);
+        }
+        g.exit(0);
     });
 }

@@ -1034,6 +1034,12 @@ impl Kernel {
                         mnt: *mnt,
                         key: path.clone(),
                     }),
+                    // A generated file: its path through the mount it was opened by, as for
+                    // a directory (the key alone is the path inside the file system).
+                    FileKind::Proc { mnt, key, .. } => self.gen_path(&GenLoc {
+                        mnt: *mnt,
+                        key: key.to_vec(),
+                    }),
                     _ => f.path.clone(),
                 }))
             }
