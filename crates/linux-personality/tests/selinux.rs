@@ -568,8 +568,17 @@ fn new_files_are_labelled_as_the_policy_says() {
             Ok(b"u:object_r:init_exec:s0\0".to_vec())
         );
         assert_eq!(put(g, "/proc/self/attr/fscreate", b"\n"), 1);
-        // A directory is relabelled as a directory: the test policy gives `dir` no relabelling.
-        assert_eq!(set_label(g, "/data/new", "u:object_r:file_t:s0"), EACCES);
+        // A directory is relabelled as a directory. `/data/early`, unlabelled, has the `file`
+        // initial SID's `file_t`: a file of `file_t` may become `init_exec`, but the test policy
+        // gives `dir` no relabelling.
+        assert_eq!(
+            set_label(g, "/data/early", "u:object_r:init_exec:s0"),
+            EACCES
+        );
+        assert_eq!(
+            get_label(g, "/data/early"),
+            Ok(b"u:object_r:file_t:s0\0".to_vec())
+        );
         // No one removes a label.
         let p = g.cstr("/data/f");
         assert_eq!(g.syscall(Sysno::removexattr, &[p, name]), EACCES);
