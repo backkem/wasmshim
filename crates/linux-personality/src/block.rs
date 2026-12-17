@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 
 use wasmshim_linux_abi::Errno;
+use wasmshim_linux_abi::consts::capability::CAP_SYS_ADMIN;
 use wasmshim_linux_abi::consts::open;
 use wasmshim_linux_abi::structs::Timespec;
 
@@ -388,8 +389,6 @@ impl Kernel {
         arg: u64,
     ) -> SysResult {
         let dev_write = file.borrow().flags & open::O_ACCMODE != open::O_RDONLY;
-        // CAP_SYS_ADMIN, which only root holds here.
-        let admin = self.creds(tid).euid == 0;
         let mm = self.mm(tid);
         match req {
             nr::LOOP_SET_FD => self.loop_bind(tid, n, dev_write, arg, 0, None),
@@ -410,7 +409,7 @@ impl Kernel {
                 Ok(0)
             }
             nr::LOOP_SET_STATUS64 => {
-                if !dev_write && !admin {
+                if !dev_write && !self.capable(tid, CAP_SYS_ADMIN) {
                     return Err(Errno::EPERM);
                 }
                 self.bound(n)?;
@@ -452,7 +451,7 @@ impl Kernel {
                 Ok(0)
             }
             nr::LOOP_SET_CAPACITY | nr::LOOP_SET_DIRECT_IO | nr::LOOP_SET_BLOCK_SIZE => {
-                if !dev_write && !admin {
+                if !dev_write && !self.capable(tid, CAP_SYS_ADMIN) {
                     return Err(Errno::EPERM);
                 }
                 let b = self.bound(n)?;
@@ -466,12 +465,12 @@ impl Kernel {
                 }
                 Ok(0)
             }
-            _ => self.block_ioctl(tid, n, req, arg, admin),
+            _ => self.block_ioctl(tid, n, req, arg),
         }
     }
 
     /// The block layer's ioctls, on `loop<n>`.
-    fn block_ioctl(&mut self, tid: Tid, n: u32, req: u64, arg: u64, admin: bool) -> SysResult {
+    fn block_ioctl(&mut self, tid: Tid, n: u32, req: u64, arg: u64) -> SysResult {
         let size = self.loop_size(n);
         let logical = self
             .loops
@@ -500,18 +499,25 @@ impl Kernel {
             nr::BLKIOOPT | nr::BLKALIGNOFF | nr::BLKDISCARDZEROES => int(mem, 0),
             nr::BLKROGET => int(mem, u32::from(ro)),
             nr::BLKROSET => {
-                if !admin {
+                drop(mm);
+                if !self.capable(tid, CAP_SYS_ADMIN) {
                     return Err(Errno::EACCES);
                 }
-                let v = crate::uaccess::read_array::<4>(mem, arg)?;
-                drop(mm);
+                let mm = self.mm(tid);
+                let v = crate::uaccess::read_array::<4>(mm.borrow_mut().mem.as_mut(), arg)?;
                 if let Some(l) = self.loops.0.get_mut(&n) {
                     l.ro_policy = u32::from_le_bytes(v) != 0;
                 }
                 Ok(0)
             }
-            nr::BLKFLSBUF if admin => Ok(0),
-            nr::BLKFLSBUF => Err(Errno::EACCES),
+            nr::BLKFLSBUF => {
+                drop(mm);
+                if self.capable(tid, CAP_SYS_ADMIN) {
+                    Ok(0)
+                } else {
+                    Err(Errno::EACCES)
+                }
+            }
             // A loop device without partitions has none to read again.
             nr::BLKRRPART => Err(Errno::EINVAL),
             _ => Err(Errno::ENOTTY),

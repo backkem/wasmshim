@@ -158,8 +158,8 @@ device holds its file's description; one marked autoclear (by its flag, or by `L
 which Linux also defers to the last close) lets it go at the last close of the device, a file
 system mounted from it counting as open. The block layer's `BLKGETSIZE64`, `BLKGETSIZE`,
 `BLKBSZGET` (the largest power of two to 4096 that divides the size), `BLKIOOPT`,
-`BLKALIGNOFF`, `BLKDISCARDZEROES` (0), `BLKROSET` (a read-only policy, root),
-`BLKFLSBUF` (root, nothing to flush) and `BLKRRPART` (`EINVAL`: no partitions) are answered.
+`BLKALIGNOFF`, `BLKDISCARDZEROES` (0), `BLKROSET` (a read-only policy, `CAP_SYS_ADMIN`),
+`BLKFLSBUF` (`CAP_SYS_ADMIN`, nothing to flush) and `BLKRRPART` (`EINVAL`: no partitions) are answered.
 Not modelled: partitions, direct I/O, encryption (the old `LOOP_SET_STATUS` and
 `LOOP_GET_STATUS` are `ENOTTY`), `O_EXCL` opens, and a checkpoint while a device is bound, open,
 added or removed (refused). The numbers, layouts and error numbers are from general knowledge

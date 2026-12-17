@@ -103,6 +103,7 @@ calling thread's effective set:
 | a write or a truncate keeping a file's set-user-ID and set-group-ID bits ([below](#writes-and-truncates)) | `CAP_FSETID` |
 | `prctl(PR_CAPBSET_DROP)`, `PR_SET_SECUREBITS`, `capset` beyond the permitted set's inheritable | `CAP_SETPCAP` |
 | a seccomp filter without `no_new_privs` ([seccomp.md](seccomp.md)) | `CAP_SYS_ADMIN` |
+| a loop device's `LOOP_SET_STATUS64`, `LOOP_SET_CAPACITY`, `LOOP_SET_DIRECT_IO` and `LOOP_SET_BLOCK_SIZE` through a description not open for writing (`EPERM`), its `BLKROSET` and `BLKFLSBUF` (`EACCES`) ([personality.md](personality.md#loop-devices)) | `CAP_SYS_ADMIN` |
 
 ## Writes and truncates
 
