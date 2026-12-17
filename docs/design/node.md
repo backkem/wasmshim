@@ -65,6 +65,7 @@ that could wake one).
 | `step-stats` | diagnostics: engine slow-path steps by class and shape in the engine counters (slower) |
 | `profile-out` | tooling: `--profile-out PATH` writes the profile of an `--engine profile` run, or of what a translated run interpreted, when the guest exits, through `wasi:filesystem` (`cargo xtask build --profiler` builds it into `target/profiler/`) |
 | `binder` | Linux's binder driver and binderfs in the personality (`wasmshim-linux`'s `binder`; [binder.md](binder.md)); `cargo xtask build --binder` builds it into `target/binder/` |
+| `selinux` | SELinux in the personality (`wasmshim-linux`'s `selinux`; [selinux.md](selinux.md)), alone or with `binder`; `cargo xtask build --selinux` builds it into `target/selinux/`, `--binder --selinux` into `target/binder-selinux/` |
 
 **The profiling node.** The node's contract is WASI plus `linux:host`, and the plain node
 writes nothing but its standard streams. A profile is tooling output, so it leaves through a

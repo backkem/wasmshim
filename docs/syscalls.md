@@ -34,7 +34,8 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 `keyctl`, `landlock_add_rule`, `landlock_create_ruleset`, `landlock_restrict_self`,
 `listmount`, `lookup_dcookie`, `lsm_get_self_attr`, `lsm_list_modules`, `lsm_set_self_attr`,
 `map_shadow_stack`, `mbind`, `memfd_secret`, `migrate_pages`, `mount` (but binderfs with the
-`binder` feature: [design/binder.md](design/binder.md)),
+`binder` feature: [design/binder.md](design/binder.md), and selinuxfs at `/sys/fs/selinux` with the
+`selinux` feature: [design/selinux.md](design/selinux.md)),
 `mount_setattr`, `move_mount`, `move_pages`, `mseal`, `name_to_handle_at`, `nfsservctl`,
 `open_by_handle_at`, `open_tree`, `perf_event_open`, `personality`, `pivot_root`, `pkey_alloc`,
 `pkey_free`, `pkey_mprotect`, `process_madvise`, `process_mrelease`, `process_vm_readv`,
@@ -63,7 +64,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `pipe2` | A blocking write larger than `PIPE_BUF` (4096) returns a short count instead of blocking. |
 | `getdents64` | |
 | `newfstatat`, `fstat`, `statx` | |
-| `statfs`, `fstatfs` | Fixed tmpfs-like values for every file; the path must resolve. |
+| `statfs`, `fstatfs` | Fixed tmpfs-like values for every file; the path must resolve. With the `selinux` feature, `SELINUX_MAGIC` under a mounted `/sys/fs/selinux` ([design/selinux.md](design/selinux.md)). |
 | `readlinkat` | |
 | `faccessat`, `faccessat2` | The caller is root; only the execute bit is checked. |
 | `mkdirat` | |
@@ -77,7 +78,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | `truncate`, `ftruncate` | Files are at most 1 GiB and are allocated when grown. |
 | `fallocate` | Allocation (mode 0, `FALLOC_FL_KEEP_SIZE`) and hole punching; other modes are `EOPNOTSUPP`. |
 | `setxattr`, `lsetxattr`, `fsetxattr` | `user.`, `trusted.` and `security.` names, kept per inode. `EOPNOTSUPP` on `/proc` files and non-VFS objects. |
-| `getxattr`, `lgetxattr`, `fgetxattr` | As above. |
+| `getxattr`, `lgetxattr`, `fgetxattr` | As above. With the `selinux` feature and a policy loaded, `security.selinux` is the label's canonical context, and setting it is checked and refuses an unknown context ([design/selinux.md](design/selinux.md#labels)). |
 | `listxattr`, `llistxattr`, `flistxattr` | As above. |
 | `removexattr`, `lremovexattr`, `fremovexattr` | As above. |
 | `copy_file_range` | Regular files. |
@@ -115,7 +116,7 @@ These named calls are not implemented (`ENOSYS`): `acct`, `add_key`, `adjtimex`,
 | Call | Note |
 |---|---|
 | `clone` | Threads, `fork`, `vfork`. Namespace flags and `CLONE_PIDFD` are `EINVAL`. No process or thread limit. |
-| `execve`, `execveat` | ELF64 AArch64 (static, PIE, dynamic); `#!` up to four levels. |
+| `execve`, `execveat` | ELF64 AArch64 (static, PIE, dynamic); `#!` up to four levels. With the `selinux` feature, the policy's transition and checks, and `AT_SECURE` when it says so ([design/selinux.md](design/selinux.md#exec)). |
 | `exit`, `exit_group` | |
 | `wait4`, `waitid` | |
 | `set_tid_address` | |

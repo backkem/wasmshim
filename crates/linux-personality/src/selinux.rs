@@ -22,8 +22,10 @@
 //!   refused resets the handlers, empties the blocked mask and drops pending signals and the
 //!   interval timers.
 //! * **Labels.** A file's label is its `security.selinux` attribute (an image carries them),
-//!   or the `file` initial SID's context without one; `/proc`, `/sys` and selinuxfs are
-//!   labelled by the policy's `genfscon`, a process's own `/proc/<pid>` with its context.
+//!   or the `file` initial SID's context without one. Once a policy is loaded, `getxattr`
+//!   answers the label's canonical context and `setxattr` is checked (`relabelfrom`,
+//!   `relabelto`) and refuses a context the policy does not know.
+//! * **binder** (with the feature `binder` too): the policy answers the driver's hooks.
 //! * **The log.** A decision the policy audits is written to the kernel's log as
 //!   `audit: type=1400 audit(<time>:<serial>): avc:  denied  { ... } for  pid=...`.
 

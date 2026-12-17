@@ -168,7 +168,8 @@ and the same for the life of the machine (a checkpoint keeps it); `sys/kernel/ra
 new one at each open. A machine that opens neither draws no entropy for them, so its runs are
 those it had before they existed.
 [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA
-node, transparent huge page settings.
+node, transparent huge page settings. With the `selinux` feature, `/sys/fs/selinux` (selinuxfs, once
+mounted) and each process's `attr/` are SELinux's ([selinux.md](selinux.md)).
 
 `/proc` is not in the VFS: a path that names it from the root, or from an open `/proc` directory,
 is recognised before the VFS walks it (`Kernel::proc_walk`). Its magic links, `fd/<n>`, `cwd`,

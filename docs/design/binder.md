@@ -37,7 +37,9 @@ caller (pid, tid, euid), an `Env` (the caller's memory and descriptor table) and
 `Area`s it reads and writes. A `BINDER_WRITE_READ` that would wait says so (`Outcome::Block`)
 after it has written back what it consumed, as Linux does before it sleeps; run again, it
 finds the commands consumed and only reads (Linux's restarted call); a wait a signal or the
-thread's end finishes, the kernel reports (`Binder::wait_ended`). Its whole state saves to
+thread's end finishes, the kernel reports (`Binder::wait_ended`). `Env` also carries Linux's
+security hooks for binder (`security_binder_*`), which the driver asks where Linux does; they
+allow unless the kernel answers them otherwise. Its whole state saves to
 bytes and loads back (`Binder::save`, `Binder::load`), with the descriptions it holds in flight
 and the areas handed out and back by the kernel.
 
@@ -68,11 +70,12 @@ kernel around it:
 
 ## Where it is not Linux's
 
-- **The security context.** A call to a node that asks for its sender's security context
-  (`FLAT_BINDER_FLAG_TXN_SECURITY_CTX`, the context manager's `BINDER_SET_CONTEXT_MGR_EXT`)
-  carries `kernel` for every sender. It stands where a security module's label of the sender
-  would be, until there is a security module; nothing asks a module anything
-  (`security_binder_*` allow everything). Linux without a security module fails such a call.
+- **The security context without SELinux.** With `binder` alone, a call to a node that asks
+  for its sender's security context (`FLAT_BINDER_FLAG_TXN_SECURITY_CTX`, the context manager's
+  `BINDER_SET_CONTEXT_MGR_EXT`) carries `kernel` for every sender, and the security hooks
+  allow everything. Linux without a security module fails such a call. With the feature
+  `selinux` as well, the policy answers the hooks and the context is the sender's
+  ([selinux.md](selinux.md#binder)).
 - **Which thread takes work for a process.** Linux hands it to one waiting thread and wakes
   that one; here it waits on the process's list, every waiting thread wakes and the first to run
   takes it. The same work is done in the same order; the scheduler picks the thread. A thread

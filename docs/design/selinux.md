@@ -1,0 +1,253 @@
+# SELinux (`crates/linux-selinux`, the `selinux` feature)
+
+SELinux as Linux has it (`security/selinux/`): a binary policy a program loads through
+selinuxfs, the contexts of processes and files, and the decisions the policy makes where the
+kernel asks. It is off by default and independent of `binder`. A personality or node built
+without it has none of it: its code is compiled out and nothing behaves differently. With
+`binder` as well, the policy also answers binder's hooks ([binder.md](binder.md)).
+
+## Turning it on
+
+- **An embedder of the personality** depends on `wasmshim-linux` with
+  `features = ["selinux"]`.
+- **The node**: `wasmshim-linux-node`'s feature `selinux` passes it on.
+  - `cargo xtask build --selinux` builds it into `target/selinux/wasmshim_linux_node.wasm`.
+  - `--binder --selinux` builds it with binder into `target/binder-selinux/`.
+  - `--profiler` adds the profiling node's feature. The flags come in any order; the
+    directory names them in the order `profiler`, `binder`, `selinux`.
+  - `cargo xtask aot <recipe> ... --selinux` builds a node with translated code and SELinux.
+- **A guest** does what `init` does:
+
+  ```sh
+  mount -t selinuxfs selinuxfs /sys/fs/selinux
+  cat /path/to/policy > /sys/fs/selinux/load     # one write, as libselinux's load
+  echo 1 > /sys/fs/selinux/enforce
+  ```
+
+  Files carry their labels in the image, as `SCHILY.xattr.security.selinux` records of the
+  image's tar ([image-format.md](image-format.md)).
+
+## The two halves
+
+[`wasmshim-linux-selinux`](../../crates/linux-selinux/src/lib.rs) is the security server as a
+state machine. It depends on nothing but `wasmshim-linux-abi`, blocks on nothing and holds no
+guest memory. It has:
+
+- the binary policy reader, versions 20 to 33;
+- decisions (`compute_av`): type enforcement with attributes, constraints and MLS, role
+  changes, type bounds, `handle_unknown`, permissive types and `enforce`, `auditallow` and
+  `dontaudit`;
+- new contexts (`compute_sid`) for transitions, members and changes, by name too, with role and
+  range transitions and the classes' defaults;
+- the SID table;
+- the cache that has a permissive denial audited once.
+
+The kernel asks it in its own terms, a `Class` and its permission bits. It gets back a decision
+and the audit line to write, if any. A process asks in the policy's terms through selinuxfs, and
+nothing is kept for those questions.
+
+[`crates/linux-personality/src/selinux.rs`](../../crates/linux-personality/src/selinux.rs) is the
+kernel around it.
+
+### selinuxfs
+
+`/sys/fs/selinux` exists, empty, with the feature. `mount -t selinuxfs` by root fills it: once,
+and only there, since there are no mount points (`EINVAL` elsewhere, `EBUSY` a second time).
+`statfs` under it then answers `SELINUX_MAGIC`, which is how libselinux finds it.
+
+It is generated as `/proc` is. Its files:
+
+| File | What it does |
+|---|---|
+| `load` | One write of a whole policy (`security:load_policy`), at most 64 MiB (`ENOMEM` past that). Not readable. |
+| `enforce` | Reads `0` or `1`. A write that changes it asks `security:setenforce`. |
+| `status` | Linux's `selinux_kernel_status` (version 1, sequence, enforcing, policy loads, deny_unknown). Mapped read-only, one page; `PROT_WRITE` is `EPERM`. |
+| `access`, `context`, `create`, `member`, `relabel` | Transaction files: a write, then a read of the answer on the same description. Each asks its `security` permission. A write of 4,088 bytes or more is `EFBIG`, libfs's limit. |
+| `policy` | The loaded policy's bytes (`security:read_policy`, asked at the open). |
+| `null` | Takes any write and keeps nothing. |
+| `policyvers` | 33. |
+| `mls`, `deny_unknown`, `reject_unknown` | As the policy says. |
+| `checkreqprot` | 0. |
+| `class/<c>/index`, `class/<c>/perms/<p>` | The policy's class and permission values. |
+| `initial_contexts/<name>` | The context of each initial SID, with its NUL. |
+| `booleans/<b>` | `<current> <pending>`. |
+
+### Processes
+
+Each process holds its SIDs, as Linux's `task_security_struct` does:
+
+- its context, and the one before its last `exec`;
+- the contexts its next `exec`, files, keys and sockets get.
+
+`/proc/<pid>/attr/{current,prev,exec,fscreate,keycreate,sockcreate}` reads them, with the NUL.
+A process writes its own (`EACCES` for another's). Each write asks `process:set<name>`; `current`
+asks `setcurrent` and, to change, `dyntransition`. A context the policy does not know is
+`EINVAL`. An empty write, or a newline alone, clears an attribute. `fork` keeps the SIDs; the
+reaping of a process drops them.
+
+### exec
+
+The new context is the `exec` attribute, or else the policy's transition from the program's
+label: the first file, so a script's rather than its interpreter's. Then:
+
+- If the context stays, `exec` asks `file:execute_no_trans`.
+- Otherwise it asks `process:transition` and `file:entrypoint`, then, without auditing,
+  `process:noatsecure` and `process:siginh`.
+  - `noatsecure` refused sets `AT_SECURE`.
+  - `siginh` refused resets the handlers and the blocked masks, and drops pending signals and
+    interval timers.
+
+Every check is made before the point of no return, so a refused `exec` leaves the process as it
+was (`EACCES`). The other attributes are cleared.
+
+### Labels
+
+A file's label is its `security.selinux` attribute, from the image or set since. A file without
+one has the `file` initial SID's context.
+
+Once a policy is loaded:
+
+- `getxattr` of `security.selinux` answers the label's canonical context with its NUL: the
+  `unlabeled` initial SID's for a label the policy does not know, the `file` one's for none.
+- `setxattr` asks `file:relabelfrom` and `file:relabelto`, refuses a context the policy does not
+  know (`EINVAL`), and stores the canonical form.
+
+Before a policy, the attribute is stored and read as it is, as Linux reads it from the file
+system then.
+
+### binder
+
+With `binder` as well, each process of the driver (each open of a device) has its opener's SID,
+binder's `proc->cred`. The policy answers the driver's hooks:
+
+- `binder:set_context_mgr`, from the caller to the manager's opener;
+- `binder:impersonate`, when the caller is not the sender;
+- `binder:call`;
+- `binder:transfer`, for an object or a handle passed;
+- for a passed descriptor, `fd:use` and the file's `read`, `write` or `append` as it was
+  opened, or `ioctl` if neither.
+
+A refusal in a call is `BR_FAILED_REPLY` with `EPERM`. For the context manager it is `EACCES`.
+A node that asks for its sender's context (`FLAT_BINDER_FLAG_TXN_SECURITY_CTX`) gets the
+sender's, with its NUL. With `binder` alone the hooks allow and every sender's context is
+`kernel`, as before.
+
+### The log
+
+A decision the policy audits is written to the kernel's log (`/dev/kmsg`, `dmesg`) as Linux's
+`avc` records are:
+
+```text
+audit: type=1400 audit(<seconds>.<ms>:<serial>): avc:  denied  { <perms> } for  pid=<pid> comm="<comm>" [path=... dev="rootfs" ino=<n>] scontext=<s> tcontext=<t> tclass=<class> permissive=<0|1>
+```
+
+The time is the host's real time. A process's own name or a path that is not plain text is
+written in hex, as Linux's `audit_log_untrustedstring` writes it. A denial let through while
+permissive is logged once until the cache is emptied: by a new policy, a change of `enforce` or
+booleans, or the cache filling at 512 decisions. A refusal that `enforce` makes is logged every
+time.
+
+### Before a policy
+
+As Linux: every check is allowed and nothing is logged. A process's context reads as the name
+of its initial SID (`kernel`). `enforce` reads 0. A context written anywhere is taken as it is.
+
+## Bounds
+
+A policy is untrusted bytes:
+
+- every count is checked against what follows before anything is allocated;
+- any malformation refuses the whole policy (`EINVAL`), and the policy loaded before stays;
+- no input panics.
+
+Each decision is bounded by the policy's size. It looks up each pair of the source's and target's
+attributes, or reads the class's rules once when that is cheaper. Constraint expressions are at
+most 5 deep (Linux's `CEXPR_MAXDEPTH`) and at most 1,024 terms long, a bound of ours.
+
+The SID table holds at most 65,536 contexts beyond the initial ones. Past that, a question that
+would add one is `ENOMEM`, Linux's error when it cannot add one. Questions through `access`,
+`context`, `create`, `member` and `relabel` add nothing to it.
+
+The crate states these as laws:
+
+- a policy cut at every length, and thousands of mutations, each refused or loaded;
+- counts that cannot reach the cost of a decision;
+- a decision over 1,500 attributes equal both ways it can be computed;
+- the SID bound;
+- a save and load giving identical decisions.
+
+## Where it is not Linux's
+
+- **The checks made are the ones above**:
+  - `security` for selinuxfs;
+  - `process` for the attributes and `exec`;
+  - `file` for `exec` and relabelling;
+  - binder's hooks and the passed descriptor's.
+
+  Linux checks much more: opening, reading, writing, mapping and creating files and
+  directories, sockets, IPC, signals, `ptrace`, capabilities, mounts, keys. None of those is
+  checked here, and nothing is logged for them as if it were.
+- **New files are not labelled.** Linux gives a new file the `fscreate` attribute or the
+  policy's transition, and writes it to the file. Here a new file has no attribute and reads as
+  the `file` initial SID's context.
+- **The threads of a process share its SIDs.** Writing `current` in a process of more than one
+  thread is `EPERM`. Linux allows it there when the policy bounds the new domain by the old.
+- **exec**:
+  - `no_new_privs` and `nosuid` mounts are not considered (`process2:nnp_transition`,
+    `nosuid_transition`);
+  - `process:share` and `process:ptrace` are not asked;
+  - descriptors the new domain may not use are not closed (Linux's
+    `flush_unauthorized_files`);
+  - `process:rlimitinh` has nothing to lower, as `setrlimit` sets no limit here.
+- **Another process's attributes** are read without `process:getattr`.
+- **A descriptor passed through binder** is checked as if its sender had opened it. The
+  description's own SID, its opener's, is not kept. A description that is neither a file of the
+  tree nor a pipe is checked for `fd:use` only.
+- **selinuxfs**:
+  - It has no `user`, `validatetrans`, `avc/`, `ss/`, `commit_pending_bools` or `disable`.
+  - `booleans/` is read-only.
+  - `policy_capabilities/` is empty.
+  - `checkreqprot` reads 0 and takes no writes.
+  - It is a part of the generated tree, not a file system of its own: `umount` is `ENOSYS`, and
+    `/proc/self/mounts` does not list it.
+- **The log**:
+  - It has `avc` records only, none for a policy load or a change of `enforce`.
+  - A file's `dev` is `rootfs`.
+  - Records of binder's checks are written as the `ioctl` that made them returns.
+- **The policy reader**:
+  - It refuses versions 15 to 19, which Linux still reads.
+  - It refuses a name that is empty or holds a NUL.
+  - It ignores extended permission rules of kinds it does not know.
+
+## Checkpoints
+
+A body says it holds SELinux with bit 1 of its feature word (the value 2; [checkpoints.md](checkpoints.md)).
+That is when selinuxfs was mounted, a policy loaded, or a process or binder device given a
+context. The body then holds, after binder's section:
+
+- the security server: the policy's bytes, the booleans, `enforce`, each SID by its context and
+  the cache;
+- whether selinuxfs is mounted;
+- the audit serial;
+- each process's SIDs;
+- the status page, if it was made;
+- the SIDs of binder's processes.
+
+An open selinuxfs file or attribute keeps its node and what it reads. A body without the bit is
+the same as before the feature came, so the version is unchanged. A build without the feature
+refuses a body that holds it, in words.
+
+## What it was written from
+
+- The SELinux Notebook.
+- The kernel's documentation (`Documentation/admin-guide/LSM/SELinux.rst`) and its uapi headers
+  (`SELINUX_MAGIC`).
+- The manual pages of libselinux (`selinux_status_open(3)`, `security_compute_av(3)`,
+  `security_load_policy(3)`).
+- libsepol's public headers, for the policy's constants (magic, versions, flags, rule kinds,
+  constraint operators).
+- The bytes of real policies: a precompiled one and the same policy compiled by `secilc`, each
+  read to its last byte.
+- Behaviour that can be observed: what `dmesg` shows of denials, and what selinuxfs answers.
+
+No code of Linux or libsepol was copied or transcribed.

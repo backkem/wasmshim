@@ -54,12 +54,14 @@ process reads the same `/proc/self/maps`. A pipe keeps the capacity `F_SETPIPE_S
 (version 7). A range registered with a userfaultfd keeps its registration and its missing
 pages, the pages that hold nothing, and the userfaultfd its features (version 8). Version 10
 puts after the header a word saying which of the build's features the body holds (bit 0: the
-binder driver) and the boot's id (`/proc/sys/kernel/random/boot_id`, if it was read), and is
+binder driver; bit 1, added later with no new version as a body without it is unchanged:
+SELinux) and the boot's id (`/proc/sys/kernel/random/boot_id`, if it was read), and is
 the one version of every build: a build without a feature refuses a body that holds it, in
 words; a build with it loads a body without it, the feature's state empty. Version 11 keeps
 the kernel's log (`/dev/kmsg`'s records) after the boot's id. With the
 `binder` feature the body holds, after the framebuffers, the binder driver's state, the descriptions it holds in
 flight, the processes' areas and the binderfs instances ([binder.md](binder.md)).
+With the `selinux` feature it holds SELinux's section after that ([selinux.md](selinux.md#checkpoints)).
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 
@@ -70,7 +72,8 @@ eventfds, timerfds, epoll sets, signalfds, pidfds, userfaultfds, inotify instanc
 address space; private file mappings (replayed from the restored filesystem); shared anonymous
 memory, files mapped shared and memfds (including ones unlinked while mapped); SysV shared
 memory; native AIO contexts; file locks; netlink sockets; binder devices with everything the
-driver holds (with the `binder` feature); HID devices and framebuffers with
+driver holds (with the `binder` feature); SELinux's policy, contexts, selinuxfs and its open files (with the
+`selinux` feature); HID devices and framebuffers with
 their pending frames; local sockets (`AF_UNIX`, and loopback `AF_INET`/`AF_INET6`) unconnected,
 listening or connected, with queued bytes, datagrams and unaccepted connections; and provider
 sockets that are idle or listening with nothing queued, together with the provider's own
