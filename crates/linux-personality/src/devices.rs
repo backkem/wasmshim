@@ -319,6 +319,7 @@ impl Kernel {
             (5, 2) => Device::Ptmx,
             (136, n) if self.ptys.contains_key(&n) => Device::Pts(n),
             (29, n) if (n as usize) < self.fbs.len() => Device::Fb(n),
+            crate::block::LOOP_CONTROL => Device::LoopControl,
             (241, n) if (n as usize) < self.hid.len() => Device::HidRaw(n),
             #[cfg(feature = "drm")]
             (m, n) if self.drm_char_device(m, n).is_some() => return self.drm_char_device(m, n),

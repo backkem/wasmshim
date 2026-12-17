@@ -397,6 +397,8 @@ pub struct Kernel {
     pub(crate) hid: Vec<crate::devices::HidDevice>,
     /// Framebuffers (`/dev/fb<n>`) the embedder attached.
     pub(crate) fbs: Vec<crate::devices::Framebuffer>,
+    /// The loop devices.
+    pub(crate) loops: crate::block::Loops,
     /// Frames taken at vblanks, for the embedder ([`Kernel::take_frames`]).
     pub(crate) fb_frames: Vec<crate::devices::FbFrame>,
     /// SysV shared memory segments.
@@ -494,6 +496,7 @@ impl Kernel {
             console: None,
             hid: Vec::new(),
             fbs: Vec::new(),
+            loops: crate::block::Loops::default(),
             fb_frames: Vec::new(),
             shm: crate::shm::ShmTable::default(),
             sem: Default::default(),

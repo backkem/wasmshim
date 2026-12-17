@@ -23,8 +23,9 @@ fn mount(g: &mut Guest, target: &str, flags: u64) -> i64 {
 }
 
 /// A device node opens its number's driver: `/dev/null`'s and `/dev/zero`'s numbers work
-/// under any name; a number no driver has opens `ENXIO` (only `O_PATH` takes it), as does a
-/// block device; on a `nodev` mount a device is `EACCES` (mount(2)); only root makes one.
+/// under any name; a number no driver has opens `ENXIO` (only `O_PATH` takes it), a block
+/// device's as a character device's; on a `nodev` mount a device is `EACCES` (mount(2)); only
+/// root makes one.
 #[test]
 fn a_device_node_opens_its_numbers_driver() {
     const MS_NODEV: u64 = 4;
@@ -48,9 +49,9 @@ fn a_device_node_opens_its_numbers_driver() {
         let fd = g.open("/data/unknown", O_PATH);
         assert!(fd >= 0, "{fd}");
         g.close(fd);
-        assert_eq!(mknod(g, "/data/loop0", S_IFBLK | 0o660, 7, 0), 0);
-        assert_eq!(g.stat("/data/loop0").1.kind(), S_IFBLK);
-        assert_eq!(g.open("/data/loop0", O_RDONLY), -ENXIO);
+        assert_eq!(mknod(g, "/data/blk", S_IFBLK | 0o660, 250, 0), 0);
+        assert_eq!(g.stat("/data/blk").1.kind(), S_IFBLK);
+        assert_eq!(g.open("/data/blk", O_RDONLY), -ENXIO);
         // nodev: made, not opened.
         assert_eq!(g.mkdir("/data/d", 0o755), 0);
         assert_eq!(mount(g, "/data/d", MS_NODEV), 0);

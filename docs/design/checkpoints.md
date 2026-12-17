@@ -105,6 +105,7 @@ nothing queued, together with the provider's own record (`Network::checkpoint`,
 
 - pseudo-terminals or an attached console;
 - SysV semaphores or message queues, POSIX message queues;
+- loop devices other than the eight of boot, or one bound, open or set read-only (`BLKROSET`);
 - a provider socket that is connecting, connected, closing, failed or has data queued;
 - a local socket with descriptors in flight (`SCM_RIGHTS` not yet received);
 - a network provider that cannot checkpoint its sockets;

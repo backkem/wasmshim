@@ -65,7 +65,7 @@ const DEV: u64 = 0x2a;
 /// `/proc/sys/fs/mount-max` at boot, as Linux has it.
 pub const DEFAULT_MOUNT_MAX: u64 = 100_000;
 
-/// Character devices the VFS implements itself.
+/// Devices the VFS implements itself: character devices, and the block devices of loops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
     /// `/dev/null`
@@ -107,6 +107,10 @@ pub enum Device {
     /// `/dev/dma_heap/system`: the DMA-BUF system heap.
     #[cfg(feature = "drm")]
     DmaHeap,
+    /// `/dev/loop<n>`, a block device.
+    Loop(u32),
+    /// `/dev/loop-control`.
+    LoopControl,
 }
 
 /// A device number as `stat` gives it, Linux's 32-bit `dev_t` (the minor number's low 8 bits,
@@ -135,6 +139,8 @@ impl Device {
             // hidraw's major is allocated at boot on Linux; this is a fixed stand-in.
             Self::HidRaw(n) => (241, n),
             Self::Fb(n) => (29, n),
+            Self::Loop(n) => (crate::block::LOOP_MAJOR, n),
+            Self::LoopControl => crate::block::LOOP_CONTROL,
             // binderfs's major is allocated at boot on Linux; this is a fixed stand-in.
             #[cfg(feature = "binder")]
             Self::Binder(n) | Self::BinderControl(n) => (crate::binder::MAJOR, n),

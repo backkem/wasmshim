@@ -508,6 +508,17 @@ impl Kernel {
                 Ok(got)
             }
             FileKind::Inode {
+                device: Some(Device::Loop(n)),
+                ..
+            } => {
+                let pos = at_offset.unwrap_or(f.offset);
+                let got = self.loop_read(n, pos, buf)?;
+                if at_offset.is_none() {
+                    f.offset = pos + got as u64;
+                }
+                Ok(got)
+            }
+            FileKind::Inode {
                 device: Some(d), ..
             } => Ok(match d {
                 Device::Null => 0,
@@ -526,6 +537,8 @@ impl Kernel {
                 Device::HidRaw(_) | Device::Fb(_) | Device::Kmsg => return Err(Errno::EBADF),
                 #[cfg(feature = "binder")]
                 Device::Binder(_) => return Err(Errno::EBADF),
+                // `loop-control` has no `read` (a loop device's are above).
+                Device::LoopControl | Device::Loop(_) => return Err(Errno::EINVAL),
                 #[cfg(feature = "binder")]
                 Device::BinderControl(_) => return Err(Errno::EINVAL),
                 #[cfg(feature = "drm")]
@@ -684,6 +697,18 @@ impl Kernel {
                 Ok(n)
             }
             FileKind::Inode {
+                device: Some(Device::Loop(n)),
+                ..
+            } => {
+                let pos = at_offset.unwrap_or(f.offset);
+                let now = Timespec::from_nanos(host.realtime_ns());
+                let n = self.loop_write(n, pos, data, now)?;
+                if at_offset.is_none() {
+                    f.offset = pos + n as u64;
+                }
+                Ok(n)
+            }
+            FileKind::Inode {
                 device: Some(d), ..
             } => match d {
                 Device::Full => Err(Errno::ENOSPC),
@@ -692,6 +717,7 @@ impl Kernel {
                     Ok(data.len())
                 }
                 Device::Ptmx | Device::Pts(_) => Err(Errno::EIO),
+                Device::LoopControl => Err(Errno::EINVAL),
                 _ => Ok(data.len()),
             },
             FileKind::Tty { tty, master, .. } => {
@@ -966,6 +992,10 @@ impl Kernel {
                 return Ok(0);
             }
             FileKind::Inode {
+                device: Some(Device::Loop(n)),
+                ..
+            } => self.loop_size(n),
+            FileKind::Inode {
                 device: Some(_), ..
             } => return Ok(0),
             FileKind::Inode { ino, .. } => self.vfs.size(ino),
@@ -1180,14 +1210,16 @@ impl Kernel {
                 return Err(Errno::EROFS);
             }
         }
-        // A character device is its driver's by number (ENXIO for a number none has); no
-        // block device has one here yet.
+        // A device is its driver's by number (ENXIO for a number none has).
         let mut fifo = false;
         match special {
             Some((mode::S_IFCHR, rdev)) => {
                 device = Some(self.char_device(rdev).ok_or(Errno::ENXIO)?);
             }
             Some((mode::S_IFIFO, _)) => fifo = true,
+            Some((mode::S_IFBLK, rdev)) => {
+                device = Some(self.block_device(rdev).ok_or(Errno::ENXIO)?);
+            }
             Some(_) => return Err(Errno::ENXIO),
             None => {}
         }
@@ -1239,6 +1271,11 @@ impl Kernel {
         // `/dev/kmsg`: each open reads from the oldest record.
         if device == Some(Device::Kmsg) {
             file.borrow_mut().offset = self.kmsg.first();
+        }
+        if let Some(Device::Loop(n)) = device
+            && flags & open::O_PATH == 0
+        {
+            self.loop_used(n);
         }
         self.vfs.retain(ino);
         self.hold_mount(&file);
@@ -1420,6 +1457,14 @@ impl Kernel {
                     device: Some(Device::DmaHeap),
                     ..
                 } => return self.heap_ioctl(tid, req, arg),
+                FileKind::Inode {
+                    device: Some(Device::Loop(n)),
+                    ..
+                } => return self.loop_ioctl(tid, &file, n, req, arg),
+                FileKind::Inode {
+                    device: Some(Device::LoopControl),
+                    ..
+                } => return self.loop_control_ioctl(req, arg),
                 _ => {}
             }
         }
@@ -2509,7 +2554,7 @@ impl Kernel {
         }
         let kind = file.borrow().kind.clone();
         match kind {
-            FileKind::Inode { ino, .. } => {
+            FileKind::Inode { ino, device, .. } => {
                 // Its mount is forgotten, if it was the last use, once the inode is released
                 // (`reap_dirs`).
                 self.unhold_mount(file);
@@ -2517,6 +2562,9 @@ impl Kernel {
                 let wrote = file.borrow().flags & open::O_ACCMODE != open::O_RDONLY;
                 let path_only = file.borrow().flags & open::O_PATH != 0;
                 if !path_only {
+                    if let Some(Device::Loop(n)) = device {
+                        self.loop_unused(n);
+                    }
                     self.vfs.note(
                         ino,
                         if wrote {

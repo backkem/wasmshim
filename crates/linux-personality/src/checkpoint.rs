@@ -1929,6 +1929,7 @@ impl Kernel {
             (!self.sem.objs.is_empty(), "SysV semaphores"),
             (!self.msg.objs.is_empty(), "SysV message queues"),
             (!self.mqueues.is_empty(), "POSIX message queues"),
+            (!self.loops.at_rest(), "loop devices in use"),
         ] {
             if bad {
                 add(what);
@@ -1976,6 +1977,7 @@ impl Kernel {
             (!self.sem.objs.is_empty(), "SysV semaphores"),
             (!self.msg.objs.is_empty(), "SysV message queues"),
             (!self.mqueues.is_empty(), "POSIX message queues"),
+            (!self.loops.at_rest(), "loop devices in use"),
         ];
         match checks.iter().find(|(bad, _)| *bad) {
             Some((_, what)) => Err(unsupported(what)),

@@ -48,6 +48,8 @@ impl Ckpt for Device {
             Self::DrmRender => (16, 0),
             #[cfg(feature = "drm")]
             Self::DmaHeap => (17, 0),
+            Self::Loop(n) => (13, *n),
+            Self::LoopControl => (14, 0),
         };
         tag.save(w);
         n.save(w);
@@ -77,6 +79,8 @@ impl Ckpt for Device {
             16 => Self::DrmRender,
             #[cfg(feature = "drm")]
             17 => Self::DmaHeap,
+            13 => Self::Loop(n),
+            14 => Self::LoopControl,
             _ => return Err(CkptError::new("bad device")),
         })
     }
