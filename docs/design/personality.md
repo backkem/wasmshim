@@ -330,10 +330,13 @@ does every action of `syslog(2)` but reading the whole log and its size; while
 `kernel.dmesg_restrict` is 1 those two need it too, and so does an open of `/dev/kmsg` to read (to
 write only, it does not). The permission is asked before the arguments are looked at (an unknown
 action is `EPERM` to a caller without it), and at an open only: a descriptor keeps what its open
-was allowed (seen). An `O_PATH` open asks neither (`/proc/kmsg` and the settings that are root's alone are opened so by anyone, as open(2) has it and Linux 6.18 was seen to): a program that is handed the log as a descriptor checks it against its path so. With the `selinux` feature an open of `/proc/kmsg` and its reads are checked
-as `system:syslog_mod` of the kernel, an open of `/dev/kmsg` to read as `system:syslog_read` ([selinux.md](selinux.md#the-kernels-log)). A checkpoint keeps
-the position; the console's level, which `syslog(2)` can change, is the embedder's and is not
-kept.
+was allowed (seen). An `O_PATH` open asks neither: `/proc/kmsg` and the settings that
+are root's alone are opened so by anyone, as open(2) has it and Linux 6.18 was seen to, and a
+program handed the log as a descriptor checks it against its path so. With the `selinux` feature
+an open of `/proc/kmsg` and its reads are checked as `system:syslog_mod` of the kernel, an open of
+`/dev/kmsg` to read as `system:syslog_read` ([selinux.md](selinux.md#the-kernels-log)). A
+checkpoint keeps the position; the console's level, which `syslog(2)` can change, is the
+embedder's and is not kept.
 
 The guest's first process runs as root with every capability. Calls that need a privilege ask for a
 capability as Linux does ([capabilities.md](capabilities.md)), and set-user-ID programs and file
