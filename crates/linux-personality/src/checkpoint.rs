@@ -628,12 +628,12 @@ fn disk_reader(
     )))
 }
 
-/// The container's pages by space (an address space, a memory object, the disk), each a page's
-/// place in its space and its chunk: a restore takes a space's bytes when it loads the space,
-/// so a container that holds its chunks deflated is inflated a space at a time, never whole.
 /// A space's pages: each one's place in the space and its bytes.
 type SpacePages<'s> = Vec<(u64, std::borrow::Cow<'s, [u8]>)>;
 
+/// The container's pages by space (an address space, a memory object, the disk), each a page's
+/// place in its space and its chunk: a restore takes a space's bytes when it loads the space,
+/// so a container that holds its chunks deflated is inflated a space at a time, never whole.
 struct SavedPages<'s> {
     snap: &'s Snapshot,
     by_space: BTreeMap<u64, Vec<(u64, &'s wasmshim_snapshot::Digest)>>,
