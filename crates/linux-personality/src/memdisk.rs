@@ -325,10 +325,15 @@ impl MemDisk {
         if last_whole < to {
             edge(last_whole, to);
         }
-        // The whole pages held between them.
-        let mut rest = self.pages.split_off(&(first_whole / PAGE));
-        let mut after = rest.split_off(&(last_whole / PAGE));
-        self.pages.append(&mut after);
+        // The whole pages held between them, each removed: the work is theirs, not the map's.
+        let held: Vec<u64> = self
+            .pages
+            .range(first_whole / PAGE..last_whole / PAGE)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in held {
+            self.pages.remove(&k);
+        }
         Ok(())
     }
 }
