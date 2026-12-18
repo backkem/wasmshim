@@ -45,9 +45,10 @@ impl Kernel {
         self.typed.due.insert((at, order), bytes);
     }
 
-    /// Whether standard input reads what is typed ([`Kernel::type_at`]).
+    /// Whether standard input reads what is typed ([`Kernel::type_at`]): with an attached
+    /// console, what is typed is its keystrokes instead.
     pub(crate) fn typing(&self) -> bool {
-        self.typed.id.is_some()
+        self.typed.id.is_some() && !self.has_console()
     }
 
     /// Types what is due by `now`: an attached console's keystrokes, else standard input's.
