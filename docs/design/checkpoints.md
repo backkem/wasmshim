@@ -3,7 +3,10 @@
 A running Linux machine can be saved and restored. `Kernel::checkpoint` writes the whole
 machine (filesystem, threads, processes and their objects, memory) into one snapshot
 container; `Kernel::restore` builds a new `Kernel` from it that continues exactly where the
-saved one stopped.
+saved one stopped. That holds while all of the machine's state is in the machine: a store a
+device or an extension keeps beside it (in the host, or in a thread-local) is not saved, and a
+restored machine that reads it goes another way. `cargo xtask checkpoint` checks it on small
+machines: their output and retired instructions after a restore are the saving run's.
 
 **Guarantees.** A checkpoint is deterministic: the same state always gives the same bytes,
 whatever engine ran the guest up to it (only register state is saved, never interpreter caches
