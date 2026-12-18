@@ -636,12 +636,64 @@ fn disk_reader(
     )))
 }
 
-/// A space's pages: each one's place in the space and its bytes.
-type SpacePages<'s> = Vec<(u64, std::borrow::Cow<'s, [u8]>)>;
+/// A space's stored pages, in order of place: each inflated only when it is taken.
+struct SpacePages<'s> {
+    snap: &'s Snapshot,
+    pages: std::vec::IntoIter<(u64, &'s wasmshim_snapshot::Digest)>,
+}
+
+impl<'s> Iterator for SpacePages<'s> {
+    type Item = Result<(u64, std::borrow::Cow<'s, [u8]>), CkptError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (at, d) = self.pages.next()?;
+        Some(
+            self.snap
+                .chunk(d)
+                .map(|bytes| (at, bytes))
+                .ok_or_else(|| CkptError::new("the snapshot lacks a page's chunk")),
+        )
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.pages.size_hint()
+    }
+}
+
+impl ExactSizeIterator for SpacePages<'_> {}
+
+/// Pages written to a memory object in one call: a memory reached over a link sends each call's
+/// together, and a restore holds no more than these inflated at once besides the frames.
+const WRITE_BATCH: usize = 256;
+
+/// Writes `pages` into `mem` a batch at a time, inflating each as it is taken.
+fn write_object_pages(
+    mem: &dyn wasmshim_cpu::SharedMemory,
+    len: u64,
+    pages: SpacePages<'_>,
+) -> Result<(), CkptError> {
+    let mut batch = Vec::with_capacity(WRITE_BATCH.min(pages.len()));
+    let mut pages = pages.peekable();
+    while let Some(page) = pages.next() {
+        let (offset, bytes) = page?;
+        if bytes.len() as u64 != wasmshim_cpu::PAGE_SIZE || offset >= crate::mm::page_up(len) {
+            return Err(CkptError::new("a bad page of a shared object"));
+        }
+        batch.push((offset, bytes));
+        if batch.len() == WRITE_BATCH || pages.peek().is_none() {
+            let at: Vec<(u64, &[u8])> = batch.iter().map(|(o, b)| (*o, &b[..])).collect();
+            mem.write_pages(&at)
+                .map_err(|_| CkptError::new("a shared object's page could not be written"))?;
+            batch.clear();
+        }
+    }
+    Ok(())
+}
 
 /// The container's pages by space (an address space, a memory object, the disk), each a page's
-/// place in its space and its chunk: a restore takes a space's bytes when it loads the space,
-/// so a container that holds its chunks deflated is inflated a space at a time, never whole.
+/// place in its space and its chunk: a restore takes a space's pages when it loads the space,
+/// and inflates each page as it is taken, so a container that holds its chunks deflated is
+/// never inflated whole, nor a space at a time.
 struct SavedPages<'s> {
     snap: &'s Snapshot,
     by_space: BTreeMap<u64, Vec<(u64, &'s wasmshim_snapshot::Digest)>>,
@@ -660,19 +712,11 @@ impl<'s> SavedPages<'s> {
     }
 
     /// Space `space`'s pages, (place, bytes), in order of place; none if it has none.
-    fn take(&mut self, space: u64) -> Result<SpacePages<'s>, CkptError> {
-        self.by_space
-            .remove(&space)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(at, d)| {
-                let bytes = self
-                    .snap
-                    .chunk(d)
-                    .ok_or_else(|| CkptError::new("the snapshot lacks a page's chunk"))?;
-                Ok((at, bytes))
-            })
-            .collect()
+    fn take(&mut self, space: u64) -> SpacePages<'s> {
+        SpacePages {
+            snap: self.snap,
+            pages: self.by_space.remove(&space).unwrap_or_default().into_iter(),
+        }
     }
 
     /// Every space was taken.
@@ -683,18 +727,18 @@ impl<'s> SavedPages<'s> {
 
 /// Saved pages of memory objects to write once the disks they came from read ([`Kernel::restore`]):
 /// a write may read the rest of its page from the object's baseline first.
-type Later = Vec<(Rc<dyn wasmshim_cpu::SharedMemory>, Vec<(u64, Vec<u8>)>)>;
+type Later<'s> = Vec<(Rc<dyn wasmshim_cpu::SharedMemory>, u64, SpacePages<'s>)>;
 
 /// A new memory object (this frontend's kind) as [`save_object_pages`] saved it: `baseline`'s
 /// pages (read as they are touched) with the saved ones over them, written now or, with `later`,
 /// put there to write once its baseline reads.
-fn load_object_pages(
+fn load_object_pages<'s>(
     frontend: &dyn wasmshim_kernel::Frontend,
     len: u64,
     baseline: Option<(Rc<dyn wasmshim_cpu::PageSource>, u64)>,
-    pages: &mut SavedPages<'_>,
+    pages: &mut SavedPages<'s>,
     r: &mut Reader<'_>,
-    later: Option<&mut Later>,
+    later: Option<&mut Later<'s>>,
 ) -> Result<Rc<dyn wasmshim_cpu::SharedMemory>, CkptError> {
     let n = u64::load(r)?;
     if n >= OBJECT_SPACES - 1 {
@@ -703,20 +747,12 @@ fn load_object_pages(
     let mem = frontend
         .new_shared_memory(baseline)
         .map_err(|_| CkptError::new("a shared object could not be made"))?;
-    let held = pages.take(OBJECT_SPACES + n)?;
-    if held.iter().any(|(offset, bytes)| {
-        bytes.len() as u64 != wasmshim_cpu::PAGE_SIZE || *offset >= crate::mm::page_up(len)
-    }) {
-        return Err(CkptError::new("a bad page of a shared object"));
-    }
+    let held = pages.take(OBJECT_SPACES + n);
     if let Some(later) = later {
-        let owned = held.into_iter().map(|(o, b)| (o, b.into_owned())).collect();
-        later.push((mem.clone(), owned));
+        later.push((mem.clone(), len, held));
         return Ok(mem);
     }
-    let at: Vec<(u64, &[u8])> = held.iter().map(|(o, b)| (*o, &b[..])).collect();
-    mem.write_pages(&at)
-        .map_err(|_| CkptError::new("a shared object's page could not be written"))?;
+    write_object_pages(&*mem, len, held)?;
     Ok(mem)
 }
 
@@ -1982,8 +2018,7 @@ impl Loader<'_> {
                 let obj = s.mem_object(r)?;
                 LOADING_OBJS.with(|m| m.borrow_mut().insert(obj.id, obj));
             }
-            let held = s.pages.take(s.spaces)?;
-            let pages: Vec<(u64, &[u8])> = held.iter().map(|(a, b)| (*a, &b[..])).collect();
+            let mut pages = s.pages.take(s.spaces);
             s.spaces += 1;
             let vfs = RefCell::new(&mut *s.vfs);
             let mm = AddressSpace::load(
@@ -1991,7 +2026,7 @@ impl Loader<'_> {
                 s.frontend.new_memory(),
                 &mut |mem, v| replay(&mut vfs.borrow_mut(), mem, v),
                 &mut |v| baseline(&mut vfs.borrow_mut(), v),
-                &pages,
+                &mut pages,
                 &mut s.frames,
             )?;
             LOADING_OBJS.with(|m| m.borrow_mut().clear());
@@ -2801,7 +2836,7 @@ impl Kernel {
         r: &mut Reader<'_>,
         pages: SavedPages<'_>,
         held: u64,
-        later: Later,
+        later: Later<'_>,
     ) -> Result<(), CkptError> {
         k.vfs.load_saved(r)?;
         let sched = k.core.cfg;
@@ -2857,10 +2892,8 @@ impl Kernel {
         k.loops = crate::block::Loops::load(r, &mut |r| l.file(r))?;
         give_disks(&k.loops, l.vfs)?;
         // The pages written to page caches of the disks' files, now that the disks read.
-        for (mem, pages) in later {
-            let at: Vec<(u64, &[u8])> = pages.iter().map(|(o, b)| (*o, &b[..])).collect();
-            mem.write_pages(&at)
-                .map_err(|_| CkptError::new("a shared object's page could not be written"))?;
+        for (mem, len, pages) in later {
+            write_object_pages(&*mem, len, pages)?;
         }
         if bool::load(r)? != k.disk.is_some() {
             return Err(CkptError::new(
@@ -2868,9 +2901,7 @@ impl Kernel {
             ));
         }
         if let Some(d) = &mut k.disk {
-            let held = l.pages.take(DISK_SPACE)?;
-            let pages: Vec<(u64, &[u8])> = held.iter().map(|(a, b)| (*a, &b[..])).collect();
-            d.load(r, &pages)?;
+            d.load(r, l.pages.take(DISK_SPACE))?;
         }
         let n = u64::load(r)?;
         let mut procs = BTreeMap::new();

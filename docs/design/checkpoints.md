@@ -82,12 +82,16 @@ container holds each distinct page deflated (`Snapshot::compact`, the bytes the 
 encoding writes): beside the machine, a save holds the checkpoint's compressed size. The
 encoding is handed out in pieces (`write_deflated`, the same bytes as `encode_deflated`), which
 the node writes to its file as they come. A restore keeps the chunks deflated
-(`decode_compact`) and inflates a space's pages when it loads that space. Measured by
+(`decode_compact`) and inflates each page as it is taken while it loads the page's space: an
+address space's straight into its frame, a memory object's and the disk's a batch of 256 at a time
+(the batch a memory reached over a link is sent in), so it holds no second copy of a space beside
+the machine, however well its pages compress. Measured by
 `cargo xtask checkpoint` on a machine whose processes hold 960 MiB of private pages (thirty
 buffers read from `/dev/urandom`, a 492 MiB checkpoint, which does not compress): a save adds at
 most the file's size and 64 MiB to the node's memory (it added the file and 52 MiB), and a
 restore reaches at most the saved machine's memory, twice the file's size (the file read, and the
-container decoded from it, both held for a moment) and 64 MiB.
+container decoded from it, both held for a moment) and 64 MiB. A machine whose 144 MiB file and buffer of its bytes compress to almost nothing is
+held to the same bound on its restore.
 
 **The Linux part** ([`linux-personality/src/checkpoint.rs`](../../crates/linux-personality/src/checkpoint.rs)):
 page-cache objects, then the VFS (image files as references into the image, created or

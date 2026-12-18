@@ -1083,7 +1083,9 @@ mod checkpoints {
             for _ in 0..u64::load(&mut outer)? {
                 let record = outer.bytes()?;
                 let pages: Vec<(u64, Vec<u8>)> = Ckpt::load(&mut outer)?;
-                let pages: Vec<(u64, &[u8])> = pages.iter().map(|(a, p)| (*a, &p[..])).collect();
+                let mut feed = pages
+                    .iter()
+                    .map(|(a, p)| Ok((*a, alloc::borrow::Cow::Borrowed(&p[..]))));
                 let mut r = Reader::new(record);
                 let s = AddressSpace::<Kind>::load(
                     &mut r,
@@ -1097,7 +1099,7 @@ mod checkpoints {
                         .map_err(|_| CkptError::new("replay"))
                     },
                     &mut base(src),
-                    &pages,
+                    &mut feed,
                     &mut frames,
                 )?;
                 if !r.done() {
