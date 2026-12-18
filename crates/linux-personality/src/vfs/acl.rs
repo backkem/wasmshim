@@ -37,8 +37,9 @@ struct Entry {
 /// A list's entries from its attribute's bytes: `None` for an empty list (no entries, which
 /// removes the attribute). `EOPNOTSUPP` for another version, `EINVAL` for bytes that are no
 /// list or a list `posix_acl_valid` refuses: a tag it does not know, permissions beyond `rwx`,
-/// the entries out of order (the owner, named users by ascending id, the owning group, named
-/// groups likewise, the mask, others), one of the three required missing, or named entries
+/// the entries out of order (the owner, named users, the owning group, named groups, the
+/// mask, others; named entries in any order of their ids and an id named twice kept as given,
+/// as a reference arm64 machine, Linux 6.12, keeps them), one of the three required missing, or named entries
 /// without a mask.
 fn parse(bytes: &[u8]) -> Result<Option<Vec<Entry>>, Errno> {
     let (head, body) = bytes.split_first_chunk::<4>().ok_or(Errno::EINVAL)?;
@@ -64,7 +65,6 @@ fn parse(bytes: &[u8]) -> Result<Option<Vec<Entry>>, Errno> {
     // `posix_acl_valid`: the state is the tag expected next; 0 once `ACL_OTHER` is seen.
     let mut state = USER_OBJ;
     let mut needs_mask = false;
-    let mut last: Option<u32> = None;
     for e in &entries {
         if e.perm & !7 != 0 {
             return Err(Errno::EINVAL);
@@ -72,18 +72,14 @@ fn parse(bytes: &[u8]) -> Result<Option<Vec<Entry>>, Errno> {
         state = match (e.tag, state) {
             (USER_OBJ, USER_OBJ) => USER,
             (USER, USER) | (GROUP, GROUP) => {
-                // A user or group named once, in ascending order. `u32::MAX` is no id.
-                if e.id == UNDEFINED_ID || last.is_some_and(|l| e.id <= l) {
+                // `u32::MAX` is no id (gk).
+                if e.id == UNDEFINED_ID {
                     return Err(Errno::EINVAL);
                 }
-                last = Some(e.id);
                 needs_mask = true;
                 state
             }
-            (GROUP_OBJ, USER) => {
-                last = None;
-                GROUP
-            }
+            (GROUP_OBJ, USER) => GROUP,
             (MASK, GROUP) => OTHER,
             (OTHER, OTHER) => 0,
             (OTHER, GROUP) if !needs_mask => 0,
@@ -250,21 +246,13 @@ mod tests {
 
     #[test]
     fn a_list_out_of_order_or_short_is_refused() {
-        let bad: [&[(u16, u16, u32)]; 7] = [
+        let bad: [&[(u16, u16, u32)]; 6] = [
             &[(USER_OBJ, 7, 0), (OTHER, 0, 0)],
             &[(GROUP_OBJ, 7, 0), (USER_OBJ, 7, 0), (OTHER, 0, 0)],
             &[
                 (USER_OBJ, 7, 0),
                 (USER, 7, 5),
                 (GROUP_OBJ, 7, 0),
-                (OTHER, 0, 0),
-            ],
-            &[
-                (USER_OBJ, 7, 0),
-                (USER, 7, 5),
-                (USER, 7, 5),
-                (GROUP_OBJ, 7, 0),
-                (MASK, 7, 0),
                 (OTHER, 0, 0),
             ],
             &[(USER_OBJ, 8, 0), (GROUP_OBJ, 7, 0), (OTHER, 0, 0)],

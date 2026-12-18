@@ -152,3 +152,44 @@ fn lists_that_cannot_be_are_refused() {
         assert_eq!(get(g, "/data/f", ACCESS), Err(-ENODATA));
     });
 }
+
+/// Named users and groups in any order of their ids, and an id named twice, are kept as given,
+/// as a reference arm64 machine (Linux 6.12) keeps them.
+#[test]
+fn named_entries_are_kept_in_the_order_given() {
+    run(|g| {
+        let fd = g.open("/data/f", O_CREAT | O_WRONLY);
+        assert!(fd >= 0);
+        g.close(fd);
+        let lists = [
+            list(&[
+                (USER_OBJ, 6, 0),
+                (USER, 4, 1001),
+                (USER, 4, 1000),
+                (GROUP_OBJ, 4, 0),
+                (MASK, 4, 0),
+                (OTHER, 4, 0),
+            ]),
+            list(&[
+                (USER_OBJ, 6, 0),
+                (USER, 4, 1000),
+                (USER, 2, 1000),
+                (GROUP_OBJ, 4, 0),
+                (MASK, 4, 0),
+                (OTHER, 4, 0),
+            ]),
+            list(&[
+                (USER_OBJ, 6, 0),
+                (GROUP_OBJ, 4, 0),
+                (GROUP, 4, 2001),
+                (GROUP, 4, 2000),
+                (MASK, 4, 0),
+                (OTHER, 4, 0),
+            ]),
+        ];
+        for l in lists {
+            assert_eq!(set(g, Sysno::setxattr, "/data/f", ACCESS, &l), 0);
+            assert_eq!(get(g, "/data/f", ACCESS), Ok(l));
+        }
+    });
+}
