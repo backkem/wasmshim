@@ -60,6 +60,8 @@ pub(crate) fn sys_dev() -> Dev {
         rdev: DEV,
         devmode: None,
         devname: None,
+        parent: None,
+        part: None,
     }
 }
 

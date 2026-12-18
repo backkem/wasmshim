@@ -114,6 +114,8 @@ pub enum Device {
     Loop(u32),
     /// `/dev/loop-control`.
     LoopControl,
+    /// The disk held in memory: itself (0) or its partition `n`.
+    Disk(u32),
     /// `/dev/ashmem`: each open a new anonymous shared memory region.
     #[cfg(feature = "ashmem")]
     Ashmem,
@@ -148,6 +150,8 @@ impl Device {
             Self::Fb(n) => (29, n),
             Self::Loop(n) => (crate::block::LOOP_MAJOR, n),
             Self::LoopControl => crate::block::LOOP_CONTROL,
+            Self::Disk(p) if p < 16 => (crate::memdisk::MAJOR, p),
+            Self::Disk(p) => (crate::memdisk::EXT_MAJOR, p - 16),
             // binderfs's major is allocated at boot on Linux; this is a fixed stand-in.
             #[cfg(feature = "binder")]
             Self::Binder(n) | Self::BinderControl(n) => (crate::binder::MAJOR, n),
@@ -1132,6 +1136,15 @@ impl Vfs {
     /// Adds a device node `/dev/<name>` (an embedder attaching hardware: hidraw, fb). A name
     /// with `/` makes the directories before its last part (`dri/card0`), as devtmpfs does.
     pub fn add_device(&mut self, name: &[u8], d: Device, perm: u32) {
+        self.add_node(name, d, mode::S_IFCHR | perm);
+    }
+
+    /// Adds a block device node `/dev/<name>`, as [`Vfs::add_device`] adds a character one.
+    pub(crate) fn add_block_device(&mut self, name: &[u8], d: Device, perm: u32) {
+        self.add_node(name, d, mode::S_IFBLK | perm);
+    }
+
+    fn add_node(&mut self, name: &[u8], d: Device, mode: u32) {
         let Ok(Loc { ino: mut dir, .. }) = self.resolve(ROOT_LOC, b"/dev", true) else {
             return;
         };
@@ -1152,12 +1165,7 @@ impl Vfs {
         if self.lookup(dir, name).is_ok() {
             return;
         }
-        let ino = self.alloc(
-            mode::S_IFCHR | perm,
-            dir,
-            Node::Device(d),
-            Timespec::default(),
-        );
+        let ino = self.alloc(mode, dir, Node::Device(d), Timespec::default());
         self.inode_mut(ino).rdev = d.rdev();
         self.link_into(dir, name, ino);
     }

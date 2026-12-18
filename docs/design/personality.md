@@ -142,7 +142,7 @@ whatever its name and wherever it is: the memory devices (1:3 `null`, 1:5 `zero`
 and 1:9 `random`, 1:11 `kmsg`), the terminals (5:0, 5:1 the console, 5:2 `ptmx`, 136:n a
 pseudoterminal's other side), attached framebuffers (29:n), HID devices (241:n) and the DRM display
 ([below](#the-display-drm)), and `loop-control` (10:237), and with the `ashmem` feature `ashmem` (10:58, [below](#ashmem)). A block device opens likewise: loop
-devices (7:n, [Loop devices](#loop-devices)). A number no driver has is made and not opened
+devices (7:n, [Loop devices](#loop-devices)) and the disk held in memory (254:n, and 259:n past its fifteenth partition, [The disk](#the-disk)). A number no driver has is made and not opened
 (`ENXIO`; `O_PATH` takes it), as in Linux with no driver loaded; so is binderfs's number, whatever
 the minor: its devices open through its own inodes only, as Linux registers no character device for
 them (general knowledge, not checked); on a `nodev` mount any device node is `EACCES` first. `stat`
@@ -212,6 +212,25 @@ and nothing decompressed is kept between reads; `statfs` gives `EROFS_SUPER_MAGI
 (the source, the device's bytes, the depth of images in images, the budget of the tree) is
 [`loopfs.rs`](../../crates/linux-personality/src/loopfs.rs). The errors are from general knowledge
 of Linux 6.12, not checked.
+
+### The disk
+
+With `Config::disk` (the node's `--disk NAME=SIZE,...`) the machine has a disk held in memory with
+named partitions ([`memdisk.rs`](../../crates/linux-personality/src/memdisk.rs)): `vda`, a virtio
+block device at `/sys/devices/pci0000:00/0000:00:05.0/virtio1/block/vda`, and its partitions `vda1`
+on in the order given, each a directory of its disk's with `partition`, `start`, `size` and `ro`. Each
+partition's `uevent` (and so a coldboot's `add`) carries `DEVTYPE=partition`, `PARTN` and
+`PARTNAME`: a device manager that names the partitions of a boot device by name makes
+`/dev/block/by-name/<name>` itself, the boot device being `pci0000:00/0000:00:05.0`. The built-in
+`/dev` has `vda` and its partitions' nodes from boot, as devtmpfs would. The partitions are the
+kernel's, as `blkdevparts=` makes them: the disk holds no partition table, each partition starts on
+a MiB boundary (the first at 1 MiB), and reading the disk reads them where they are. Bytes never
+written read as zeros and are held in nothing; a written page is held in memory for the node's life
+and no longer. The block layer's ioctls answer as a loop device's do (512-byte sectors), with
+`BLKDISCARD` and `BLKZEROOUT` zeroing a range of whole sectors (`EBADF` on a description not open
+to write), `BLKSECDISCARD` `EOPNOTSUPP`, and `BLKRRPART` on the disk `EBUSY`. A checkpoint is
+refused while the disk is attached. The block major is allocated at boot on Linux; 254 is a
+stand-in. The ioctls' errors are from general knowledge of Linux 6.12, not checked.
 
 ### Loop devices
 

@@ -134,6 +134,10 @@ pub struct Config {
     /// The boot configuration (`bootconfig`), as the boot loader appended it: each key with its
     /// values, in order, as `/proc/bootconfig` lists them. Empty by default.
     pub bootconfig: Vec<(String, Vec<String>)>,
+    /// The disk held in memory and its named partitions: none when empty, as
+    /// by default. A list [`DiskPartition::check`](crate::DiskPartition::check) refuses gives
+    /// no disk.
+    pub disk: Vec<crate::DiskPartition>,
     /// What the guest may make the node hold.
     pub limits: Limits,
 }
@@ -189,6 +193,7 @@ impl Default for Config {
             snapshot_format: wasmshim_snapshot::DEFAULT_FORMAT.into(),
             cmdline: String::new(),
             bootconfig: Vec::new(),
+            disk: Vec::new(),
             limits: Limits::default(),
         }
     }
@@ -423,6 +428,8 @@ pub struct Kernel {
     /// The ashmem regions open, for a purge of them all.
     #[cfg(feature = "ashmem")]
     pub(crate) ashmem: Vec<std::rc::Weak<std::cell::RefCell<crate::ashmem::AshmemOpen>>>,
+    /// The disk held in memory, if the configuration gives one.
+    pub(crate) disk: Option<crate::memdisk::MemDisk>,
     pub(crate) hid: Vec<crate::devices::HidDevice>,
     /// Framebuffers (`/dev/fb<n>`) the embedder attached.
     pub(crate) fbs: Vec<crate::devices::Framebuffer>,
@@ -536,7 +543,8 @@ impl Kernel {
         };
         #[cfg(feature = "bpf")]
         let bpf_bytes = cfg.limits.bpf_bytes;
-        Self {
+        let disk = cfg.disk.clone();
+        let mut k = Self {
             cfg,
             arch,
             frontend,
@@ -560,6 +568,7 @@ impl Kernel {
             console: None,
             #[cfg(feature = "ashmem")]
             ashmem: Vec::new(),
+            disk: None,
             hid: Vec::new(),
             fbs: Vec::new(),
             loops: crate::block::Loops::default(),
@@ -597,7 +606,9 @@ impl Kernel {
             bpf_closer: None,
             #[cfg(all(test, feature = "bpf"))]
             bpf_hook_runs: 0,
-        }
+        };
+        k.attach_disk(&disk);
+        k
     }
 
     /// Attaches a network provider: AF_INET/AF_INET6 traffic to non-local addresses goes to

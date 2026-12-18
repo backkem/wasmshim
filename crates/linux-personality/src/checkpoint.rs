@@ -2224,6 +2224,7 @@ impl Kernel {
             (!self.msg.objs.is_empty(), "SysV message queues"),
             (!self.mqueues.is_empty(), "POSIX message queues"),
             (!self.loops.at_rest(), "loop devices in use"),
+            (self.disk.is_some(), "a disk held in memory"),
         ] {
             if bad {
                 add(what);
@@ -2272,6 +2273,7 @@ impl Kernel {
             (!self.msg.objs.is_empty(), "SysV message queues"),
             (!self.mqueues.is_empty(), "POSIX message queues"),
             (!self.loops.at_rest(), "loop devices in use"),
+            (self.disk.is_some(), "a disk held in memory"),
         ];
         match checks.iter().find(|(bad, _)| *bad) {
             Some((_, what)) => Err(unsupported(what)),

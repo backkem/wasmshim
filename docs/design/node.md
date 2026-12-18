@@ -49,6 +49,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--kernel-release`, `--kernel-version`, `--kernel-builder` | `6.6.0`, `#1 SMP PREEMPT`, `linux` | what `uname` and `/proc/version` report |
 | `--cmdline TEXT` | empty | the kernel's command line, as a boot loader gives it: `/proc/cmdline` (one line, at most 2047 bytes) |
 | `--bootconfig KEY=VALUE` (repeatable) | none | the boot configuration a boot loader appends: `/proc/bootconfig` (`key = "value"` lines, in order; a key given again gets one more value; at most 32 KiB) |
+| `--disk NAME=SIZE[,NAME=SIZE...]` (repeatable) | none | a disk held in memory with these named partitions, in order (sizes in bytes or with `K`, `M`, `G`, `T`; positive multiples of 512; names of 1 to 36 letters, digits, `_`, `-`, `.`; at most 128): `vda` and `vda1` on, each partition's uevents carrying its `PARTNAME` ([personality.md](personality.md#the-disk)); its bytes last as long as the node |
 | `--iface NAME,mac=..[,mtu=N][,addr=A/P]...` | the provider's | an interface besides `lo` that netlink, `/proc/net` and the interface ioctls report (descriptive only); without any, the socket provider's own (`SocketExt::interfaces`, `net` builds) |
 | `--host-loopback` | off | loopback traffic with no local listener goes to the network |
 | `--dns-stub ADDR[:PORT]` | off | the DNS stub answers the guest's UDP queries to that address (port 53 unless given) from the embedder's name lookup ([below](#the-dns-stub); `net` builds only) |

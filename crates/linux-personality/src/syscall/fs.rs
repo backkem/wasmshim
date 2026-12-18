@@ -585,6 +585,17 @@ impl Kernel {
                 Ok(got)
             }
             FileKind::Inode {
+                device: Some(Device::Disk(p)),
+                ..
+            } => {
+                let pos = at_offset.unwrap_or(f.offset);
+                let got = self.disk_read(p, pos, buf)?;
+                if at_offset.is_none() {
+                    f.offset = pos + got as u64;
+                }
+                Ok(got)
+            }
+            FileKind::Inode {
                 device: Some(d), ..
             } => Ok(match d {
                 Device::Null => 0,
@@ -604,7 +615,9 @@ impl Kernel {
                 #[cfg(feature = "binder")]
                 Device::Binder(_) => return Err(Errno::EBADF),
                 // `loop-control` has no `read` (a loop device's are above).
-                Device::LoopControl | Device::Loop(_) => return Err(Errno::EINVAL),
+                Device::LoopControl | Device::Loop(_) | Device::Disk(_) => {
+                    return Err(Errno::EINVAL);
+                }
                 #[cfg(feature = "binder")]
                 Device::BinderControl(_) => return Err(Errno::EINVAL),
                 #[cfg(feature = "drm")]
@@ -789,6 +802,17 @@ impl Kernel {
                 let pos = at_offset.unwrap_or(f.offset);
                 let now = Timespec::from_nanos(host.realtime_ns());
                 let n = self.loop_write(n, pos, data, now)?;
+                if at_offset.is_none() {
+                    f.offset = pos + n as u64;
+                }
+                Ok(n)
+            }
+            FileKind::Inode {
+                device: Some(Device::Disk(p)),
+                ..
+            } => {
+                let pos = at_offset.unwrap_or(f.offset);
+                let n = self.disk_write(p, pos, data)?;
                 if at_offset.is_none() {
                     f.offset = pos + n as u64;
                 }
@@ -1086,6 +1110,10 @@ impl Kernel {
                 device: Some(Device::Loop(n)),
                 ..
             } => self.loop_size(n),
+            FileKind::Inode {
+                device: Some(Device::Disk(p)),
+                ..
+            } => self.disk_size(p),
             FileKind::Inode {
                 device: Some(_), ..
             } => return Ok(0),
@@ -1580,6 +1608,10 @@ impl Kernel {
                     device: Some(Device::Loop(n)),
                     ..
                 } => return self.loop_ioctl(tid, &file, n, req, arg),
+                FileKind::Inode {
+                    device: Some(Device::Disk(p)),
+                    ..
+                } => return self.disk_ioctl(tid, &file, p, req, arg),
                 FileKind::Inode {
                     device: Some(Device::LoopControl),
                     ..

@@ -980,7 +980,7 @@ impl Kernel {
             }
             let mut node = crate::sysfs::lookup(&parts)?;
             if let ProcNode::Dir(e) = &mut node {
-                for name in Self::sysdev_entries(&parts) {
+                for name in self.sysdev_entries(&parts) {
                     e.push((name.as_bytes().to_vec(), dtype::DT_DIR));
                 }
                 e.sort();

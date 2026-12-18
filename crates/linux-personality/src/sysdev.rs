@@ -1,9 +1,9 @@
 //! The machine's devices as one table: the nodes of the built-in `/dev`, the device
 //! directories of `/sys` and the uevents a device manager in user space hears of them.
 //!
-//! Each device is a virtual one, as Linux has its memory devices, terminals and loop devices:
-//! `/sys/devices/virtual/<subsystem>/<name>`, holding `dev`, `uevent` and a `subsystem` link,
-//! with the links to it from `/sys/class/<subsystem>`, `/sys/block` (a block device) and
+//! Each device but the disk is a virtual one, as Linux has its memory devices, terminals and
+//! loop devices: `/sys/devices/virtual/<subsystem>/<name>`, holding `dev`, `uevent` and a
+//! `subsystem` link, with the links to it from `/sys/class/<subsystem>`, `/sys/block` (a block device) and
 //! `/sys/dev/{char,block}/<major>:<minor>`. A loop device has a `queue` directory of the two
 //! settings a device manager tunes and, while it is bound, a `loop` directory that says to what.
 //! The table holds the fixed devices and the loop devices there are now (`LOOP_CTL_ADD` and
@@ -24,6 +24,10 @@
 //! devices are virtual here too, where Linux has them under their parent device (a platform or
 //! PCI device's `drm` directory); a device manager names their nodes by `DEVNAME`, not by
 //! that path.
+//!
+//! The disk held in memory ([`crate::memdisk`]) and its partitions are on a bus, as a virtual
+//! machine's disk is: their directories are under their PCI device, each partition in its
+//! disk's, and their `uevent` says a partition's number and name.
 
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::dtype;
@@ -48,6 +52,11 @@ pub(crate) struct Dev {
     pub(crate) devmode: Option<u32>,
     /// Its node's path below `/dev` (`DEVNAME`) when that is not its name: `dri/card0`.
     pub(crate) devname: Option<&'static str>,
+    /// The directory of `/sys` it is in when it is not a virtual device: its parent device's
+    /// (the disk's, [`crate::memdisk`]).
+    pub(crate) parent: Option<&'static str>,
+    /// For a partition, its number (`PARTN`) and name (`PARTNAME`).
+    pub(crate) part: Option<(u32, String)>,
 }
 
 impl Dev {
@@ -63,7 +72,20 @@ impl Dev {
 
     /// Its path under `/sys`, as `DEVPATH` gives it.
     pub(crate) fn devpath(&self) -> String {
-        format!("/devices/virtual/{}/{}", self.subsystem, self.name)
+        match self.parent {
+            Some(p) => format!("{p}/{}", self.name),
+            None => format!("/devices/virtual/{}/{}", self.subsystem, self.name),
+        }
+    }
+
+    /// Its path's components below `/sys/devices`.
+    fn below_devices(&self) -> Vec<String> {
+        self.devpath()
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .skip(1)
+            .map(String::from)
+            .collect()
     }
 
     /// What its `uevent` file holds, one variable a line, and its messages after their
@@ -74,8 +96,15 @@ impl Dev {
             format!("MINOR={}", self.rdev.1),
             format!("DEVNAME={}", self.devname.unwrap_or(&self.name)),
         ];
-        if self.block() {
-            env.push("DEVTYPE=disk".into());
+        match &self.part {
+            // A partition says its number and, as a GPT or `blkdevparts=` gives it, its name.
+            Some((n, name)) => {
+                env.push("DEVTYPE=partition".into());
+                env.push(format!("PARTN={n}"));
+                env.push(format!("PARTNAME={name}"));
+            }
+            None if self.block() => env.push("DEVTYPE=disk".into()),
+            None => {}
         }
         // A DRM device is one of its card's minors (`drm_sysfs_device_minor`; gk).
         if self.subsystem == "drm" {
@@ -123,6 +152,8 @@ fn table(loops: impl Iterator<Item = u32>, display: bool) -> Vec<Dev> {
             rdev,
             devmode,
             devname: None,
+            parent: None,
+            part: None,
         });
     let display = display.then(display_devs).into_iter().flatten();
     #[cfg(feature = "ashmem")]
@@ -142,6 +173,8 @@ fn display_devs() -> Vec<Dev> {
         rdev: device.rdev(),
         devmode: None,
         devname: Some(devname),
+        parent: None,
+        part: None,
     };
     vec![
         dev("drm", "card0", "dri/card0", Device::DrmCard),
@@ -164,6 +197,8 @@ pub(crate) fn loop_dev(n: u32) -> Dev {
         rdev: (crate::block::LOOP_MAJOR, n),
         devmode: None,
         devname: None,
+        parent: None,
+        part: None,
     }
 }
 
@@ -282,7 +317,9 @@ impl Kernel {
 
     /// The devices there are now.
     pub(crate) fn devices_now(&self) -> Vec<Dev> {
-        table(self.loops.0.keys().copied(), self.has_display())
+        let mut t = table(self.loops.0.keys().copied(), self.has_display());
+        t.extend(self.disk_devs());
+        t
     }
 
     /// The display's devices were added: each one's `add` sent, as their drivers send it when
@@ -354,14 +391,17 @@ impl Kernel {
                     Ok(dir(links))
                 }
             }
-            ["class", sub, name] => found(sub, name)
-                .map(|d| ProcNode::Link(format!("../../devices/virtual/{sub}/{}", d.name).into())),
+            ["class", sub, name] => {
+                found(sub, name).map(|d| ProcNode::Link(format!("../..{}", d.devpath()).into()))
+            }
             ["block"] => Ok(dir(devs
                 .iter()
-                .filter(|d| d.block())
+                .filter(|d| d.block() && d.part.is_none())
                 .map(|d| (d.name.clone(), dtype::DT_LNK)))),
+            // Disks only: a partition is in its disk's directory.
             ["block", name] => found("block", name)
-                .map(|d| ProcNode::Link(format!("../devices/virtual/block/{}", d.name).into())),
+                .and_then(|d| d.part.is_none().then_some(d).ok_or(Errno::ENOENT))
+                .map(|d| ProcNode::Link(format!("..{}", d.devpath()).into())),
             ["dev"] => Ok(dir(
                 ["block", "char"].map(|n| (n.to_string(), dtype::DT_DIR))
             )),
@@ -375,12 +415,14 @@ impl Kernel {
                     d.block() == (*kind == "block")
                         && format!("{}:{}", d.rdev.0, d.rdev.1) == *number
                 })
-                .map(|d| {
-                    ProcNode::Link(
-                        format!("../../devices/virtual/{}/{}", d.subsystem, d.name).into(),
-                    )
-                })
+                .map(|d| ProcNode::Link(format!("../..{}", d.devpath()).into()))
                 .ok_or(Errno::ENOENT),
+            // The devices on a bus (the disk), and the directories on the way to them.
+            ["devices", rest @ ..]
+                if !rest.is_empty() && !matches!(rest[0], "virtual" | "system") =>
+            {
+                return self.bus_node(&devs, rest);
+            }
             ["class", ..] | ["block", ..] | ["dev", ..] => Err(Errno::ENOENT),
             _ => return None,
         };
@@ -399,12 +441,65 @@ impl Kernel {
     }
 
     /// The entries the table adds to the skeleton's directory at `parts`.
-    pub(crate) fn sysdev_entries(parts: &[&str]) -> &'static [&'static str] {
+    pub(crate) fn sysdev_entries(&self, parts: &[&str]) -> Vec<String> {
         match parts {
-            [] => &["block", "class", "dev"],
-            ["devices"] => &["virtual"],
-            _ => &[],
+            [] => ["block", "class", "dev"].map(String::from).to_vec(),
+            ["devices"] => {
+                let mut e = vec!["virtual".to_string()];
+                for d in self.disk_devs() {
+                    if let Some(first) = d.below_devices().into_iter().next()
+                        && !e.contains(&first)
+                    {
+                        e.push(first);
+                    }
+                }
+                e
+            }
+            _ => Vec::new(),
         }
+    }
+
+    /// The device of `devs` on a bus whose directory `q` (below `/sys/devices`) is in, with
+    /// the number of `q`'s components its path takes: the deepest one.
+    fn bus_owner(devs: &[Dev], q: &[&str]) -> Option<(Dev, usize)> {
+        devs.iter()
+            .filter(|d| d.parent.is_some())
+            .map(|d| (d, d.below_devices()))
+            .filter(|(_, c)| c.len() <= q.len() && c.iter().zip(q).all(|(a, b)| a == b))
+            .max_by_key(|(_, c)| c.len())
+            .map(|(d, c)| (d.clone(), c.len()))
+    }
+
+    /// The node at `/sys/devices/<q...>` below a device on a bus: its directory (with the
+    /// directories of the devices in it), a node of it, or a directory on the way to one.
+    /// `None` for a path no device on a bus is on.
+    fn bus_node(&self, devs: &[Dev], q: &[&str]) -> Option<Result<ProcNode, Errno>> {
+        if let Some((d, n)) = Self::bus_owner(devs, q) {
+            let rest = &q[n..];
+            let mut node = self.device_node(&d, rest);
+            if rest.is_empty()
+                && let Ok(ProcNode::Dir(e)) = &mut node
+            {
+                for c in devs.iter().filter(|c| c.parent == Some(&*d.devpath())) {
+                    e.push((c.name.clone().into_bytes(), dtype::DT_DIR));
+                }
+                e.sort();
+            }
+            return Some(node);
+        }
+        let mut next: Vec<String> = devs
+            .iter()
+            .filter(|d| d.parent.is_some())
+            .map(Dev::below_devices)
+            .filter(|c| c.len() > q.len() && c.iter().zip(q).all(|(a, b)| a == b))
+            .map(|c| c[q.len()].clone())
+            .collect();
+        if next.is_empty() {
+            return None;
+        }
+        next.sort();
+        next.dedup();
+        Some(Ok(dir(next.into_iter().map(|n| (n, dtype::DT_DIR)))))
     }
 
     /// The file and window loop device `d` is bound to, if it is a bound loop device.
@@ -447,8 +542,19 @@ impl Kernel {
                     ("subsystem".to_string(), dtype::DT_LNK),
                     ("uevent".to_string(), dtype::DT_REG),
                 ];
-                if d.block() {
+                if matches!(d.device, Device::Loop(_)) {
                     entries.push(("queue".to_string(), dtype::DT_DIR));
+                }
+                // The disk and its partitions: their size and read-only flag; a partition its
+                // number and first sector.
+                if let Device::Disk(_) = d.device {
+                    entries.push(("ro".to_string(), dtype::DT_REG));
+                    entries.push(("size".to_string(), dtype::DT_REG));
+                    if d.part.is_some() {
+                        entries.push(("partition".to_string(), dtype::DT_REG));
+                        entries.push(("start".to_string(), dtype::DT_REG));
+                    }
+                    entries.sort();
                 }
                 // Linux adds the group when it binds the device and takes it away when it is
                 // cleared.
@@ -467,13 +573,36 @@ impl Kernel {
                 .ok_or(Errno::ENOENT),
             ["dev"] => file(format!("{}:{}\n", d.rdev.0, d.rdev.1)),
             ["uevent"] => file(d.env().iter().map(|v| format!("{v}\n")).collect()),
+            // Up from its directory to `/sys`, then its class.
             ["subsystem"] => Ok(ProcNode::Link(
-                format!("../../../../class/{}", d.subsystem).into(),
+                format!(
+                    "{}class/{}",
+                    "../".repeat(d.below_devices().len() + 1),
+                    d.subsystem
+                )
+                .into(),
             )),
-            ["queue"] if d.block() => Ok(dir(
-                ["nr_requests", "scheduler"].map(|n| (n.to_string(), dtype::DT_REG))
-            )),
-            ["queue", "scheduler"] if d.block() => file(SCHEDULER.into()),
+            ["size"] | ["ro"] | ["partition"] | ["start"]
+                if matches!(d.device, Device::Disk(_)) =>
+            {
+                let Device::Disk(p) = d.device else {
+                    return Err(Errno::ENOENT);
+                };
+                let disk = self.disk.as_ref().ok_or(Errno::ENOENT)?;
+                match (rest[0], &d.part) {
+                    ("size", _) => file(format!("{}\n", disk.size_of(p) / 512)),
+                    ("ro", _) => file(format!("{}\n", u8::from(disk.read_only(p)))),
+                    ("partition", Some((n, _))) => file(format!("{n}\n")),
+                    ("start", Some(_)) => file(format!("{}\n", disk.start_of(p))),
+                    _ => Err(Errno::ENOENT),
+                }
+            }
+            ["queue"] if matches!(d.device, Device::Loop(_)) => {
+                Ok(dir(
+                    ["nr_requests", "scheduler"].map(|n| (n.to_string(), dtype::DT_REG))
+                ))
+            }
+            ["queue", "scheduler"] if matches!(d.device, Device::Loop(_)) => file(SCHEDULER.into()),
             ["queue", "nr_requests"] => match d.device {
                 Device::Loop(n) => file(format!(
                     "{}\n",
@@ -503,6 +632,14 @@ impl Kernel {
                     (["queue", "nr_requests"], Device::Loop(n)) => Some(Ctl::NrRequests { n }),
                     _ => None,
                 }
+            }
+            // A device on a bus: its `uevent`.
+            ["devices", rest @ ..] => {
+                let (d, n) = Self::bus_owner(&self.devices_now(), rest)?;
+                (rest[n..] == ["uevent"]).then_some(Ctl::Uevent {
+                    block: d.block(),
+                    rdev: d.rdev,
+                })
             }
             _ => None,
         }

@@ -121,6 +121,9 @@ pub struct ConfigOpts {
     /// `--bootconfig KEY=VALUE` (repeatable; a key given again gets one more value):
     /// `/proc/bootconfig`.
     pub bootconfig: Vec<(String, Vec<String>)>,
+    /// `--disk NAME=SIZE[,NAME=SIZE...]` (repeatable): the disk held in memory and its named
+    /// partitions.
+    pub disk: Vec<wasmshim_linux::DiskPartition>,
 }
 
 impl ConfigOpts {
@@ -138,6 +141,7 @@ impl ConfigOpts {
             kernel_builder: self.kernel_builder.clone(),
             cmdline: self.cmdline.clone(),
             bootconfig: self.bootconfig.clone(),
+            disk: self.disk.clone(),
             ..Config::default()
         }
     }
@@ -250,6 +254,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             kernel_builder: d.kernel_builder,
             cmdline: d.cmdline,
             bootconfig: d.bootconfig,
+            disk: d.disk,
         },
         image: "rootfs".into(),
         stats: false,
@@ -306,6 +311,14 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--kernel-builder" => o.config.kernel_builder = value("--kernel-builder")?,
             "--cmdline" => o.config.cmdline = parse_cmdline(&value("--cmdline")?)?,
             "--bootconfig" => add_bootconfig(&mut o.config.bootconfig, &value("--bootconfig")?)?,
+            "--disk" => {
+                let mut disk = o.config.disk.clone();
+                disk.extend(wasmshim_linux::DiskPartition::parse_list(&value(
+                    "--disk",
+                )?)?);
+                wasmshim_linux::DiskPartition::check(&disk)?;
+                o.config.disk = disk;
+            }
             "--iface" => o
                 .config
                 .interfaces

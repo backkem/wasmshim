@@ -44,7 +44,7 @@ const MINORS: u32 = 1 << 20;
 /// A device's read-ahead at first: 128 KiB, in 512-byte sectors.
 const READ_AHEAD: u64 = 256;
 
-mod nr {
+pub(crate) mod nr {
     pub const LOOP_SET_FD: u64 = 0x4c00;
     pub const LOOP_CLR_FD: u64 = 0x4c01;
     pub const LOOP_SET_STATUS64: u64 = 0x4c04;
@@ -203,7 +203,7 @@ fn valid_block_size(n: u64) -> bool {
 
 impl Kernel {
     /// The device a block device number names, if a driver here has it: a loop device, made
-    /// now if it is not there.
+    /// now if it is not there, or the disk or one of its partitions.
     pub(crate) fn block_device(&mut self, (major, minor): (u32, u32)) -> Option<Device> {
         match major {
             LOOP_MAJOR if minor < MINORS => {
@@ -213,7 +213,7 @@ impl Kernel {
                 }
                 Some(Device::Loop(minor))
             }
-            _ => None,
+            _ => self.disk.as_ref()?.device((major, minor)),
         }
     }
 
