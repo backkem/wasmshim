@@ -130,8 +130,8 @@ impl Kernel {
     /// and working directory its own ([`crate::kernel::LinuxThread::own_fs`], which `setns`
     /// asks), and changes nothing else: they are the process's here. `CLONE_NEWNS` marks them
     /// so too, and is taken with threads, as on Linux, but moves the whole process, its other
-    /// threads with it: a thread has no namespace of its own here. `CLONE_FILES` gives the process a descriptor
-    /// table of its own if it shares one; `CLONE_SYSVSEM` changes nothing (no process shares
+    /// threads with it: a thread has no namespace of its own here. `CLONE_FILES` gives the caller a descriptor
+    /// table of its own if it shares one, with another process or another thread; `CLONE_SYSVSEM` changes nothing (no process shares
     /// its semaphore adjustments here).
     pub(crate) fn sys_unshare(
         &mut self,
@@ -176,12 +176,8 @@ impl Kernel {
         {
             t.own_fs = true;
         }
-        if flags & clone::CLONE_FILES != 0
-            && let Some(p) = self.procs.get_mut(&pid)
-            && std::rc::Rc::strong_count(&p.fds) > 1
-        {
-            let own = p.fds.borrow().clone();
-            p.fds = std::rc::Rc::new(std::cell::RefCell::new(own));
+        if flags & clone::CLONE_FILES != 0 {
+            self.unshare_fds(tid);
         }
         Ok(0)
     }

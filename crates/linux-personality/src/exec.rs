@@ -339,6 +339,11 @@ impl Kernel {
         let mut closed = Vec::new();
         let mut vfork_parent = None;
         let mut others = Vec::new();
+        // The table the caller uses becomes the process's (a thread with one of its own).
+        let table = caller.map(|t| self.fds(t));
+        if let Some(t) = caller.and_then(|t| self.core.tasks.get_mut(&t)) {
+            t.fds = None;
+        }
         if let Some(p) = self.procs.get_mut(&pid) {
             // A fresh address space and handler table: never the ones shared with a vfork
             // parent or with other threads.
@@ -364,7 +369,7 @@ impl Kernel {
             }
             p.sigactions = Rc::new(RefCell::new(actions));
             // A private descriptor table (unshared from a CLONE_FILES parent), minus cloexec.
-            let table = p.fds.borrow().clone();
+            let table = table.map_or_else(|| p.fds.borrow().clone(), |t| t.borrow().clone());
             p.fds = Rc::new(RefCell::new(table));
             closed = p.fds.borrow_mut().take_cloexec();
             vfork_parent = p.vfork_parent.take();

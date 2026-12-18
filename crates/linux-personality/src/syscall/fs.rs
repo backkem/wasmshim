@@ -1449,9 +1449,14 @@ impl Kernel {
         last: u64,
         flags: u64,
     ) -> SysResult {
+        const CLOSE_RANGE_UNSHARE: u64 = 2;
         const CLOSE_RANGE_CLOEXEC: u64 = 4;
-        if first > last {
+        if first > last || flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 {
             return Err(Errno::EINVAL);
+        }
+        // The caller's own table first, if it shares one (Linux copies it whole; gk).
+        if flags & CLOSE_RANGE_UNSHARE != 0 {
+            self.unshare_fds(tid);
         }
         let fds = self.fds(tid);
         let targets: Vec<i32> = fds

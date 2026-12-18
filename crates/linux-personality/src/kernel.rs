@@ -279,6 +279,11 @@ pub(crate) struct LinuxThread {
     /// `unshare` of `CLONE_FS` or `CLONE_NEWNS`. They are still its process's here; only
     /// `setns` asks.
     pub own_fs: bool,
+    /// Its own descriptor table, where it has one apart from its process's (Linux's
+    /// `files_struct` of one task): a thread made by `clone` without `CLONE_FILES`, one that
+    /// unshared its table while other threads use the process's, and the threads that share
+    /// such a table. `None`: the process's.
+    pub fds: Option<std::rc::Rc<RefCell<crate::fd::FdTable>>>,
     /// The thread's seccomp mode and filters: its creator's, kept by `execve`.
     pub seccomp: crate::seccomp::Seccomp,
 }
@@ -300,6 +305,7 @@ impl LinuxThread {
             no_new_privs: false,
             own_fs: false,
             seccomp: crate::seccomp::Seccomp::Off,
+            fds: None,
         }
     }
 }

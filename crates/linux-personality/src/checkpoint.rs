@@ -201,6 +201,8 @@ impl Ckpt for LinuxThread {
             no_new_privs: Ckpt::load(r)?,
             own_fs: Ckpt::load(r)?,
             seccomp: Default::default(),
+            // A thread with a table of its own refuses a checkpoint.
+            fds: None,
         })
     }
 }
@@ -2225,6 +2227,10 @@ impl Kernel {
             (!self.mqueues.is_empty(), "POSIX message queues"),
             (!self.loops.at_rest(), "loop devices in use"),
             (self.disk.is_some(), "a disk held in memory"),
+            (
+                self.core.tasks.values().any(|t| t.fds.is_some()),
+                "a thread with a descriptor table of its own",
+            ),
         ] {
             if bad {
                 add(what);
@@ -2274,6 +2280,10 @@ impl Kernel {
             (!self.mqueues.is_empty(), "POSIX message queues"),
             (!self.loops.at_rest(), "loop devices in use"),
             (self.disk.is_some(), "a disk held in memory"),
+            (
+                self.core.tasks.values().any(|t| t.fds.is_some()),
+                "a thread with a descriptor table of its own",
+            ),
         ];
         match checks.iter().find(|(bad, _)| *bad) {
             Some((_, what)) => Err(unsupported(what)),

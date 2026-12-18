@@ -81,6 +81,14 @@ impl Kernel {
             return Flow::Ret(e.ret());
         }
 
+        let table = self.fds(tid);
+        // A thread made without `CLONE_FILES` gets a copy of its maker's table, as a process
+        // does; with it, the table its maker uses.
+        let thread_fds = if flags & clone::CLONE_FILES != 0 {
+            self.core.tasks.get(&tid).and_then(|t| t.fds.clone())
+        } else {
+            Some(Rc::new(RefCell::new(table.borrow().clone())))
+        };
         if !thread {
             let mm_id = self.alloc_mm_id();
             let parent = &self.procs[&parent_pid];
@@ -92,10 +100,11 @@ impl Kernel {
                 self.binder_dontcopy(&mm);
                 mm
             };
+            // The table the caller uses: its process's, or its own.
             let fds = if flags & clone::CLONE_FILES != 0 {
-                parent.fds.clone()
+                table.clone()
             } else {
-                Rc::new(RefCell::new(parent.fds.borrow().clone()))
+                Rc::new(RefCell::new(table.borrow().clone()))
             };
             let sigactions = if sighand {
                 parent.sigactions.clone()
@@ -169,6 +178,9 @@ impl Kernel {
         // A thread made without `CLONE_FS` has its own; a new process's first thread has the
         // one its later threads share.
         ext.own_fs = flags & clone::CLONE_THREAD != 0 && flags & clone::CLONE_FS == 0;
+        if thread {
+            ext.fds = thread_fds;
+        }
         if flags & clone::CLONE_CHILD_CLEARTID != 0 {
             ext.clear_child_tid = ctid;
         }
@@ -215,6 +227,19 @@ impl Kernel {
         }
         if let Some(p) = self.procs.get_mut(&t.pid) {
             p.threads.remove(&tid);
+        }
+        // A table of its own goes with it, its descriptors closed if no one else holds them.
+        if let Some(table) = t.fds.clone()
+            && Rc::strong_count(&table) == 2
+        {
+            let fds: Vec<i32> = table.borrow().iter().map(|(fd, _)| fd).collect();
+            for fd in fds {
+                let slot = table.borrow_mut().remove(fd);
+                if let Ok(slot) = slot {
+                    self.locks_fd_closed(t.pid, &slot.file);
+                    self.release_file(&slot.file);
+                }
+            }
         }
         if t.clear_child_tid != 0
             && let Some(p) = self.procs.get(&t.pid)

@@ -108,8 +108,38 @@ impl Kernel {
     }
 
     pub(crate) fn fds(&self, tid: Tid) -> Rc<RefCell<FdTable>> {
+        if let Some(own) = self.core.tasks.get(&tid).and_then(|t| t.fds.as_ref()) {
+            return own.clone();
+        }
         let pid = self.pid_of(tid);
         self.procs[&pid].fds.clone()
+    }
+
+    /// Gives thread `tid` a descriptor table no other task uses (`unshare(CLONE_FILES)`,
+    /// `CLOSE_RANGE_UNSHARE`): a copy of the one it uses, if another uses that too. A thread
+    /// alone in its process takes the copy as the process's.
+    pub(crate) fn unshare_fds(&mut self, tid: Tid) {
+        let pid = self.pid_of(tid);
+        let table = self.fds(tid);
+        let others = self.procs.get(&pid).is_some_and(|p| {
+            p.threads
+                .iter()
+                .any(|&t| t != tid && self.core.tasks.get(&t).is_some_and(|t| t.fds.is_none()))
+        });
+        let own_now = self.core.tasks.get(&tid).is_some_and(|t| t.fds.is_some());
+        // Its holder and this handle: no other user.
+        let shared = Rc::strong_count(&table) > 2;
+        if !shared && !(others && !own_now) {
+            return;
+        }
+        let copy = Rc::new(RefCell::new(table.borrow().clone()));
+        if own_now || others {
+            if let Some(t) = self.core.tasks.get_mut(&tid) {
+                t.fds = Some(copy);
+            }
+        } else if let Some(p) = self.procs.get_mut(&pid) {
+            p.fds = copy;
+        }
     }
 
     pub(crate) fn file(&self, tid: Tid, fd: u64) -> Result<FileRef, Errno> {

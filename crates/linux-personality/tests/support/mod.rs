@@ -1051,6 +1051,17 @@ impl Guest {
     /// and an arena of its own carved from this program's. Returns its tid.
     pub fn spawn_thread(&mut self, body: impl FnOnce(&mut Guest) + Send + 'static) -> i64 {
         use wasmshim_linux_abi::consts::clone::*;
+        let flags =
+            CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
+        self.spawn_thread_with(flags, body)
+    }
+
+    /// [`Guest::spawn_thread`] with these `clone` flags.
+    pub fn spawn_thread_with(
+        &mut self,
+        flags: u64,
+        body: impl FnOnce(&mut Guest) + Send + 'static,
+    ) -> i64 {
         let stack = self.alloc(64 << 10) + (64 << 10);
         let base = self.alloc(1 << 20);
         let start = Start {
@@ -1061,8 +1072,6 @@ impl Guest {
             }),
             thread: true,
         };
-        let flags =
-            CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
         self.call(Sysno::clone.generic(), &[flags, stack], Some(start), None)
     }
 
