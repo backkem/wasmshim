@@ -341,6 +341,17 @@ the run-time threshold there counts again from zero, so the page is translated o
 executable. Shared pages get no translations at all (their bytes can change
 through another address space, so `PagedMemory::page_bytes` gives no key for them).
 
+**What a code-epoch move drops.** The epoch moves for a change listed per page (a store into
+code, a `protect`) and with every store to a shared object that some mapping made executable
+(`SharedPages::code_epoch`, which every address space's epoch includes). The dispatcher drops
+the chain entries and stale regions of the listed pages and, for a shared store, of its own
+shared pages that hold regions (none while shared pages get no translations); every other
+page's entries stay. A program that writes its executable shared memory often (a JIT's code
+cache) therefore costs other address spaces one check per move, not a walk of their pages. A
+change too large to list (more than `CODE_LOG_MAX` pages at once) drops every chain entry;
+stale regions then go at their next lookup, and all at once only where the run-time tier may
+reuse what they hold.
+
 **Ahead-of-time directory.** The object linked into the module defines
 `linux_aot_directory`. After two distinct untranslated entries into a page, the engine hashes
 the page and looks it up, whatever address the page is mapped at. A hit records the page (its

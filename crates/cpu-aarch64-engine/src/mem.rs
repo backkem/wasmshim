@@ -5,7 +5,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
@@ -168,6 +168,9 @@ pub struct EngineMem {
     free_regions: Vec<u32>,
     /// The live regions of each page, so a page whose code changes loses them at once.
     page_regions: BTreeMap<u64, Vec<u32>>,
+    /// Pages mapped from shared objects that were given regions (some may have none left):
+    /// the only pages a store to a shared object can change ([`Self::sync`]).
+    shared_region_pages: BTreeSet<u64>,
     /// The run-time tier has seen this address space (a hot page): it must hear when it goes.
     tier_seen: Cell<bool>,
     epoch: u64,
@@ -255,6 +258,7 @@ impl EngineMem {
             regions: Vec::new(),
             free_regions: Vec::new(),
             page_regions: BTreeMap::new(),
+            shared_region_pages: BTreeSet::new(),
             tier_seen: Cell::new(false),
             epoch: u64::MAX,
             shared_code: 0,
@@ -574,29 +578,53 @@ impl EngineMem {
             // Chain entries stay valid unless their target's page changed:
             // drop the changed pages' entries, or all of them when the change is not listed.
             match self.mem.take_code_changes() {
-                Some(pages) if !shared_moved => {
+                Some(pages) => {
                     for vpn in pages {
-                        self.unchain_page(vpn);
-                        // Its stale regions go now rather than at their next lookup, so the
-                        // run-time tier can reuse what they held (`kill_page`), and the tier's
-                        // state of the page's old code goes too.
-                        self.kill_page(vpn);
-                        if self.tier_seen.get() {
-                            crate::jit::note(crate::jit::Gone::Page(self.space(), vpn << 12));
+                        self.code_changed(vpn);
+                    }
+                    // A store to a shared object (anywhere) changes code only in the pages it
+                    // backs: of this address space, the shared pages that hold regions. A
+                    // process whose shared code is written often (a JIT's code cache) would
+                    // otherwise make every address space drop every chain entry and walk every
+                    // page it has regions in, at each store.
+                    if shared_moved {
+                        let shared: Vec<u64> = self.shared_region_pages.iter().copied().collect();
+                        for vpn in shared {
+                            if self.page_regions.contains_key(&vpn) {
+                                self.code_changed(vpn);
+                            } else {
+                                self.shared_region_pages.remove(&vpn);
+                            }
                         }
                     }
                 }
-                _ => {
+                None => {
                     self.chain_epoch = self.chain_epoch.wrapping_add(1);
                     self.chain_pages.fill(0);
-                    // Not listed (too many pages changed at once): every page with regions is
-                    // checked, so stale ones still go now (rare: a large mapping).
-                    let pages: Vec<u64> = self.page_regions.keys().copied().collect();
-                    for vpn in pages {
-                        self.kill_page(vpn);
+                    // Not listed (too many pages changed at once: a large mapping). Every
+                    // lookup checks its region's code version anyway; only where the run-time
+                    // tier may reuse what stale regions hold are they all checked now. Walking
+                    // every page with regions at each such change costs far more than it frees
+                    // where the regions are ahead-of-time pages (thousands in a process).
+                    if self.tier_seen.get() {
+                        let pages: Vec<u64> = self.page_regions.keys().copied().collect();
+                        for vpn in pages {
+                            self.kill_page(vpn);
+                        }
                     }
                 }
             }
+        }
+    }
+
+    /// Page `vpn`'s code may have changed: its chain entries go, and its stale regions go now
+    /// rather than at their next lookup, so the run-time tier can reuse what they held
+    /// (`kill_page`), and the tier's state of the page's old code goes too.
+    fn code_changed(&mut self, vpn: u64) {
+        self.unchain_page(vpn);
+        self.kill_page(vpn);
+        if self.tier_seen.get() {
+            crate::jit::note(crate::jit::Gone::Page(self.space(), vpn << 12));
         }
     }
 
@@ -643,6 +671,9 @@ impl EngineMem {
             }
         };
         self.page_regions.entry(vpn).or_default().push(region);
+        if self.mem.is_shared(vpn << 12) {
+            self.shared_region_pages.insert(vpn);
+        }
         self.forget_entries(vpn);
         self.stats.regions += 1;
         region
