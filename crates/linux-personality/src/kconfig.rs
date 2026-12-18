@@ -92,6 +92,11 @@ fn options() -> Vec<(&'static str, &'static str)> {
         // `/dev/ashmem`, a staging driver in Linux.
         o.extend([("CONFIG_STAGING", "y"), ("CONFIG_ASHMEM", "y")]);
     }
+    if cfg!(feature = "evdev") {
+        // The input core and its event interface (`/dev/input/event<n>`); the devices are the
+        // embedder's, so no driver of one is named.
+        o.extend([("CONFIG_INPUT", "y"), ("CONFIG_INPUT_EVDEV", "y")]);
+    }
     if cfg!(feature = "selinux") {
         // SELinux, the one security module: selinuxfs, its policy and its checks.
         o.extend([

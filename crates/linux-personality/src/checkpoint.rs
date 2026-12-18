@@ -98,6 +98,9 @@ const BODY_BPF: u64 = 8;
 /// The body holds nfnetlink_log's section (a build with the feature `netfilter` writes it while
 /// a log group is bound).
 const BODY_NETFILTER: u64 = 16;
+/// The body holds the input devices' section (a build with the feature `evdev` writes it once a
+/// device is attached).
+const BODY_INPUT: u64 = 32;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
@@ -933,6 +936,17 @@ impl Saver<'_> {
                     Ok(())
                 })?;
             }
+            // A reader of an input device: the device keeps what it has to read.
+            #[cfg(feature = "evdev")]
+            FileKind::Evdev(o) => {
+                25u8.save(w);
+                self.rc(w, o, |_, w| {
+                    let o = o.borrow();
+                    (o.id, o.n, o.client).save(w);
+                    (o.ino, o.generation).save(w);
+                    Ok(())
+                })?;
+            }
         }
         Ok(())
     }
@@ -1455,6 +1469,18 @@ impl Loader<'_> {
                     generation: Ckpt::load(r)?,
                 })))
             })?),
+            #[cfg(feature = "evdev")]
+            25 => FileKind::Evdev(self.rc(r, |_, r| {
+                let (id, n, client) = Ckpt::load(r)?;
+                let (ino, generation) = Ckpt::load(r)?;
+                Ok(Rc::new(RefCell::new(crate::input::EvdevOpen {
+                    id,
+                    n,
+                    client,
+                    ino,
+                    generation,
+                })))
+            })?),
             13 => FileKind::Inotify(self.rc(r, |_, r| {
                 let (id, generation, next_wd) = Ckpt::load(r)?;
                 Ok(Rc::new(RefCell::new(crate::objects::inotify::Inotify {
@@ -1873,6 +1899,9 @@ impl Kernel {
             } else {
                 BODY_NETFILTER
             };
+        // The input devices once one is attached.
+        #[cfg(feature = "evdev")]
+        let held = held | if self.input.is_empty() { 0 } else { BODY_INPUT };
         held.save(&mut w);
         self.boot_id.save(&mut w);
         self.sysctl.save(&mut w);
@@ -2050,6 +2079,40 @@ impl Kernel {
                 })
                 .collect::<Result<_, _>>()?;
             opens.save(&mut w);
+        }
+        // The input devices: each one's state (what it says of itself, its readers, what they
+        // have not read), its first open and its descriptions; then the frames scheduled.
+        #[cfg(feature = "evdev")]
+        if held & BODY_INPUT != 0 {
+            (self.input.len() as u64).save(&mut w);
+            for d in &self.input {
+                w.bytes(&d.dev.save());
+                d.first_open.save(&mut w);
+                let opens: Vec<u64> = d
+                    .opens
+                    .iter()
+                    .filter_map(std::rc::Weak::upgrade)
+                    .map(|o| {
+                        s.objs
+                            .get(Rc::as_ptr(&o) as *const () as usize)
+                            .ok_or_else(|| unsupported("an input description nobody holds"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                opens.save(&mut w);
+            }
+            let tuples = |ev: &[wasmshim_linux_evdev::Event]| -> Vec<(u16, u16, i32)> {
+                ev.iter().map(crate::input::event_tuple).collect()
+            };
+            let sched = &self.input_schedule;
+            (sched.due.len() as u64).save(&mut w);
+            for (&(at, order), (dev, ev)) in &sched.due {
+                ((at, order), *dev, tuples(ev)).save(&mut w);
+            }
+            (sched.after_open.len() as u64).save(&mut w);
+            for (dev, after, order, ev) in &sched.after_open {
+                ((*dev, *after, *order), tuples(ev)).save(&mut w);
+            }
+            sched.next.save(&mut w);
         }
         (self.fbs.len() as u64).save(&mut w);
         for fb in &self.fbs {
@@ -2329,7 +2392,9 @@ impl Kernel {
         let r = &mut Reader::new(&snap.body);
         read_header(r)?;
         let held = u64::load(r)?;
-        if held & !(BODY_BINDER | BODY_SELINUX | BODY_DRM | BODY_BPF | BODY_NETFILTER) != 0 {
+        if held & !(BODY_BINDER | BODY_SELINUX | BODY_DRM | BODY_BPF | BODY_NETFILTER | BODY_INPUT)
+            != 0
+        {
             return Err(CkptError(format!(
                 "a checkpoint holding features this build does not know ({held:#x})"
             )));
@@ -2362,6 +2427,12 @@ impl Kernel {
             return Err(CkptError::new(
                 "a checkpoint holding nfnetlink_log's groups, which this build does not have \
                  (the feature `netfilter`)",
+            ));
+        }
+        if held & BODY_INPUT != 0 && !cfg!(feature = "evdev") {
+            return Err(CkptError::new(
+                "a checkpoint holding input devices, which this build does not have (the \
+                 feature `evdev`)",
             ));
         }
         k.boot_id = Ckpt::load(r)?;
@@ -2620,6 +2691,62 @@ impl Kernel {
                 },
                 opens,
             });
+        }
+        // The input devices: each description is one reader of its device, named once.
+        #[cfg(feature = "evdev")]
+        if held & BODY_INPUT != 0 {
+            for n in 0..u64::load(r)? {
+                let n = u32::try_from(n)
+                    .ok()
+                    .filter(|&n| n < 32)
+                    .ok_or_else(|| CkptError::new("too many input devices"))?;
+                let dev = wasmshim_linux_evdev::Device::load(r.bytes()?)
+                    .map_err(|_| CkptError::new("an input device's state"))?;
+                let first_open = Ckpt::load(r)?;
+                let opens: Vec<u64> = Ckpt::load(r)?;
+                let mut clients = std::collections::BTreeSet::new();
+                let opens = opens
+                    .into_iter()
+                    .map(|i| {
+                        l.objs
+                            .get(i as usize)
+                            .cloned()
+                            .flatten()
+                            .and_then(|o| o.downcast::<RefCell<crate::input::EvdevOpen>>().ok())
+                            .filter(|o| {
+                                let o = o.borrow();
+                                o.n == n && dev.is_reader(o.client) && clients.insert(o.client)
+                            })
+                            .map(|o| Rc::downgrade(&o))
+                            .ok_or_else(|| CkptError::new("a missing input description"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                k.input.push(crate::input::InputDev {
+                    dev,
+                    opens,
+                    first_open,
+                });
+            }
+            let devs = k.input.len() as u32;
+            let events = |ev: Vec<(u16, u16, i32)>| -> Vec<wasmshim_linux_evdev::Event> {
+                ev.into_iter().map(crate::input::tuple_event).collect()
+            };
+            let sched = &mut k.input_schedule;
+            for _ in 0..u64::load(r)? {
+                let (key, dev, ev): ((u64, u64), u32, _) = Ckpt::load(r)?;
+                if dev >= devs {
+                    return Err(CkptError::new("input for no device"));
+                }
+                sched.due.insert(key, (dev, events(ev)));
+            }
+            for _ in 0..u64::load(r)? {
+                let ((dev, after, order), ev): ((u32, u64, u64), _) = Ckpt::load(r)?;
+                if dev >= devs || k.input[dev as usize].first_open.is_some() {
+                    return Err(CkptError::new("input waiting for no device's first open"));
+                }
+                sched.after_open.push((dev, after, order, events(ev)));
+            }
+            sched.next = Ckpt::load(r)?;
         }
         for _ in 0..u64::load(r)? {
             let (id, (width, height), (refresh_num, refresh_den)) = Ckpt::load(r)?;
@@ -4779,6 +4906,94 @@ pub(crate) mod tests {
             outcomes[0], outcomes[1],
             "the same frame, event and machine after"
         );
+    }
+
+    /// Input devices are kept by a checkpoint: what each says of itself, its readers with what
+    /// they have not read, its first open, and the frames scheduled, by time and waiting for an
+    /// open. The restored reader reads what the first would; saved again, the same bytes. A
+    /// description its device does not know fails the load.
+    #[cfg(feature = "evdev")]
+    #[test]
+    fn input_devices_round_trip_with_their_readers_and_schedule() {
+        use wasmshim_linux_evdev::{Capabilities, Event, uapi};
+        struct Clock;
+        impl crate::host::Host for Clock {
+            fn monotonic_ns(&mut self) -> u64 {
+                50
+            }
+            fn realtime_ns(&mut self) -> u64 {
+                1_000_050
+            }
+            fn random(&mut self, buf: &mut [u8]) {
+                buf.fill(0);
+            }
+            fn stdout(&mut self, _: &[u8]) {}
+            fn stderr(&mut self, _: &[u8]) {}
+            fn stdin(&mut self, _: &mut [u8]) -> usize {
+                0
+            }
+            fn diag(&mut self, _: &str) {}
+        }
+        let mut k = machine();
+        let pid = *k.procs.keys().next().unwrap();
+        let touch = k
+            .attach_input(Capabilities::touchscreen("touch", 720, 1280, 10))
+            .unwrap();
+        let keys = k
+            .attach_input(Capabilities::buttons("keys", &[uapi::KEY_POWER]))
+            .unwrap();
+        let FileKind::Evdev(o) = k.evdev_open(touch, 7, 10).unwrap() else {
+            panic!("not a reader");
+        };
+        let key = |v| {
+            vec![
+                Event::new(uapi::EV_KEY, uapi::KEY_POWER, v),
+                Event::report(),
+            ]
+        };
+        k.input_emit(
+            touch,
+            &[
+                Event::new(uapi::EV_ABS, uapi::ABS_MT_TRACKING_ID, 1),
+                Event::new(uapi::EV_ABS, uapi::ABS_MT_POSITION_X, 100),
+                Event::new(uapi::EV_KEY, uapi::BTN_TOUCH, 1),
+                Event::report(),
+            ],
+            20,
+        );
+        k.input_at(500, keys, key(1));
+        k.input_after_open(30, keys, key(0));
+        let f = open_file(FileKind::Evdev(o), 0, b"/dev/input/event0");
+        k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert_at(20, f, false)
+            .unwrap();
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        assert_eq!(r.input_devices(), k.input_devices());
+        assert_eq!(r.input_schedule, k.input_schedule);
+        assert_eq!(r.next_input(), Some(500));
+        let mut read = Vec::new();
+        for m in [&mut k, &mut r] {
+            let f = m.procs[&pid].fds.borrow().get(20).unwrap();
+            let FileKind::Evdev(o) = f.borrow().kind.clone() else {
+                panic!("not a reader");
+            };
+            let mut buf = [0u8; 24 * 8];
+            let n = m.evdev_read(&o, &mut buf, true, &mut Clock).unwrap();
+            read.push(buf[..n].to_vec());
+        }
+        assert_eq!(read[0], read[1]);
+        assert_eq!(read[0].len(), 24 * 4);
+        // A reader its device does not have.
+        let f = k.procs[&pid].fds.borrow().get(20).unwrap();
+        if let FileKind::Evdev(o) = &f.borrow().kind {
+            o.borrow_mut().client += 9;
+        }
+        let e = restored(&saved(&mut k)).err().unwrap();
+        assert!(e.to_string().contains("input description"), "{e}");
     }
 
     /// bpf(2)'s objects are kept by a checkpoint: a map with its element, held by a descriptor

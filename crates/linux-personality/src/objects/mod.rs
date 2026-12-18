@@ -98,6 +98,8 @@ impl Kernel {
             FileKind::Inet(s) => inet::events(&s.borrow()),
             FileKind::Netlink(n) => n.borrow().events(),
             FileKind::HidRaw(h) => h.borrow().events(),
+            #[cfg(feature = "evdev")]
+            FileKind::Evdev(o) => self.evdev_events(&o.borrow()),
             #[cfg(feature = "binder")]
             FileKind::Binder { id, .. } => self.binder_events(*id),
             #[cfg(feature = "drm")]

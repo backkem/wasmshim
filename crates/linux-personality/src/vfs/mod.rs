@@ -121,6 +121,9 @@ pub enum Device {
     /// `/dev/ashmem`: each open a new anonymous shared memory region.
     #[cfg(feature = "ashmem")]
     Ashmem,
+    /// `/dev/input/event<n>`: input device `n` the embedder attached.
+    #[cfg(feature = "evdev")]
+    Input(u32),
 }
 
 /// A device number as `stat` gives it, Linux's 32-bit `dev_t` (the minor number's low 8 bits,
@@ -165,6 +168,8 @@ impl Device {
             Self::DmaHeap => (crate::drm::HEAP_MAJOR, 0),
             #[cfg(feature = "ashmem")]
             Self::Ashmem => crate::ashmem::DEV,
+            #[cfg(feature = "evdev")]
+            Self::Input(n) => crate::input::rdev(n),
         }
     }
 }

@@ -202,7 +202,7 @@ impl MemDisk {
             rdev: Device::Disk(0).rdev(),
             devmode: None,
             devname: None,
-            parent: Some(DISK_PARENT),
+            parent: Some(DISK_PARENT.into()),
             part: None,
         };
         let parts = self.parts.iter().zip(1u32..).map(|(p, n)| Dev {
@@ -212,7 +212,7 @@ impl MemDisk {
             rdev: Device::Disk(n).rdev(),
             devmode: None,
             devname: None,
-            parent: Some(PART_PARENT),
+            parent: Some(PART_PARENT.into()),
             part: Some((n, p.name.clone())),
         });
         std::iter::once(disk).chain(parts).collect()

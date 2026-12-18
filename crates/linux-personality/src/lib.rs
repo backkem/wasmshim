@@ -42,6 +42,8 @@ mod exec;
 mod ext4;
 mod fd;
 mod host;
+#[cfg(feature = "evdev")]
+mod input;
 mod ipc;
 mod kconfig;
 mod kernel;
@@ -84,3 +86,7 @@ pub use meminfo::parse_memory;
 pub use mm::SIGTRAMP;
 pub use objects::netlink::NetInterface;
 pub use objects::tty::{ConsoleDecoder, ConsoleEvent, READING_HINT};
+/// The input devices' own crate: what a device says of itself ([`evdev::Capabilities`]) and its
+/// events ([`evdev::Event`]), for [`Kernel::attach_input`] and the frames it is sent.
+#[cfg(feature = "evdev")]
+pub use wasmshim_linux_evdev as evdev;

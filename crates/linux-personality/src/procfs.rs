@@ -72,6 +72,9 @@ pub(crate) enum Ctl {
     },
     /// A device's `uevent` in `/sys` ([`crate::sysdev`]), by its kind and number.
     Uevent { block: bool, rdev: (u32, u32) },
+    /// Input device `n`'s own `uevent` (`input<n>`, which has no number; [`crate::input`]).
+    #[cfg(feature = "evdev")]
+    InputUevent { n: u32 },
     /// Loop device `n`'s `queue/scheduler`.
     Scheduler { n: u32 },
     /// Loop device `n`'s `queue/nr_requests`.
@@ -140,6 +143,11 @@ impl Ctl {
                 5u8.save(w);
                 (block, rdev).save(w);
             }
+            #[cfg(feature = "evdev")]
+            Self::InputUevent { n } => {
+                12u8.save(w);
+                n.save(w);
+            }
             Self::Scheduler { n } => {
                 6u8.save(w);
                 n.save(w);
@@ -188,6 +196,8 @@ impl Ctl {
                 Ok(Self::Uevent { block, rdev })
             }
             6 => Ok(Self::Scheduler { n: Ckpt::load(r)? }),
+            #[cfg(feature = "evdev")]
+            12 => Ok(Self::InputUevent { n: Ckpt::load(r)? }),
             7 => Ok(Self::NrRequests { n: Ckpt::load(r)? }),
             #[cfg(feature = "bpf")]
             8 => crate::bpf::BpfCtl::from_code(u8::load(r)?)
@@ -401,6 +411,8 @@ impl Kernel {
             Ctl::Kmsg => return Err(Errno::EIO),
             Ctl::OomScoreAdj { pid } => self.oom_score_adj_write(tid, pid, data)?,
             Ctl::Uevent { block, rdev } => self.uevent_write(block, rdev, data)?,
+            #[cfg(feature = "evdev")]
+            Ctl::InputUevent { n } => self.input_uevent_write(n, data)?,
             Ctl::Scheduler { n } => self.scheduler_write(n, data)?,
             Ctl::NrRequests { n } => self.nr_requests_write(n, data)?,
             // One trigger a description (`EBUSY` for a second); the writer's `CAP_SYS_RESOURCE`
@@ -509,6 +521,8 @@ impl Kernel {
             ) if euid == 0 => Ok(()),
             #[cfg(feature = "bpf")]
             Some(Ctl::Bpf(_)) if euid == 0 => Ok(()),
+            #[cfg(feature = "evdev")]
+            Some(Ctl::InputUevent { .. }) if euid == 0 => Ok(()),
             Some(Ctl::OomScoreAdj { pid })
                 if euid == 0 || self.procs.get(&pid).is_some_and(|p| p.creds.euid == euid) =>
             {
@@ -530,6 +544,11 @@ impl Kernel {
                 | Ctl::Scheduler { .. }
                 | Ctl::NrRequests { .. },
             ) => Stat {
+                mode: mode::S_IFREG | 0o644,
+                ..st
+            },
+            #[cfg(feature = "evdev")]
+            Some(Ctl::InputUevent { .. }) => Stat {
                 mode: mode::S_IFREG | 0o644,
                 ..st
             },

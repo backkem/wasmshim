@@ -446,6 +446,12 @@ pub struct Kernel {
     pub(crate) ashmem: Vec<std::rc::Weak<std::cell::RefCell<crate::ashmem::AshmemOpen>>>,
     /// The disk held in memory, if the configuration gives one.
     pub(crate) disk: Option<crate::memdisk::MemDisk>,
+    /// Input devices (`/dev/input/event<n>`) the embedder attached.
+    #[cfg(feature = "evdev")]
+    pub(crate) input: Vec<crate::input::InputDev>,
+    /// The frames scheduled for them.
+    #[cfg(feature = "evdev")]
+    pub(crate) input_schedule: crate::input::Schedule,
     pub(crate) hid: Vec<crate::devices::HidDevice>,
     /// Framebuffers (`/dev/fb<n>`) the embedder attached.
     pub(crate) fbs: Vec<crate::devices::Framebuffer>,
@@ -587,6 +593,10 @@ impl Kernel {
             #[cfg(feature = "ashmem")]
             ashmem: Vec::new(),
             disk: None,
+            #[cfg(feature = "evdev")]
+            input: Vec::new(),
+            #[cfg(feature = "evdev")]
+            input_schedule: crate::input::Schedule::default(),
             hid: Vec::new(),
             fbs: Vec::new(),
             loops: crate::block::Loops::default(),
@@ -645,6 +655,14 @@ impl Kernel {
         for id in changed {
             self.object_changed(id);
         }
+    }
+
+    /// When the next scheduled input frame is due (none without the feature `evdev`).
+    fn next_input_deadline(&self) -> Option<u64> {
+        #[cfg(feature = "evdev")]
+        return self.next_input();
+        #[cfg(not(feature = "evdev"))]
+        None
     }
 
     /// Total instructions retired by every thread so far.
@@ -1108,6 +1126,8 @@ impl wasmshim_kernel::Personality for Machine<'_> {
         self.0.expire_itimers(now);
         self.0.expire_posix_timers(now);
         self.0.expire_vblanks(now);
+        #[cfg(feature = "evdev")]
+        self.0.expire_input(now);
         #[cfg(feature = "drm")]
         self.0.expire_drm(now);
     }
@@ -1119,6 +1139,7 @@ impl wasmshim_kernel::Personality for Machine<'_> {
             .chain(self.0.next_posix_timer())
             .chain(self.0.next_vblank())
             .chain(self.0.next_display())
+            .chain(self.0.next_input_deadline())
             .min()
     }
 

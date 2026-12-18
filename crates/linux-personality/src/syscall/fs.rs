@@ -293,6 +293,8 @@ impl Kernel {
                 ..Stat::default()
             },
             FileKind::HidRaw(ref h) => self.vfs.stat(h.borrow().ino),
+            #[cfg(feature = "evdev")]
+            FileKind::Evdev(ref o) => self.vfs.stat(o.borrow().ino),
             FileKind::Tty { ino, ref tty, .. } => {
                 if self.vfs.exists(ino) {
                     self.vfs.stat(ino)
@@ -551,6 +553,12 @@ impl Kernel {
                 drop(f);
                 self.hidraw_read(&h, buf, nonblock)
             }
+            #[cfg(feature = "evdev")]
+            FileKind::Evdev(o) => {
+                let nonblock = f.flags & open::O_NONBLOCK != 0;
+                drop(f);
+                self.evdev_read(&o, buf, nonblock, host)
+            }
             FileKind::Inode {
                 device: Some(Device::Kmsg),
                 ..
@@ -612,6 +620,8 @@ impl Kernel {
                 Device::Ptmx | Device::Pts(_) => return Err(Errno::EIO),
                 // Opened by an `O_PATH` description only (`read` is EBADF before this).
                 Device::HidRaw(_) | Device::Fb(_) | Device::Kmsg => return Err(Errno::EBADF),
+                #[cfg(feature = "evdev")]
+                Device::Input(_) => return Err(Errno::EBADF),
                 #[cfg(feature = "binder")]
                 Device::Binder(_) => return Err(Errno::EBADF),
                 // `loop-control` has no `read` (a loop device's are above).
@@ -777,6 +787,11 @@ impl Kernel {
             FileKind::Pipe { .. } => Err(Errno::EBADF),
             // Output reports (keyboard LEDs) have nowhere to go: accepted and dropped.
             FileKind::HidRaw(_) => Ok(data.len()),
+            #[cfg(feature = "evdev")]
+            FileKind::Evdev(o) => {
+                drop(f);
+                self.evdev_write(&o, data, host)
+            }
             FileKind::Inode {
                 device: Some(Device::Kmsg),
                 ..
@@ -1077,6 +1092,9 @@ impl Kernel {
             | FileKind::Inotify(_)
             | FileKind::HidRaw(_)
             | FileKind::Tty { .. } => return Err(Errno::ESPIPE),
+            // `no_llseek` (gk: Linux 6.12).
+            #[cfg(feature = "evdev")]
+            FileKind::Evdev(_) => return Err(Errno::ESPIPE),
             #[cfg(feature = "binder")]
             FileKind::Binder { .. } => return Err(Errno::ESPIPE),
             #[cfg(feature = "ashmem")]
@@ -1374,6 +1392,10 @@ impl Kernel {
         let kind = match device {
             _ if fifo => Some(self.fifo_open(tid, at, flags)?),
             Some(Device::HidRaw(n)) if flags & open::O_PATH == 0 => Some(self.hidraw_open(n, ino)?),
+            #[cfg(feature = "evdev")]
+            Some(Device::Input(n)) if flags & open::O_PATH == 0 => {
+                Some(self.evdev_open(n, ino, host.monotonic_ns())?)
+            }
             #[cfg(feature = "binder")]
             Some(Device::Binder(n)) if flags & open::O_PATH == 0 => {
                 Some(self.binder_open(tid, n, ino)?)
@@ -1584,6 +1606,8 @@ impl Kernel {
             let kind = file.borrow().kind.clone();
             match kind {
                 FileKind::HidRaw(h) => return self.hidraw_ioctl(tid, &h, req, arg),
+                #[cfg(feature = "evdev")]
+                FileKind::Evdev(o) => return self.evdev_ioctl(tid, &o, req, arg),
                 FileKind::Userfaultfd(u) => return self.userfaultfd_ioctl(tid, &u, req, arg),
                 #[cfg(feature = "binder")]
                 FileKind::Binder { id, .. } => return self.binder_ioctl(tid, &file, id, req, arg),
@@ -2857,6 +2881,8 @@ impl Kernel {
             FileKind::Binder { id, ino } => self.binder_release(id, ino),
             #[cfg(feature = "ashmem")]
             FileKind::Ashmem(a) => self.ashmem_release(&a),
+            #[cfg(feature = "evdev")]
+            FileKind::Evdev(o) => self.evdev_release(&o),
             #[cfg(feature = "drm")]
             FileKind::Drm { id, ino } => self.drm_release(id, ino),
             #[cfg(feature = "bpf")]
@@ -2929,6 +2955,8 @@ impl Kernel {
                             let ino = a.borrow().ino;
                             self.ashmem_reopen(ino)?
                         }
+                        #[cfg(feature = "evdev")]
+                        FileKind::Evdev(ref o) => self.evdev_reopen(o, host.monotonic_ns())?,
                         #[cfg(feature = "drm")]
                         FileKind::Drm { ino, .. } => self.drm_reopen(ino)?,
                         ref k => self.reopen_kind(k),

@@ -51,10 +51,10 @@ pub(crate) struct Dev {
     /// The mode its driver gives its node (`DEVMODE`), if any: 0600 else.
     pub(crate) devmode: Option<u32>,
     /// Its node's path below `/dev` (`DEVNAME`) when that is not its name: `dri/card0`.
-    pub(crate) devname: Option<&'static str>,
+    pub(crate) devname: Option<String>,
     /// The directory of `/sys` it is in when it is not a virtual device: its parent device's
     /// (the disk's, [`crate::memdisk`]).
-    pub(crate) parent: Option<&'static str>,
+    pub(crate) parent: Option<String>,
     /// For a partition, its number (`PARTN`) and name (`PARTNAME`).
     pub(crate) part: Option<(u32, String)>,
 }
@@ -72,7 +72,7 @@ impl Dev {
 
     /// Its path under `/sys`, as `DEVPATH` gives it.
     pub(crate) fn devpath(&self) -> String {
-        match self.parent {
+        match &self.parent {
             Some(p) => format!("{p}/{}", self.name),
             None => format!("/devices/virtual/{}/{}", self.subsystem, self.name),
         }
@@ -94,7 +94,7 @@ impl Dev {
         let mut env = vec![
             format!("MAJOR={}", self.rdev.0),
             format!("MINOR={}", self.rdev.1),
-            format!("DEVNAME={}", self.devname.unwrap_or(&self.name)),
+            format!("DEVNAME={}", self.devname.as_deref().unwrap_or(&self.name)),
         ];
         match &self.part {
             // A partition says its number and, as a GPT or `blkdevparts=` gives it, its name.
@@ -172,7 +172,7 @@ fn display_devs() -> Vec<Dev> {
         device,
         rdev: device.rdev(),
         devmode: None,
-        devname: Some(devname),
+        devname: Some(String::from(devname)),
         parent: None,
         part: None,
     };
@@ -253,18 +253,38 @@ fn is_uuid(s: &str) -> bool {
 }
 
 /// A uevent message: `<action>@<devpath>`, then its variables, each ended by a NUL.
+#[cfg(test)]
 fn message(dev: &Dev, action: &str, synth: Option<(&str, &[String])>, seqnum: u64) -> Vec<u8> {
-    let path = dev.devpath();
+    message_of(
+        &dev.devpath(),
+        dev.subsystem,
+        &dev.env(),
+        action,
+        synth,
+        seqnum,
+    )
+}
+
+/// A uevent message of the device at `path` in `subsystem` whose own variables are `env`:
+/// `<action>@<devpath>`, then its variables, each ended by a NUL.
+fn message_of(
+    path: &str,
+    subsystem: &str,
+    env: &[String],
+    action: &str,
+    synth: Option<(&str, &[String])>,
+    seqnum: u64,
+) -> Vec<u8> {
     let mut vars = vec![
         format!("ACTION={action}"),
         format!("DEVPATH={path}"),
-        format!("SUBSYSTEM={}", dev.subsystem),
+        format!("SUBSYSTEM={subsystem}"),
     ];
     if let Some((uuid, args)) = synth {
         vars.push(format!("SYNTH_UUID={uuid}"));
         vars.extend(args.iter().cloned());
     }
-    vars.extend(dev.env());
+    vars.extend(env.iter().cloned());
     vars.push(format!("SEQNUM={seqnum}"));
     let mut m = format!("{action}@{path}").into_bytes();
     m.push(0);
@@ -319,6 +339,8 @@ impl Kernel {
     pub(crate) fn devices_now(&self) -> Vec<Dev> {
         let mut t = table(self.loops.0.keys().copied(), self.has_display());
         t.extend(self.disk_devs());
+        #[cfg(feature = "evdev")]
+        t.extend(self.input_devs());
         t
     }
 
@@ -376,6 +398,15 @@ impl Kernel {
                     Ok(dir(names))
                 }
             }
+            // The input devices: each `input<n>` with its event handler below it.
+            #[cfg(feature = "evdev")]
+            ["devices", "virtual", "input", rest @ ..] if !self.input.is_empty() => {
+                self.input_sys(rest)
+            }
+            #[cfg(feature = "evdev")]
+            ["class", "input"] if !self.input.is_empty() => Ok(dir(self.input_class())),
+            #[cfg(feature = "evdev")]
+            ["class", "input", name] if !self.input.is_empty() => self.input_class_link(name),
             ["devices", "virtual", sub, name, rest @ ..] => {
                 found(sub, name).and_then(|d| self.device_node(&d, rest))
             }
@@ -480,7 +511,10 @@ impl Kernel {
             if rest.is_empty()
                 && let Ok(ProcNode::Dir(e)) = &mut node
             {
-                for c in devs.iter().filter(|c| c.parent == Some(&*d.devpath())) {
+                for c in devs
+                    .iter()
+                    .filter(|c| c.parent.as_deref() == Some(&*d.devpath()))
+                {
                     e.push((c.name.clone().into_bytes(), dtype::DT_DIR));
                 }
                 e.sort();
@@ -533,7 +567,7 @@ impl Kernel {
     }
 
     /// A node in device `d`'s directory, at `rest` below it.
-    fn device_node(&self, d: &Dev, rest: &[&str]) -> Result<ProcNode, Errno> {
+    pub(crate) fn device_node(&self, d: &Dev, rest: &[&str]) -> Result<ProcNode, Errno> {
         let file = |s: String| Ok(ProcNode::File(s.into_bytes()));
         match rest {
             [] => {
@@ -621,6 +655,8 @@ impl Kernel {
         let text = std::str::from_utf8(key.strip_prefix(b"/sys/")?).ok()?;
         let parts: Vec<&str> = text.split('/').collect();
         match parts.as_slice() {
+            #[cfg(feature = "evdev")]
+            ["devices", "virtual", "input", rest @ ..] => self.input_ctl(rest),
             ["devices", "virtual", sub, name, rest @ ..] => {
                 let d = self.device_named(sub, name)?;
                 match (rest, d.device) {
@@ -665,12 +701,29 @@ impl Kernel {
             return Ok(());
         }
         let d = self.device_numbered(block, rdev).ok_or(Errno::ENODEV)?;
+        self.uevent_write_of(&d.devpath(), d.subsystem, &d.env(), data)
+    }
+
+    /// A write of `data` to the `uevent` of the device at `path` in `subsystem` whose own
+    /// variables are `env`, as [`Kernel::uevent_write`] takes one.
+    pub(crate) fn uevent_write_of(
+        &mut self,
+        path: &str,
+        subsystem: &str,
+        env: &[String],
+        data: &[u8],
+    ) -> Result<(), Errno> {
+        if data.is_empty() {
+            return Ok(());
+        }
         let (action, uuid, args) = written_action(data)?;
         let synth = Some((uuid.as_str(), args.as_slice()));
-        if message(&d, action, synth, self.uevent_seqnum).len() > UEVENT_BUFFER_SIZE {
+        if message_of(path, subsystem, env, action, synth, self.uevent_seqnum).len()
+            > UEVENT_BUFFER_SIZE
+        {
             return Err(Errno::ENOMEM);
         }
-        self.uevent_send(&d, action, synth);
+        self.uevent_send_of(path, subsystem, env, action, synth);
         Ok(())
     }
 
@@ -705,8 +758,21 @@ impl Kernel {
     /// Sends device `d`'s `action` to every uevent socket bound to its group, with the next
     /// sequence number: a synthetic one (written to `uevent`) carries its UUID and arguments.
     pub(crate) fn uevent_send(&mut self, d: &Dev, action: &str, synth: Option<(&str, &[String])>) {
+        self.uevent_send_of(&d.devpath(), d.subsystem, &d.env(), action, synth);
+    }
+
+    /// Sends the `action` of the device at `path` in `subsystem` whose own variables are `env`,
+    /// as [`Kernel::uevent_send`] sends a device's.
+    pub(crate) fn uevent_send_of(
+        &mut self,
+        path: &str,
+        subsystem: &str,
+        env: &[String],
+        action: &str,
+        synth: Option<(&str, &[String])>,
+    ) {
         self.uevent_seqnum = self.uevent_seqnum.wrapping_add(1);
-        let m = message(d, action, synth, self.uevent_seqnum);
+        let m = message_of(path, subsystem, env, action, synth, self.uevent_seqnum);
         let mut seen = std::collections::BTreeSet::new();
         let mut ids = Vec::new();
         for p in self.procs.values() {

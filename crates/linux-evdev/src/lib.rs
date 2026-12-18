@@ -456,6 +456,11 @@ impl Device {
         self.clients.len()
     }
 
+    /// Whether `client` is one of its readers.
+    pub fn is_reader(&self, client: ClientId) -> bool {
+        self.clients.contains_key(&client)
+    }
+
     /// Takes one event of a frame (gk: the input core's filtering): an event that changes
     /// nothing is dropped, a slot change is told only before the next multi-touch value of
     /// another slot, and `SYN_REPORT` passes the frame to the readers if anything in it

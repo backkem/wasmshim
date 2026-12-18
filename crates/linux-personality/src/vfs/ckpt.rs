@@ -53,6 +53,8 @@ impl Ckpt for Device {
             Self::Disk(p) => (19, *p),
             #[cfg(feature = "ashmem")]
             Self::Ashmem => (18, 0),
+            #[cfg(feature = "evdev")]
+            Self::Input(n) => (20, *n),
         };
         tag.save(w);
         n.save(w);
@@ -87,6 +89,8 @@ impl Ckpt for Device {
             19 => Self::Disk(n),
             #[cfg(feature = "ashmem")]
             18 => Self::Ashmem,
+            #[cfg(feature = "evdev")]
+            20 => Self::Input(n),
             _ => return Err(CkptError::new("bad device")),
         })
     }

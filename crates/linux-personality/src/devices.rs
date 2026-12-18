@@ -323,6 +323,8 @@ impl Kernel {
             #[cfg(feature = "ashmem")]
             crate::ashmem::DEV => Device::Ashmem,
             (241, n) if (n as usize) < self.hid.len() => Device::HidRaw(n),
+            #[cfg(feature = "evdev")]
+            (13, n) if (64..64 + self.input.len() as u32).contains(&n) => Device::Input(n - 64),
             #[cfg(feature = "drm")]
             (m, n) if self.drm_char_device(m, n).is_some() => return self.drm_char_device(m, n),
             _ => return None,

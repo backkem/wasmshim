@@ -98,6 +98,9 @@ pub enum FileKind {
     /// An open of `/dev/ashmem` (inode `ino` of the description): its region.
     #[cfg(feature = "ashmem")]
     Ashmem(crate::ashmem::AshmemRef),
+    /// An open of `/dev/input/event<n>`: one reader of the device.
+    #[cfg(feature = "evdev")]
+    Evdev(crate::input::EvdevRef),
     /// A dma-buf: a buffer's memory object (its `size` the buffer's).
     #[cfg(feature = "drm")]
     DmaBuf(crate::shm::MemRef),

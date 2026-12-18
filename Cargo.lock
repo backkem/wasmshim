@@ -1578,6 +1578,7 @@ dependencies = [
  "wasmshim-linux-drm",
  "wasmshim-linux-elf",
  "wasmshim-linux-erofs",
+ "wasmshim-linux-evdev",
  "wasmshim-linux-ext4",
  "wasmshim-linux-propagation",
  "wasmshim-linux-seccomp",
