@@ -63,6 +63,10 @@ thread_local! {
     /// The node's clock minus the host's: zero, unless the node was restored from a state,
     /// whose instant its clock then reads at the moment of the restore.
     pub static SHIFT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// The node's wall clock minus the host's: zero, unless the node was restored from a state,
+    /// whose wall time it then reads at the moment of the restore (the clock goes on from the save,
+    /// as the monotonic one does).
+    static WALL_SHIFT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     /// The bytes of randomness drawn from the host so far ([`draw_random`]).
     static RANDOM_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// `--checkpoint-on`: the guest's output watched for its text ([`crate::OutputWatch`]).
@@ -83,6 +87,19 @@ fn output_seen() -> bool {
 
 fn shifted(t: u64, by: i64) -> u64 {
     (i128::from(t) + i128::from(by)).clamp(0, i128::from(u64::MAX)) as u64
+}
+
+/// The host's wall clock, in nanoseconds since the Unix epoch.
+fn host_wall() -> u64 {
+    let t = system_clock::now();
+    (t.seconds as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::from(t.nanoseconds))
+}
+
+/// The node's wall clock: the host's, plus [`WALL_SHIFT`].
+fn wall_now() -> u64 {
+    shifted(host_wall(), WALL_SHIFT.with(std::cell::Cell::get))
 }
 
 /// The node's monotonic clock: the host's, plus [`SHIFT`].
@@ -263,11 +280,7 @@ impl Host for WasiHost {
         device_now()
     }
     fn realtime_ns(&mut self) -> u64 {
-        let t = system_clock::now();
-        let ns = (t.seconds as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(u64::from(t.nanoseconds));
-        shifted(ns, SHIFT.with(std::cell::Cell::get))
+        wall_now()
     }
     fn random(&mut self, buf: &mut [u8]) {
         self.ext.drew_random((buf.len() as u64).div_ceil(8));
@@ -807,10 +820,11 @@ fn check_checkpoint(
     };
     #[cfg(feature = "checkpoint")]
     {
-        use crate::checkpoint::{AT, RANDOM_BYTES as DRAWN};
+        use crate::checkpoint::{AT, RANDOM_BYTES as DRAWN, WALL};
         use wasmshim_cbor::Value;
         snap.meta = machine.clone();
         snap.meta.insert(AT.into(), Value::Uint(at));
+        snap.meta.insert(WALL.into(), Value::Uint(wall_now()));
         let drawn = RANDOM_BYTES.with(std::cell::Cell::get);
         snap.meta.insert(DRAWN.into(), Value::Uint(drawn));
         let t = monotonic_clock::now();
@@ -1007,8 +1021,12 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             let k = Kernel::restore(cfg, Arch::Aarch64, frontend, vfs, &snap)
                 .map_err(|e| format!("--restore {path}: {}", e.0))?;
             drop(snap);
-            let shift = i128::from(at) - i128::from(monotonic_clock::now());
-            SHIFT.with(|s| s.set(shift.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64));
+            let shift = |saved: u64, host: u64| {
+                (i128::from(saved) - i128::from(host))
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+            };
+            SHIFT.with(|s| s.set(shift(at, monotonic_clock::now())));
+            WALL_SHIFT.with(|s| s.set(shift(state.wall, host_wall())));
             resume_random(state.random_bytes);
             host.diag(&format!(
                 "restore: t={at} the machine is back in {} ms; node memory {} MiB",

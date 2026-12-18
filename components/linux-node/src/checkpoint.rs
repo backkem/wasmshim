@@ -6,8 +6,8 @@
 //! personality's features, the image, and the options that make the machine (its memory, its
 //! disk held in memory, its clock's rate and quantum, the devices attached at boot, what
 //! `uname`, `/proc/cmdline`, `/proc/bootconfig` and netlink report). What the run then did
-//! (the program, its input) is the checkpoint's own. Two keys are the saved run's state, not
-//! its machine: [`AT`] and [`RANDOM_BYTES`].
+//! (the program, its input) is the checkpoint's own. Three keys are the saved run's state, not
+//! its machine: [`AT`], [`RANDOM_BYTES`] and [`WALL`].
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -17,7 +17,7 @@ use wasmshim_cbor::Value;
 use crate::Options;
 
 /// The node's layout of a checkpoint's `meta`, its keys and what each says. Bound as the rest.
-pub const META_FORMAT: u64 = 2;
+pub const META_FORMAT: u64 = 3;
 
 /// The node's clock at the save, in nanoseconds: a restored node's clock goes on from it.
 pub const AT: &str = "at";
@@ -25,6 +25,9 @@ pub const AT: &str = "at";
 /// so a host that makes each byte by one draw of its generator (wasmtime) goes on from where the
 /// saved run's stood.
 pub const RANDOM_BYTES: &str = "random-bytes";
+/// The node's wall clock at the save, in nanoseconds since the Unix epoch: a restored node's wall
+/// clock goes on from it, as its monotonic clock goes on from [`AT`], whatever the host's reads.
+pub const WALL: &str = "wall";
 
 /// The saved run's state in a checkpoint's `meta` ([`state`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +36,8 @@ pub struct Saved {
     pub at: u64,
     /// [`RANDOM_BYTES`].
     pub random_bytes: u64,
+    /// [`WALL`].
+    pub wall: u64,
 }
 
 /// The machine `opts` makes, over an image of `image_size` bytes, as `meta`.
@@ -110,7 +115,7 @@ pub fn check(
     keys.dedup();
     let differ: Vec<String> = keys
         .into_iter()
-        .filter(|k| ![AT, RANDOM_BYTES].contains(&k.as_str()))
+        .filter(|k| ![AT, RANDOM_BYTES, WALL].contains(&k.as_str()))
         .filter(|k| saved.get(*k) != ours.get(*k))
         .map(|k| {
             format!(
@@ -140,6 +145,7 @@ pub fn state(saved: &BTreeMap<String, Value>) -> Result<Saved, String> {
     Ok(Saved {
         at: get(AT)?,
         random_bytes: get(RANDOM_BYTES)?,
+        wall: get(WALL)?,
     })
 }
 
@@ -159,10 +165,14 @@ mod tests {
         let mut saved = meta(&["--memory", "2G", "--image-id", "sha256:ab", "/init"]);
         saved.insert(AT.into(), Value::Uint(7));
         saved.insert(RANDOM_BYTES.into(), Value::Uint(3));
+        saved.insert(WALL.into(), Value::Uint(1_767_225_600_000_000_007));
         let ours = meta(&["--memory", "2G", "--image-id", "sha256:ab", "/bin/sh"]);
         assert_eq!(check(&saved, &ours), Ok(()));
         let s = state(&saved).unwrap();
-        assert_eq!((s.at, s.random_bytes), (7, 3));
+        assert_eq!(
+            (s.at, s.random_bytes, s.wall),
+            (7, 3, 1_767_225_600_000_000_007)
+        );
         assert!(state(&ours).is_err());
     }
 

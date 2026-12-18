@@ -168,7 +168,9 @@ that differs, naming each difference with the snapshot's value and this run's
 `Kernel::restore` in place of `Kernel::new`. It then hands the sockets back, takes the display
 and the input devices from the restored machine instead of attaching them (an `--input` script
 adds its steps, timed from the restore), sets `SHIFT` so the node's clock reads the saved
-instant, and puts the host's randomness where the saved run's stood.
+instant and `WALL_SHIFT` so its wall clock reads the saved wall time (`wall` in the `meta`: under
+a real clock a restored machine's wall clock goes on from the save, as a machine resumed without
+a time service would, not from the host's; under `wasmshim-run`'s virtual clock the two agree), and puts the host's randomness where the saved run's stood.
 
 **Randomness.** The guest's random bytes are the host's, one `get-random-bytes` call of the size
 the guest asked for each, as in a run without checkpoints: the same `--seed` gives the guest the
