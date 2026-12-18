@@ -3990,6 +3990,48 @@ pub(crate) mod tests {
         assert_eq!(d.new_object_id(), k.new_object_id());
     }
 
+    /// A zombie with capability sets, `no_new_privs`, a filter count, an exit signal and a start
+    /// time, and a live process with its start time: the same bytes saved again, every field back.
+    #[test]
+    fn a_zombie_and_a_start_time_round_trip() {
+        let mut k = machine();
+        k.procs.get_mut(&1).unwrap().start_ns = 123_000_000;
+        let caps = crate::caps::Caps::from_parts(
+            [0x1ff_ffff_ffff, 0x1ff_ffff_ffff, 0, 0x1ff_ffdf_ffff, 0],
+            0,
+        )
+        .unwrap();
+        let zombie = Zombie {
+            ppid: 1,
+            pgid: 1,
+            sid: 1,
+            creds: Creds::default(),
+            comm: b"gone".to_vec(),
+            status: ExitStatus::Code(3),
+            caps,
+            no_new_privs: true,
+            seccomp: (2, 1),
+            exit_signal: 40,
+            start_ns: 456_000_000,
+        };
+        k.procs.get_mut(&1).unwrap().children.insert(9);
+        k.zombies.insert(9, zombie.clone());
+        let bytes = saved(&mut k);
+        let mut d = restored(&bytes).unwrap();
+        assert_eq!(saved(&mut d), bytes, "restore, then save: the same bytes");
+        assert_eq!(d.procs[&1].start_ns, 123_000_000);
+        let z = &d.zombies[&9];
+        assert_eq!(
+            (z.ppid, z.pgid, z.sid, &z.comm, z.status),
+            (1, 1, 1, &zombie.comm, zombie.status)
+        );
+        assert_eq!(z.creds, zombie.creds);
+        assert_eq!(
+            (z.caps, z.no_new_privs, z.seccomp, z.exit_signal, z.start_ns),
+            (caps, true, (2, 1), 40, 456_000_000)
+        );
+    }
+
     #[test]
     fn unsupported_state_and_damaged_bytes_fail_loudly() {
         let mut k = machine();
