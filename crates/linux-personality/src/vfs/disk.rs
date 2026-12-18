@@ -38,6 +38,11 @@ impl Disk {
         self.files.read(file, offset, buf)
     }
 
+    /// The address of its reader, which tells disks apart while they live.
+    pub(crate) fn id(&self) -> usize {
+        Rc::as_ptr(&self.files).cast::<()>() as usize
+    }
+
     /// How many disks its reads pass through, its own included.
     pub fn depth(&self) -> u32 {
         self.depth

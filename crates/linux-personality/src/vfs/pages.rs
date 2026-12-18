@@ -3,7 +3,8 @@
 //! a memory object, as they are when a page is first asked for.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::collections::BTreeMap;
+use std::rc::{Rc, Weak};
 
 use wasmshim_cpu::{PAGE_SIZE, PageRef, PageSource, PageSourceError};
 use wasmshim_linux_abi::Errno;
@@ -77,6 +78,18 @@ impl FileContents {
         Ok(n)
     }
 
+    /// For contents that never change while a page read from them is held: what holds the
+    /// bytes (its address), the file's number there, and where the file starts in it.
+    /// `None` for a memory object's, which a shared mapping changes in place.
+    fn frozen_id(&self) -> Option<(usize, u32, u64)> {
+        match self {
+            Self::Image { blob, base, .. } => Some((Rc::as_ptr(blob).cast::<()>() as usize, 0, *base)),
+            Self::Mem(v) => Some((Rc::as_ptr(v).cast::<()>() as usize, 0, 0)),
+            Self::Disk { disk, file, .. } => Some((disk.id(), *file, 0)),
+            Self::Pages { .. } => None,
+        }
+    }
+
     /// `true` for an empty file.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -103,18 +116,78 @@ struct FilePages {
 
 impl PageSource for FilePages {
     fn page(&self, index: u64) -> Result<PageRef, PageSourceError> {
-        let mut page = [0u8; PAGE_SIZE as usize];
         let from = index
             .checked_mul(PAGE_SIZE)
             .and_then(|o| o.checked_add(self.start))
             .ok_or(PageSourceError)?;
         let to = from.saturating_add(PAGE_SIZE).min(self.end);
+        let key = self.data.frozen_id().map(|(owner, file, base)| CleanKey {
+            owner,
+            file,
+            offset: base.wrapping_add(from),
+            len: to.saturating_sub(from) as u16,
+        });
+        if let Some(p) = key.as_ref().and_then(clean_page) {
+            return Ok(p);
+        }
+        let mut page = [0u8; PAGE_SIZE as usize];
         if from < to {
             let n = (to - from) as usize;
             self.data
                 .read_at(from, &mut page[..n])
                 .map_err(|_| PageSourceError)?;
         }
-        Ok(Rc::new(page))
+        let page: PageRef = Rc::new(page);
+        if let Some(key) = key {
+            keep_clean_page(key, &page);
+        }
+        Ok(page)
     }
+}
+
+/// A clean page of a frozen file: whose file (the address of what holds its bytes, and the
+/// file's number on a disk), where in it, and how many of its bytes are the file's (the rest
+/// zeros).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CleanKey {
+    owner: usize,
+    file: u32,
+    offset: u64,
+    len: u16,
+}
+
+/// The clean pages of frozen files that some address space holds, so that every mapping of
+/// the same bytes (a library mapped by every process, a file mapped privately by many) holds
+/// one page between them, as Linux's page cache does: an address space copies a page before it
+/// writes to it. A page is kept here only while an address space holds it, and a page held
+/// keeps the source that read it, so the bytes under a key cannot change while it is found.
+struct CleanPages {
+    pages: BTreeMap<CleanKey, Weak<[u8; PAGE_SIZE as usize]>>,
+    /// Inserts since the last sweep of dead entries.
+    inserts: usize,
+}
+
+thread_local! {
+    static CLEAN: RefCell<CleanPages> = const {
+        RefCell::new(CleanPages {
+            pages: BTreeMap::new(),
+            inserts: 0,
+        })
+    };
+}
+
+fn clean_page(key: &CleanKey) -> Option<PageRef> {
+    CLEAN.with(|c| c.borrow().pages.get(key).and_then(Weak::upgrade))
+}
+
+fn keep_clean_page(key: CleanKey, page: &PageRef) {
+    CLEAN.with(|c| {
+        let mut c = c.borrow_mut();
+        c.pages.insert(key, Rc::downgrade(page));
+        c.inserts += 1;
+        if c.inserts >= c.pages.len().max(4096) {
+            c.pages.retain(|_, p| p.strong_count() > 0);
+            c.inserts = 0;
+        }
+    });
 }
