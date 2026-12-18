@@ -126,7 +126,8 @@ both_tiers!(
     pages_written_in_bulk,
     truncating_inside_a_page_never_held,
     a_load_across_two_pages_whose_sources_read_the_engine,
-    loads_from_a_shared_page_a_source_holds
+    loads_from_a_shared_page_a_source_holds,
+    reads_of_a_shared_page_count_no_page_of_it
 );
 
 /// A source that reads one of the engine's own memory objects: the client gives the page with
@@ -224,4 +225,21 @@ fn loads_from_a_shared_page_a_source_holds(tier: Tier) {
     t.syscall(ANON_CODE);
     assert_eq!(t.pages_given().0, 1, "wanted once in the run");
     t.syscall(ANON_CODE);
+}
+
+/// Loads from a page of a memory object that was never written, in translated code (which reads
+/// it straight from the host) as in the interpreter (which reads through its object): the
+/// guest's count of object pages (`/proc/meminfo`'s `Shmem` and `Cached`, `sysinfo`'s
+/// `sharedram`) gains nothing, whichever ran them. A write counts the page.
+fn reads_of_a_shared_page_count_no_page_of_it(tier: Tier) {
+    let mut t = ready(tier, &[LDR_X7_X3, SVC]);
+    let object = t.object_over(&0x0102_0304_0506_0708u64.to_le_bytes());
+    t.map_shared_page(SRC_CODE, Perms::RW, object, 0);
+    t.set_x(3, SRC_CODE);
+    for _ in 0..4 {
+        t.syscall(ANON_CODE);
+    }
+    assert_eq!(t.engine_counts().1, 0, "object pages after reads alone");
+    t.write(SRC_CODE + 8, &[1]);
+    assert_eq!(t.engine_counts().1, 1, "object pages after a write");
 }
