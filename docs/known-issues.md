@@ -109,7 +109,6 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   virtual time by one quantum for every N slices run and say N where the guest asks
   ([substrate.md](design/substrate.md), "One CPU"); for throughput alone, a faster
   `--ns-per-insn` does the same.
-
 - **`clone` with `CLONE_FS` between processes** gives the child a copy of the working directory,
   root and umask, where Linux shares them; and a thread made without `CLONE_FS` still shares its
   process's (it is only marked as having its own, which `setns` asks).
