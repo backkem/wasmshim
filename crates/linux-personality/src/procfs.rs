@@ -1026,6 +1026,7 @@ impl Kernel {
                     "cpuinfo",
                     "meminfo",
                     "zoneinfo",
+                    "config.gz",
                     "stat",
                     "uptime",
                     "version",
@@ -1058,6 +1059,9 @@ impl Kernel {
             )),
             ["meminfo"] => file(self.meminfo_text()),
             ["zoneinfo"] => file(self.zoneinfo_text()),
+            ["config.gz"] => Ok(ProcNode::File(crate::kconfig::gzip_stored(
+                crate::kconfig::config_text(&self.cfg.kernel_release).as_bytes(),
+            ))),
             ["stat"] => file(format!(
                 "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running 1\nprocs_blocked 0\n",
                 (wall_ns - now_ns) / 1_000_000_000,

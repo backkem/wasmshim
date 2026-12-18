@@ -582,7 +582,7 @@ once here.
 they are opened, and again at each read from a description's start: `cpuinfo`, `meminfo`, `stat`, `uptime`, `version`, `loadavg`, `filesystems`,
 `cmdline` and `bootconfig` (the configuration's `cmdline` and `bootconfig`, as a boot loader gives
 them; empty unless set), `mounts`, `cgroups` ([cgroup.md](cgroup.md#in-the-personality)),
-`pressure/{cpu,io,memory}` (below), `sys/fs/mount-max`, `sys/kernel/*`, `sys/vm/*`, and per process
+`pressure/{cpu,io,memory}` (below), `config.gz` (below), `sys/fs/mount-max`, `sys/kernel/*`, `sys/vm/*`, and per process
 `cgroup`, `cmdline`, `comm`, `environ`, `auxv`, `maps`, `mounts`, `mountinfo`, `stat`, `statm`,
 `status`, `limits`, `oom_score_adj`, `exe`, `cwd`, `root`, `fd/`, `task/`; and `net/dev`,
 `net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`; the counters
@@ -761,6 +761,18 @@ that takes a path (`open`, `stat`, `mkdir`, `rename`, `execve`, `bind` ...). A d
 is not a directory is `ENOTDIR`, one that is not open `ENOENT`, and `..` behind the link is the
 directory's parent. As the last component a link is still the link: `lstat` shows it,
 `O_NOFOLLOW` refuses it, and opening it reopens the file.
+
+`/proc/config.gz` ([`kconfig.rs`](../../crates/linux-personality/src/kconfig.rs)) is the
+configuration the machine behaves as, as Linux prints it with `CONFIG_IKCONFIG_PROC`, made from
+the features the personality was built with. An option is `=y` only where a program finds what
+it gives (its calls, devices, files, sockets) and they work as Linux's do; what is done in part
+or not at all has no line (no `CONFIG_FS_POSIX_ACL`: access lists are kept and decide nothing;
+no `CONFIG_MEMBARRIER`: `membarrier` offers no command; no `CONFIG_XFRM_USER` or
+`CONFIG_NET_KEY`: their sockets answer with an empty database and change nothing). A few options
+the machine lacks are printed `# ... is not set`, as a kernel without them prints them
+(`CONFIG_MODULES`, `CONFIG_COMPAT`, `CONFIG_BPF_JIT` among them). Options of a kernel's own
+insides (compiler, hardening, stack layout, scheduler) have no line. The text is gzip of stored
+blocks with its CRC-32: any reader inflates it, and nothing here compresses.
 
 ## Limits
 

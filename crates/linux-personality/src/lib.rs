@@ -43,6 +43,7 @@ mod ext4;
 mod fd;
 mod host;
 mod ipc;
+mod kconfig;
 mod kernel;
 mod kmsg;
 mod locks;
