@@ -428,3 +428,24 @@ fn a_directory_is_searched_before_a_names_length_counts() {
         });
     });
 }
+
+/// A descriptor's magic link is answered for the file it leads to (gk: Linux follows it as any
+/// link): a file only root may write, open for reading by another user, is not writable through
+/// `/proc/self/fd/<n>`; with `AT_SYMLINK_NOFOLLOW` the link itself is answered.
+#[test]
+fn a_descriptors_link_is_answered_for_its_file() {
+    run(|g| {
+        dir(g, "/acc", 0o755, 0, 0);
+        make(g, "/acc/f0444", 0o444, 0, 0);
+        in_child(g, |g| {
+            assert_eq!(g.syscall(Sysno::setresgid, &[1000, 1000, 1000]), 0);
+            assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+            let fd = g.open("/acc/f0444", 0);
+            assert!(fd >= 0, "{fd}");
+            let link = format!("/proc/self/fd/{fd}");
+            assert_eq!(access(g, &link, R), OK);
+            assert_eq!(access(g, &link, W), NO);
+            assert_eq!(access2(g, &link, W, AT_SYMLINK_NOFOLLOW), OK);
+        });
+    });
+}

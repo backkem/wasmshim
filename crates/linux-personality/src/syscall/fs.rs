@@ -2147,9 +2147,13 @@ impl Kernel {
             search: Some(ids),
             ..Rules::default()
         };
+        let follow = flags & at::AT_SYMLINK_NOFOLLOW == 0;
         let at = match self.found_at_by(tid, dirfd, path, flags, rules)? {
+            // A magic link (`/proc/self/fd/<n>`, `exe`, and `/dev/stdin` through it) is answered
+            // for the file it leads to, as Linux follows it.
+            Found::Gen(g) if follow && let Some(l) = self.proc_link_loc(tid, &g)? => l,
             Found::Gen(g) => {
-                self.proc_stat(tid, &g, flags & at::AT_SYMLINK_NOFOLLOW == 0)?;
+                self.proc_stat(tid, &g, follow)?;
                 // access(2): EROFS for write access on a read-only file system.
                 if amode & access::W_OK != 0 && self.vfs.mounts.read_only(g.mnt) {
                     return Err(Errno::EROFS);
@@ -3215,6 +3219,54 @@ impl Kernel {
             _ => {}
         }
         kind.clone()
+    }
+
+    /// Where the `/proc` magic link at `g` leads in the VFS, followed as [`Kernel::proc_stat`]
+    /// follows it: an open file's inode (`fd/<n>`, a named FIFO's), a directory (`cwd`, `root`,
+    /// an open directory) or a path (`exe`). `None` where `g` is no link or it leads to no inode
+    /// of the VFS (a pipe, a socket, a namespace, a generated file).
+    fn proc_link_loc(&mut self, tid: Tid, g: &GenLoc) -> Result<Option<Loc>, Errno> {
+        use crate::procfs::ProcNode;
+        let mut g = g.clone();
+        for _ in 0..8 {
+            let ProcNode::Link(target) = self.proc_lookup(&g.key, 0, 0)? else {
+                return Ok(None);
+            };
+            if let Some(file) = self.proc_fd_description(&g.key) {
+                return Ok(match &file.borrow().kind {
+                    FileKind::Inode { mnt, ino, .. } => Some(Loc {
+                        mnt: *mnt,
+                        ino: *ino,
+                    }),
+                    FileKind::Pipe { fifo: Some(at), .. } => Some(*at),
+                    _ => None,
+                });
+            }
+            match self.magic_link(&g.key) {
+                Some(Ok(MagicLink::Dir(l))) => return Ok(Some(l)),
+                Some(Ok(MagicLink::Root)) => {
+                    return match self.find_at(tid, at::AT_FDCWD as u64, b"/", true)? {
+                        Place::Vfs(l) => Ok(Some(l)),
+                        Place::Gen(_) => Ok(None),
+                    };
+                }
+                Some(Ok(_)) => return Ok(None),
+                Some(Err(e)) => return Err(e),
+                None => {}
+            }
+            if target.starts_with(b"/") {
+                match self.find_at(tid, at::AT_FDCWD as u64, &target, true)? {
+                    Place::Gen(next) => g = next,
+                    Place::Vfs(l) => return Ok(Some(l)),
+                }
+            } else {
+                let mut t = g.key[..g.key.iter().rposition(|&b| b == b'/').unwrap_or(0)].to_vec();
+                t.push(b'/');
+                t.extend_from_slice(&target);
+                g.key = t;
+            }
+        }
+        Err(Errno::ELOOP)
     }
 
     /// `stat` of a generated node (following its links if `follow`), its device its mount's.
