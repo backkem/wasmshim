@@ -173,6 +173,11 @@ impl Kernel {
                 if bitset == 0 {
                     return Flow::Ret(Errno::EINVAL.ret());
                 }
+                // A word a priority-inheriting lock is waited for is not woken plainly (`EINVAL`, Linux
+                // 6.12 seen).
+                if self.pi_top_waiter(pi_key(key)).is_some() {
+                    return Flow::Ret(Errno::EINVAL.ret());
+                }
                 let n = self.wake(key, (val as u32).min(i32::MAX as u32) as usize, bitset);
                 Flow::Ret(n as u64)
             }
@@ -280,6 +285,11 @@ impl Kernel {
             return Flow::Ret(Errno::EDEADLK.ret());
         }
         if !self.core.tasks.contains_key(&owner) {
+            // A lock sets the waiters' bit before it finds the owner gone, and the bit stays (Linux
+            // 6.12 seen); what a try leaves was not seen, and it leaves the word.
+            if cmd != futex::FUTEX_TRYLOCK_PI && word & futex::FUTEX_WAITERS == 0 {
+                let _ = self.set_futex_word(tid, uaddr, word | futex::FUTEX_WAITERS);
+            }
             return Flow::Ret(Errno::ESRCH.ret());
         }
         if cmd == futex::FUTEX_TRYLOCK_PI {
@@ -328,9 +338,9 @@ impl Kernel {
     }
 
     /// Thread `gone` has ended (it is no longer among the tasks): each priority-inheriting futex
-    /// it held that a thread waits for goes to its first waiter, as an unlock would give it, the
-    /// owner's death kept if it was said (Linux's `exit_pi_state_list`). The word is read where
-    /// the waiter named it.
+    /// it held that a thread waits for goes to its first waiter, as an unlock would give it, with
+    /// the owner's death said (`FUTEX_OWNER_DIED`, whether the owner kept a robust list or not:
+    /// Linux 6.12 seen). The word is read where the waiter named it.
     pub(crate) fn futex_pi_owner_gone(&mut self, gone: Tid) {
         // Each futex with waiters and its first waiter: (key, arrival, thread).
         let mut tops: Vec<(WaitKey, u64, Tid)> = Vec::new();
@@ -360,7 +370,7 @@ impl Kernel {
             if word & futex::FUTEX_TID_MASK != gone {
                 continue;
             }
-            let v = (word & futex::FUTEX_OWNER_DIED) | next | futex::FUTEX_WAITERS;
+            let v = next | futex::FUTEX_WAITERS | futex::FUTEX_OWNER_DIED;
             if self.set_futex_word(next, at, v).is_ok() {
                 self.wake(pk, 1, u32::MAX);
             }

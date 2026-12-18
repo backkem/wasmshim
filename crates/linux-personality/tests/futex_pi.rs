@@ -11,6 +11,7 @@ const CLOCK_REALTIME: u64 = 0;
 const CLOCK_MONOTONIC: u64 = 1;
 const EAGAIN: i64 = -11;
 const EDEADLK: i64 = -35;
+const EINVAL: i64 = -22;
 const ENOSYS: i64 = -38;
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
@@ -51,10 +52,13 @@ fn an_unheld_lock_is_taken_and_given_back() {
         // Another's word is not ours to give back.
         g.write_mem(word, &(me + 1).to_le_bytes());
         assert_eq!(unlock(g, word), EPERM);
-        // An owner that is no thread.
+        // An owner that is no thread: a try leaves the word; a lock sets the waiters' bit first.
         g.write_mem(word, &0x3fff_0000u32.to_le_bytes());
-        for op in [FUTEX_LOCK_PI, FUTEX_LOCK_PI2, FUTEX_TRYLOCK_PI] {
+        assert_eq!(lock(g, word, FUTEX_TRYLOCK_PI, 0), ESRCH);
+        assert_eq!(g.u32_at(word), 0x3fff_0000);
+        for op in [FUTEX_LOCK_PI, FUTEX_LOCK_PI2] {
             assert_eq!(lock(g, word, op, 0), ESRCH, "{op}");
+            assert_eq!(g.u32_at(word), 0x3fff_0000 | FUTEX_WAITERS);
         }
         // A word whose owner died is taken, the death still said, the waiters' bit dropped.
         g.write_mem(word, &(FUTEX_OWNER_DIED | FUTEX_WAITERS).to_le_bytes());
@@ -99,8 +103,11 @@ fn an_unlock_hands_the_lock_to_the_first_waiter() {
             g.nanosleep(1_000_000);
         }
         assert_eq!(g.u32_at(word), me | FUTEX_WAITERS);
-        // A plain wake does not reach them.
-        assert_eq!(g.syscall(Sysno::futex, &[word, FUTEX_WAKE, 10, 0, 0, 0]), 0);
+        // A plain wake is refused while they wait (Linux 6.12 seen).
+        assert_eq!(
+            g.syscall(Sysno::futex, &[word, FUTEX_WAKE, 10, 0, 0, 0]),
+            EINVAL
+        );
         assert_eq!(unlock(g, word), 0);
         assert_eq!(g.u32_at(word), tids[0] | FUTEX_WAITERS);
         g.nanosleep(100_000_000);
@@ -179,8 +186,8 @@ fn a_signal_does_not_end_a_lock() {
     });
 }
 
-/// A thread that ends holding a lock hands it to its first waiter; with no one waiting, the word
-/// names a thread that is gone and a lock is `ESRCH`.
+/// A thread that ends holding a lock hands it to its first waiter, its death said in the word; with
+/// no one waiting, the word names a thread that is gone and a lock is `ESRCH`.
 #[test]
 fn an_owner_that_ends_hands_the_lock_on() {
     run(|g| {
@@ -192,7 +199,7 @@ fn an_owner_that_ends_hands_the_lock_on() {
         });
         g.nanosleep(1_000_000);
         assert_eq!(lock(g, word, FUTEX_LOCK_PI, 0), 0);
-        assert_eq!(g.u32_at(word), me | FUTEX_WAITERS);
+        assert_eq!(g.u32_at(word), me | FUTEX_WAITERS | FUTEX_OWNER_DIED);
         assert_eq!(unlock(g, word), 0);
         let gone = g.spawn_thread(move |t| {
             assert_eq!(lock(t, word, FUTEX_LOCK_PI, 0), 0);
@@ -200,6 +207,7 @@ fn an_owner_that_ends_hands_the_lock_on() {
         g.nanosleep(1_000_000);
         assert_eq!(g.u32_at(word), gone);
         assert_eq!(lock(g, word, FUTEX_LOCK_PI, 0), ESRCH);
+        assert_eq!(g.u32_at(word), gone | FUTEX_WAITERS);
     });
 }
 
