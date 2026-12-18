@@ -119,6 +119,41 @@ fn rules_attributes_and_dontaudit_decide() {
     );
 }
 
+/// What a check would refuse, asked and not enforced: the refused permissions alone, whether the
+/// policy audits them, and nothing remembered (a permissive refusal asked does not quiet the
+/// check that follows).
+#[test]
+fn what_would_be_refused_is_asked_without_a_trace() {
+    let mut s = loaded(&base());
+    let init = sid(&mut s, "u:r:init:s0");
+    let sm = sid(&mut s, "u:r:sm:s0");
+    let other = sid(&mut s, "u:r:other:s0");
+    let file = sid(&mut s, "u:object_r:file_t:s0");
+    assert!(s.would_refuse(sm, file, Class::File, 0b10).is_none());
+    assert!(s.would_refuse(sm, file, Class::File, 0).is_none());
+    let (a, audited) = s.would_refuse(sm, file, Class::File, 0b110).unwrap();
+    assert!(audited);
+    assert_eq!(
+        a.line(42, b"sm", ""),
+        "avc:  denied  { write } for  pid=42 comm=\"sm\" scontext=u:r:sm:s0 \
+         tcontext=u:object_r:file_t:s0 tclass=file permissive=0"
+    );
+    // A refusal the policy does not audit is said so.
+    let (_, audited) = s.would_refuse(init, other, Class::Binder, CALL).unwrap();
+    assert!(!audited);
+    // Permissive: asked twice, then checked; the check still writes its line.
+    s.set_enforcing(false);
+    for _ in 0..2 {
+        let (a, _) = s.would_refuse(sm, file, Class::File, 0b100).unwrap();
+        assert!(a.permissive);
+    }
+    let d = s.has_perm(sm, file, Class::File, 0b100);
+    assert!(d.allowed && d.audit.is_some());
+    // The check remembered it let the write through; asking still says it would refuse.
+    assert!(s.would_refuse(sm, file, Class::File, 0b100).is_some());
+    assert!(s.has_perm(sm, file, Class::File, 0b100).audit.is_none());
+}
+
 #[test]
 fn a_class_or_permission_the_policy_lacks_follows_handle_unknown() {
     // The base policy lacks `fd`, and `process`'s `setcurrent`: refused (deny unknown).

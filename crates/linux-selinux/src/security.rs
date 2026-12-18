@@ -622,6 +622,45 @@ impl Security {
         self.check(source, target, class, perms, audit_access)
     }
 
+    /// What [`Security::has_perm`] would refuse of `perms`, without asking it: the line it would
+    /// write (its permissions the refused ones), computed from the policy each time, and whether the policy audits the refusal
+    /// (`false` for a `dontaudit`). Nothing of the server changes (its cache is not touched, a
+    /// permissive refusal is not remembered), so a kernel may ask what it does not enforce and
+    /// report the answer. `None` when nothing is refused, no policy is loaded, or `perms` is
+    /// empty.
+    pub fn would_refuse(
+        &self,
+        source: Sid,
+        target: Sid,
+        class: Class,
+        perms: u32,
+    ) -> Option<(Audit, bool)> {
+        if perms == 0 || self.loaded.is_none() {
+            return None;
+        }
+        // Computed afresh: the cache's entry of a permissive pair holds what it let through.
+        let entry = self.compute_entry(source, target, class);
+        let denied = perms & !entry.allowed;
+        if denied == 0 {
+            return None;
+        }
+        let audit = Audit {
+            denied: true,
+            perms: classes::names(class, denied),
+            scontext: self.sid_to_context(source),
+            tcontext: self.sid_to_context(target),
+            tclass: class.name(),
+            permissive: !self.enforcing || entry.permissive,
+        };
+        Some((audit, denied & entry.auditdeny != 0))
+    }
+
+    /// The AVC's sequence number: it changes whenever a decision may (a policy loaded, a
+    /// boolean set).
+    pub fn seqno(&self) -> u32 {
+        self.seqno
+    }
+
     fn check(
         &mut self,
         source: Sid,
