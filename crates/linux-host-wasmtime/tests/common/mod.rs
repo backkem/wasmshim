@@ -391,6 +391,11 @@ impl Pair {
         std::mem::swap(&mut self.ecpu, e);
     }
 
+    /// Whether the current address spaces were forked from others still held.
+    pub fn has_parent(&self) -> bool {
+        !self.parents.is_empty()
+    }
+
     /// Drops the address spaces last forked from (the process that forked exits).
     pub fn drop_parent(&mut self) {
         self.parents.pop().expect("a fork");

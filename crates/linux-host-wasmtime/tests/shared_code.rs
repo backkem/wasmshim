@@ -254,3 +254,18 @@ fn the_view_remapped_to_another_object_runs_that_object() {
 fn the_view_unmapped_faults() {
     the_view_remapped_never_runs_its_old_code(Remap::Unmapped);
 }
+
+/// Code translated, rewritten through the writable view, the engine's decoded code trimmed,
+/// then run again: the new version runs.
+#[test]
+fn a_trim_between_two_versions_runs_the_new_one() {
+    let mut p = machine(Tier::Jit);
+    store(&mut p, CODE_W, &generated(1));
+    for k in [2, 3] {
+        call(&mut p, k - 1);
+        call(&mut p, k - 1);
+        store(&mut p, CODE_W, &generated(k));
+        p.engine_trim();
+        call(&mut p, k);
+    }
+}
