@@ -1032,7 +1032,8 @@ impl Guest {
         self.call(Sysno::clone.generic(), &[flags], Some(start), None)
     }
 
-    /// [`Guest::fork`] with more of `clone`'s flags (`CLONE_NEWNS`): the child runs `child`.
+    /// [`Guest::fork`] with more of `clone`'s flags (`CLONE_NEWNS`): the child runs `child`. Its exit
+    /// signal is `SIGCHLD` unless `flags` names one in its low byte.
     pub fn clone_with(
         &mut self,
         flags: u64,
@@ -1043,7 +1044,11 @@ impl Guest {
             arena: Some(self.arena),
             thread: false,
         };
-        let flags = flags | u64::from(wasmshim_linux_abi::consts::signal::SIGCHLD);
+        let flags = if flags & 0xff == 0 {
+            flags | u64::from(wasmshim_linux_abi::consts::signal::SIGCHLD)
+        } else {
+            flags
+        };
         self.call(Sysno::clone.generic(), &[flags], Some(start), None)
     }
 

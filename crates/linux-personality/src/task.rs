@@ -306,6 +306,49 @@ impl Kernel {
         }
     }
 
+    /// Whether process `parent` has its children reaped as they end: it ignores `SIGCHLD` or set
+    /// `SA_NOCLDWAIT` (wait(2)).
+    fn reaps_at_once(&self, parent: Pid) -> bool {
+        self.procs.get(&parent).is_some_and(|p| {
+            let chld = p.sigactions.borrow()[signal::SIGCHLD as usize - 1];
+            chld.handler == signal::SIG_IGN || chld.flags & signal::SA_NOCLDWAIT != 0
+        })
+    }
+
+    /// Whether process `parent` ignores `SIGCHLD`: a child's `SIGCHLD` is then not sent at all,
+    /// blocked or not (a reference machine, Linux 6.12, left none pending).
+    fn ignores_sigchld(&self, parent: Pid) -> bool {
+        self.procs.get(&parent).is_some_and(|p| {
+            p.sigactions.borrow()[signal::SIGCHLD as usize - 1].handler == signal::SIG_IGN
+        })
+    }
+
+    /// Zombie `pid`, just given to init: init is sent `SIGCHLD` for it and woken in a wait, or,
+    /// where init reaps its children at once, it is reaped (still sent `SIGCHLD` if init only set
+    /// `SA_NOCLDWAIT`).
+    fn reparented_zombie(&mut self, pid: Pid) {
+        let Some(z) = self.zombies.get(&pid) else {
+            return;
+        };
+        let (code, value) = z.status.child_code();
+        let info = crate::siginfo::SigInfo::child(pid, z.creds.ruid, code, value);
+        if self.reaps_at_once(1) {
+            self.zombies.remove(&pid);
+            if let Some(init) = self.procs.get_mut(&1) {
+                init.children.remove(&pid);
+            }
+        } else {
+            self.wake(
+                WaitKey::Personal(LinuxKey::Children(1)),
+                usize::MAX,
+                u32::MAX,
+            );
+        }
+        if !self.ignores_sigchld(1) {
+            let _ = self.queue_to_process(1, info);
+        }
+    }
+
     /// `exit`: ends one thread; the last one ends the process.
     pub(crate) fn exit_thread(&mut self, tid: Tid, code: i32) {
         let Some(pid) = self.core.tasks.get(&tid).map(|t| t.pid) else {
@@ -392,16 +435,21 @@ impl Kernel {
         if let Some(parent) = vfork_parent {
             self.finish_vfork(parent, pid);
         }
-        // Orphans go to init.
+        // Orphans go to init. A zombie among them is init's to wait for, with `SIGCHLD` as its
+        // exit signal, and init is told (as a reference machine, Linux 6.12, did).
         for c in children {
             if let Some(cp) = self.procs.get_mut(&c) {
                 cp.ppid = 1;
             }
-            if let Some(z) = self.zombies.get_mut(&c) {
-                z.ppid = 1;
-            }
             if let Some(init) = self.procs.get_mut(&1) {
                 init.children.insert(c);
+            }
+            if let Some(z) = self.zombies.get_mut(&c) {
+                z.ppid = 1;
+                z.exit_signal = signal::SIGCHLD;
+                if pid != 1 {
+                    self.reparented_zombie(c);
+                }
             }
         }
         // pidfds of this process became readable.
@@ -410,10 +458,11 @@ impl Kernel {
             self.set_init_exit(status);
             return;
         }
-        let reap_now = self.procs.get(&ppid).is_none_or(|parent| {
-            let chld = parent.sigactions.borrow()[signal::SIGCHLD as usize - 1];
-            chld.handler == signal::SIG_IGN || chld.flags & signal::SA_NOCLDWAIT != 0
-        });
+        // Reaped at once only where the exit signal is `SIGCHLD` and the parent ignores it or set
+        // `SA_NOCLDWAIT`: a child of another exit signal stays to be waited for (as the reference
+        // machine showed).
+        let reap_now = !self.procs.contains_key(&ppid)
+            || (exit_signal == signal::SIGCHLD && self.reaps_at_once(ppid));
         if reap_now {
             if let Some(parent) = self.procs.get_mut(&ppid) {
                 parent.children.remove(&pid);
@@ -441,7 +490,7 @@ impl Kernel {
                 u32::MAX,
             );
         }
-        if exit_signal != 0 {
+        if exit_signal != 0 && !(exit_signal == signal::SIGCHLD && self.ignores_sigchld(ppid)) {
             let (code, value) = status.child_code();
             let mut info = crate::siginfo::SigInfo::child(pid, uid, code, value);
             info.raw[0..4].copy_from_slice(&exit_signal.to_le_bytes());

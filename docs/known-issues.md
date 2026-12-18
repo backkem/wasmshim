@@ -93,6 +93,10 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   zombie's directory are missing, and the directory and its entries are root's rather than its
   effective user's. Its `status` shows no signal sets, and its `stat` no fault counts or signal
   masks. A thread's `stat` gives its process's start time, not its own.
+- **Orphans go to init, never to a subreaper:** `PR_SET_CHILD_SUBREAPER` is not kept. A zombie
+  given to init is waited for by init, or reaped at once where init ignores `SIGCHLD` or set
+  `SA_NOCLDWAIT`, as Linux does for the subreaper or init it goes to. `wait`'s `__WCLONE` and
+  `__WALL` are taken and not looked at: every child is waited for whatever its exit signal.
 - **Credentials are per process, not per thread:** a thread's `setresuid` through the raw system
   call (C libraries change every thread anyway) changes the whole process here, and
   `/proc/<pid>/task/<tid>` is the process's user's; on Linux it is that thread's alone, its

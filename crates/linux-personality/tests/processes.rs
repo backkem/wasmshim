@@ -394,3 +394,96 @@ fn startstack_lies_in_the_stack_mapping_after_its_guard_is_split_off() {
         assert_eq!(stack(g), (lo + 4096, hi, true));
     });
 }
+
+const WALL: u64 = 0x4000_0000;
+
+/// Field `n` (1-based) of `/proc/<pid>/stat`, or `None` where there is no such process.
+fn stat_of(g: &mut Guest, pid: i64, n: usize) -> Option<String> {
+    let fd = g.open(&format!("/proc/{pid}/stat"), O_RDONLY);
+    if fd < 0 {
+        return None;
+    }
+    let text = String::from_utf8(g.read_vec(fd, 1024)).unwrap();
+    g.close(fd);
+    let rest = &text[text.rfind(')').unwrap() + 2..];
+    rest.split(' ').nth(n - 3).map(|f| f.trim().to_owned())
+}
+
+/// The signals pending for the caller.
+fn pending(g: &mut Guest) -> Vec<u32> {
+    let set = g.alloc(8);
+    assert_eq!(g.syscall(Sysno::rt_sigpending, &[set, 8]), 0);
+    let bits = g.u64_at(set);
+    (1..=64).filter(|s| bits & (1 << (s - 1)) != 0).collect()
+}
+
+/// Init makes A (exit signal `a_sig`), A makes B (exit signal `b_sig`), B exits 5 and A, not
+/// waiting for it, exits 0 a little later. Returns (A, B) while A still runs, B a zombie.
+fn orphan(g: &mut Guest, a_sig: u64, b_sig: u64) -> (i64, i64) {
+    let (_, rd, wr) = g.pipe2(0);
+    let a = g.clone_with(a_sig, move |c| {
+        let b = c.clone_with(b_sig, |d| d.exit(5));
+        c.write_all(wr, &b.to_le_bytes());
+        c.nanosleep(20_000_000);
+        c.exit(0);
+    });
+    let b = i64::from_le_bytes(g.read_vec(rd, 8).try_into().unwrap());
+    assert!(g.nanosleep(5_000_000) >= 0);
+    assert_eq!(stat_of(g, b, 3).as_deref(), Some("Z"));
+    assert_eq!(stat_of(g, b, 4), Some(a.to_string()), "B is A's");
+    (a, b)
+}
+
+/// A zombie whose parent exits goes to init, which is sent `SIGCHLD` for it whatever its own
+/// exit signal was (and its exit signal becomes `SIGCHLD`), and waits for it. As a reference
+/// machine (Linux 6.12) answered, a subreaper in init's place.
+#[test]
+fn an_orphaned_zombie_is_inits_and_init_is_told() {
+    run(|g| {
+        assert_eq!(
+            sigprocmask(g, SIG_BLOCK, (1 << 16) | (1 << 39) | (1 << 40)),
+            0
+        );
+        let (a, b) = orphan(g, 41, 40);
+        assert!(g.nanosleep(40_000_000) >= 0);
+        assert_eq!(pending(g), [17, 41]);
+        assert_eq!(stat_of(g, b, 4).as_deref(), Some("1"));
+        assert_eq!(stat_of(g, b, 38).as_deref(), Some("17"));
+        assert_eq!(g.wait4(a, WALL).0, a);
+        let (r, status) = g.wait4(b, 0);
+        assert_eq!((r, status >> 8), (b, 5));
+    });
+}
+
+/// Where init ignores `SIGCHLD`, a zombie given to it is reaped at once, though its own exit
+/// signal (40) kept it a zombie under its first parent, which inherited the same action; where
+/// init set `SA_NOCLDWAIT` with a handler, the same, and `SIGCHLD` is still sent.
+#[test]
+fn an_orphaned_zombie_is_reaped_where_init_reaps_its_children() {
+    for nocldwait in [false, true] {
+        run(move |g| {
+            assert_eq!(sigprocmask(g, SIG_BLOCK, (1 << 16) | (1 << 39)), 0);
+            let (handler, flags) = if nocldwait {
+                (2, SA_NOCLDWAIT)
+            } else {
+                (SIG_IGN, 0)
+            };
+            let act = g.put(
+                &[handler, flags, 0, 0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            );
+            assert_eq!(
+                g.syscall(Sysno::rt_sigaction, &[u64::from(SIGCHLD), act, 0, 8]),
+                0
+            );
+            let (_, b) = orphan(g, u64::from(SIGCHLD), 40);
+            assert!(g.nanosleep(40_000_000) >= 0);
+            assert_eq!(stat_of(g, b, 3), None, "B was reaped");
+            assert_eq!(g.wait4(-1, WNOHANG | WALL).0, -ECHILD);
+            let want: &[u32] = if nocldwait { &[17] } else { &[] };
+            assert_eq!(pending(g), want);
+        });
+    }
+}
