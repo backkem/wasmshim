@@ -628,12 +628,12 @@ fn disk_reader(
     )))
 }
 
-/// The container's pages by space (an address space, a memory object, the disk), each a page's
-/// place in its space and its chunk: a restore takes a space's bytes when it loads the space,
-/// so a container that holds its chunks deflated is inflated a space at a time, never whole.
 /// A space's pages: each one's place in the space and its bytes.
 type SpacePages<'s> = Vec<(u64, std::borrow::Cow<'s, [u8]>)>;
 
+/// The container's pages by space (an address space, a memory object, the disk), each a page's
+/// place in its space and its chunk: a restore takes a space's bytes when it loads the space,
+/// so a container that holds its chunks deflated is inflated a space at a time, never whole.
 struct SavedPages<'s> {
     snap: &'s Snapshot,
     by_space: BTreeMap<u64, Vec<(u64, &'s wasmshim_snapshot::Digest)>>,
@@ -5776,6 +5776,40 @@ pub(crate) mod tests {
             let e = restored_on(&bytes, &image, other).err().expect("refused");
             assert!(e.0.contains("--disk"), "{e:?}");
         }
+    }
+
+    /// A partition of a restored machine's disk given bytes the save did not have: the guest
+    /// reads them, and zeros after them where the saved machine had written; the other
+    /// partitions keep their bytes. Bytes larger than the partition, and a partition the disk
+    /// lacks, are refused, naming them.
+    #[test]
+    fn a_restored_disk_takes_a_partition_s_new_bytes() {
+        let image = build_tar(&[("img/", b'5', 0o755, b"")]);
+        let cfg = || Config {
+            disk: crate::DiskPartition::parse_list("frp=512K,inbox=64K").unwrap(),
+            ..Config::default()
+        };
+        let (mut k, _) = machine_on(&image, cfg());
+        k.disk_write(1, 0, b"kept").unwrap();
+        k.disk_write(2, 8192, b"old").unwrap();
+        let bytes = saved(&mut k);
+        let mut r = restored_on(&bytes, &image, cfg()).expect("restore");
+        let new: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8 + 1).collect();
+        r.load_partition("inbox", &new).unwrap();
+        let mut got = vec![0u8; 9000];
+        r.disk_read(2, 0, &mut got).unwrap();
+        assert_eq!(&got[..5000], &new[..]);
+        assert!(
+            got[5000..].iter().all(|&b| b == 0),
+            "the old bytes are gone"
+        );
+        let mut kept = [0u8; 4];
+        r.disk_read(1, 0, &mut kept).unwrap();
+        assert_eq!(&kept, b"kept");
+        let e = r.load_partition("inbox", &[1; 65 << 10]).unwrap_err();
+        assert!(e.contains("partition inbox"), "{e}");
+        let e = r.load_partition("outbox", b"x").unwrap_err();
+        assert!(e.contains("no partition outbox"), "{e}");
     }
 
     /// Each page with bytes of its own in `pid`'s address space, by address, with its frame.

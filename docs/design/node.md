@@ -68,6 +68,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--checkpoint-stop` | off | the run ends, status 0, once the checkpoint is saved |
 | `--restore PATH` | off | the machine saved in `PATH` in place of a boot: no program is started (one given is ignored), and the run goes on from the instant of the save; refused, naming each difference, if it was made for another machine (not with `--console`; `checkpoint` builds only) |
 | `--image-id TEXT` | none | what the embedder names the image by (`wasmshim-run` gives `sha256:<hex>`); a checkpoint is bound to it |
+| `--disk-load NAME=PATH` (repeatable) | none | partition `NAME` of the disk (`--disk`) holds the bytes of file `PATH` (a WASI path in a directory the host preopened), zeros after them, booted or restored: a file handed to a machine without changing its image, read by the guest as a block device (a tar: `tar -xf /dev/block/by-name/NAME`); refused, in words, for a partition the disk lacks, bytes that do not fit it, or a loop device bound to the disk (`checkpoint` builds only) |
 | `--input SCRIPT` | none | taps, swipes and key presses for those devices at virtual times, commands between `;` or on lines of their own: `tap MS X Y`, `swipe MS X1 Y1 X2 Y2 DURATION`, `key MS power\|volumeup\|volumedown\|CODE`, and `after-open MS COMMAND ARGS` for a time after the device is first opened, by anyone (a device manager's look counts) (`wasmshim_linux_evdev::script`; times in milliseconds since boot, or after `--restore` since the restore, which keeps what the saved run's script had left; `evdev` builds only) |
 
 The exit status is the guest's (128 + signal number for a signal death). When the guest calls
@@ -316,7 +317,7 @@ calls `shared.wake.notify()`.
 
 [`wasmshim-run`](../../crates/linux-run/src/main.rs) runs a node under wasmtime: `wasmshim-run
 [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel] [--sample US [--sample-out FILE]]
-[--profile-out FILE] [--display-out DIR] [--checkpoint-dir DIR] NODE.wasm [NODE ARGS...]`. Its clocks are virtual
+[--profile-out FILE] [--display-out DIR] [--checkpoint-dir DIR] [--disk-load NAME=FILE]... NODE.wasm [NODE ARGS...]`. Its clocks are virtual
 (monotonic from 0, wall clock from 2026-01-01T00:00:00Z) and jump to the next timer whenever the
 node waits; every `wasi:random` stream is a splitmix64 generator from `--seed` (default 1);
 `--image` serves the tar as blob `rootfs`. It prints a timing line on stderr unless `--quiet`.
@@ -337,9 +338,12 @@ preopens it as `/checkpoint` and gives the node `--image-id sha256:<hex>`, the S
 and `--restore` name files in `/checkpoint`. `cargo xtask checkpoint` checks the two together
 on the toybox image: a restored run prints what the saving run printed after the save and
 retires the same instructions, twice the same, and the same on the translated node; another
-`--memory` and another image are refused; and a machine holding 960 MiB of private pages is saved
+`--memory` and another image are refused; a machine holding 960 MiB of private pages is saved
 and restored within the node's memory bounds ([checkpoints.md](checkpoints.md), "What a save and
-a restore hold").
+a restore hold"); and a restored machine reads the file `--disk-load` hands it.
+
+`--disk-load NAME=FILE` (repeatable) preopens `FILE`'s directory, read only, as
+`/disk-load/<n>` and gives the node `--disk-load NAME=/disk-load/<n>/<file>`.
 
 The guest's stdout and stderr are written through to the process's as they are produced. Its
 stdin is the process's, for a console (`--console`) and for a plain program alike, delivered one

@@ -14,8 +14,7 @@
 //! (`blkdevparts=`): the disk holds no partition table, and reads as zeros where nothing was
 //! written. Each partition starts on a MiB boundary, the first at 1 MiB. Its bytes are held in
 //! memory a page at a time as they are written (a page never written holds nothing), for the
-//! life of the node: nothing is kept after it, and a checkpoint is refused while the disk is
-//! attached.
+//! life of the node, or of a machine restored from a checkpoint, which keeps the pages written.
 //!
 //! Numbers: virtio-blk's block major is allocated at boot on Linux; 254 is a fixed stand-in.
 //! A disk has 16 minors (itself and 15 partitions); partitions past the fifteenth are numbered
@@ -232,6 +231,38 @@ impl MemDisk {
         Ok(())
     }
 
+    /// Partition `name`'s bytes become `bytes`, the rest of it zeros: its number.
+    fn fill(&mut self, name: &str, bytes: &[u8]) -> Result<u32, String> {
+        let i = self
+            .parts
+            .iter()
+            .position(|p| p.name == name)
+            .ok_or_else(|| format!("the disk has no partition {name}"))?;
+        let p = u32::try_from(i + 1).map_err(|_| format!("partition {name}: too many"))?;
+        let (start, size) = self
+            .window(p)
+            .ok_or_else(|| format!("the disk has no partition {name}"))?;
+        if bytes.len() as u64 > size {
+            return Err(format!(
+                "{} bytes do not fit partition {name}, of {size}",
+                bytes.len()
+            ));
+        }
+        let (first, end) = (start / PAGE, (start + size).div_ceil(PAGE));
+        let gone: Vec<u64> = self.pages.range(first..end).map(|(n, _)| *n).collect();
+        for n in gone {
+            self.pages.remove(&n);
+        }
+        for (i, chunk) in bytes.chunks(PAGE as usize).enumerate() {
+            if chunk.iter().any(|&b| b != 0) {
+                let mut page = vec![0u8; PAGE as usize].into_boxed_slice();
+                page[..chunk.len()].copy_from_slice(chunk);
+                self.pages.insert(first + i as u64, page);
+            }
+        }
+        Ok(p)
+    }
+
     /// Device `p`'s first byte on the disk and its size: the disk (0) or partition `p`.
     fn window(&self, p: u32) -> Option<(u64, u64)> {
         if p == 0 {
@@ -414,6 +445,40 @@ impl Kernel {
                 .add_block_device(d.name.as_bytes(), d.device, d.perm());
         }
         self.disk = Some(disk);
+    }
+
+    /// Partition `name` of the disk ([`crate::Config::disk`]) holds `bytes` from now on, zeros
+    /// after them: a file handed to a machine, a restored one among them, without changing
+    /// its image. Refused, in words, if the disk has no such partition, if `bytes` do not fit
+    /// it, or if a loop device is bound to it or to the disk (a file system on it would hold
+    /// what it read before). The guest reads it as any block device (a tar: `tar -xf
+    /// /dev/block/by-name/NAME`).
+    pub fn load_partition(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let disk = self
+            .disk
+            .as_ref()
+            .ok_or("this machine has no disk (--disk)")?;
+        let p = disk
+            .parts
+            .iter()
+            .position(|p| p.name == name)
+            .and_then(|i| u32::try_from(i + 1).ok())
+            .ok_or_else(|| format!("the disk has no partition {name}"))?;
+        let ours = [Device::Disk(0).rdev(), Device::Disk(p).rdev()];
+        for (n, l) in &self.loops.0 {
+            if let Some(b) = &l.bound
+                && ours.contains(&self.vfs.inode(b.ino).rdev)
+            {
+                return Err(format!(
+                    "loop{n} is bound to the disk: partition {name} is in use"
+                ));
+            }
+        }
+        self.disk
+            .as_mut()
+            .ok_or("this machine has no disk (--disk)")?
+            .fill(name, bytes)
+            .map(|_| ())
     }
 
     /// The disk's devices in the table, if it is attached.

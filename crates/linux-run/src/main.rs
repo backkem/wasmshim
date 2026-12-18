@@ -3,7 +3,7 @@
 //! ```text
 //! wasmshim-run [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel]
 //!           [--sample US [--sample-out FILE]] [--profile-out FILE] [--display-out DIR]
-//!           [--checkpoint-dir DIR]
+//!           [--checkpoint-dir DIR] [--disk-load NAME=FILE]...
 //!           NODE.wasm [NODE ARGS...]
 //! ```
 //!
@@ -40,6 +40,10 @@
 //!   (made if missing) as [`CHECKPOINT_DIR`], where the node's `--checkpoint-out`,
 //!   `--checkpoint-when` and `--restore` name files, and gives the node `--image-id
 //!   sha256:<hex>`, the SHA-256 of `--image`'s file, which a checkpoint is bound to.
+//! * **Files for the disk:** `--disk-load NAME=FILE` (repeatable; a node built with `checkpoint`)
+//!   preopens `FILE`'s directory, read only, and gives the node `--disk-load NAME=PATH` naming
+//!   it there: partition `NAME` of the node's disk holds `FILE`'s bytes, a booted machine's or a
+//!   restored one's.
 //!
 //! A timing line goes to stderr when the run ends:
 //! `wasmshim-run: load=… (cache hit|compiled) instantiate=… run=… virtual=…ns exit=…`.
@@ -418,6 +422,8 @@ struct Args {
     display_out: Option<PathBuf>,
     /// Where the node keeps and finds its checkpoints (`--checkpoint-dir`).
     checkpoint_dir: Option<PathBuf>,
+    /// Files the node puts on partitions of its disk (`--disk-load`).
+    disk_load: Vec<(String, PathBuf)>,
     node: PathBuf,
     rest: Vec<String>,
 }
@@ -435,6 +441,7 @@ fn parse() -> Result<Args> {
         profile_out: None,
         display_out: None,
         checkpoint_dir: None,
+        disk_load: Vec::new(),
         node: PathBuf::new(),
         rest: Vec::new(),
     };
@@ -471,6 +478,15 @@ fn parse() -> Result<Args> {
                         .into(),
                 )
             }
+            "--disk-load" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| format_err!("--disk-load needs NAME=FILE"))?;
+                let (name, file) = v
+                    .split_once('=')
+                    .ok_or_else(|| format_err!("--disk-load {v}: NAME=FILE"))?;
+                a.disk_load.push((name.to_owned(), file.into()));
+            }
             "--checkpoint-dir" => {
                 a.checkpoint_dir = Some(
                     it.next()
@@ -504,7 +520,7 @@ fn parse() -> Result<Args> {
         bail!(
             "usage: wasmshim-run [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel] \
              [--sample US [--sample-out FILE]] [--profile-out FILE] [--display-out DIR] \
-             [--checkpoint-dir DIR] NODE.wasm [ARGS...]"
+             [--checkpoint-dir DIR] [--disk-load NAME=FILE]... NODE.wasm [ARGS...]"
         );
     }
     Ok(a)
@@ -581,6 +597,23 @@ fn real_main() -> Result<u8> {
         if let Some(image) = &a.image {
             b.args(&["--image-id", &format!("sha256:{}", file_sha256(image)?)]);
         }
+    }
+    for (i, (name, file)) in a.disk_load.iter().enumerate() {
+        let (Some(dir), Some(base)) = (file.parent(), file.file_name()) else {
+            bail!("--disk-load {name}={}: not a file", file.display());
+        };
+        let dir = if dir.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            dir
+        };
+        let guest = format!("{DISK_LOAD_DIR}/{i}");
+        b.allow_blocking_current_thread(true);
+        b.preopened_dir(dir, &guest, wasmtime_wasi::FsPerms::ReadOnly)?
+            .args(&[
+                "--disk-load",
+                &format!("{name}={guest}/{}", base.to_string_lossy()),
+            ]);
     }
     b.args(&a.rest)
         .stdin(stdin.clone())
@@ -714,6 +747,9 @@ fn file_sha256(path: &Path) -> Result<String> {
 const DISPLAY_DIR: &str = "/display-out";
 /// Where the node sees the directory of its checkpoints (`--checkpoint-dir`).
 const CHECKPOINT_DIR: &str = "/checkpoint";
+
+/// Where the node sees the directories of the files of `--disk-load`, the first `/disk-load/0`.
+const DISK_LOAD_DIR: &str = "/disk-load";
 /// Where the node sees its profile directory (`--profile-out`).
 const PROFILE_DIR: &str = "/profile-out";
 /// The profile's name in it.

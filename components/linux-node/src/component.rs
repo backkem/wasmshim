@@ -1094,6 +1094,19 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         host.monotonic_ns(),
         !is_restored,
     )?;
+    // Files handed to the machine on its disk's partitions, booted or restored.
+    #[cfg(feature = "checkpoint")]
+    for (name, path) in &opts.disk_load {
+        let bytes = read_file(path).map_err(|e| format!("--disk-load {name}={path}: {e}"))?;
+        kernel
+            .borrow_mut()
+            .load_partition(name, &bytes)
+            .map_err(|e| format!("--disk-load {name}={path}: {e}"))?;
+        host.diag(&format!(
+            "disk-load: partition {name} holds the {} bytes of {path}",
+            bytes.len()
+        ));
+    }
     // A node built paused does not boot; a restore replaces its machine, and the loop below
     // runs the restored machine.
     if ext.paused() {
