@@ -124,9 +124,17 @@ shows it as the file system `cgroup2`:
 
 - `mount -t cgroup2 none <dir>` mounts it; every mount shows the same hierarchy from its root
   (one instance, as sysfs and devpts are here). `statfs` gives `CGROUP2_SUPER_MAGIC`;
-  `/proc/filesystems` lists `nodev cgroup2`; `/proc/mounts` lists each mount. Every mount option
-  is refused (`EINVAL`): none of Linux's (`nsdelegate`, `favordynmods`, `memory_localevents`,
-  `memory_recursiveprot`, `memory_hugetlb_accounting`, `pids_localevents`) is modelled.
+  `/proc/filesystems` lists `nodev cgroup2`; `/proc/mounts` lists each mount. Linux's own
+  options (`nsdelegate`, `favordynmods`, `memory_localevents`, `memory_recursiveprot`,
+  `memory_hugetlb_accounting`, `pids_localevents`) are taken, each a word alone (`EINVAL` with a
+  value), and any other refused (`EINVAL`). They are the hierarchy's: each mount and remount sets
+  them to the ones it names, and every mount shows them in `/proc/mounts`, as Linux sets its
+  unified hierarchy's from a mount in the first cgroup namespace (general knowledge, not
+  checked). None changes anything here: what they are about (delegation at a namespace's
+  boundary, the memory controller, local events) is not here.
+- `/proc/cgroups` lists the one controller, `pids`, as Linux lists one bound to the unified
+  hierarchy: hierarchy 0, the number of groups, the root among them, and enabled (`1`; the
+  format from general knowledge, not checked).
 - The first process starts in the root group, and a process or thread made by `fork` or `clone`
   starts in its maker's group. A `pids.max` reached above it fails the call with `EAGAIN`,
   before anything of the child is made; the pid it would have had is spent, as on Linux. A thread
@@ -191,7 +199,7 @@ shows it as the file system `cgroup2`:
   writing `threaded` is `EOPNOTSUPP`, where Linux 6.12 took it.
 - **Not there:** `cgroup.max.depth`, `cgroup.max.descendants`, `cgroup.pressure`, `cpu.stat`
   and `cpu.stat.local` (which Linux gives every group), the `*.pressure` files, `rename` of a
-  group, delegation's mount options (`nsdelegate`), cgroup namespaces, and v1 hierarchies.
+  group, what delegation's mount option `nsdelegate` does, cgroup namespaces, and v1 hierarchies.
   `cgroup.stat` counts `pids` alone, where Linux lists every controller it was built with.
 - **A group's name is at most 255 bytes.** The walk here refuses a longer name for every file
   system (`ENAMETOOLONG`); Linux 6.12 made a group of a 256-byte name, kernfs setting no bound of

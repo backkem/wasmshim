@@ -248,6 +248,19 @@ impl Ids {
     }
 }
 
+/// cgroup2's own mount options, in the order `/proc/mounts` shows them (Linux 6.18's
+/// `cgroup2_fs_parameters`; gk). Each is a flag of the one hierarchy that every mount of it
+/// shows; none changes anything here, as none of the delegation, controllers or events they
+/// are about is here.
+pub const CGROUP2_OPTIONS: [&str; 6] = [
+    "nsdelegate",
+    "favordynmods",
+    "memory_localevents",
+    "memory_recursiveprot",
+    "memory_hugetlb_accounting",
+    "pids_localevents",
+];
+
 /// A superblock's options, as `mount(2)`'s data gave them and `/proc/mounts` shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -275,6 +288,8 @@ pub enum SbOpts {
     Binderfs { max: Option<u32>, stats: bool },
     /// bpf: its root's permission bits (`mode`, 0777 unless named; the root is sticky too).
     Bpf { mode: u32 },
+    /// cgroup2: the hierarchy's options, a bit each of [`CGROUP2_OPTIONS`].
+    Cgroup2 { flags: u8 },
     /// ext4: the loop device it was mounted from, and what its superblock says of its size
     /// (its blocks and inodes, and how many are free).
     Ext4 {
@@ -956,6 +971,10 @@ impl SbOpts {
                 6u8.save(w);
                 mode.save(w);
             }
+            Self::Cgroup2 { flags } => {
+                8u8.save(w);
+                flags.save(w);
+            }
             // Never saved: a checkpoint is refused while its loop device is in use.
             Self::Ext4 { .. } => 5u8.save(w),
             // Never saved either, for the same reason.
@@ -988,6 +1007,9 @@ impl SbOpts {
             },
             6 => Self::Bpf {
                 mode: Ckpt::load(r)?,
+            },
+            8 => Self::Cgroup2 {
+                flags: Ckpt::load(r)?,
             },
             5 => return Err(CkptError::new("an ext4 superblock")),
             7 => return Err(CkptError::new("an erofs superblock")),
@@ -1298,6 +1320,12 @@ fn type_opts(out: &mut Vec<u8>, opts: &SbOpts) {
         }
         SbOpts::Bpf { mode } if mode != 0o777 => format!(",mode={mode:o}"),
         SbOpts::Bpf { .. } => String::new(),
+        SbOpts::Cgroup2 { flags } => CGROUP2_OPTIONS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| flags & (1 << i) != 0)
+            .map(|(_, name)| format!(",{name}"))
+            .collect(),
         SbOpts::Ext4 { .. } | SbOpts::Erofs { .. } => String::new(),
     };
     out.extend_from_slice(s.as_bytes());

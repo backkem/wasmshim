@@ -2,7 +2,8 @@
 //! groups made and removed with `mkdir` and `rmdir`, processes moved by `cgroup.procs` and
 //! started in their maker's group, `pids.max` refusing `fork` and `clone`, `cgroup.kill`,
 //! `POLLPRI` on `cgroup.events` for `poll`, `select` and `epoll`, open files of a removed group
-//! answering `ENODEV`, owners and modes, and `/proc/<pid>/cgroup`.
+//! answering `ENODEV`, owners and modes, `/proc/<pid>/cgroup`, `/proc/cgroups` and cgroup2's own
+//! mount options.
 
 mod support;
 
@@ -144,17 +145,10 @@ fn cgroup2_is_mounted_and_shows_one_hierarchy() {
         assert_eq!(g.mkdir("/tmp/cg", 0o755), 0);
         assert_eq!(mount_cgroup2(g, "/tmp/cg"), 0);
         assert!(names(g, "/tmp/cg").contains(&"a".to_owned()));
-        // A mount option is refused: none is modelled.
-        assert_eq!(g.mkdir("/tmp/cg2", 0o755), 0);
-        let (src, target, kind, data) = (
-            g.cstr("none"),
-            g.cstr("/tmp/cg2"),
-            g.cstr("cgroup2"),
-            g.cstr("nsdelegate"),
-        );
+        // `/proc/cgroups`: `pids`, on the unified hierarchy, with its two groups.
         assert_eq!(
-            g.syscall(Sysno::mount, &[src, target, kind, 0, data]),
-            EINVAL
+            read(g, "/proc/cgroups").unwrap(),
+            "#subsys_name\thierarchy\tnum_cgroups\tenabled\npids\t0\t2\t1\n"
         );
         g.exit(0);
     });
@@ -628,6 +622,57 @@ fn a_thread_that_freezes_its_own_group_stops_at_once() {
         assert_eq!(write(g, &format!("{a}/cgroup.freeze"), "0"), 1);
         assert_eq!(g.wait4(child, 0), (child, 0));
         assert_eq!(drain(g, seen_rd), "x");
+        g.exit(0);
+    });
+}
+
+/// The `cgroup2` lines of `/proc/mounts`, by mountpoint: each line's options field.
+fn cgroup2_options(g: &mut Guest) -> Vec<(String, String)> {
+    read(g, "/proc/mounts")
+        .unwrap()
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            (f.get(2) == Some(&"cgroup2")).then(|| (f[1].to_owned(), f[3].to_owned()))
+        })
+        .collect()
+}
+
+/// cgroup2's own options are taken, each a word alone, and are the hierarchy's: every mount
+/// shows the ones the last mount or remount named. Any other option is refused.
+#[test]
+fn cgroup2_takes_its_own_options() {
+    let mount = |g: &mut Guest, at: &str, flags: u64, data: &str| {
+        let (src, target, kind, data) =
+            (g.cstr("none"), g.cstr(at), g.cstr("cgroup2"), g.cstr(data));
+        g.syscall(Sysno::mount, &[src, target, kind, flags, data])
+    };
+    run(move |g| {
+        const MS_REMOUNT: u64 = 32;
+        assert_eq!(mount(g, CG, 0, "nsdelegate,memory_recursiveprot"), 0);
+        assert_eq!(g.mkdir("/tmp/cg", 0o755), 0);
+        assert_eq!(mount(g, "/tmp/cg", 0, "nsdelegate"), 0);
+        for (at, opts) in cgroup2_options(g) {
+            assert!(opts.ends_with(",nsdelegate"), "{at}: {opts}");
+            assert!(opts.starts_with("rw"), "{at}: {opts}");
+        }
+        for bad in ["nsdelegate=1", "bogus", "memory_localevents,size=1"] {
+            assert_eq!(mount(g, "/tmp/cg", 0, bad), EINVAL, "{bad}");
+        }
+        assert_eq!(mount(g, CG, MS_REMOUNT, "favordynmods,pids_localevents"), 0);
+        let all = cgroup2_options(g);
+        assert_eq!(all.len(), 2);
+        for (at, opts) in all {
+            assert!(
+                opts.ends_with(",favordynmods,pids_localevents"),
+                "{at}: {opts}"
+            );
+        }
+        // A mount that names none clears them.
+        assert_eq!(mount(g, "/tmp/cg", 0, ""), 0);
+        for (at, opts) in cgroup2_options(g) {
+            assert!(!opts.contains("favordynmods"), "{at}: {opts}");
+        }
         g.exit(0);
     });
 }

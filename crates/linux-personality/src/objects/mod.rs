@@ -149,6 +149,22 @@ impl Kernel {
                 ctl: Some(crate::procfs::Ctl::Kmsg),
                 ..
             } => (self.proc_kmsg_events(), self.kmsg.next),
+            // A pressure file: readable and writable; with no trigger written, `POLLERR` and
+            // `POLLPRI` too, as Linux says of one; a trigger never fires, nothing here stalls.
+            FileKind::Proc {
+                ctl: Some(crate::procfs::Ctl::Pressure { trigger }),
+                ..
+            } => {
+                let ev = EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM;
+                (
+                    if *trigger {
+                        ev
+                    } else {
+                        ev | EPOLLERR | EPOLLPRI
+                    },
+                    0,
+                )
+            }
             // A cgroup interface file: kernfs's mask, and `POLLPRI` for an event not read past.
             FileKind::Proc {
                 ctl: Some(c @ crate::procfs::Ctl::Cgroup { .. }),

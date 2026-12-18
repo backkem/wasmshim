@@ -505,7 +505,8 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
 [`procfs.rs`](../../crates/linux-personality/src/procfs.rs) generates files from live state when
 they are opened, and again at each read from a description's start: `cpuinfo`, `meminfo`, `stat`, `uptime`, `version`, `loadavg`, `filesystems`,
 `cmdline` and `bootconfig` (the configuration's `cmdline` and `bootconfig`, as a boot loader gives
-them; empty unless set), `mounts`, `sys/fs/mount-max`, `sys/kernel/*`, `sys/vm/*`, and per process
+them; empty unless set), `mounts`, `cgroups` ([cgroup.md](cgroup.md#in-the-personality)),
+`pressure/{cpu,io,memory}` (below), `sys/fs/mount-max`, `sys/kernel/*`, `sys/vm/*`, and per process
 `cgroup`, `cmdline`, `comm`, `environ`, `auxv`, `maps`, `mounts`, `mountinfo`, `stat`, `statm`,
 `status`, `limits`, `oom_score_adj`, `exe`, `cwd`, `root`, `fd/`, `task/`; and `net/dev`,
 `net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`; the counters
@@ -534,8 +535,9 @@ write, 0700 both, none for `O_PATH`). Owners and modes are reported only
 A process's
 `mounts` and `mountinfo` report a change of the mount table (a mount, an unmount, a remount) to
 `poll` and `epoll` as Linux does (proc(5)): readable always, and `POLLPRI | POLLERR` once per
-description after each change; a call that waits for it wakes. Of /proc's files only those two are
-taken by `epoll` (the others are `EPERM`, as regular files are). That a remount counts as a change
+description after each change; a call that waits for it wakes. Of /proc's files only those two,
+`kmsg` and the pressure files (below) are taken by `epoll` (the others are `EPERM`, as regular
+files are). That a remount counts as a change
 is from general knowledge, not checked. `sys/kernel/random/boot_id` is a version 4 UUID made from
 the host's entropy at its first read and the same for the life of the machine (a checkpoint keeps
 it); `sys/kernel/random/uuid` is a new one at each read, wherever it starts (as Linux 6.12 was seen
@@ -551,6 +553,19 @@ The first three change nothing the machine does: no process is chosen when memor
 mappings take no random offset and no kernel address is shown; `dmesg_restrict` decides who reads
 the whole log, by `syslog(2)` and `/dev/kmsg` (above). The bounds of `mmap_rnd_bits`, the floor's start and `kptr_restrict`'s `EPERM` are
 from general knowledge, not checked.
+`pressure/cpu`, `pressure/io` and `pressure/memory` (pressure stall information,
+Documentation/accounting/psi.rst) read no stall: every average and total of their `some` and
+`full` lines is 0, as nothing here measures the time a task waits for a resource. Anyone may
+write a trigger to a description (mode 0666): of the first 32 bytes the last is dropped (Linux
+puts its NUL there, so a writer ends its line with a newline or a NUL), and what is left is
+`some` or `full`, a stall threshold and a window in microseconds, the window from 0.5 to 10 s,
+a whole number of 2 s for a writer without `CAP_SYS_RESOURCE`, the threshold above 0 and at most
+the window (`EINVAL` else); a second trigger on a description is `EBUSY`. A trigger is kept and
+never fires. A description without one reports `POLLPRI | POLLERR` to `poll` and `epoll`, as
+Linux does, and one with a trigger never does: a memory manager that waits on it waits for ever,
+as it would on a machine never short of memory. Linux asks the opener's `CAP_SYS_RESOURCE`, here
+the writer's; `irq` (with interrupt time accounting) and each cgroup's `*.pressure` are not here.
+The formats and bounds are from general knowledge, not checked.
 [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA
 node, transparent huge page settings; the devices are added to it from their table (below). With
 the `selinux` feature, selinuxfs (a generated type of its own, mounted at `/sys/fs/selinux`) and

@@ -192,6 +192,9 @@ fn an_erofs_image_mounts_from_a_loop_device() {
             .unwrap()
             .to_owned();
         assert!(line.contains(&format!(" - erofs {dev} ro")), "{line}");
+        // A file system on a device: listed without `nodev`.
+        let fs = read_file(g, "/proc/filesystems");
+        assert!(String::from_utf8_lossy(&fs).contains("\n\terofs\n"));
 
         // The device is in use while mounted.
         let ctl = g.open("/data/loop-control", O_RDWR);

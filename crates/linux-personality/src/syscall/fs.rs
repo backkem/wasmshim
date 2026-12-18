@@ -637,6 +637,14 @@ impl Kernel {
             FileKind::Proc { ctl: Some(ctl), .. } => {
                 drop(f);
                 self.ctl_write(tid, ctl, data)?;
+                // A pressure file's description keeps the trigger it was given.
+                if let FileKind::Proc {
+                    ctl: Some(crate::procfs::Ctl::Pressure { trigger }),
+                    ..
+                } = &mut file.borrow_mut().kind
+                {
+                    *trigger = true;
+                }
                 Ok(data.len())
             }
             FileKind::Proc { .. } | FileKind::ProcDir { .. } => Err(Errno::EACCES),

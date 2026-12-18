@@ -76,6 +76,8 @@ pub(crate) enum Ctl {
     Scheduler { n: u32 },
     /// Loop device `n`'s `queue/nr_requests`.
     NrRequests { n: u32 },
+    /// A file of `/proc/pressure`, open: whether a trigger was written to this description.
+    Pressure { trigger: bool },
 }
 
 impl Ctl {
@@ -94,6 +96,9 @@ impl Ctl {
             b"/proc/sys/kernel/kptr_restrict" => Some(Self::KptrRestrict),
             b"/proc/sys/kernel/dmesg_restrict" => Some(Self::DmesgRestrict),
             b"/proc/kmsg" => Some(Self::Kmsg),
+            b"/proc/pressure/cpu" | b"/proc/pressure/io" | b"/proc/pressure/memory" => {
+                Some(Self::Pressure { trigger: false })
+            }
             #[cfg(feature = "bpf")]
             k if crate::bpf::BpfCtl::of(k).is_some() => crate::bpf::BpfCtl::of(k).map(Self::Bpf),
             _ => {
@@ -141,6 +146,10 @@ impl Ctl {
             }
             Self::DmesgRestrict => 9u8.save(w),
             Self::Kmsg => 10u8.save(w),
+            Self::Pressure { trigger } => {
+                11u8.save(w);
+                trigger.save(w);
+            }
         }
     }
 
@@ -176,6 +185,9 @@ impl Ctl {
                 .ok_or_else(|| CkptError::new("a bad setting of bpf")),
             9 => Ok(Self::DmesgRestrict),
             10 => Ok(Self::Kmsg),
+            11 => Ok(Self::Pressure {
+                trigger: Ckpt::load(r)?,
+            }),
             _ => Err(CkptError::new("a bad setting")),
         }
     }
@@ -259,6 +271,77 @@ fn written_in(data: &[u8], range: std::ops::RangeInclusive<u32>) -> Result<u32, 
         .ok_or(Errno::EINVAL)
 }
 
+/// `/proc/cgroups`: the controllers built in, one line each after the header, with the
+/// hierarchy each is bound to, the groups of that hierarchy and whether it is enabled. `pids`,
+/// the one controller here, is bound to the unified hierarchy, which has no number (0), so
+/// its count is that hierarchy's groups, the root among them (Linux 6.18's format; gk).
+fn cgroups_text(groups: usize) -> String {
+    format!("#subsys_name\thierarchy\tnum_cgroups\tenabled\npids\t0\t{groups}\t1\n")
+}
+
+/// The files of `/proc/pressure` (PSI, Documentation/accounting/psi.rst): one a resource.
+/// Linux with interrupt time accounting has `irq` too; not here.
+const PRESSURE: [&str; 3] = ["cpu", "io", "memory"];
+
+/// What each of them reads: no stall, ever. Nothing here measures the time a task waits for a
+/// resource, so every average and total is 0, `full` as `some` (the system-wide `full` of
+/// `cpu` is 0 on Linux too).
+const PRESSURE_TEXT: &str = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
+                             full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+
+/// The least and most window of a pressure trigger, in microseconds (Linux 6.18's
+/// `psi_trigger_create`; gk).
+const PRESSURE_WINDOW: std::ops::RangeInclusive<u64> = 500_000..=10_000_000;
+
+/// The multiple of a trigger's window a writer without `CAP_SYS_RESOURCE` must give (the same;
+/// gk).
+const PRESSURE_UNPRIVILEGED_WINDOW: u64 = 2_000_000;
+
+/// Checks a trigger written to a pressure file, as Linux reads one: of the first 32 bytes, the
+/// last is dropped (Linux puts its NUL there, so a writer ends its line with a newline or a
+/// NUL), and what is left up to a NUL is `some` or `full`, a stall threshold and a window in
+/// microseconds: the window from 0.5 to 10 s, a whole number of 2 s for a writer that is not
+/// `privileged`, the threshold more than 0 and at most the window. Anything after them is
+/// ignored. `EINVAL` else (and for a number past `u64`). A trigger is kept and never fires:
+/// nothing here stalls.
+fn pressure_trigger(data: &[u8], privileged: bool) -> Result<(), Errno> {
+    let buf = data.get(..data.len().min(32)).unwrap_or_default();
+    let buf = buf.get(..buf.len().saturating_sub(1)).unwrap_or_default();
+    let buf = buf.split(|&b| b == 0).next().unwrap_or_default();
+    let mut rest = buf
+        .strip_prefix(b"some")
+        .or_else(|| buf.strip_prefix(b"full"))
+        .ok_or(Errno::EINVAL)?;
+    let mut number = || -> Result<u64, Errno> {
+        let start = rest
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let digits = rest
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let text = rest.get(start..start + digits).unwrap_or_default();
+        rest = rest.get(start + digits..).unwrap_or_default();
+        std::str::from_utf8(text)
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .ok_or(Errno::EINVAL)
+    };
+    let threshold = number()?;
+    let window = number()?;
+    if !PRESSURE_WINDOW.contains(&window)
+        || (!privileged && window % PRESSURE_UNPRIVILEGED_WINDOW != 0)
+        || threshold == 0
+        || threshold > window
+    {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
+}
+
 impl Kernel {
     /// A write of `data` by `tid` to `ctl`.
     pub(crate) fn ctl_write(&mut self, tid: Tid, ctl: Ctl, data: &[u8]) -> Result<(), Errno> {
@@ -293,6 +376,18 @@ impl Kernel {
             Ctl::Uevent { block, rdev } => self.uevent_write(block, rdev, data)?,
             Ctl::Scheduler { n } => self.scheduler_write(n, data)?,
             Ctl::NrRequests { n } => self.nr_requests_write(n, data)?,
+            // One trigger a description (`EBUSY` for a second); the writer's `CAP_SYS_RESOURCE`
+            // decides what window it may ask, where Linux asks the opener's.
+            Ctl::Pressure { trigger } => {
+                if trigger {
+                    return Err(Errno::EBUSY);
+                }
+                let privileged = self.capable(
+                    tid,
+                    wasmshim_linux_abi::consts::capability::CAP_SYS_RESOURCE,
+                );
+                pressure_trigger(data, privileged)?;
+            }
             #[cfg(feature = "bpf")]
             Ctl::Bpf(c) => self.bpf_ctl_write(tid, c, data)?,
         }
@@ -372,6 +467,8 @@ impl Kernel {
             // write). Modes are not enforced here, as for every file.
             Some(Ctl::Cgroup { .. }) => Ok(()),
             Some(Ctl::MmapRndBits | Ctl::Kmsg) if euid != 0 => Err(Errno::EACCES),
+            // Mode 0666: anyone may write a trigger (Linux 6.18; gk).
+            Some(Ctl::Pressure { .. }) => Ok(()),
             _ if acc == O_RDONLY => Ok(()),
             Some(
                 Ctl::MountMax
@@ -415,6 +512,10 @@ impl Kernel {
             },
             Some(Ctl::Kmsg) => Stat {
                 mode: mode::S_IFREG | 0o400,
+                ..st
+            },
+            Some(Ctl::Pressure { .. }) => Stat {
+                mode: mode::S_IFREG | 0o666,
                 ..st
             },
             #[cfg(feature = "bpf")]
@@ -893,12 +994,13 @@ impl Kernel {
                 let mut entries: Vec<(Vec<u8>, u8)> = ["self", "thread-self", "mounts"].iter().map(|n| (n.as_bytes().to_vec(), dtype::DT_LNK)).collect();
                 for n in [
                     "cpuinfo", "meminfo", "stat", "uptime", "version", "loadavg", "filesystems", "cmdline",
-                    "bootconfig", "kmsg",
+                    "bootconfig", "kmsg", "cgroups",
                 ] {
                     entries.push((n.as_bytes().to_vec(), dtype::DT_REG));
                 }
                 entries.push((b"sys".to_vec(), dtype::DT_DIR));
                 entries.push((b"net".to_vec(), dtype::DT_DIR));
+                entries.push((b"pressure".to_vec(), dtype::DT_DIR));
                 for pid in self.procs.keys() {
                     entries.push((pid.to_string().into_bytes(), dtype::DT_DIR));
                 }
@@ -924,6 +1026,9 @@ impl Kernel {
                 self.procs.len()
             )),
             ["uptime"] => file(format!("{}.{:02} 0.00\n", now_ns / 1_000_000_000, (now_ns / 10_000_000) % 100)),
+            ["cgroups"] => file(cgroups_text(self.cgroups.h.group_count())),
+            ["pressure"] => Ok(dir(&PRESSURE)),
+            ["pressure", r] if PRESSURE.contains(r) => file(PRESSURE_TEXT.to_owned()),
             ["cmdline"] => file(format!("{}\n", self.cfg.cmdline)),
             ["bootconfig"] => file(bootconfig_text(&self.cfg.bootconfig)),
             ["version"] => file(format!("Linux version {} ({}) {}\n", self.cfg.kernel_release, self.cfg.kernel_builder, self.cfg.kernel_version)),
@@ -939,6 +1044,9 @@ impl Kernel {
                 }
                 if cfg!(feature = "bpf") {
                     s.push_str("nodev\tbpf\n");
+                }
+                if cfg!(feature = "erofs") {
+                    s.push_str("\terofs\n");
                 }
                 file(s)
             }

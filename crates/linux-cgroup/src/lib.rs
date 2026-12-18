@@ -380,6 +380,11 @@ impl Hierarchy {
         self.groups.get(&g).ok_or(Errno::ENOENT)
     }
 
+    /// How many groups there are, the root among them.
+    pub fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
     /// Whether `g` is a group of the hierarchy.
     pub fn exists(&self, g: GroupId) -> bool {
         self.groups.contains_key(&g)

@@ -186,12 +186,25 @@ fn parse_options(opts: &mut SbOpts, data: &[u8], fresh: bool) -> Result<(), Errn
             }
             // Whether it shows the statistics is fixed when it is made.
             (SbOpts::Binderfs { stats, .. }, b"stats", Some(b"global")) if fresh => *stats = true,
+            // cgroup2's own options, each a word alone.
+            (SbOpts::Cgroup2 { flags }, key, None) if cgroup2_bit(key) != 0 => {
+                *flags |= cgroup2_bit(key);
+            }
             // gk: bpf takes `mode` (octal, its permission bits) and nothing else in 6.6.
             (SbOpts::Bpf { mode }, b"mode", Some(v)) => *mode = (number(v, 8)? & 0o7777) as u32,
             _ => return Err(Errno::EINVAL),
         }
     }
     Ok(())
+}
+
+/// The bit of cgroup2's option `key` in [`SbOpts::Cgroup2`]'s flags, 0 for a word not one of
+/// them.
+fn cgroup2_bit(key: &[u8]) -> u8 {
+    crate::vfs::mounts::CGROUP2_OPTIONS
+        .iter()
+        .position(|o| o.as_bytes() == key)
+        .map_or(0, |i| 1 << i)
 }
 
 /// Where a new mount goes.
@@ -453,6 +466,7 @@ impl Kernel {
                 stats: false,
             },
             FsKind::Bpf => SbOpts::Bpf { mode: 0o777 },
+            FsKind::Cgroup2 => SbOpts::Cgroup2 { flags: 0 },
             _ => SbOpts::None,
         };
         // A shared instance (sysfs, devpts, selinuxfs, cgroup2) takes no options from a second mount.
@@ -467,6 +481,14 @@ impl Kernel {
             _ => None,
         };
         parse_options(&mut opts, &data, shared.is_none())?;
+        // cgroup2's options are its one hierarchy's: each mount sets them to the ones it names, as
+        // Linux sets its unified hierarchy's from a mount in the first cgroup namespace (the one
+        // here; gk).
+        if let (Some((sb, _)), SbOpts::Cgroup2 { .. }) = (shared, &opts)
+            && let Some(s) = self.vfs.mounts.sb_mut(sb)
+        {
+            s.opts = opts.clone();
+        }
         let (sb, root) = match shared {
             Some(found) => found,
             None => {
@@ -682,6 +704,10 @@ impl Kernel {
                 return Err(Errno::EBUSY);
             }
             let mut opts = sb.opts.clone();
+            // A remount of cgroup2 sets its options to the ones it names, as a mount does.
+            if let SbOpts::Cgroup2 { flags } = &mut opts {
+                *flags = 0;
+            }
             parse_options(&mut opts, data, false)?;
             if let SbOpts::Tmpfs {
                 size, nr_inodes, ..
