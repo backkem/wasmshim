@@ -1041,10 +1041,11 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             .reattach_network()
             .map_err(|e| format!("--restore: {}", e.0))?;
     }
-    // `--console-loglevel`: the kernel log's console, on standard error.
-    kernel
-        .borrow_mut()
-        .set_console_loglevel(opts.console_loglevel);
+    // `--console-loglevel`: the kernel log's console, on standard error (0 on a boot without it;
+    // a restored machine keeps its own unless it is given).
+    if let Some(level) = opts.console_loglevel.or((!is_restored).then_some(0)) {
+        kernel.borrow_mut().set_console_loglevel(level);
+    }
     // With `--console`, stdio is a terminal; its input is a raw byte stream read from
     // wasi:cli/stdin by a pump task, or typed by the embedder ([`Stdio::typed`]).
     let console = opts.console.map(|(cols, rows)| {

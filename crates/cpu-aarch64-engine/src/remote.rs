@@ -418,15 +418,19 @@ impl Engine {
                 let r = self.mem(at(0)).make_table_leaves(&at_list);
                 self.values.push(map_error_code(r));
             }
-            service::SHARED_WRITE_PAGES => {
+            service::SHARED_WRITE_PAGES | service::SHARED_WRITE_UNCOUNTED => {
                 let input = core::mem::take(&mut self.input);
                 let records = input.get(..input_len).unwrap_or_default();
+                let counted = svc == service::SHARED_WRITE_PAGES;
                 let ok = self.shared(at(0)).is_some_and(|o| {
                     records.chunks(8 + PAGE_SIZE as usize).all(|r| {
                         match r.split_first_chunk::<8>() {
-                            Some((offset, page)) => {
+                            Some((offset, page)) if counted => {
                                 o.write(u64::from_le_bytes(*offset), page).is_ok()
                             }
+                            Some((offset, page)) => o
+                                .write_uncounted(&[(u64::from_le_bytes(*offset), page)])
+                                .is_ok(),
                             None => false,
                         }
                     })

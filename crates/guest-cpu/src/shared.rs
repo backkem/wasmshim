@@ -406,6 +406,29 @@ impl SharedMemory for SharedPages {
         self.frames.borrow().contains_key(&index) && !self.read_only.borrow().contains(&index)
     }
 
+    fn write_uncounted(&self, pages: &[(u64, &[u8])]) -> Result<(), PageSourceError> {
+        for &(offset, data) in pages {
+            if !offset.is_multiple_of(PAGE_SIZE) || data.len() != PAGE {
+                return Err(PageSourceError);
+            }
+            let index = offset / PAGE_SIZE;
+            let mut frames = self.frames.borrow_mut();
+            match frames.get(&index) {
+                Some(frame) => frame.borrow_mut().copy_from_slice(data),
+                None => {
+                    let mut page = [0u8; PAGE];
+                    page.copy_from_slice(data);
+                    frames.insert(index, Box::new(RefCell::new(page)));
+                    self.read_only.borrow_mut().insert(index);
+                }
+            }
+            drop(frames);
+            self.stored(index);
+            self.mark(index);
+        }
+        Ok(())
+    }
+
     fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
         self
     }

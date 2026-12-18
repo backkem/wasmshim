@@ -295,6 +295,10 @@ pub mod service {
     /// `(cpu)`: the CPU gives back its share of decoded code ([`wasmshim_cpu::GuestCpu::trim`]),
     /// which changes nothing the guest sees.
     pub const TRIM: u32 = 51;
+    /// `(id) -> status`, input as [`SHARED_WRITE_PAGES`]: the pages written as pages held to be
+    /// read, which do not count until written (`SharedMemory::write_uncounted`); status 0: all
+    /// written.
+    pub const SHARED_WRITE_UNCOUNTED: u32 = 52;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
@@ -1779,10 +1783,10 @@ impl<L: Link> Drop for RemoteShared<L> {
     }
 }
 
-impl<L: Link + 'static> SharedMemory for RemoteShared<L> {
-    /// A MiB of pages a call ([`service::SHARED_WRITE_PAGES`]): a restore's pages in a few calls
-    /// rather than one each.
-    fn write_pages(&self, pages: &[(u64, &[u8])]) -> Result<(), PageSourceError> {
+impl<L: Link + 'static> RemoteShared<L> {
+    /// A MiB of pages a call to `service` ([`service::SHARED_WRITE_PAGES`] or
+    /// [`service::SHARED_WRITE_UNCOUNTED`]): a restore's pages in a few calls rather than one each.
+    fn send_pages(&self, service: u32, pages: &[(u64, &[u8])]) -> Result<(), PageSourceError> {
         const CHUNK: usize = 256;
         let mut input = Vec::new();
         for chunk in pages.chunks(CHUNK) {
@@ -1795,17 +1799,22 @@ impl<L: Link + 'static> SharedMemory for RemoteShared<L> {
                 input.extend_from_slice(bytes);
             }
             self.remote
-                .call(
-                    service::SHARED_WRITE_PAGES,
-                    &[self.id],
-                    &input,
-                    |r| match r.values.first() {
-                        Some(0) => Ok(()),
-                        _ => Err(PageSourceError),
-                    },
-                )?;
+                .call(service, &[self.id], &input, |r| match r.values.first() {
+                    Some(0) => Ok(()),
+                    _ => Err(PageSourceError),
+                })?;
         }
         Ok(())
+    }
+}
+
+impl<L: Link + 'static> SharedMemory for RemoteShared<L> {
+    fn write_pages(&self, pages: &[(u64, &[u8])]) -> Result<(), PageSourceError> {
+        self.send_pages(service::SHARED_WRITE_PAGES, pages)
+    }
+
+    fn write_uncounted(&self, pages: &[(u64, &[u8])]) -> Result<(), PageSourceError> {
+        self.send_pages(service::SHARED_WRITE_UNCOUNTED, pages)
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), PageSourceError> {
