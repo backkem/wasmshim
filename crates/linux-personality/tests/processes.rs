@@ -313,6 +313,60 @@ fn a_thread_names_itself_and_not_the_process() {
     });
 }
 
+/// A thread names another of its process by writing its `comm` (proc(5)): the first 15 bytes, a newline kept, an
+/// empty write emptying it; the first thread's name is the process's. Another process's threads
+/// are `EINVAL`, its own user's or not, and a process that is not dumpable has its files root's.
+/// Each answer as Linux 6.12 gave it.
+#[test]
+fn a_thread_names_another_through_its_comm() {
+    fn write(g: &mut Guest, path: &str, data: &[u8]) -> i64 {
+        let fd = g.openat(-100, path, O_WRONLY, 0);
+        if fd < 0 {
+            return fd;
+        }
+        let buf = g.put(data);
+        let r = g.write(fd, buf, data.len() as u64);
+        g.close(fd);
+        r
+    }
+    run(|g| {
+        let me = g.syscall(Sysno::getpid, &[]);
+        let (_, go_rd, go_wr) = g.pipe2(0);
+        let tid = g.spawn_thread(move |t| {
+            t.read_vec(go_rd, 1);
+        });
+        let task = format!("/proc/self/task/{tid}/comm");
+        let before = text(g, "/proc/self/comm");
+        assert_eq!(write(g, &task, b"reaper1"), 7);
+        assert_eq!(text(g, &task), "reaper1\n");
+        assert_eq!(text(g, "/proc/self/comm"), before);
+        assert_eq!(write(g, &task, b"abcdefghijklmnopqrstuvwxyz"), 26);
+        assert_eq!(text(g, &task), "abcdefghijklmno\n");
+        assert_eq!(write(g, &task, b"name\n"), 5);
+        assert_eq!(text(g, &task), "name\n\n");
+        assert_eq!(write(g, &task, b""), 0);
+        assert_eq!(text(g, &task), "\n");
+        assert_eq!(
+            write(g, &format!("/proc/{me}/task/{me}/comm"), b"mainname"),
+            8
+        );
+        assert_eq!(text(g, "/proc/self/comm"), "mainname\n");
+        let child = g.fork(move |c| {
+            assert_eq!(write(c, &format!("/proc/{me}/comm"), b"x"), -EINVAL);
+            assert_eq!(
+                write(c, &format!("/proc/{me}/task/{tid}/comm"), b"x"),
+                -EINVAL
+            );
+            assert_eq!(c.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+            assert_eq!(write(c, "/proc/self/comm", b"x"), -EACCES);
+            c.exit(0);
+        });
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        assert_eq!(text(g, "/proc/self/comm"), "mainname\n");
+        g.write_all(go_wr, b"x");
+    });
+}
+
 #[test]
 fn startstack_lies_in_the_stack_mapping_after_its_guard_is_split_off() {
     run(|g| {

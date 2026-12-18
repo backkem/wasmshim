@@ -92,7 +92,8 @@ fn kptr_restrict_is_kept_within_its_bounds() {
 /// `oom_score_adj` is from -1000 to 1000 (`EINVAL` else) and the same under each thread's
 /// directory. Without `CAP_SYS_RESOURCE` a process may not set it below the last value a
 /// writer holding it set (`EACCES`), and may raise it and lower it again to there. `fork`
-/// keeps the value and that floor. Another user's process's file is not opened to write.
+/// keeps the value and that floor. Another user's process's file is not opened to write, nor its
+/// own once it is no longer dumpable.
 #[test]
 fn oom_score_adj_has_a_range_and_a_floor() {
     run(|g| {
@@ -120,11 +121,71 @@ fn oom_score_adj_has_a_range_and_a_floor() {
             assert_eq!(write(c, &theirs, "200\n"), 4);
             assert_eq!(c.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
             assert_eq!(c.openat(-100, &theirs, O_WRONLY, 0), -EACCES);
-            assert_eq!(write(c, "/proc/self/oom_score_adj", "500\n"), 4);
+            // No longer dumpable, its own file is root's (Linux 6.12 seen).
+            assert_eq!(write(c, "/proc/self/oom_score_adj", "500\n"), -EACCES);
             c.exit(0);
         });
         assert_eq!(g.wait4(child, 0), (child, 0));
         assert_eq!(read(g, "/proc/self/oom_score_adj"), Ok("200\n".to_owned()));
+        g.exit(0);
+    });
+}
+
+/// Sets the caller's effective capabilities to exactly `caps`, its permitted set kept.
+fn effective(g: &mut Guest, caps: &[u32]) {
+    let mut h = [0u8; 8];
+    h[..4].copy_from_slice(&V3.to_le_bytes());
+    let hdr = g.put(&h);
+    let data = g.alloc(24);
+    assert_eq!(g.syscall(Sysno::capget, &[hdr, data]), 0);
+    let mut d: Vec<u32> = (0..6).map(|i| g.u32_at(data + 4 * i)).collect();
+    d[0] = 0;
+    d[3] = 0;
+    for &c in caps {
+        d[3 * (c as usize / 32)] |= 1 << (c % 32);
+    }
+    let bytes: Vec<u8> = d.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let data = g.put(&bytes);
+    let hdr = g.put(&h);
+    assert_eq!(g.syscall(Sysno::capset, &[hdr, data]), 0);
+}
+
+/// A process of another user that kept its capabilities writes root's process's
+/// `oom_score_adj` with `CAP_DAC_OVERRIDE` effective, as a memory manager does, and with neither
+/// `CAP_DAC_READ_SEARCH` nor `CAP_FOWNER`; lowering it below its floor also asks
+/// `CAP_SYS_RESOURCE`. `CAP_DAC_OVERRIDE` opens no setting of `/proc/sys`, which stays root's.
+/// Each answer as Linux 6.12 gave it.
+#[test]
+fn another_users_oom_score_adj_is_written_with_dac_override() {
+    const CAP_DAC_OVERRIDE: u32 = 1;
+    const CAP_DAC_READ_SEARCH: u32 = 2;
+    const CAP_FOWNER: u32 = 3;
+    const PR_SET_KEEPCAPS: u64 = 8;
+    run(|g| {
+        let parent = g.syscall(Sysno::getpid, &[]);
+        let child = g.fork(move |c| {
+            let theirs = format!("/proc/{parent}/oom_score_adj");
+            assert_eq!(c.syscall(Sysno::prctl, &[PR_SET_KEEPCAPS, 1]), 0);
+            assert_eq!(c.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+            for caps in [&[][..], &[CAP_DAC_READ_SEARCH], &[CAP_FOWNER]] {
+                effective(c, caps);
+                assert_eq!(c.openat(-100, &theirs, O_WRONLY, 0), -EACCES, "{caps:?}");
+            }
+            effective(c, &[CAP_DAC_OVERRIDE]);
+            assert_eq!(write(c, &theirs, "300\n"), 4);
+            assert_eq!(write(c, &theirs, "-100\n"), -EACCES);
+            assert_eq!(write(c, "/proc/self/oom_score_adj", "400\n"), 4);
+            assert_eq!(read(c, "/proc/sys/vm/mmap_rnd_bits"), Err(-EACCES));
+            assert_eq!(
+                c.openat(-100, "/proc/sys/kernel/kptr_restrict", O_WRONLY, 0),
+                -EACCES
+            );
+            effective(c, &[CAP_DAC_OVERRIDE, CAP_SYS_RESOURCE]);
+            assert_eq!(write(c, &theirs, "-100\n"), 5);
+            c.exit(0);
+        });
+        assert_eq!(g.wait4(child, 0), (child, 0));
+        assert_eq!(read(g, "/proc/self/oom_score_adj"), Ok("-100\n".to_owned()));
         g.exit(0);
     });
 }

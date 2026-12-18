@@ -77,7 +77,7 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   `CAP_SYS_PTRACE`), and its own non-dumpable `environ`, `auxv` and `mem` only as root, by their
   owner and mode: here every process reads every other's. The owners and modes are Linux's and
   reported ([personality.md](design/personality.md#proc-and-sys)); like every file's they are not
-  enforced. So is proc's `hidepid`: recorded and shown in `mountinfo`, it hides nothing.
+  enforced, but for a write to `oom_score_adj` and `comm`. So is proc's `hidepid`: recorded and shown in `mountinfo`, it hides nothing.
 - **A zombie has no `/proc/<pid>`:** a process that exited and was not waited for is `ENOENT`
   there and not listed, where Linux keeps its directory (its effective user's, the entries in it
   root's) until it is reaped.

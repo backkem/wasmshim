@@ -201,6 +201,17 @@ impl Kernel {
         }
     }
 
+    /// Names thread `tid` (`PR_SET_NAME`, a write to its `comm`): the process goes by its first
+    /// thread's name (`/proc/<pid>/comm`).
+    pub(crate) fn set_thread_name(&mut self, tid: Tid, name: &[u8]) {
+        if let Some(t) = self.core.tasks.get_mut(&tid) {
+            t.name = name.to_vec();
+        }
+        if let Some(p) = self.procs.get_mut(&tid) {
+            p.comm = name.to_vec();
+        }
+    }
+
     /// Releases a thread blocked in `vfork` with the child's pid.
     pub(crate) fn finish_vfork(&mut self, parent: Tid, child: Pid) {
         if let Some(t) = self.core.tasks.get_mut(&parent)

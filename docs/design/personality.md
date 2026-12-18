@@ -654,10 +654,16 @@ to). A machine that opens neither draws no
 entropy for them, so its runs are those it had before they existed. Four settings are kept as
 written and read back, each refused (`EINVAL`) outside its bounds, and a checkpoint keeps them: a
 process's `oom_score_adj` (proc(5): -1000 to 1000; below the last value a writer holding
-`CAP_SYS_RESOURCE` set only with it, `EACCES`; `fork` keeps both; writable by root and the process's
-owner), `sys/vm/mmap_rnd_bits` (arm64's bounds with 4 KiB pages and 48-bit addresses, 18 to 33, the
+`CAP_SYS_RESOURCE` set only with it, `EACCES`; `fork` keeps both; opened to write by its owner as reported above, root's while the process
+is not dumpable, or by a writer holding `CAP_DAC_OVERRIDE`, as a memory manager running as its
+own user sets others'; `CAP_DAC_READ_SEARCH` and `CAP_FOWNER` do not, seen on Linux 6.12), `sys/vm/mmap_rnd_bits` (arm64's bounds with 4 KiB pages and 48-bit addresses, 18 to 33, the
 least at boot; root's only), `sys/kernel/kptr_restrict` (0 to 2, a writer without `CAP_SYS_ADMIN`
 `EPERM`) and `sys/kernel/dmesg_restrict` (0 or 1, 0 at boot, the same `EPERM`, seen on Linux 6.18).
+The settings of `/proc/sys` are root's to open whatever the opener's capabilities (Linux 6.12 was
+seen to refuse `CAP_DAC_OVERRIDE` both). A thread's `comm` (`/proc/<pid>/comm` for the first
+thread, `task/<tid>/comm` for each) is written by its owner as `oom_score_adj` is, and only by a
+thread of the same process (another process's, `EINVAL`): the first 15 bytes become its name, a
+newline kept, an empty write empties it (proc(5); the rest seen on Linux 6.12).
 The first three change nothing the machine does: no process is chosen when memory runs out,
 mappings take no random offset and no kernel address is shown; `dmesg_restrict` decides who reads
 the whole log, by `syslog(2)` and `/dev/kmsg` (above). The bounds of `mmap_rnd_bits`, the floor's start and `kptr_restrict`'s `EPERM` are

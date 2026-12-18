@@ -63,6 +63,11 @@ pub(crate) enum Ctl {
         /// The process.
         pid: Pid,
     },
+    /// `/proc/<pid>/comm` (the process's first thread) or `/proc/<pid>/task/<tid>/comm`.
+    Comm {
+        /// The thread.
+        tid: Tid,
+    },
     /// An interface file of a cgroup, open: its group and file, and how many of the file's
     /// events it had seen at its last read.
     Cgroup {
@@ -119,6 +124,8 @@ impl Ctl {
                     [pid, b"oom_score_adj"] | [pid, b"task", _, b"oom_score_adj"] => {
                         Some(Self::OomScoreAdj { pid: decimal(pid)? })
                     }
+                    [pid, b"comm"] => Some(Self::Comm { tid: decimal(pid)? }),
+                    [_, b"task", tid, b"comm"] => Some(Self::Comm { tid: decimal(tid)? }),
                     _ => None,
                 }
             }
@@ -168,6 +175,10 @@ impl Ctl {
                 memory.save(w);
                 trigger.map(|t| (t.full, t.threshold, t.window)).save(w);
             }
+            Self::Comm { tid } => {
+                13u8.save(w);
+                tid.save(w);
+            }
         }
     }
 
@@ -203,6 +214,9 @@ impl Ctl {
             8 => crate::bpf::BpfCtl::from_code(u8::load(r)?)
                 .map(Self::Bpf)
                 .ok_or_else(|| CkptError::new("a bad setting of bpf")),
+            13 => Ok(Self::Comm {
+                tid: Ckpt::load(r)?,
+            }),
             9 => Ok(Self::DmesgRestrict),
             10 => Ok(Self::Kmsg),
             11 => {
@@ -410,6 +424,7 @@ impl Kernel {
             // proc has no write for it (Linux 6.18: `EIO`).
             Ctl::Kmsg => return Err(Errno::EIO),
             Ctl::OomScoreAdj { pid } => self.oom_score_adj_write(tid, pid, data)?,
+            Ctl::Comm { tid: of } => self.comm_write(tid, of, data)?,
             Ctl::Uevent { block, rdev } => self.uevent_write(block, rdev, data)?,
             #[cfg(feature = "evdev")]
             Ctl::InputUevent { n } => self.input_uevent_write(n, data)?,
@@ -482,6 +497,42 @@ impl Kernel {
         Ok(())
     }
 
+    /// A write of `data` by `tid` to thread `of`'s `comm`: a thread of the writer's own process
+    /// takes the first 15 bytes as its name, a newline included, and an empty write empties it;
+    /// another process's thread is `EINVAL` (proc(5): a thread names any thread of its group
+    /// this way; the rest Linux 6.12 seen).
+    fn comm_write(&mut self, tid: Tid, of: Tid, data: &[u8]) -> Result<(), Errno> {
+        if self.pid_of(of) != self.pid_of(tid) {
+            return Err(Errno::EINVAL);
+        }
+        self.set_thread_name(of, &data[..data.len().min(15)]);
+        Ok(())
+    }
+
+    /// The owner of process `pid`'s files under `/proc/<pid>` (but its directories of mode
+    /// 0555): its effective user while it is dumpable, root while it is not.
+    pub(crate) fn pid_file_owner(&self, pid: Pid) -> Option<(u32, u32)> {
+        let p = self.procs.get(&pid)?;
+        Some(if p.dumpable {
+            (p.creds.euid, p.creds.egid)
+        } else {
+            (0, 0)
+        })
+    }
+
+    /// Whether `tid` may open a file of mode 0644 in process `pid`'s directory to write: its
+    /// file system user owns it ([`Kernel::pid_file_owner`]), or it holds `CAP_DAC_OVERRIDE`
+    /// (capabilities(7)). `CAP_DAC_READ_SEARCH` and `CAP_FOWNER` do not do (Linux 6.12 seen).
+    fn may_write_pid_file(&self, tid: Tid, pid: Pid) -> bool {
+        let Some((owner, _)) = self.pid_file_owner(pid) else {
+            return false;
+        };
+        self.creds(tid).fsuid == owner
+            || self
+                .thread_caps(tid)
+                .has(wasmshim_linux_abi::consts::capability::CAP_DAC_OVERRIDE)
+    }
+
     /// What generated file `key` is, if its writes change the kernel.
     pub(crate) fn ctl_of(&self, key: &[u8]) -> Option<Ctl> {
         match self.cgroup_node(key) {
@@ -495,8 +546,11 @@ impl Kernel {
     /// Whether `tid` may open generated file `ctl` with access `acc` (`O_ACCMODE`): any file
     /// for reading but `mmap_rnd_bits` (root's only, mode 0600), a setting, a device's `uevent`
     /// or a loop device's queue setting for writing as root (each mode 0644),
-    /// a process's `oom_score_adj` for writing as root or as its owner (its effective user), a
-    /// cgroup interface file for either. `EACCES` else.
+    /// a process's `oom_score_adj` or a thread's `comm` for writing as its owner or with
+    /// `CAP_DAC_OVERRIDE` ([`Kernel::pid_file_owner`]), a cgroup interface file for either.
+    /// `EACCES` else. A setting of `/proc/sys` is root's whatever the writer's capabilities
+    /// (Linux 6.12 seen: `CAP_DAC_OVERRIDE` neither reads `mmap_rnd_bits` nor writes
+    /// `kptr_restrict`); the `/sys` files keep root's check (not seen with a capability).
     pub(crate) fn ctl_may_open(&self, tid: Tid, ctl: Option<Ctl>, acc: u64) -> Result<(), Errno> {
         use wasmshim_linux_abi::consts::open::O_RDONLY;
         let euid = self.creds(tid).euid;
@@ -523,11 +577,8 @@ impl Kernel {
             Some(Ctl::Bpf(_)) if euid == 0 => Ok(()),
             #[cfg(feature = "evdev")]
             Some(Ctl::InputUevent { .. }) if euid == 0 => Ok(()),
-            Some(Ctl::OomScoreAdj { pid })
-                if euid == 0 || self.procs.get(&pid).is_some_and(|p| p.creds.euid == euid) =>
-            {
-                Ok(())
-            }
+            Some(Ctl::OomScoreAdj { pid }) if self.may_write_pid_file(tid, pid) => Ok(()),
+            Some(Ctl::Comm { tid: of }) if self.may_write_pid_file(tid, self.pid_of(of)) => Ok(()),
             _ => Err(Errno::EACCES),
         }
     }
@@ -540,6 +591,7 @@ impl Kernel {
                 | Ctl::KptrRestrict
                 | Ctl::DmesgRestrict
                 | Ctl::OomScoreAdj { .. }
+                | Ctl::Comm { .. }
                 | Ctl::Uevent { .. }
                 | Ctl::Scheduler { .. }
                 | Ctl::NrRequests { .. },
@@ -593,7 +645,8 @@ impl Kernel {
         if *proc != b"proc" {
             return st;
         }
-        let Some(p) = decimal::<Pid>(pid).and_then(|pid| self.procs.get(&pid)) else {
+        let Some((pid, p)) = decimal::<Pid>(pid).and_then(|pid| Some((pid, self.procs.get(&pid)?)))
+        else {
             return st;
         };
         let rest = match rest {
@@ -649,10 +702,10 @@ impl Kernel {
                 _ => 0o444,
             }
         };
-        let (uid, gid) = if (kind == mode::S_IFDIR && bits == 0o555) || p.dumpable {
+        let (uid, gid) = if kind == mode::S_IFDIR && bits == 0o555 {
             (p.creds.euid, p.creds.egid)
         } else {
-            (0, 0)
+            self.pid_file_owner(pid).unwrap_or((0, 0))
         };
         Stat {
             mode: kind | bits,

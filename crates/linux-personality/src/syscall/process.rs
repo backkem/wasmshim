@@ -134,7 +134,6 @@ impl Kernel {
     }
 
     pub(super) fn sys_prctl(&mut self, tid: Tid, option: u64, args: [u64; 4]) -> SysResult {
-        let pid = self.pid_of(tid);
         let arg = args[0];
         match option {
             prctl::PR_SET_TAGGED_ADDR_CTRL => {
@@ -165,16 +164,7 @@ impl Kernel {
                     arg,
                     4096,
                 )?;
-                let name = name[..name.len().min(15)].to_vec();
-                if let Some(t) = self.core.tasks.get_mut(&tid) {
-                    t.name.clone_from(&name);
-                }
-                // The process goes by its first thread's name (`/proc/<pid>/comm`).
-                if tid == pid
-                    && let Some(p) = self.procs.get_mut(&pid)
-                {
-                    p.comm = name;
-                }
+                self.set_thread_name(tid, &name[..name.len().min(15)]);
                 Ok(0)
             }
             prctl::PR_GET_NAME => {
