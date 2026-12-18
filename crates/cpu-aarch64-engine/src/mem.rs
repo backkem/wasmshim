@@ -1271,7 +1271,8 @@ impl GuestMemory for EngineMem {
 
     fn set_frame(&mut self, addr: u64, frame: &dyn core::any::Any) -> Result<(), MapError> {
         let r = self.mem.set_frame(addr, frame);
-        self.invalidate(addr, PAGE_SIZE, false);
+        // The page is another host page now, maybe shared: no entry may reach the old one.
+        self.invalidate(addr, PAGE_SIZE, true);
         r
     }
 

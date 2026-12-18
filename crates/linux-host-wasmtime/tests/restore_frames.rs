@@ -159,3 +159,24 @@ fn a_named_frame_is_the_page_the_engine_holds_under_its_name() {
     );
     assert_eq!(r.clean_pages(), 1);
 }
+
+/// A page given a frame after the guest stored to it: the guest's next store goes to the page
+/// the frame made, as the interpreter's does, never to the page it replaced. Both tiers.
+#[test]
+fn a_store_after_a_frame_goes_to_the_frame() {
+    for tier in [Tier::Aot, Tier::Jit] {
+        let mut t = Pair::new(tier);
+        t.map(MEM_CODE, Perms::RX, &page_m());
+        t.map(MEM_DATA, Perms::RW, &[0; 4096]);
+        t.set_x(3, MEM_DATA);
+        for v in 1..4 {
+            t.set_x(2, v);
+            t.syscall(MEM_CODE);
+        }
+        t.set_frame(MEM_DATA, [0x11; 4096]);
+        t.set_x(2, 0x66);
+        t.syscall(MEM_CODE);
+        t.same_page(MEM_DATA);
+        assert_eq!(t.read(MEM_DATA + 8, 1), [0x66], "{tier:?}");
+    }
+}

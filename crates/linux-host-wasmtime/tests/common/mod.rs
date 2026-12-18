@@ -706,6 +706,15 @@ impl Pair {
         self.view = view.to_vec();
     }
 
+    /// Gives the page at `addr` of both a frame of `bytes`, as a restore does.
+    pub fn set_frame(&mut self, addr: u64, bytes: [u8; PAGE]) {
+        let page = std::rc::Rc::new(bytes);
+        let frame = wasmshim_cpu::new_frame(page.clone());
+        self.imem.set_frame(addr, &*frame).unwrap();
+        let frame = self.remote.new_frame(page, None);
+        self.emem.set_frame(addr, &*frame).unwrap();
+    }
+
     /// Both have the same bytes in the page at `addr` (read without a watch view).
     pub fn same_page(&self, addr: u64) {
         let (mut a, mut b) = (vec![0; PAGE], vec![0; PAGE]);
