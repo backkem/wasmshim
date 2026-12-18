@@ -109,6 +109,23 @@ thread_local! {
     > = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
+/// The disk of a restore at `o.device`, made as a reader to come if this restore has none
+/// there yet ([`RESTORED_DISKS`]): a page-cache object made from a disk's file is restored
+/// before the filesystem that names the disk. Fails if the device has another disk.
+pub(crate) fn pending_disk(o: super::disk::Origin) -> Result<super::disk::Disk, CkptError> {
+    RESTORED_DISKS.with(|m| {
+        let mut m = m.borrow_mut();
+        let (disk, _) = m
+            .entry(o.device)
+            .or_insert_with(|| super::disk::Disk::pending(o));
+        if disk.origin() == o {
+            Ok(disk.clone())
+        } else {
+            Err(CkptError::new("one loop device's disk saved twice"))
+        }
+    })
+}
+
 /// A file's data. A page-cache object (`FileData::Pages`: a file mapped shared, a memfd) is
 /// named by its id; the kernel's checkpoint saves the objects ahead of the filesystem.
 fn save_data(d: &FileData, w: &mut Writer) -> Result<(), CkptError> {
@@ -402,20 +419,26 @@ impl Ckpt for super::disk::Origin {
 
 impl Vfs {
     /// The disks its files are read from (file systems mounted from loop devices, and gone
-    /// ones whose files are still held), by loop device. Fails if one device has had two (a
-    /// checkpoint names a disk by its device).
+    /// ones whose files are still held) and those page-cache objects were made from, by loop
+    /// device. Fails if one device has had two (a checkpoint names a disk by its device).
     pub(crate) fn disks(&self) -> Result<BTreeMap<u32, super::disk::Disk>, CkptError> {
         let mut seen: BTreeMap<u32, super::disk::Disk> = BTreeMap::new();
-        for i in self.inodes.values() {
-            if let Node::File(FileData::Disk { disk, .. }) = &i.node {
-                let d = seen
-                    .entry(disk.origin().device)
-                    .or_insert_with(|| disk.clone());
-                if d != disk {
-                    return Err(CkptError::new(
-                        "files of two file systems mounted from one loop device",
-                    ));
-                }
+        let files = self.inodes.values().filter_map(|i| match &i.node {
+            Node::File(FileData::Disk { disk, .. }) => Some(disk),
+            _ => None,
+        });
+        let origins = self.origins.values().filter_map(|o| match o {
+            super::PageOrigin::Disk { disk, .. } => Some(disk),
+            super::PageOrigin::Image { .. } => None,
+        });
+        for disk in files.chain(origins) {
+            let d = seen
+                .entry(disk.origin().device)
+                .or_insert_with(|| disk.clone());
+            if d != disk {
+                return Err(CkptError::new(
+                    "files of two file systems mounted from one loop device",
+                ));
             }
         }
         Ok(seen)
@@ -452,18 +475,21 @@ impl Vfs {
         if had_image && self.blob.is_none() {
             return Err(CkptError::new("the checkpoint needs its image mounted"));
         }
-        // The disks, each a reader to come; the files below name them by device.
+        // The disks, each a reader to come; the files below name them by device. The page-cache
+        // objects restored before made those they came from already ([`pending_disk`]).
         let disks: Vec<super::disk::Origin> = Ckpt::load(r)?;
-        let mut pending = BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
         for o in disks {
-            if pending
-                .insert(o.device, super::disk::Disk::pending(o))
-                .is_some()
-            {
+            if !seen.insert(o.device) {
                 return Err(CkptError::new("one loop device's disk saved twice"));
             }
+            pending_disk(o)?;
         }
-        RESTORED_DISKS.with(|m| *m.borrow_mut() = pending);
+        if RESTORED_DISKS.with(|m| m.borrow().keys().any(|d| !seen.contains(d))) {
+            return Err(CkptError::new(
+                "a page cache made from a disk the filesystem does not name",
+            ));
+        }
         let n = u64::load(r)?;
         let mut inodes = BTreeMap::new();
         for _ in 0..n {

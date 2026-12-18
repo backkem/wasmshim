@@ -195,6 +195,21 @@ pub enum FileData {
     },
 }
 
+/// Where the bytes of a file that became a page-cache object were ([`Vfs::set_file_pages`]):
+/// the object's baseline, which a checkpoint compares its pages with and a restore reads the
+/// rest of the object from again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PageOrigin {
+    /// In the image blob.
+    Image { offset: u64, len: u64 },
+    /// On a mounted disk: its file `file`, `len` bytes.
+    Disk {
+        disk: disk::Disk,
+        file: u32,
+        len: u64,
+    },
+}
+
 /// What an inode is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Node {
@@ -275,10 +290,10 @@ pub struct Vfs {
     /// Change notifications for inotify, recorded only while someone watches (`Some`).
     events: Option<Vec<FsEvent>>,
     next_cookie: u32,
-    /// Page-cache objects made from a file still in the image, by object id: the file's place
-    /// in the image (offset, length). A checkpoint saves only the pages that differ from it
-    /// (compact states); a restore reads the rest from the image again.
-    origins: BTreeMap<u64, (u64, u64)>,
+    /// Page-cache objects made from a file of the image or of a mounted disk, by object id: where
+    /// the file's bytes were ([`PageOrigin`]). A checkpoint saves only the pages that differ
+    /// from them; a restore reads the rest from there again.
+    origins: BTreeMap<u64, PageOrigin>,
     /// Directories removed (`rmdir`, or replaced by `rename`) that are kept, empty and with no
     /// links, while something may still refer to them: an open descriptor or a working
     /// directory. [`Vfs::reap_dead_dirs`] frees the ones nothing refers to. Not saved: a
@@ -1484,7 +1499,21 @@ impl Vfs {
         let (origin, in_memory) = match &mut self.inode_mut(ino).node {
             node @ Node::File(_) => {
                 let (origin, in_memory) = match node {
-                    Node::File(FileData::Image { offset, len }) => (Some((*offset, *len)), 0),
+                    Node::File(FileData::Image { offset, len }) => (
+                        Some(PageOrigin::Image {
+                            offset: *offset,
+                            len: *len,
+                        }),
+                        0,
+                    ),
+                    Node::File(FileData::Disk { disk, file, len }) => (
+                        Some(PageOrigin::Disk {
+                            disk: disk.clone(),
+                            file: *file,
+                            len: *len,
+                        }),
+                        0,
+                    ),
                     Node::File(FileData::Mem(v)) => (None, v.len() as u64),
                     _ => (None, 0),
                 };
@@ -1502,25 +1531,40 @@ impl Vfs {
         Ok(())
     }
 
-    /// Where page-cache object `id` came from in the image (offset, length), if it was made
-    /// from a file still in the image (its baseline).
-    pub fn page_origin(&self, id: u64) -> Option<(u64, u64)> {
-        self.origins.get(&id).copied()
+    /// Where page-cache object `id` came from, if it was made from a file of the image or of a
+    /// mounted disk (its baseline).
+    pub(crate) fn page_origin(&self, id: u64) -> Option<&PageOrigin> {
+        self.origins.get(&id)
     }
 
-    /// Records that page-cache object `id` came from the image at `origin` (a restore).
-    pub(crate) fn set_page_origin(&mut self, id: u64, origin: (u64, u64)) {
+    /// Records where page-cache object `id` came from (a restore).
+    pub(crate) fn set_page_origin(&mut self, id: u64, origin: PageOrigin) {
         self.origins.insert(id, origin);
     }
 
-    /// The image's bytes at `origin` (offset, length) as pages, zeros after: the baseline of a
-    /// page-cache object made from an image file. `None` without an image.
-    pub fn image_pages(&self, origin: (u64, u64)) -> Option<Rc<dyn wasmshim_cpu::PageSource>> {
-        let (base, len) = origin;
-        let c = FileContents::Image {
-            blob: self.blob.clone()?,
-            base,
-            len,
+    /// The bytes at `origin` as pages, zeros after: the baseline of a page-cache object made
+    /// from a file of the image or of a disk. `None` for the image's without an image.
+    pub(crate) fn origin_pages(
+        &self,
+        origin: &PageOrigin,
+    ) -> Option<Rc<dyn wasmshim_cpu::PageSource>> {
+        let (c, len) = match origin {
+            PageOrigin::Image { offset, len } => (
+                FileContents::Image {
+                    blob: self.blob.clone()?,
+                    base: *offset,
+                    len: *len,
+                },
+                *len,
+            ),
+            PageOrigin::Disk { disk, file, len } => (
+                FileContents::Disk {
+                    disk: disk.clone(),
+                    file: *file,
+                    len: *len,
+                },
+                *len,
+            ),
         };
         Some(c.pages(0, len))
     }

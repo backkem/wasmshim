@@ -89,9 +89,11 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// each address space's pages with bytes of their own with their frames' numbers (one page held
 /// by several spaces is stored once) and its page-table leaves; a pressure file's window its
 /// trigger last reported. 27: a private mapping of a file that has a page cache replays as the
-/// file's bytes, not zeros (its pages that equal them are not stored). One version for every
+/// file's bytes, not zeros (its pages that equal them are not stored). 28: a page cache made
+/// from a file of a mounted disk keeps only its pages that differ from the file, as one made
+/// from the image does; its origin names the disk by its loop device. One version for every
 /// build.
-pub const SNAPSHOT_VERSION: u64 = 27;
+pub const SNAPSHOT_VERSION: u64 = 28;
 
 /// The features this build of the personality has, in a fixed order: what a checkpoint's
 /// embedder binds it to, beside [`SNAPSHOT_VERSION`] (a body names only the features it holds).
@@ -672,14 +674,20 @@ impl<'s> SavedPages<'s> {
     }
 }
 
+/// Saved pages of memory objects to write once the disks they came from read ([`Kernel::restore`]):
+/// a write may read the rest of its page from the object's baseline first.
+type Later = Vec<(Rc<dyn wasmshim_cpu::SharedMemory>, Vec<(u64, Vec<u8>)>)>;
+
 /// A new memory object (this frontend's kind) as [`save_object_pages`] saved it: `baseline`'s
-/// pages (read as they are touched) with the saved ones over them.
+/// pages (read as they are touched) with the saved ones over them, written now or, with `later`,
+/// put there to write once its baseline reads.
 fn load_object_pages(
     frontend: &dyn wasmshim_kernel::Frontend,
     len: u64,
     baseline: Option<(Rc<dyn wasmshim_cpu::PageSource>, u64)>,
     pages: &mut SavedPages<'_>,
     r: &mut Reader<'_>,
+    later: Option<&mut Later>,
 ) -> Result<Rc<dyn wasmshim_cpu::SharedMemory>, CkptError> {
     let n = u64::load(r)?;
     if n >= OBJECT_SPACES - 1 {
@@ -694,27 +702,72 @@ fn load_object_pages(
     }) {
         return Err(CkptError::new("a bad page of a shared object"));
     }
+    if let Some(later) = later {
+        let owned = held.into_iter().map(|(o, b)| (o, b.into_owned())).collect();
+        later.push((mem.clone(), owned));
+        return Ok(mem);
+    }
     let at: Vec<(u64, &[u8])> = held.iter().map(|(o, b)| (*o, &b[..])).collect();
     mem.write_pages(&at)
         .map_err(|_| CkptError::new("a shared object's page could not be written"))?;
     Ok(mem)
 }
 
-/// The baseline of a page cache made from the image at `origin`, as the object's source.
+/// The baseline of a page cache made from a file of the image or of a disk at `origin`, as the
+/// object's source.
 #[allow(clippy::type_complexity)]
 fn origin_source(
     vfs: &Vfs,
-    origin: Option<(u64, u64)>,
+    origin: Option<&crate::vfs::PageOrigin>,
 ) -> Result<Option<(Rc<dyn wasmshim_cpu::PageSource>, u64)>, CkptError> {
     origin
         .map(|o| {
-            vfs.image_pages(o)
-                .map(|p| (p, crate::mm::page_up(o.1) / wasmshim_cpu::PAGE_SIZE))
+            let len = match o {
+                crate::vfs::PageOrigin::Image { len, .. }
+                | crate::vfs::PageOrigin::Disk { len, .. } => *len,
+            };
+            vfs.origin_pages(o)
+                .map(|p| (p, crate::mm::page_up(len) / wasmshim_cpu::PAGE_SIZE))
                 .ok_or_else(|| CkptError::new("a page cache from an image, without the image"))
         })
         .transpose()
 }
 
+/// Saves where a page-cache object came from, if anywhere: a disk by its loop device.
+fn save_origin(origin: Option<&crate::vfs::PageOrigin>, w: &mut Writer) {
+    use crate::vfs::PageOrigin;
+    match origin {
+        None => 0u8.save(w),
+        Some(PageOrigin::Image { offset, len }) => {
+            1u8.save(w);
+            (*offset, *len).save(w);
+        }
+        Some(PageOrigin::Disk { disk, file, len }) => {
+            2u8.save(w);
+            disk.origin().save(w);
+            (*file, *len).save(w);
+        }
+    }
+}
+
+/// Loads what [`save_origin`] wrote; a disk is the restore's at its loop device, made now as a
+/// reader to come if the restore has none there yet.
+fn load_origin(r: &mut Reader<'_>) -> Result<Option<crate::vfs::PageOrigin>, CkptError> {
+    use crate::vfs::PageOrigin;
+    Ok(match u8::load(r)? {
+        0 => None,
+        1 => {
+            let (offset, len) = Ckpt::load(r)?;
+            Some(PageOrigin::Image { offset, len })
+        }
+        2 => {
+            let disk = crate::vfs::ckpt::pending_disk(Ckpt::load(r)?)?;
+            let (file, len) = Ckpt::load(r)?;
+            Some(PageOrigin::Disk { disk, file, len })
+        }
+        _ => return Err(CkptError::new("a bad page-cache origin")),
+    })
+}
 /// Credentials a local message carries, as saved: (process, user, group).
 fn ucred(c: crate::objects::unix::Ucred) -> (u32, u32, u32) {
     (c.pid, c.uid, c.gid)
@@ -1220,9 +1273,9 @@ impl Saver<'_> {
                 let extent = s.orphans[&obj.id];
                 (2u8, obj.id).save(w);
                 extent.save(w);
-                let origin = s.vfs.page_origin(obj.id);
-                let base = origin.and_then(|o| s.vfs.image_pages(o));
-                origin.filter(|_| base.is_some()).save(w);
+                let origin = s.vfs.page_origin(obj.id).cloned();
+                let base = origin.as_ref().and_then(|o| s.vfs.origin_pages(o));
+                save_origin(origin.as_ref().filter(|_| base.is_some()), w);
                 let out = ObjectPages {
                     next: &mut s.obj_spaces,
                     pages: &mut s.snap,
@@ -1887,9 +1940,9 @@ impl Loader<'_> {
             }
             if tag == 2 {
                 let extent = u64::load(r)?;
-                let origin: Option<(u64, u64)> = Ckpt::load(r)?;
-                let source = origin_source(s.vfs, origin)?;
-                let pages = load_object_pages(s.frontend, extent, source, &mut s.pages, r)?;
+                let origin = load_origin(r)?;
+                let source = origin_source(s.vfs, origin.as_ref())?;
+                let pages = load_object_pages(s.frontend, extent, source, &mut s.pages, r, None)?;
                 if let Some(o) = origin {
                     s.vfs.set_page_origin(id, o);
                 }
@@ -1904,7 +1957,7 @@ impl Loader<'_> {
                 return Err(CkptError::new("bad memory object"));
             }
             let size = u64::load(r)?;
-            let pages = load_object_pages(s.frontend, size, None, &mut s.pages, r)?;
+            let pages = load_object_pages(s.frontend, size, None, &mut s.pages, r, None)?;
             Ok(Rc::new(crate::shm::MemObject {
                 id,
                 pages,
@@ -2083,9 +2136,10 @@ impl Kernel {
             Snapshot::new_in(&self.cfg.snapshot_format, SNAPSHOT_KIND, SNAPSHOT_VERSION).compact();
         (files.len() as u64).save(&mut w);
         for (mem, len) in &files {
-            let origin = self.vfs.page_origin(mem.id);
-            let base = origin.and_then(|o| self.vfs.image_pages(o));
-            (mem.id, *len, origin.filter(|_| base.is_some())).save(&mut w);
+            let origin = self.vfs.page_origin(mem.id).cloned();
+            let base = origin.as_ref().and_then(|o| self.vfs.origin_pages(o));
+            (mem.id, *len).save(&mut w);
+            save_origin(origin.as_ref().filter(|_| base.is_some()), &mut w);
             let out = ObjectPages {
                 next: &mut obj_spaces,
                 pages: &mut obj_pages,
@@ -2687,11 +2741,23 @@ impl Kernel {
         }
         k.kmsg.syslog = syslog;
         k.kmsg.clear = clear;
+        // Disks a page cache came from are made as the objects are (`load_origin`).
+        crate::vfs::ckpt::RESTORED_DISKS.with(|m| m.borrow_mut().clear());
         let mut files = BTreeMap::new();
+        let mut later = Later::new();
         for _ in 0..u64::load(r)? {
-            let (id, len, origin): (u64, u64, Option<(u64, u64)>) = Ckpt::load(r)?;
-            let source = origin_source(&k.vfs, origin)?;
-            let pages = load_object_pages(&*k.frontend, len, source, &mut pages, r)?;
+            let (id, len): (u64, u64) = Ckpt::load(r)?;
+            let origin = load_origin(r)?;
+            let on_disk = matches!(origin, Some(crate::vfs::PageOrigin::Disk { .. }));
+            let source = origin_source(&k.vfs, origin.as_ref())?;
+            let pages = load_object_pages(
+                &*k.frontend,
+                len,
+                source,
+                &mut pages,
+                r,
+                on_disk.then_some(&mut later),
+            )?;
             if let Some(o) = origin {
                 k.vfs.set_page_origin(id, o);
             }
@@ -2706,7 +2772,7 @@ impl Kernel {
             );
         }
         crate::vfs::ckpt::RESTORED_PAGES.with(|m| *m.borrow_mut() = files);
-        let loaded = Self::restore_body(&mut k, r, pages, held);
+        let loaded = Self::restore_body(&mut k, r, pages, held, later);
         crate::vfs::ckpt::RESTORED_PAGES.with(|m| m.borrow_mut().clear());
         crate::vfs::ckpt::RESTORED_DISKS.with(|m| m.borrow_mut().clear());
         loaded?;
@@ -2719,6 +2785,7 @@ impl Kernel {
         r: &mut Reader<'_>,
         pages: SavedPages<'_>,
         held: u64,
+        later: Later,
     ) -> Result<(), CkptError> {
         k.vfs.load_saved(r)?;
         let sched = k.core.cfg;
@@ -2773,6 +2840,12 @@ impl Kernel {
         // after it; then a disk held in memory, which this machine's configuration made.
         k.loops = crate::block::Loops::load(r, &mut |r| l.file(r))?;
         give_disks(&k.loops, l.vfs)?;
+        // The pages written to page caches of the disks' files, now that the disks read.
+        for (mem, pages) in later {
+            let at: Vec<(u64, &[u8])> = pages.iter().map(|(o, b)| (*o, &b[..])).collect();
+            mem.write_pages(&at)
+                .map_err(|_| CkptError::new("a shared object's page could not be written"))?;
+        }
         if bool::load(r)? != k.disk.is_some() {
             return Err(CkptError::new(
                 "a disk held in memory in one of the checkpoint and this machine only (--disk)",
@@ -5590,6 +5663,59 @@ pub(crate) mod tests {
             crypt_name: [0; 64],
         });
         file
+    }
+
+    /// A file of a mounted file system mapped shared (its page cache now, which nothing wrote):
+    /// the checkpoint stores none of its pages, as each is the file's on the disk, and the
+    /// restored page cache reads them from the disk again.
+    #[cfg(feature = "erofs")]
+    #[test]
+    fn a_page_cache_of_a_disk_s_file_keeps_only_what_differs_from_the_file() {
+        let erofs = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../linux-erofs/tests/fixtures/lz4.img"
+        ))
+        .unwrap();
+        let image = build_tar(&[
+            ("img/", b'5', 0o755, b""),
+            ("img/ro.img", b'0', 0o644, &erofs),
+        ]);
+        let (mut k, pid) = machine_on(&image, Config::default());
+        let t = wasmshim_linux_abi::structs::Timespec::default();
+        let ino = k.vfs.ino_at(b"/img/ro.img", true).unwrap();
+        let file = bind_loop(
+            &mut k,
+            3,
+            (crate::vfs::ROOT_MNT, ino),
+            b"/img/ro.img",
+            crate::block::lo::AUTOCLEAR,
+        );
+        k.loop_used(3);
+        k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert_at(4, file, false)
+            .unwrap();
+        let (_, root) = k.erofs_mount(3, t).unwrap();
+        let d = k.vfs.lookup(root, b"d").unwrap();
+        let blob = k.vfs.lookup(d, b"blob").unwrap();
+        let want = k.vfs.read_all(blob).unwrap();
+        let pages = crate::mm::page_up(want.len() as u64) / wasmshim_cpu::PAGE_SIZE;
+        assert!(pages > 4, "{pages}");
+        let obj = k.file_object(blob).unwrap();
+        // One page written: the one the checkpoint stores.
+        obj.pages
+            .write(wasmshim_cpu::PAGE_SIZE, b"written")
+            .unwrap();
+        let snap = k.checkpoint().unwrap();
+        assert_eq!(snap.page_count(), 1, "the page written, and no other");
+        let bytes = snap.encode();
+        let mut r = restored_on(&bytes, &image, Config::default()).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let mut got = r.vfs.read_all(blob).unwrap();
+        assert_eq!(&got[4096..4103], b"written");
+        got[4096..4103].copy_from_slice(&want[4096..4103]);
+        assert_eq!(got, want, "the rest read from the disk again");
     }
 
     /// A file system on a loop device, its file's description also open in a process and a
