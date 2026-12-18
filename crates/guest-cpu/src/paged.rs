@@ -513,9 +513,34 @@ impl PagedMemory {
         }
     }
 
+    /// Before the shared pages of `pages` stop being backed by their object pages: each one's
+    /// slot takes its object page's code generation into its own, so the page's code version
+    /// ([`GuestMemory::code_version`], the slot's generation plus the object page's) never goes
+    /// down when the object's term leaves it, and a change that adds one to the slot makes a
+    /// version the page never had.
+    fn fold_shared_gens(&mut self, pages: &core::ops::Range<u64>) {
+        let mut folds = Vec::new();
+        for (&start, r) in self.shared.range(..pages.end) {
+            if r.end <= pages.start {
+                continue;
+            }
+            for vpn in start.max(pages.start)..r.end.min(pages.end) {
+                folds.push((vpn, r.of.code_gen(r.first + (vpn - start))));
+            }
+        }
+        for (vpn, term) in folds {
+            if let Some(slot) = self.slot_mut(vpn)
+                && slot.backing == Backing::Shared
+            {
+                slot.code_gen = slot.code_gen.wrapping_add(term);
+            }
+        }
+    }
+
     /// Unmaps the own slots of `pages` (dropping their contents) and drops the pages' source,
     /// shared and lazy ranges. Returns whether code changed.
     fn clear(&mut self, pages: core::ops::Range<u64>) -> bool {
+        self.fold_shared_gens(&pages);
         cut_ranges(&mut self.sources, pages.start, pages.end);
         cut_ranges(&mut self.shared, pages.start, pages.end);
         cut_ranges(&mut self.lazy, pages.start, pages.end);
@@ -945,6 +970,7 @@ impl PagedMemory {
             );
             return Ok(());
         }
+        self.fold_shared_gens(&pages);
         cut_ranges(&mut self.sources, pages.start, pages.end);
         cut_ranges(&mut self.shared, pages.start, pages.end);
         cut_ranges(&mut self.lazy, pages.start, pages.end);
@@ -2278,6 +2304,43 @@ mod tests {
         assert_eq!((obj.resident_pages(), obj.counted_pages()), (2, 0));
         m.write_u64(BASE + 8, 1).unwrap();
         assert_eq!((obj.resident_pages(), obj.counted_pages()), (2, 1));
+    }
+
+    /// An executable view of an object page, its version moved by stores through a writable view,
+    /// then remapped or unmapped: each change makes a version the page never had.
+    #[test]
+    fn a_remapped_shared_code_page_never_repeats_a_version() {
+        let obj = object();
+        let other = object();
+        let mut m = PagedMemory::new();
+        let (w, x) = (BASE, BASE + 4 * PAGE_SIZE);
+        m.map_shared(w, PAGE_SIZE, Perms::RW, obj.clone(), 0)
+            .unwrap();
+        m.map_shared(x, PAGE_SIZE, Perms::RX, obj.clone(), 0)
+            .unwrap();
+        let mut seen = alloc::vec![m.code_version(x)];
+        let mut fresh = |m: &PagedMemory, what: &str| {
+            let v = m.code_version(x);
+            assert!(!seen.contains(&v), "{what}: {v:#x} again");
+            seen.push(v);
+        };
+        for stores in 1..=3 {
+            m.write_u64(w, stores).unwrap();
+            fresh(&m, "a store");
+            m.map(x, PAGE_SIZE, Perms::RX).unwrap();
+            fresh(&m, "anonymous");
+            m.map_shared(x, PAGE_SIZE, Perms::RX, obj.clone(), 1)
+                .unwrap();
+            fresh(&m, "another page");
+            m.map_shared(x, PAGE_SIZE, Perms::RX, other.clone(), 0)
+                .unwrap();
+            fresh(&m, "another object");
+            m.unmap(x, PAGE_SIZE).unwrap();
+            fresh(&m, "unmapped");
+            m.map_shared(x, PAGE_SIZE, Perms::RX, obj.clone(), 0)
+                .unwrap();
+            fresh(&m, "back");
+        }
     }
 
     #[test]

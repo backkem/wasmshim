@@ -185,3 +185,72 @@ fn the_ahead_of_time_tier_alone_runs_each_version_exactly() {
         call(&mut p, k);
     }
 }
+
+/// What the executable view becomes in [`the_view_remapped_never_runs_its_old_code`].
+#[derive(Clone, Copy, Debug)]
+enum Remap {
+    Anonymous,
+    OtherIndex,
+    OtherObject,
+    Unmapped,
+}
+
+/// The code page made of version 1 before it is mapped executable, then exactly one store (of
+/// its first eight bytes, giving version 2) through the writable view, run until translated;
+/// then the executable view remapped or unmapped. Its next run runs what is there now (or
+/// faults), never the translation of what was: the page's code version never repeats.
+fn the_view_remapped_never_runs_its_old_code(remap: Remap) {
+    let mut p = Pair::new(Tier::Jit);
+    p.map(WRITER, Perms::RX, &writer());
+    p.map(SRC, Perms::RW, &[0; PAGE]);
+    let mut bytes = page(&generated(1));
+    bytes.extend(page(&generated(4)));
+    let o = p.object(&bytes);
+    p.map_shared_page(CODE_W, Perms::RW, o, 0);
+    p.map_shared_page(CODE_X, Perms::RX, o, 0);
+    call(&mut p, 1);
+    store(&mut p, CODE_W, &generated(2)[..8]);
+    call(&mut p, 2);
+    assert!(call(&mut p, 2) > 0, "version 2 runs translated");
+    match remap {
+        Remap::Anonymous => {
+            p.map(CODE_X, Perms::RX, &page(&generated(3)));
+            call(&mut p, 3);
+        }
+        Remap::OtherIndex => {
+            p.map_shared_page(CODE_X, Perms::RX, o, 1);
+            call(&mut p, 4);
+        }
+        Remap::OtherObject => {
+            let other = p.object(&page(&generated(5)));
+            p.map_shared_page(CODE_X, Perms::RX, other, 0);
+            call(&mut p, 5);
+        }
+        Remap::Unmapped => {
+            p.unmap(CODE_X);
+            p.set_x(0, 0);
+            let event = p.run(CODE_X);
+            assert!(matches!(event, wasmshim_cpu::Event::Fault(_)), "{event:?}");
+        }
+    }
+}
+
+#[test]
+fn the_view_remapped_to_anonymous_memory_runs_the_new_code() {
+    the_view_remapped_never_runs_its_old_code(Remap::Anonymous);
+}
+
+#[test]
+fn the_view_remapped_to_another_page_of_the_object_runs_that_page() {
+    the_view_remapped_never_runs_its_old_code(Remap::OtherIndex);
+}
+
+#[test]
+fn the_view_remapped_to_another_object_runs_that_object() {
+    the_view_remapped_never_runs_its_old_code(Remap::OtherObject);
+}
+
+#[test]
+fn the_view_unmapped_faults() {
+    the_view_remapped_never_runs_its_old_code(Remap::Unmapped);
+}
