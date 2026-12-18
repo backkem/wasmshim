@@ -1155,6 +1155,13 @@ impl<L: Link> Drop for RemoteMemory<L> {
 }
 
 impl<L: Link + 'static> RemoteMemory<L> {
+    /// Whether a read at `addr` may be answered from the bytes a run carried back: not one with
+    /// a top byte while this space does not ignore it (the run read them with the top byte
+    /// ignored, and the read must fault as the interpreter's does).
+    fn may_carry(&self, addr: u64) -> bool {
+        addr >> 56 == 0 || self.top_byte.get().0
+    }
+
     /// Tells the engine whether accesses ignore the top byte, if that changed since it last
     /// heard: before each access that depends on it (a read, a write, a check, a zeroing).
     fn sync_top_byte(&self) {
@@ -1181,12 +1188,13 @@ impl<L: Link + 'static> RemoteMemory<L> {
 impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
         self.sync_top_byte();
-        if self
-            .remote
-            .conn
-            .borrow_mut()
-            .carried
-            .read(self.id, addr, buf)
+        if self.may_carry(addr)
+            && self
+                .remote
+                .conn
+                .borrow_mut()
+                .carried
+                .read(self.id, addr, buf)
         {
             return Ok(());
         }
@@ -1511,11 +1519,15 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     fn read_cstr(&self, addr: u64, max: usize) -> Result<Option<Vec<u8>>, MemFault> {
         self.sync_top_byte();
         if let Some(s) = self
-            .remote
-            .conn
-            .borrow_mut()
-            .carried
-            .cstr(self.id, addr, max)
+            .may_carry(addr)
+            .then(|| {
+                self.remote
+                    .conn
+                    .borrow_mut()
+                    .carried
+                    .cstr(self.id, addr, max)
+            })
+            .flatten()
         {
             return Ok(s);
         }

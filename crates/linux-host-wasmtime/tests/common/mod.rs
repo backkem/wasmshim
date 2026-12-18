@@ -626,6 +626,12 @@ impl Pair {
         want
     }
 
+    /// Sets the address space's top-byte ignore on both sides.
+    pub fn set_top_byte_ignore(&mut self, on: bool) {
+        self.imem.set_top_byte_ignore(on);
+        self.emem.set_top_byte_ignore(on);
+    }
+
     /// Reads the engine's client answered from the bytes a run carried back so far.
     pub fn carried_reads(&self) -> u64 {
         self.remote.carried_reads()

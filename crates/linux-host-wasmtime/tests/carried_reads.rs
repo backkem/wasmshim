@@ -63,6 +63,35 @@ fn none_where_a_read_faults(tier: Tier) {
     assert_eq!(t.carried_reads(), before);
 }
 
+/// A second argument with a top byte, in a space that does not ignore it: nothing is carried,
+/// and a read there faults as the interpreter's does; where the space ignores it, carried.
+fn a_tagged_argument_is_carried_only_where_the_tag_is_ignored(tier: Tier) {
+    let tag = 0x5a << 56;
+    let t = ready(tier, tag | (MEM_DATA + 32));
+    let before = t.carried_reads();
+    t.read_fails(tag | (MEM_DATA + 40), 8);
+    assert_eq!(t.carried_reads(), before);
+    let mut t = ready(tier, MEM_DATA);
+    t.set_top_byte_ignore(true);
+    // The engine hears the setting at the next access.
+    t.read(MEM_DATA, 8);
+    t.set_x(1, tag | (MEM_DATA + 32));
+    t.syscall(RUN);
+    let before = t.carried_reads();
+    t.read(tag | (MEM_DATA + 40), 8);
+    assert_eq!(t.carried_reads() - before, 1);
+}
+
+#[test]
+fn a_tagged_argument_is_carried_only_where_the_tag_is_ignored_aot() {
+    a_tagged_argument_is_carried_only_where_the_tag_is_ignored(Tier::Aot);
+}
+
+#[test]
+fn a_tagged_argument_is_carried_only_where_the_tag_is_ignored_jit() {
+    a_tagged_argument_is_carried_only_where_the_tag_is_ignored(Tier::Jit);
+}
+
 #[test]
 fn reads_within_them_take_no_call_aot() {
     reads_within_them_take_no_call(Tier::Aot);
