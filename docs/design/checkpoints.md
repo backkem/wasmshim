@@ -276,10 +276,21 @@ A checkpoint is bound to the machine, not to the program that saved it
   change to what is saved, or to what a saved field means, raises `SNAPSHOT_VERSION`; a
   checkpoint of another version, or of other features, is refused in words, and a new one must
   be made.
+
+  A saved machine survives a fix to what the kernel answers, not a fix to what the kernel had
+  already written into its state. Before files were owned by the user who made them, every file
+  a booting guest made was owned by root, and a booted machine saved then holds those owners.
+  Restored on a node with the fix, the machine keeps them: they are its state, not the kernel's
+  answer. A file made after the restore is owned by its maker, so a program installed and
+  started after the restore of such a save (a userspace whose installer refused to load code
+  from a file it could write) runs as it does on a machine booted with the fix. A check that
+  reads the owner of a file made before the save still sees root, until the machine is booted
+  and saved again.
 - **Another engine.** The interpreter's checkpoint restores on the translated node and the
   reverse (`cargo xtask checkpoint` restores the interpreter's file on the translated node):
-  decoded and translated code is not saved. An engine whose memory is reached over a link does
-  not take checkpoints yet.
+  decoded and translated code is not saved. An engine whose memory is reached over a link
+  restores them (`cargo xtask checkpoint` continues a saved machine on it with `--engine link`,
+  to the same instruction count) but does not take them yet.
 - **Another run.** The input script (`--input`, timed from the restore) and what is typed into
   the console after the restore are the run's own, not the machine's.
 - **Not another machine.** Another image (its hash and size), memory, disk list, display, input
