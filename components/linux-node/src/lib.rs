@@ -416,8 +416,12 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 ));
             }
             "--touch" => {
-                let (w, h, _) = parse_mode(&value("--touch")?)
-                    .map_err(|_| "--touch: expected WxH, from 1 to 8192 each".to_owned())?;
+                let v = value("--touch")?;
+                // A size only: a rate (`--drm`'s `@HZ`) means nothing to a touch screen.
+                let (w, h, _) = parse_mode(&v)
+                    .ok()
+                    .filter(|_| !v.contains('@'))
+                    .ok_or_else(|| "--touch: expected WxH, from 1 to 8192 each".to_owned())?;
                 o.touch = Some((w, h));
             }
             "--keys" => o.keys = true,
@@ -1385,6 +1389,11 @@ mod tests {
         assert_eq!(parse_mode("64x32@30"), Ok((64, 32, 30)));
         for bad in ["0x1", "8193x1", "1x1@0", "1x", "x1", "720"] {
             assert!(parse_mode(bad).is_err(), "{bad}");
+        }
+        if cfg!(feature = "evdev") {
+            assert!(parse_args(&s(&["--touch", "100x100", "/init"])).is_ok());
+            let rate = parse_args(&s(&["--touch", "100x100@30", "/init"]));
+            assert!(rate.is_err(), "a rate on --touch is refused");
         }
         assert!(parse_args(&s(&["--display-out", "/d/p", "/init"])).is_err());
         assert!(parse_args(&s(&[])).is_err());
