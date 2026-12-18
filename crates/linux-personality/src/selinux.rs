@@ -390,9 +390,7 @@ impl Kernel {
             let first = rest.split(|&b| b == b'/').find(|c| !c.is_empty());
             let pid = match first {
                 Some(b"self" | b"thread-self") => tid.map(|t| self.pid_of(t)),
-                Some(c) => std::str::from_utf8(c)
-                    .ok()
-                    .and_then(|s| s.parse::<Pid>().ok()),
+                Some(c) => crate::procfs::decimal::<Pid>(c),
                 None => None,
             };
             let pid = pid.map(|p| self.thread_dir(p).unwrap_or(p));
@@ -787,7 +785,11 @@ impl Kernel {
             ["proc", pid, "attr", name] | ["proc", pid, "task", _, "attr", name] => {
                 let pid = match *pid {
                     "self" | "thread-self" => self.pid_of(tid),
-                    p => p.parse().ok()?,
+                    p => {
+                        // A thread's own id names its process's directory.
+                        let n = crate::procfs::decimal(p.as_bytes())?;
+                        self.thread_dir(n).unwrap_or(n)
+                    }
                 };
                 Some(SelNode::Attr {
                     pid,

@@ -1181,3 +1181,17 @@ fn a_bpf_file_system_is_labelled_by_path_when_each_file_is_made() {
         g.exit(0);
     });
 }
+
+/// A thread's own id names its process's attributes, as its directory does.
+#[test]
+fn a_threads_id_opens_its_processs_attributes() {
+    run(|g| {
+        loaded(g);
+        let tid = g.spawn_thread(|t| {
+            t.nanosleep(10_000_000_000);
+        });
+        assert!(g.nanosleep(1_000_000) >= 0);
+        let mine = read_all(g, "/proc/self/attr/current");
+        assert_eq!(read_all(g, &format!("/proc/{tid}/attr/current")), mine);
+    });
+}

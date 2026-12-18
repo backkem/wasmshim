@@ -128,3 +128,62 @@ fn a_zombie_keeps_its_directory_until_it_is_waited_for() {
         assert!(g.stat(&z).0 < 0);
     });
 }
+
+/// Through a thread's own id: its process's `oom_score_adj` written by root, a descriptor of a
+/// pipe opened again through `fd/<n>` (and through `task/<tid>/fd/<n>`).
+#[test]
+fn a_threads_id_reaches_its_processs_settings_and_descriptors() {
+    run(|g| {
+        let tgid = g.syscall(Sysno::getpid, &[]);
+        let tid = g.spawn_thread(|t| {
+            t.nanosleep(10_000_000_000);
+        });
+        assert!(g.nanosleep(1_000_000) >= 0);
+        let fd = g.open(&format!("/proc/{tid}/oom_score_adj"), O_WRONLY);
+        assert!(fd >= 0, "{fd}");
+        assert_eq!(g.write_all(fd, b"100"), 3);
+        g.close(fd);
+        assert_eq!(
+            text(g, &format!("/proc/{tgid}/oom_score_adj")).unwrap(),
+            "100\n"
+        );
+        let fds = g.alloc(8);
+        assert_eq!(g.syscall(Sysno::pipe2, &[fds, 0]), 0);
+        let (r, w) = (i64::from(g.u32_at(fds)), i64::from(g.u32_at(fds + 4)));
+        assert_eq!(g.write_all(w, b"x"), 1);
+        for path in [
+            format!("/proc/{tid}/fd/{r}"),
+            format!("/proc/{tgid}/task/{tid}/fd/{r}"),
+        ] {
+            let again = g.open(&path, O_RDONLY | O_NONBLOCK);
+            assert!(again >= 0, "{path}: {again}");
+            g.close(again);
+        }
+    });
+}
+
+/// A zombie's `task/<pid>` has no `task` beneath it, and `/proc` names a process only by its
+/// number as `/proc` lists it (no sign, no leading zero).
+#[test]
+fn a_zombies_task_is_one_level_and_names_are_plain_numbers() {
+    run(|g| {
+        let pid = g.fork(|c| {
+            c.exit(0);
+        });
+        assert!(g.nanosleep(1_000_000) >= 0);
+        assert_eq!(g.stat(&format!("/proc/{pid}/task/{pid}/stat")).0, 0);
+        assert!(g.stat(&format!("/proc/{pid}/task/{pid}/task")).0 < 0);
+        assert!(g.stat(&format!("/proc/{pid}/task/{pid}/task/{pid}/stat")).0 < 0);
+        assert_eq!(
+            names(g, &format!("/proc/{pid}/task/{pid}")).unwrap(),
+            [
+                "auxv", "cmdline", "comm", "environ", "fd", "maps", "stat", "status"
+            ]
+        );
+        let me = g.syscall(Sysno::getpid, &[]);
+        assert!(g.stat(&format!("/proc/+{me}")).0 < 0);
+        assert!(g.stat(&format!("/proc/0{me}")).0 < 0);
+        assert_eq!(g.stat(&format!("/proc/{me}")).0, 0);
+        assert_eq!(g.wait4(pid, 0).0, pid);
+    });
+}

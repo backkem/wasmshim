@@ -547,8 +547,10 @@ impl Kernel {
     }
 
     /// The owner of process `pid`'s files under `/proc/<pid>` (but its directories of mode
-    /// 0555): its effective user while it is dumpable, root while it is not.
+    /// 0555): its effective user while it is dumpable, root while it is not. `pid` may be a
+    /// thread's own id ([`Kernel::thread_dir`]).
     pub(crate) fn pid_file_owner(&self, pid: Pid) -> Option<(u32, u32)> {
+        let pid = self.thread_dir(pid).unwrap_or(pid);
         let p = self.procs.get(&pid)?;
         Some(if p.dumpable {
             (p.creds.euid, p.creds.egid)
@@ -781,7 +783,7 @@ fn components(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// A number as `/proc` spells its pids and descriptors: decimal digits, no sign and no
 /// leading zero (`name_to_int`, fs/proc/util.c).
-fn decimal<T: std::str::FromStr>(name: &[u8]) -> Option<T> {
+pub(crate) fn decimal<T: std::str::FromStr>(name: &[u8]) -> Option<T> {
     if name.is_empty()
         || !name.iter().all(u8::is_ascii_digit)
         || (name.len() > 1 && name[0] == b'0')
@@ -1326,7 +1328,7 @@ impl Kernel {
             ["sys", "vm", "max_map_count"] => file("65530\n".to_owned()),
             ["sys", "vm", "mmap_rnd_bits"] => file(format!("{}\n", self.sysctl.mmap_rnd_bits)),
             [pid, rest @ ..] => {
-                let n: Pid = pid.parse().map_err(|_| Errno::ENOENT)?;
+                let n: Pid = decimal(pid.as_bytes()).ok_or(Errno::ENOENT)?;
                 if !self.procs.contains_key(&n) && self.zombies.contains_key(&n) {
                     return self.proc_zombie(n, rest);
                 }
@@ -1349,7 +1351,7 @@ impl Kernel {
                         ))
                     }
                     ["task", tid, more @ ..] => {
-                        let tid: Tid = tid.parse().map_err(|_| Errno::ENOENT)?;
+                        let tid: Tid = decimal(tid.as_bytes()).ok_or(Errno::ENOENT)?;
                         if !self.procs[&pid].threads.contains(&tid) {
                             return Err(Errno::ENOENT);
                         }
@@ -1605,6 +1607,17 @@ impl Kernel {
     /// `environ`, `auxv` and `maps`, an empty `fd`, `task` holding itself; its links (`exe`,
     /// `cwd`, `root`) and the rest of a live process's files are `ENOENT`.
     pub(crate) fn proc_zombie(&self, pid: Pid, rest: &[&str]) -> Result<ProcNode, Errno> {
+        match rest {
+            ["task", t, more @ ..] if decimal::<Pid>(t.as_bytes()) == Some(pid) => {
+                self.zombie_node(pid, more, true)
+            }
+            _ => self.zombie_node(pid, rest, false),
+        }
+    }
+
+    /// [`Kernel::proc_zombie`]'s node `rest` of the zombie's directory, or of its `task/<pid>`
+    /// (`in_task`), which has no `task` of its own.
+    fn zombie_node(&self, pid: Pid, rest: &[&str], in_task: bool) -> Result<ProcNode, Errno> {
         let z = self.zombies.get(&pid).ok_or(Errno::ENOENT)?;
         let file = |s: String| Ok(ProcNode::File(s.into_bytes()));
         let comm = String::from_utf8_lossy(&z.comm).into_owned();
@@ -1616,16 +1629,16 @@ impl Kernel {
                 .iter()
                 .map(|n| (n.as_bytes().to_vec(), dtype::DT_REG))
                 .collect();
-                for n in ["fd", "task"] {
-                    e.push((n.as_bytes().to_vec(), dtype::DT_DIR));
+                e.push((b"fd".to_vec(), dtype::DT_DIR));
+                if !in_task {
+                    e.push((b"task".to_vec(), dtype::DT_DIR));
                 }
                 Ok(ProcNode::Dir(e))
             }
-            ["task"] => Ok(ProcNode::Dir(vec![(
+            ["task"] if !in_task => Ok(ProcNode::Dir(vec![(
                 pid.to_string().into_bytes(),
                 dtype::DT_DIR,
             )])),
-            ["task", t, more @ ..] if t.parse::<Pid>() == Ok(pid) => self.proc_zombie(pid, more),
             ["fd"] => Ok(ProcNode::Dir(Vec::new())),
             ["cmdline" | "environ" | "auxv" | "maps"] => Ok(ProcNode::File(Vec::new())),
             ["comm"] => file(format!("{comm}\n")),
@@ -1659,7 +1672,7 @@ impl Kernel {
     }
 }
 
-/// `/proc/bootconfig`): each key and its values, `key = "v1", "v2"` (a value with a double quote
+/// `/proc/bootconfig`: each key and its values, `key = "v1", "v2"` (a value with a double quote
 /// in it between single quotes), in the order given.
 fn bootconfig_text(keys: &[(String, Vec<String>)]) -> String {
     let mut out = String::new();

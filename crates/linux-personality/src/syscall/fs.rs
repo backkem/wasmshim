@@ -3150,16 +3150,27 @@ impl Kernel {
         }
     }
 
-    /// The open file behind `/proc/<pid>/fd/<n>`, if `path` is one.
+    /// The open file behind `/proc/<pid>/fd/<n>` (or `/proc/<pid>/task/<tid>/fd/<n>`, or
+    /// `/proc/<tid>/fd/<n>` of a thread's own id), if `path` is one.
     fn proc_fd_description(&self, path: &[u8]) -> Option<FileRef> {
-        let text = std::str::from_utf8(path).ok()?;
-        let parts: Vec<&str> = text.split('/').filter(|c| !c.is_empty()).collect();
-        let ["proc", pid, "fd", n] = parts.as_slice() else {
-            return None;
+        use crate::procfs::decimal;
+        let parts: Vec<&[u8]> = path
+            .split(|&b| b == b'/')
+            .filter(|c| !c.is_empty())
+            .collect();
+        let (pid, thread, n) = match parts.as_slice() {
+            [b"proc", pid, b"fd", n] => {
+                let id: crate::kernel::Pid = decimal(pid)?;
+                match self.thread_dir(id) {
+                    Some(pid) => (pid, Some(id), n),
+                    None => (id, None, n),
+                }
+            }
+            [b"proc", pid, b"task", t, b"fd", n] => (decimal(pid)?, Some(decimal(t)?), n),
+            _ => return None,
         };
-        let pid: crate::kernel::Pid = pid.parse().ok()?;
-        let fd: i32 = n.parse().ok()?;
-        self.proc_table(pid, None)?.borrow().get(fd).ok()
+        let fd: i32 = decimal(n)?;
+        self.proc_table(pid, thread)?.borrow().get(fd).ok()
     }
 
     /// A fresh description of the same object (Linux "reopen" through /proc/<pid>/fd).
