@@ -33,6 +33,15 @@ pub(crate) fn shared_code_epoch() -> u64 {
 /// for shared pages, so the next store to such a page asks again (and is recorded).
 static SHARED_WRITES: AtomicU64 = AtomicU64::new(0);
 
+/// Pages held by every memory object together (memory accounting).
+static SHARED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// How many pages every [`SharedPages`] object holds together: page caches of files mapped
+/// shared, shared anonymous memory, memory files and segments.
+pub fn shared_pages() -> u64 {
+    SHARED_FRAMES.load(Ordering::Relaxed)
+}
+
 /// A memory object for [`crate::PagedMemory`]: a sparse set of pages, each allocated on its
 /// first write (or first direct host access) and then kept, at a fixed host address, until the
 /// object is dropped. Pages never written read as zeros, or as the pages of the object's
@@ -58,6 +67,12 @@ pub struct SharedPages {
 impl Default for SharedPages {
     fn default() -> Self {
         Self::new(None)
+    }
+}
+
+impl Drop for SharedPages {
+    fn drop(&mut self) {
+        SHARED_FRAMES.fetch_sub(self.frames.get_mut().len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -121,6 +136,7 @@ impl SharedPages {
         self.frames
             .borrow_mut()
             .insert(index, Box::new(RefCell::new(page)));
+        SHARED_FRAMES.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 

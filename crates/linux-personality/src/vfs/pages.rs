@@ -83,7 +83,9 @@ impl FileContents {
     /// `None` for a memory object's, which a shared mapping changes in place.
     fn frozen_id(&self) -> Option<(usize, u32, u64)> {
         match self {
-            Self::Image { blob, base, .. } => Some((Rc::as_ptr(blob).cast::<()>() as usize, 0, *base)),
+            Self::Image { blob, base, .. } => {
+                Some((Rc::as_ptr(blob).cast::<()>() as usize, 0, *base))
+            }
             Self::Mem(v) => Some((Rc::as_ptr(v).cast::<()>() as usize, 0, 0)),
             Self::Disk { disk, file, .. } => Some((disk.id(), *file, 0)),
             Self::Pages { .. } => None,
@@ -190,4 +192,16 @@ fn keep_clean_page(key: CleanKey, page: &PageRef) {
             c.inserts = 0;
         }
     });
+}
+
+/// How many clean file pages are shared through [`CleanPages`] now, and how many entries it
+/// keeps (some may be dead until the next sweep).
+pub(crate) fn clean_pages() -> (usize, usize) {
+    CLEAN.with(|c| {
+        let c = c.borrow();
+        (
+            c.pages.values().filter(|p| p.strong_count() > 0).count(),
+            c.pages.len(),
+        )
+    })
 }

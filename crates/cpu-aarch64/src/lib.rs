@@ -27,6 +27,7 @@ use wasmshim_cpu::{
 
 pub mod asm;
 mod code_cache;
+pub use code_cache::code_cache_pages;
 mod crypto;
 mod decode;
 mod exec;
@@ -472,6 +473,17 @@ impl GuestCpu for Cpu {
 
     fn debug(&mut self) -> Option<&mut dyn DebugCpu> {
         Some(self)
+    }
+
+    fn code_cache_pages(&self) -> (usize, usize) {
+        code_cache::code_cache_pages()
+    }
+
+    fn trim(&mut self) {
+        // In place: the threads of the address space keep sharing one cache.
+        if let Ok(mut cache) = self.cache.try_borrow_mut() {
+            cache.clear();
+        }
     }
 
     fn set_syscall_result(&mut self, value: u64) {

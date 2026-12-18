@@ -802,6 +802,7 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
                     for line in k.thread_report() {
                         host.diag(&format!("threads: t={now} {line}"));
                     }
+                    host.diag(&format!("{} t={now}", k.memory_report()));
                     let calls: Vec<String> = k
                         .syscall_report()
                         .into_iter()
@@ -891,6 +892,7 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         // virtual under a deterministic host (where it equals retired x ns-per-insn plus idle
         // time).
         let elapsed = monotonic_clock::now().saturating_sub(started);
+        host.diag(&kernel.borrow().memory_report());
         let retired = kernel.borrow().retired();
         host.diag(&format!(
             "stats: retired={retired} elapsed={elapsed}ns mips={:.1} blob-reads={} blob-bytes={}",

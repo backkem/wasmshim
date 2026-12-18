@@ -25,8 +25,8 @@ pub use memory::{
     Access, GuestMemory, MapError, MemFault, MemFaultKind, PAGE_SIZE, PageRef, PageSource,
     PageSourceError, PageView, Perms, SharedMemory, TAG_MASK, untagged,
 };
-pub use paged::PagedMemory;
-pub use shared::SharedPages;
+pub use paged::{PagedMemory, page_table_leaves};
+pub use shared::{SharedPages, shared_pages};
 
 /// A supervisor call, decoded with the backend's calling convention.
 ///
@@ -195,6 +195,16 @@ pub trait GuestCpu {
     fn debug(&mut self) -> Option<&mut dyn DebugCpu> {
         None
     }
+
+    /// What the backend keeps that it can rebuild (decoded code) for all its CPUs together:
+    /// the pages and the bytes of one. The default keeps none.
+    fn code_cache_pages(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    /// Gives back what this CPU keeps that it can rebuild (its share of decoded code),
+    /// changing nothing the guest sees. The default keeps nothing.
+    fn trim(&mut self) {}
 }
 
 /// Instruction-level stops for a debugger. A stop made through this interface is

@@ -34,6 +34,7 @@ use crate::host::Blob;
 pub use mounts::{Loc, MntId, Mounts, ROOT_LOC, ROOT_MNT};
 pub use pages::FileContents;
 use pages::SharedBlob;
+pub(crate) use pages::clean_pages;
 
 /// An inode number.
 pub type Ino = u64;

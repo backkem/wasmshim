@@ -246,6 +246,14 @@ impl GuestCpu for ProfCpu {
         Some(self)
     }
 
+    fn code_cache_pages(&self) -> (usize, usize) {
+        self.cpu.code_cache_pages()
+    }
+
+    fn trim(&mut self) {
+        self.cpu.trim();
+    }
+
     fn set_syscall_result(&mut self, value: u64) {
         self.cpu.set_syscall_result(value);
     }

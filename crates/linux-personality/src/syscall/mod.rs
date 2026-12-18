@@ -149,6 +149,9 @@ impl Kernel {
     /// Handles one syscall. The substrate has done the entry bookkeeping (`current`,
     /// `current_pc`, `slice_now` taken at entry) and traces the result.
     pub(crate) fn dispatch(&mut self, tid: Tid, frame: SyscallFrame, host: &mut dyn Host) -> Flow {
+        if self.observer.syscalls().is_multiple_of(1024) {
+            self.trim_code_caches(tid);
+        }
         let Some(sys) = self.arch.sysno(frame.number) else {
             return Flow::Ret(Errno::ENOSYS.ret());
         };
@@ -486,5 +489,30 @@ pub(crate) fn nargs(s: Sysno) -> usize {
         | pwrite64 | renameat | fchmodat | fchmodat2 | utimensat | clock_nanosleep | sendfile => 4,
         statx | mremap | renameat2 | linkat | fchownat => 5,
         _ => 6,
+    }
+}
+
+/// Decoded code pages the CPUs of the node may hold together before the caches of every other
+/// process are given back (about 120 MiB at 40 KiB a page): a process's own cache stops at
+/// 1,024 pages, so two or three busy processes never take each other's.
+const CODE_CACHE_BUDGET: usize = 3072;
+
+impl Kernel {
+    /// Past [`CODE_CACHE_BUDGET`], the decoded code of every process but `tid`'s is dropped: a
+    /// process that runs again decodes its pages again. Nothing the guest sees changes.
+    fn trim_code_caches(&mut self, tid: Tid) {
+        let Some(t) = self.core.tasks.get(&tid) else {
+            return;
+        };
+        let (pages, _) = t.cpu.code_cache_pages();
+        if pages <= CODE_CACHE_BUDGET {
+            return;
+        }
+        let pid = t.pid;
+        for t in self.core.tasks.values_mut() {
+            if t.pid != pid {
+                t.cpu.trim();
+            }
+        }
     }
 }

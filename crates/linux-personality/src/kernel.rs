@@ -639,6 +639,55 @@ impl Kernel {
         self.core.retired()
     }
 
+    /// Where the guest's memory is, in one line: the processes and address spaces; the
+    /// pages the address spaces map with bytes of their own, counted once per address space
+    /// (`mapped`) and once per page (`pages`: what copy-on-write leaves shared counts once),
+    /// the clean file pages among them that mappings share, and the pages of memory objects
+    /// (page caches, shared memory); the page tables; the CPUs' decoded code; the bytes of
+    /// written files. Bytes are of the node's own memory. For `--stats` and on demand.
+    pub fn memory_report(&self) -> String {
+        use wasmshim_cpu::PageView;
+        let page = wasmshim_cpu::PAGE_SIZE;
+        let mut spaces = BTreeSet::new();
+        let mut distinct = BTreeSet::new();
+        let (mut mapped, mut shared_maps) = (0u64, 0u64);
+        for p in self.procs.values() {
+            if !spaces.insert(Rc::as_ptr(&p.mm) as usize) {
+                continue;
+            }
+            let mm = p.mm.borrow();
+            let _ = mm.mem.for_each_mapped(&mut |_, n, _, view| match view {
+                PageView::Data(d) => {
+                    mapped += 1;
+                    distinct.insert(d.as_ptr() as usize);
+                }
+                PageView::Shared(_) => shared_maps += n,
+                PageView::Zero | PageView::Source(..) => {}
+            });
+        }
+        let pages = distinct.len() as u64;
+        let (clean, _) = crate::vfs::clean_pages();
+        let objects = wasmshim_cpu::shared_pages();
+        let (leaves, leaf_bytes) = wasmshim_cpu::page_table_leaves();
+        let (code, code_bytes) = self
+            .core
+            .tasks
+            .values()
+            .next()
+            .map_or((0, 0), |t| t.cpu.code_cache_pages());
+        let mib = |b: u64| b / (1 << 20);
+        format!(
+            "memory: processes={} spaces={} mapped={mapped} pages={pages} ({} MiB) clean-shared={clean} objects={objects} ({} MiB) shared-maps={shared_maps} page-tables={leaves} ({} MiB) code={code} ({} MiB) files={} MiB",
+            self.procs.len(),
+            spaces.len(),
+            mib(pages * page),
+            mib(objects * page),
+            mib(leaves * leaf_bytes as u64),
+            mib(code as u64 * code_bytes as u64),
+            mib(self.vfs.written_bytes()),
+        )
+    }
+
     /// One line per live thread: what it waits for (or that it is runnable), the last syscall
     /// it entered and the instructions it retired. For a run that stalls or hits its time
     /// limit: which thread waits on what.

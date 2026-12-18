@@ -124,7 +124,54 @@ fn range_at<T>(map: &BTreeMap<u64, Ranged<T>>, vpn: u64) -> Option<(&T, u64)> {
     (vpn < r.end).then(|| (&r.of, r.first + (vpn - start)))
 }
 
-type Leaf = Box<[Slot]>;
+/// Page-table leaves alive in every address space of the node (memory accounting).
+static LIVE_LEAVES: AtomicU64 = AtomicU64::new(0);
+
+/// How many page-table leaves every address space holds together, and the bytes of one (each
+/// maps 16 MiB of address space; a `fork` copies its parent's).
+pub fn page_table_leaves() -> (u64, usize) {
+    (
+        LIVE_LEAVES.load(Ordering::Relaxed),
+        LEVEL_LEN * core::mem::size_of::<Slot>(),
+    )
+}
+
+/// One leaf of a page table: the slots of 4,096 pages.
+struct Leaf(Box<[Slot]>);
+
+impl Leaf {
+    fn new() -> Self {
+        LIVE_LEAVES.fetch_add(1, Ordering::Relaxed);
+        Self(empty_slice(Slot::default))
+    }
+}
+
+impl Clone for Leaf {
+    fn clone(&self) -> Self {
+        LIVE_LEAVES.fetch_add(1, Ordering::Relaxed);
+        Self(self.0.clone())
+    }
+}
+
+impl Drop for Leaf {
+    fn drop(&mut self) {
+        LIVE_LEAVES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl core::ops::Deref for Leaf {
+    type Target = [Slot];
+    fn deref(&self) -> &[Slot] {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Leaf {
+    fn deref_mut(&mut self) -> &mut [Slot] {
+        &mut self.0
+    }
+}
+
 type Mid = Box<[Option<Leaf>]>;
 
 /// Page `vpn`'s entry in the page table `root`.
@@ -462,7 +509,7 @@ impl PagedMemory {
     fn slot_create(&mut self, vpn: u64) -> &mut Slot {
         let (a, b, c) = split(vpn);
         let mid = self.root[a].get_or_insert_with(|| empty_slice(|| None));
-        let leaf = mid[b].get_or_insert_with(|| empty_slice(Slot::default));
+        let leaf = mid[b].get_or_insert_with(Leaf::new);
         &mut leaf[c]
     }
 

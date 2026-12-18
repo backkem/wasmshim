@@ -63,7 +63,7 @@ random entries, counts and stops against their contracts stepped with `step_one`
 `tests/shadow_cases.rs` runs one short program per operation and edge (register 31 as SP and
 XZR, 32-bit forms, large shifts, write-back, pairs that overlap, wrap or straddle a page, every
 store form into code) the same two ways, and a unit test states what each instruction lowers
-to. The shadow costs 16 KiB per cached page beside the decoded page's 24 KiB.
+to. The shadow costs 16 KiB per cached page beside the decoded page's 24 KiB. A process keeps at most 1,024 pages; when the CPUs of the node hold more than 3,072 together, the next syscall drops every other process's decoded pages (the children of one process decode the same library code each, as caches are per address space), and a process decodes again what it runs next.
 
 Measured interpreted (`--engine interp`), before and after, on Claude Code 2.1.336 (`--help`:
 522 M instructions) and the bench programs, with `wasmshim-run` on a Ryzen 9 5900X under Windows:

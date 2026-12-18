@@ -16,6 +16,7 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use wasmshim_cpu::{Fault, GuestMemory};
 
@@ -29,6 +30,19 @@ pub(crate) const PAGE_INSNS: usize = 1024;
 const MAX_PAGES: usize = 1024;
 /// Direct-mapped `vpn -> slot` index in front of the map.
 const INDEX_LEN: usize = 256;
+
+/// Pages held by every code cache of the node (memory accounting and trimming).
+static LIVE_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// How many decoded code pages every CPU of this backend holds now, and the bytes of one.
+pub fn code_cache_pages() -> (usize, usize) {
+    (
+        LIVE_PAGES.load(Ordering::Relaxed),
+        core::mem::size_of::<CodePage>()
+            + core::mem::size_of::<[Inst; PAGE_INSNS]>()
+            + core::mem::size_of::<[Op; PAGE_INSNS]>(),
+    )
+}
 
 pub(crate) struct CodePage {
     vpn: u64,
@@ -71,6 +85,12 @@ impl CodePage {
     }
 }
 
+impl Drop for CodeCache {
+    fn drop(&mut self) {
+        LIVE_PAGES.fetch_sub(self.pages.len(), Ordering::Relaxed);
+    }
+}
+
 /// See the module documentation.
 pub(crate) struct CodeCache {
     /// The address of the memory object (the address space) the cache last ran on; 0: none.
@@ -100,6 +120,15 @@ impl CodeCache {
             cur_vpn: u64::MAX,
             cur: 0,
         }
+    }
+
+    /// Forgets every decoded page (they are decoded again when they run).
+    pub(crate) fn clear(&mut self) {
+        LIVE_PAGES.fetch_sub(self.pages.len(), Ordering::Relaxed);
+        self.pages = Vec::new();
+        self.map.clear();
+        self.index = Vec::new();
+        self.cur_vpn = u64::MAX;
     }
 
     /// The address space the cache last ran on (see [`CodeCache::adopt`]).
@@ -182,10 +211,12 @@ impl CodeCache {
             }
             None => {
                 if self.pages.len() >= MAX_PAGES {
+                    LIVE_PAGES.fetch_sub(self.pages.len(), Ordering::Relaxed);
                     self.pages.clear();
                     self.map.clear();
                     self.index.fill((u64::MAX, 0));
                 }
+                LIVE_PAGES.fetch_add(1, Ordering::Relaxed);
                 let s = self.pages.len() as u32;
                 self.pages.push(CodePage {
                     vpn,
