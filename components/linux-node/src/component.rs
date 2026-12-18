@@ -543,6 +543,39 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
+/// `--checkpoint-at`: what keeps the machine from a checkpoint now, then the checkpoint, on
+/// standard error.
+fn check_checkpoint(k: &mut Kernel, host: &mut WasiHost) {
+    let at = device_now();
+    let blockers = k.checkpoint_blockers();
+    if blockers.is_empty() {
+        host.diag(&format!("checkpoint: t={at} nothing named blocks it"));
+    }
+    for (what, n) in &blockers {
+        host.diag(&format!("checkpoint: t={at} blocked by {what} (x{n})"));
+    }
+    let t = monotonic_clock::now();
+    let took = |t: u64| monotonic_clock::now().saturating_sub(t) / 1_000_000;
+    match k.checkpoint() {
+        Ok(snap) => {
+            let ms = took(t);
+            let (chunks, chunk_bytes) = snap.chunk_stats();
+            let t = monotonic_clock::now();
+            let bytes = snap.encode().len();
+            host.diag(&format!(
+                "checkpoint: t={at} taken in {ms} ms: {} pages, body {} bytes, {chunks} chunks of {chunk_bytes} bytes, encoded {bytes} bytes in {} ms",
+                snap.page_count(),
+                snap.body.len(),
+                took(t)
+            ));
+        }
+        Err(e) => host.diag(&format!(
+            "checkpoint: t={at} refused after {} ms: {e}",
+            took(t)
+        )),
+    }
+}
+
 /// The plain node's `wasi:cli/run`.
 #[cfg(all(feature = "export", target_family = "wasm"))]
 struct Node;
@@ -755,6 +788,10 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     // Whether the clock is real (it moved while the node ran): then short deadlines are
     // yields, not host timers (`pause`).
     let mut clock = crate::ClockKind::default();
+    // `--checkpoint-at`: the instant, on the node's clock, of the one check.
+    let mut checkpoint_due = opts
+        .checkpoint_at
+        .map(|ms| device_now().saturating_add(ms.saturating_mul(1_000_000)));
     let status = loop {
         if let Some(c) = &console {
             // The embedder's console: what it typed since the last pass.
@@ -780,6 +817,10 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         let ran = kernel.borrow_mut().run(&mut host);
         clock.observe(before, device_now());
         ext.after_run(&mut kernel.borrow_mut());
+        if checkpoint_due.is_some_and(|due| device_now() >= due) {
+            checkpoint_due = None;
+            check_checkpoint(&mut kernel.borrow_mut(), &mut host);
+        }
         #[cfg(feature = "drm")]
         if let Some(s) = screen.as_mut() {
             s.take(&mut kernel.borrow_mut(), &mut host, opts.stats);

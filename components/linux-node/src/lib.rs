@@ -97,6 +97,10 @@ pub struct Options {
     /// `--display-out PATH`: with `--drm`, the display's latest picture is written there (a WASI
     /// path, in a directory the host preopened) as a binary PPM whenever it changes.
     pub display_out: Option<String>,
+    /// `--checkpoint-at MS`: once the node's clock is `MS` milliseconds past the boot, the
+    /// machine is checked for a checkpoint: what keeps it from one (one `checkpoint:` line on
+    /// standard error each), then the checkpoint itself, its size and how long it took.
+    pub checkpoint_at: Option<u64>,
     /// `--console`: stdio is a terminal of this size (columns, rows).
     pub console: Option<(u16, u16)>,
     /// `--console-hints`: the console signals a waiting reader in band.
@@ -322,6 +326,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         keys: false,
         input: None,
         display_out: None,
+        checkpoint_at: None,
         console: None,
         console_hints: false,
         console_loglevel: 0,
@@ -427,6 +432,13 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--keys" => o.keys = true,
             "--input" => o.input = Some(value("--input")?),
             "--display-out" => o.display_out = Some(value("--display-out")?),
+            "--checkpoint-at" => {
+                o.checkpoint_at = Some(
+                    value("--checkpoint-at")?
+                        .parse()
+                        .map_err(|e| format!("--checkpoint-at: {e}"))?,
+                );
+            }
             "--dns-stub" => {
                 if !cfg!(feature = "net") {
                     return Err("--dns-stub: this node is built without the `net` feature".into());
