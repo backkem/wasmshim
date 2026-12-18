@@ -112,6 +112,8 @@ pub struct EngineInstance {
     io: usize,
     call: TypedFunc<(), i32>,
     input: TypedFunc<i32, i32>,
+    /// The engine's panic message ([`abi::EXPORT_PANIC`]), if it exports one.
+    panic: Option<TypedFunc<(), i32>>,
     linker: Linker<StoreLimits>,
     /// Translated modules by content (same bytes, same code): FNV-1a hash → (bytes, module).
     cache: HashMap<u64, Vec<(Vec<u8>, Module)>>,
@@ -182,6 +184,9 @@ impl EngineInstance {
         let input = instance
             .get_typed_func::<i32, i32>(&mut store, abi::EXPORT_INPUT)
             .map_err(invalid)?;
+        let panic = instance
+            .get_typed_func::<(), i32>(&mut store, abi::EXPORT_PANIC)
+            .ok();
         let io = io_fn.call(&mut store, ()).map_err(trap)? as u32 as usize;
         let mut linker = Linker::new(engine);
         linker
@@ -194,6 +199,7 @@ impl EngineInstance {
             io,
             call,
             input,
+            panic,
             linker,
             cache: HashMap::new(),
             importable,
@@ -274,7 +280,7 @@ impl EngineInstance {
             let ptr = self
                 .input
                 .call(&mut self.store, input.len() as i32)
-                .map_err(trap)? as u32 as usize;
+                .map_err(|e| self.trapped(e))? as u32 as usize;
             let mem = self.memory.data_mut(&mut self.store);
             let dst = mem
                 .get_mut(ptr..ptr + input.len())
@@ -297,7 +303,11 @@ impl EngineInstance {
             }
         }
         loop {
-            match self.call.call(&mut self.store, ()).map_err(trap)? {
+            match self
+                .call
+                .call(&mut self.store, ())
+                .map_err(|e| self.trapped(e))?
+            {
                 abi::STATUS_DONE => break,
                 abi::STATUS_COMPILE => {
                     let slot = self.compile_request()?;
@@ -329,6 +339,22 @@ impl EngineInstance {
                 .ok_or_else(|| trap("output outside memory"))?,
         );
         Ok(())
+    }
+
+    /// The error for a call that trapped: the trap, and the message of the engine's panic if
+    /// it panicked ([`abi::EXPORT_PANIC`]).
+    fn trapped(&mut self, e: wasmtime::Error) -> JitError {
+        let message = self.panic.clone().and_then(|f| {
+            let at = f.call(&mut self.store, ()).ok()? as u32 as usize;
+            let mem = self.memory.data(&self.store);
+            let len = u32::from_le_bytes(mem.get(at..at + 4)?.try_into().ok()?) as usize;
+            let bytes = mem.get(at + 4..at + 4 + len)?;
+            (len > 0).then(|| String::from_utf8_lossy(bytes).into_owned())
+        });
+        match message {
+            Some(m) => JitError::Trap(format!("the engine panicked: {m} ({e:#})")),
+            None => trap(e),
+        }
     }
 
     /// Serves a compile request; returns the table slot of `f0` (or [`abi::SLOT_DECLINED`]).

@@ -717,3 +717,5 @@ change across a version move needs the extents of its blocks; that is not built.
   stored to from elsewhere), every page with regions is checked: a cost per address space of
   its translated pages, paid only then.
 - The remote engine's host-facing services assume a trusted host and panic on bad arguments.
+  As a core module, the engine keeps a panic's message for its host (`jit_panic`), which
+  `wasmshim-wasmtime` puts in the call's error.

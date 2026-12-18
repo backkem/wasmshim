@@ -73,6 +73,10 @@ pub mod abi {
     pub const EXPORT_INPUT: &str = "jit_input";
     /// `() -> i32`: run (or continue) the call.
     pub const EXPORT_CALL: &str = "jit_call";
+    /// `() -> i32`: address of the message of the panic that trapped the engine, a little-endian
+    /// `u32` length and that many bytes of UTF-8 (length 0: no panic). An engine without it
+    /// traps without a message.
+    pub const EXPORT_PANIC: &str = "jit_panic";
     /// Translated modules import from this module name.
     pub const IMPORT_MODULE: &str = "engine";
 

@@ -15,9 +15,55 @@ mod module {
     #[global_allocator]
     static ALLOC: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
+    /// The last panic's message ([`abi::EXPORT_PANIC`]): its length, then its bytes.
+    static mut PANIC: Panic = Panic {
+        len: 0,
+        bytes: [0; PANIC_BYTES],
+    };
+
+    /// Bytes of a panic's message kept; the rest is cut.
+    const PANIC_BYTES: usize = 1020;
+
+    #[repr(C)]
+    struct Panic {
+        len: u32,
+        bytes: [u8; PANIC_BYTES],
+    }
+
+    impl core::fmt::Write for Panic {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for &b in s.as_bytes() {
+                let at = self.len as usize;
+                if at >= PANIC_BYTES {
+                    break;
+                }
+                self.bytes[at] = b;
+                self.len += 1;
+            }
+            Ok(())
+        }
+    }
+
+    /// Keeps the message for the host ([`abi::EXPORT_PANIC`]), then traps.
     #[panic_handler]
-    fn panic(_: &core::panic::PanicInfo) -> ! {
+    fn panic(info: &core::panic::PanicInfo) -> ! {
+        // SAFETY: the engine runs on one thread, and a panic ends its run: no reference into
+        // `PANIC` is live.
+        let at = &raw mut PANIC;
+        let p = unsafe { &mut *at };
+        p.len = 0;
+        let _ = core::fmt::write(p, format_args!("{info}"));
+        // A cut may have split a character: keep its whole ones.
+        while core::str::from_utf8(&p.bytes[..p.len as usize]).is_err() {
+            p.len -= 1;
+        }
         core::arch::wasm32::unreachable()
+    }
+
+    /// `() -> i32`: the address of the last panic's message.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn jit_panic() -> i32 {
+        (&raw mut PANIC) as i32
     }
 
     static mut IO: Io = Io {
