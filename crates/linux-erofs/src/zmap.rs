@@ -29,6 +29,12 @@ const FRAGMENT_PCLUSTER: u16 = 0x20;
 pub(crate) const MAX_PLEN: u64 = 1 << 20;
 pub(crate) const MAX_LLEN: u64 = 12 << 20;
 
+/// The most logical clusters of `2^bits` bytes one extent can span: an index walk that goes
+/// further, forward to the next head or back to its own, is damaged.
+fn max_span(bits: u32) -> u64 {
+    (MAX_LLEN >> bits) + 1
+}
+
 /// A compressed inode's map header, checked.
 pub(crate) struct Header {
     /// Where the header is: the indexes follow it.
@@ -107,8 +113,8 @@ pub(crate) fn extent<S: Source>(
     let m = load(fs, i, h, lcn, false)?;
     let (head, m) = match m.kind {
         PLAIN | HEAD1 if u64::from(m.clusterofs) <= ofs & ((1 << bits) - 1) => (lcn, m),
-        PLAIN | HEAD1 => lookback(fs, i, h, lcn, 1, total)?,
-        NONHEAD => lookback(fs, i, h, lcn, u64::from(m.delta[0]), total)?,
+        PLAIN | HEAD1 => lookback(fs, i, h, lcn, 1)?,
+        NONHEAD => lookback(fs, i, h, lcn, u64::from(m.delta[0]))?,
         _ => return Err(Error::Unsupported("a second compression head")),
     };
     let la = (head << bits) | u64::from(m.clusterofs);
@@ -144,7 +150,7 @@ pub(crate) fn extent<S: Source>(
             _ => at += 1,
         }
         steps += 1;
-        if steps > total {
+        if steps > total || at - head > max_span(bits) {
             return Err(Error::Corrupt("an extent with no end"));
         }
     };
@@ -170,17 +176,21 @@ pub(crate) fn extent<S: Source>(
     })
 }
 
-/// Back from cluster `lcn` by `distance`, and on by each non-head cluster's own, to the head.
+/// Back from cluster `lcn` by `distance`, and on by each non-head cluster's own, to the head,
+/// which is at most an extent's span back.
 fn lookback<S: Source>(
     fs: &crate::Erofs<S>,
     i: &Inode,
     h: &Header,
-    mut lcn: u64,
+    from: u64,
     mut distance: u64,
-    total: u64,
 ) -> Result<(u64, Lcluster), Error> {
-    for _ in 0..=total {
-        if distance == 0 || distance > lcn {
+    let mut lcn = from;
+    loop {
+        if distance == 0
+            || distance > lcn
+            || from - (lcn - distance) > max_span(u32::from(fs.blkbits))
+        {
             break;
         }
         lcn -= distance;

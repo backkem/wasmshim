@@ -19,7 +19,8 @@
 //! An image is untrusted. Every offset is checked against the image's size before it is read,
 //! every length against the format's bounds (a physical cluster at most 1 MiB, its decoded
 //! extent at most 12 MiB, a link's target shorter than a path) and nothing is allocated by a
-//! size the image states before that. Index walks are bounded by the file's cluster count.
+//! size the image states before that. Index walks are bounded by the clusters of the largest extent the format allows
+//! (a directory is read a block at a time).
 //! Damaged bytes give [`Error::Corrupt`], never a panic.
 
 #![no_std]
@@ -412,14 +413,18 @@ impl<S: Source> Erofs<S> {
         if i.layout == layout::FLAT_PLAIN || i.layout == layout::FLAT_INLINE {
             // Whole blocks from the first, then (inline) the tail after the inode.
             let inline = i.layout == layout::FLAT_INLINE;
-            let tail = (i.size.div_ceil(bs) - u64::from(inline)) * bs;
+            // A size within the format's 64 bits whose last block does not: damaged.
+            let tail = (i.size.div_ceil(bs) - u64::from(inline))
+                .checked_mul(bs)
+                .ok_or(Error::Corrupt("a size past the last block"))?;
             if inline && i.size - tail > bs - (i.data_start() % bs) {
                 return Err(Error::Corrupt("an inline tail past its block"));
             }
             while done < want {
                 let at = offset + done as u64;
+                // The minimum in 64 bits: what is left of the blocks may not fit a 32-bit `usize`.
                 let n = if at < tail {
-                    ((tail - at) as usize).min(want - done)
+                    (tail - at).min((want - done) as u64) as usize
                 } else {
                     want - done
                 };
@@ -428,7 +433,9 @@ impl<S: Source> Erofs<S> {
                     part.fill(0);
                 } else {
                     let src = if at < tail {
-                        u64::from(i.start) * bs + at
+                        (u64::from(i.start) * bs)
+                            .checked_add(at)
+                            .ok_or(Error::Corrupt("a block past the image"))?
                     } else {
                         i.data_start() + (at - tail)
                     };
@@ -504,7 +511,7 @@ impl<S: Source> Erofs<S> {
         self.data_at(&i, offset, buf)
     }
 
-    /// The whole of a directory's or a link's bytes, which must be at most `max`.
+    /// The whole of a link's bytes, which must be at most `max`.
     fn whole(&self, i: &Inode, max: u64) -> Result<Vec<u8>, Error> {
         if i.size > max {
             return Err(Error::Corrupt("a directory or link larger than its bound"));
@@ -521,9 +528,20 @@ impl<S: Source> Erofs<S> {
         if i.kind != Kind::Directory {
             return Err(Error::NotADirectory);
         }
-        let data = self.whole(&i, self.src.size())?;
+        if i.size > self.src.size() {
+            return Err(Error::Corrupt("a directory larger than its image"));
+        }
+        // A block at a time: what is held is the names read, never the size the inode states.
+        let mut buf = vec![0u8; 1 << self.blkbits];
         let mut out = Vec::new();
-        for block in data.chunks(1 << self.blkbits) {
+        let mut offset = 0u64;
+        while offset < i.size {
+            let read = self.data_at(&i, offset, &mut buf)?;
+            if read == 0 {
+                return Err(Error::Corrupt("a directory shorter than its size"));
+            }
+            offset += read as u64;
+            let block = &buf[..read];
             let first = usize::from(u16_at(block, 8).ok_or(Error::Corrupt("a directory block"))?);
             if first < 12 || first % 12 != 0 || first > block.len() {
                 return Err(Error::Corrupt("a directory block's first name"));
