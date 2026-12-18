@@ -5,11 +5,11 @@ deterministic", not "finished".
 
 ## Set up
 
-Rust comes from `rust-toolchain.toml`. `wasm-tools` 1.261.0 validates the built node, and
-`curl` downloads image artifacts:
+Rust comes from `rust-toolchain.toml`. `wasm-tools` 1.261.0 validates the built node,
+`wasmtime` 50.0.1 runs a test built as wasm, and `curl` downloads image artifacts:
 
 ```sh
-cargo install --locked wasm-tools@1.261.0
+cargo install --locked wasm-tools@1.261.0 wasmtime-cli@50.0.1
 ```
 
 ## Before you open a pull request
@@ -18,6 +18,8 @@ cargo install --locked wasm-tools@1.261.0
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test
+# the EROFS reader's bounds where `usize` is 32 bits
+CARGO_TARGET_WASM32_WASIP2_RUNNER=wasmtime cargo test --target wasm32-wasip2 -p wasmshim-linux-erofs --test bounds
 cargo xtask build         # the node builds and validates as a component
 cargo xtask check-deps    # the layers still point one way
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace   # the docs build, links included

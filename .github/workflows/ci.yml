@@ -39,8 +39,8 @@ jobs:
         run: cargo xtask check-deps
       - name: Build and validate the node
         run: cargo xtask build
-      # binder, SELinux, the DRM display, ext4, bpf(2), nfnetlink_log and EROFS are off by default, so nothing above
-      # compiles or tests them. One pass with all of them on tests each and how they meet; a
+      # binder, SELinux, the DRM display, ext4, bpf(2), nfnetlink_log, EROFS, ashmem and the input
+      # devices are off by default, so nothing above compiles or tests them. One pass with all of them on tests each and how they meet; a
       # fault of one combination alone is looked for before a merge, not here.
       - name: The personality and the node with every optional part
         run: |
@@ -48,18 +48,26 @@ jobs:
           cargo clippy -p wasmshim-linux-node --features "$PARTS" --all-targets -- -D warnings
           cargo test -p wasmshim-linux --features "$PARTS"
           cargo test -p wasmshim-linux-node --features "$PARTS" --lib
-          cargo xtask build --binder --selinux --drm --ext4 --bpf --netfilter --erofs
+          cargo xtask build --binder --selinux --drm --ext4 --bpf --netfilter --erofs --ashmem --evdev
         shell: bash
         env:
-          PARTS: binder,selinux,drm,ext4,bpf,netfilter,erofs
+          PARTS: binder,selinux,drm,ext4,bpf,netfilter,erofs,ashmem,evdev
       # Each alone must still compile. Seconds each, and the same on every system.
       - name: Each optional part alone compiles
         if: matrix.os == 'ubuntu-latest'
         run: |
-          for part in binder selinux drm ext4 bpf netfilter erofs; do
+          for part in binder selinux drm ext4 bpf netfilter erofs ashmem evdev; do
             cargo clippy -p wasmshim-linux --features "$part" --all-targets -- -D warnings
           done
         shell: bash
+      # One bound of the EROFS reader bites only where `usize` is 32 bits: its test runs as wasm.
+      - name: EROFS's bounds as wasm32
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo binstall --no-confirm --locked wasmtime-cli@50.0.1
+          cargo test --target wasm32-wasip2 -p wasmshim-linux-erofs --test bounds
+        env:
+          CARGO_TARGET_WASM32_WASIP2_RUNNER: wasmtime
       - name: Docs
         run: cargo doc --no-deps --workspace
         env:
