@@ -699,6 +699,8 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         )?),
         None => None,
     };
+    #[cfg(feature = "evdev")]
+    attach_input(&mut kernel.borrow_mut(), &opts, host.monotonic_ns())?;
     // A node built paused does not boot; a restore replaces its machine, and the loop below
     // runs the restored machine.
     if ext.paused() {
@@ -1011,7 +1013,6 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     Ok(status.shell_code())
 }
 
-/// The line the node prints when the guest ended the machine with `reboot(2)`.
 /// `--stats-every`, each second: the instructions interpreted since the last second by where they
 /// ran, code mapped from a file or other code (anonymous memory, shared memory of memfd or ashmem:
 /// code made at run time), what ran where no process maps it now, and the five mappings that
@@ -1056,6 +1057,48 @@ fn interpreted_by_mapping(
     ));
 }
 
+/// `--touch`, `--keys` and `--input`: the input devices attached at boot, and the frames the
+/// script schedules for them, its times counted from `boot` (the clock now).
+#[cfg(feature = "evdev")]
+fn attach_input(k: &mut Kernel, opts: &Options, boot: u64) -> Result<(), String> {
+    use wasmshim_linux::evdev::{Capabilities, script, uapi};
+    let mut attach = |caps| {
+        k.attach_input(caps)
+            .map_err(|e| format!("an input device: {e:?}"))
+    };
+    let touch = match opts.touch {
+        Some((w, h)) => Some(attach(Capabilities::touchscreen(
+            "wasmshim touchscreen",
+            w,
+            h,
+            10,
+        ))?),
+        None => None,
+    };
+    let keys = [uapi::KEY_POWER, uapi::KEY_VOLUMEDOWN, uapi::KEY_VOLUMEUP];
+    let keys = match opts.keys {
+        true => Some(attach(Capabilities::buttons("wasmshim buttons", &keys))?),
+        false => None,
+    };
+    let Some(text) = &opts.input else {
+        return Ok(());
+    };
+    for step in script::parse(text, opts.touch)? {
+        let dev = match step.target {
+            script::Target::Touch => touch,
+            _ => keys,
+        }
+        .ok_or("--input: a key needs --keys")?;
+        match step.when {
+            script::When::AfterOpen(t) => k.input_after_open(t, dev, step.events),
+            script::When::At(t) => k.input_at(boot.saturating_add(t), dev, step.events),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The line the node prints when the guest ended the machine with `reboot(2)`.
 fn reboot_line(how: wasmshim_linux::Reboot, command: Option<&[u8]>) -> String {
     use wasmshim_linux::Reboot;
     match (how, command) {

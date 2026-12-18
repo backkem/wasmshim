@@ -144,7 +144,7 @@ others, and for a socket, which only `bind` makes). A character device opens its
 whatever its name and wherever it is: the memory devices (1:3 `null`, 1:5 `zero`, 1:7 `full`, 1:8
 and 1:9 `random`, 1:11 `kmsg`), the terminals (5:0, 5:1 the console, 5:2 `ptmx`, 136:n a
 pseudoterminal's other side), attached framebuffers (29:n), HID devices (241:n) and the DRM display
-([below](#the-display-drm)), and `loop-control` (10:237), and with the `ashmem` feature `ashmem` (10:58, [below](#ashmem)). A block device opens likewise: loop
+([below](#the-display-drm)), and `loop-control` (10:237), and with the `ashmem` feature `ashmem` (10:58, [below](#ashmem)) and with the `evdev` feature input devices (13:64+n, [below](#input-devices)). A block device opens likewise: loop
 devices (7:n, [Loop devices](#loop-devices)) and the disk held in memory (254:n, and 259:n past its fifteenth partition, [The disk](#the-disk)). A number no driver has is made and not opened
 (`ENXIO`; `O_PATH` takes it), as in Linux with no driver loaded; so is binderfs's number, whatever
 the minor: its devices open through its own inodes only, as Linux registers no character device for
@@ -234,6 +234,36 @@ and no longer. The block layer's ioctls answer as a loop device's do (512-byte s
 to write), `BLKSECDISCARD` `EOPNOTSUPP`, and `BLKRRPART` on the disk `EBUSY`. A checkpoint is
 refused while the disk is attached. The block major is allocated at boot on Linux; 254 is a
 stand-in. The ioctls' errors are from general knowledge of Linux 6.12, not checked.
+
+### Input devices
+
+With the `evdev` feature (off by default; `cargo xtask build --evdev`), the embedder attaches input
+devices ([`input.rs`](../../crates/linux-personality/src/input.rs), their rules in
+[`wasmshim-linux-evdev`](../../crates/linux-evdev/src/lib.rs), which says where its facts come from
+and which are unchecked): `Kernel::attach_input` with what a device says of itself (a multi-touch
+screen, protocol B, its coordinates the screen's; or buttons). Device `n` is
+`/dev/input/event<n>` (13:64+n, at most 32), each open of it one reader with a queue of its own:
+`read` of whole events of whole packets (blocking, or `EAGAIN`), `poll` and `epoll`, `write` of
+events into the device, the `EVIOCG*` queries, `EVIOCGRAB`, `EVIOCREVOKE` and `EVIOCSCLOCKID`; a
+reader that falls behind reads `SYN_DROPPED`. In `/sys` each is `/sys/devices/virtual/input/input<n>`
+(`name`, `phys`, `uniq`, `id/`, `capabilities/`, `properties`, `modalias`, `uevent`) with its event
+handler `event<n>` below it (`dev`, `uevent`, `device`), both linked from `/sys/class/input`;
+attaching one sends `add` for `input<n>`, then for `event<n>` (`SUBSYSTEM=input`,
+`DEVNAME=input/event<n>`), and `add` written to either `uevent` sends it again, as a device manager's
+coldplug asks.
+
+Events reach a device two ways, both as frames at a virtual time. The schedule
+(`Kernel::input_at`, and `Kernel::input_after_open` for a time after the device's first open, which
+keeps a script independent of how long the machine takes to boot) is held by the kernel, a deadline
+of the run as a timer is, and kept by a checkpoint: it is among the run's inputs. The live feed
+(`Kernel::input_now`) takes frames as a host hands them over, at the virtual time of the call; a
+host that uses it keeps what it handed over and when with the run's other live inputs, as console
+input is, so a replay hands over the same frames at the same times. An event's time on a reader's
+clock is the event's monotonic time; on the wall clock it is moved by the wall clock's offset at the
+read, where Linux takes it at the event (they differ only if the wall clock is set in between). A
+checkpoint keeps each device, its readers with what they have not read, and the schedule. Not
+modelled: `uinput` and `uhid`, `fasync` (`SIGIO`), a device going away, the `power` directories and
+`inhibited`, and a parent device (a bus).
 
 ### Loop devices
 

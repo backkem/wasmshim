@@ -57,6 +57,9 @@ The first argument that is not an option starts the guest's `argv`.
 | `--dns-stub ADDR[:PORT]` | off | the DNS stub answers the guest's UDP queries to that address (port 53 unless given) from the embedder's name lookup ([below](#the-dns-stub); `net` builds only) |
 | `--drm WxH[@HZ]` | off | a DRM/KMS display of that mode (1 to 8192 pixels a side, 1 to 240 Hz, 60 unless given) attached at boot: `/dev/dri/card0`, `/dev/dri/renderD128`, `/dev/dma_heap/system` ([personality.md](personality.md#the-display-drm)); the node takes its frames after each run and keeps its latest picture, and with `--stats` prints a line a frame and `display N: frames=M` at exit (`drm` builds only) |
 | `--display-out PATH` | off | with `--drm`, the display's latest picture written to `PATH` as a binary PPM whenever it changes, and once when the display first shows something (a WASI path in a directory the host preopened; `drm` builds only) |
+| `--touch WxH` | off | a multi-touch screen of that many pixels (1 to 8192 a side, ten contacts) attached at boot as the first `/dev/input/event<n>` ([personality.md](personality.md#input-devices); `evdev` builds only) |
+| `--keys` | off | buttons attached at boot, after the touch screen: power, volume up and volume down (`evdev` builds only) |
+| `--input SCRIPT` | none | taps, swipes and key presses for those devices at virtual times, commands between `;` or on lines of their own: `tap MS X Y`, `swipe MS X1 Y1 X2 Y2 DURATION`, `key MS power\|volumeup\|volumedown\|CODE`, and `after-open MS COMMAND ARGS` for a time after the device is first opened (`wasmshim_linux_evdev::script`; times in milliseconds since boot; `evdev` builds only) |
 
 The exit status is the guest's (128 + signal number for a signal death). When the guest calls
 `reboot(2)` to restart, halt or power off, the node exits 0, as a virtual machine told not to
@@ -80,6 +83,7 @@ that could wake one).
 | `drm` | the DRM display in the personality (`wasmshim-linux`'s `drm`), and `--drm` and `--display-out`, which write through `wasi:filesystem`; with the others or alone, `cargo xtask build --drm` builds it into `target/drm/` (`--binder --selinux --drm` into `target/binder-selinux-drm/`) |
 | `bpf` | bpf(2) and the bpf file system in the personality (`wasmshim-linux`'s `bpf`; [bpf.md](bpf.md)): maps, BTF and programs loaded and pinned, cgroup programs run at their socket hooks; with the others or alone, `cargo xtask build --bpf` builds it into `target/bpf/` (`--binder --selinux --bpf` into `target/binder-selinux-bpf/`) |
 | `netfilter` | nfnetlink_log's configuration in the personality (`wasmshim-linux`'s `netfilter`; [personality.md](personality.md#sockets)): log groups bound and kept, nothing logged; with the others or alone, `cargo xtask build --netfilter` builds it into `target/netfilter/` (`--bpf --netfilter` into `target/bpf-netfilter/`) |
+| `evdev` | input devices in the personality (`wasmshim-linux`'s `evdev`; [personality.md](personality.md#input-devices)), and `--touch`, `--keys` and `--input`; with the others or alone, `cargo xtask build --evdev` builds it into `target/evdev/` |
 
 **The profiling node.** The node's contract is WASI plus `linux:host`, and the plain node
 writes nothing but its standard streams. A profile is tooling output, so it leaves through a

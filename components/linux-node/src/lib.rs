@@ -85,6 +85,15 @@ pub struct Options {
     /// 60 Hz unless given). The node takes its frames and keeps its latest picture. Only a build
     /// with the `drm` feature accepts it.
     pub drm: Option<(u32, u32, u32)>,
+    /// `--touch WxH`: a multi-touch screen of that many pixels is attached at boot (the first
+    /// `/dev/input/event<n>`). Only a build with the `evdev` feature accepts it.
+    pub touch: Option<(u32, u32)>,
+    /// `--keys`: buttons are attached at boot (after the touch screen): power and the volume keys.
+    /// Only a build with the `evdev` feature accepts it.
+    pub keys: bool,
+    /// `--input SCRIPT`: taps, swipes and keys for those devices at virtual times
+    /// (`wasmshim_linux_evdev::script`), commands between `;` or on lines of their own.
+    pub input: Option<String>,
     /// `--display-out PATH`: with `--drm`, the display's latest picture is written there (a WASI
     /// path, in a directory the host preopened) as a binary PPM whenever it changes.
     pub display_out: Option<String>,
@@ -309,6 +318,9 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         jit_log: false,
         profile_out: None,
         drm: None,
+        touch: None,
+        keys: false,
+        input: None,
         display_out: None,
         console: None,
         console_hints: false,
@@ -398,6 +410,18 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 }
                 o.drm = Some(parse_mode(&value("--drm")?)?);
             }
+            "--touch" | "--keys" | "--input" if !cfg!(feature = "evdev") => {
+                return Err(format!(
+                    "{a}: this node is built without the `evdev` feature"
+                ));
+            }
+            "--touch" => {
+                let (w, h, _) = parse_mode(&value("--touch")?)
+                    .map_err(|_| "--touch: expected WxH, from 1 to 8192 each".to_owned())?;
+                o.touch = Some((w, h));
+            }
+            "--keys" => o.keys = true,
+            "--input" => o.input = Some(value("--input")?),
             "--display-out" => o.display_out = Some(value("--display-out")?),
             "--dns-stub" => {
                 if !cfg!(feature = "net") {
@@ -459,6 +483,9 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--profile-out needs --engine profile, or the two-tier engine (which writes the pages it interpreted)"
                 .into(),
         );
+    }
+    if o.input.is_some() && o.touch.is_none() && !o.keys {
+        return Err("--input needs --touch or --keys".into());
     }
     if o.display_out.is_some() && o.drm.is_none() {
         return Err("--display-out needs --drm".into());
