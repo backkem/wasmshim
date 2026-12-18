@@ -3621,7 +3621,7 @@ pub(crate) mod tests {
         v
     }
 
-    fn process(k: &mut Kernel, ppid: Pid, fds: Rc<RefCell<FdTable>>) -> Process {
+    pub(crate) fn process(k: &mut Kernel, ppid: Pid, fds: Rc<RefCell<FdTable>>) -> Process {
         let mm = k.new_address_space(Box::new(PagedMemory::new()));
         Process {
             ppid,

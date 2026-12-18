@@ -814,6 +814,36 @@ pub(crate) fn made_at_every_read(key: &[u8]) -> bool {
     key == b"/proc/sys/kernel/random/uuid"
 }
 
+/// `status`'s lines from `VmPeak` to `HugetlbPages`, in Linux 6.12's form: each figure in kB
+/// padded to 8. `VmPeak` is `VmSize` and `VmHWM` is `VmRSS`: no peak is kept (gk).
+fn vm_lines(mm: &crate::mm::AddressSpace, exe: &[u8]) -> String {
+    let u = crate::procmem::total(mm);
+    let s = crate::procmem::sizes(mm, exe);
+    let kb = |pages: u64| pages * 4;
+    let mut out = String::new();
+    for (name, v) in [
+        ("VmPeak", s.size),
+        ("VmSize", s.size),
+        ("VmLck", 0),
+        ("VmPin", 0),
+        ("VmHWM", kb(u.rss)),
+        ("VmRSS", kb(u.rss)),
+        ("RssAnon", kb(u.anon)),
+        ("RssFile", kb(u.file)),
+        ("RssShmem", kb(u.shmem)),
+        ("VmData", s.data),
+        ("VmStk", s.stack),
+        ("VmExe", s.exe),
+        ("VmLib", s.lib),
+        ("VmPTE", s.pte),
+        ("VmSwap", 0),
+        ("HugetlbPages", 0),
+    ] {
+        let _ = writeln!(out, "{name}:\t{v:>8} kB");
+    }
+    out
+}
+
 /// The pages of address space `mm` that hold bytes: those written or filled from their file, and
 /// every page of a shared mapping (gk: Linux counts only the pages of one a process touched). A
 /// page never touched, read as zeros or not yet read from its file is not counted. `statm`'s
@@ -1395,6 +1425,8 @@ impl Kernel {
                     "environ",
                     "auxv",
                     "maps",
+                    "smaps",
+                    "smaps_rollup",
                     "mounts",
                     "mountinfo",
                     "stat",
@@ -1490,43 +1522,27 @@ impl Kernel {
             }
             ["maps"] => {
                 let mm = p.mm.borrow();
-                let mut out = String::new();
-                for v in mm.vmas() {
-                    let perms = |on: bool, c: char| if on { c } else { '-' };
-                    let (offset, name) = maps_name(&v.kind);
-                    let mut line = format!(
-                        "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 0",
-                        v.start,
-                        v.end,
-                        perms(v.perms.contains(Perms::R), 'r'),
-                        perms(v.perms.contains(Perms::W), 'w'),
-                        perms(v.perms.contains(Perms::X), 'x'),
-                        if matches!(v.kind, VmaKind::Shared { .. }) {
-                            's'
-                        } else {
-                            'p'
-                        },
-                        offset
-                    );
-                    if !name.is_empty() {
-                        while line.len() < 73 {
-                            line.push(' ');
-                        }
-                        line.push_str(&name);
-                    }
-                    line.push('\n');
-                    out.push_str(&line);
-                }
-                file(out)
+                file(mm.vmas().map(maps_line).collect())
             }
+            ["smaps"] => file(self.smaps(&p.mm.borrow(), false)),
+            ["smaps_rollup"] => file(self.smaps(&p.mm.borrow(), true)),
             ["statm"] => {
                 let pages =
                     p.mm.borrow()
                         .vmas()
                         .map(|v| (v.end - v.start) / 4096)
                         .sum::<u64>();
-                let rss = resident_pages(&p.mm.borrow());
-                file(format!("{pages} {rss} 0 0 0 {pages} 0\n"))
+                let mm = p.mm.borrow();
+                let u = crate::procmem::total(&mm);
+                let s = crate::procmem::sizes(&mm, &p.exe);
+                // Pages: resident, of files and shared memory, the program's, its data and stack.
+                file(format!(
+                    "{pages} {} {} {} 0 {} 0\n",
+                    u.rss,
+                    u.file + u.shmem,
+                    s.exe / 4,
+                    (s.data + s.stack) / 4
+                ))
             }
             ["stat"] => {
                 let comm =
@@ -1578,8 +1594,7 @@ impl Kernel {
                     _ => "R (running)",
                 };
                 let sigmask = t.map_or(0, |t| t.sigmask);
-                let vsize: u64 = p.mm.borrow().vmas().map(|v| v.end - v.start).sum::<u64>() / 1024;
-                let rss_kb = resident_pages(&p.mm.borrow()) * 4;
+                let vm = vm_lines(&p.mm.borrow(), &p.exe);
                 let c = &p.creds;
                 let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
                 // The thread's sets, or for a process the first live thread's.
@@ -1592,7 +1607,7 @@ impl Kernel {
                 let mut s = String::new();
                 let _ = write!(
                     s,
-                    "Name:\t{}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{id}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\nVmPeak:\t{vsize} kB\nVmSize:\t{vsize} kB\nVmRSS:\t{rss_kb} kB\nThreads:\t{}\nSigQ:\t0/15000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{sigmask:016x}\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{sc_mode}\nSeccomp_filters:\t{sc_filters}\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n",
+                    "Name:\t{}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{id}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\n{vm}Threads:\t{}\nSigQ:\t0/15000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{sigmask:016x}\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{sc_mode}\nSeccomp_filters:\t{sc_filters}\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n",
                     String::from_utf8_lossy(&self.thread_name(id)),
                     p.umask,
                     p.ppid,
@@ -1734,6 +1749,34 @@ fn bootconfig_text(keys: &[(String, Vec<String>)]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// A mapping's line in `/proc/<pid>/maps`, and its header in `smaps`.
+pub(crate) fn maps_line(v: &wasmshim_kernel::space::Vma<VmaKind>) -> String {
+    let perms = |on: bool, c: char| if on { c } else { '-' };
+    let (offset, name) = maps_name(&v.kind);
+    let mut line = format!(
+        "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 0",
+        v.start,
+        v.end,
+        perms(v.perms.contains(Perms::R), 'r'),
+        perms(v.perms.contains(Perms::W), 'w'),
+        perms(v.perms.contains(Perms::X), 'x'),
+        if matches!(v.kind, VmaKind::Shared { .. }) {
+            's'
+        } else {
+            'p'
+        },
+        offset
+    );
+    if !name.is_empty() {
+        while line.len() < 73 {
+            line.push(' ');
+        }
+        line.push_str(&name);
+    }
+    line.push('\n');
+    line
 }
 
 /// A mapping's offset and name as `/proc/<pid>/maps` gives them: a file's path and the offset of

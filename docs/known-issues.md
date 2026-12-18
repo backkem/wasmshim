@@ -32,6 +32,9 @@ code a run makes hot, and nothing gives it back during a run
   set-group-ID directory, but a `/dev/pts` entry is root's rather than its opener's, and a
   file made set-group-ID in such a directory by a process outside the group keeps the bit,
   which Linux clears. A pipe and a socket are root's under `fstat` (Linux: their maker's).
+- **No peak of memory is kept**: `status`'s `VmPeak` is `VmSize` and `VmHWM` is `VmRSS`, the
+  figures as they are now. A peak must be saved in a checkpoint, so it comes with the next change
+  of the checkpoint's format.
 - **An ext4 image's access lists are not read**: its files are judged by their mode bits
   alone.
 - **Standard input without `--console`** is a synchronous host call: a read blocks every guest

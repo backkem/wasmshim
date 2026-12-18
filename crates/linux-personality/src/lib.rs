@@ -62,6 +62,7 @@ mod nflog;
 mod objects;
 mod pipe;
 mod procfs;
+mod procmem;
 mod seccomp;
 #[cfg(feature = "selinux")]
 mod selinux;
