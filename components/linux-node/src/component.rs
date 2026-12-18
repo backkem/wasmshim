@@ -851,21 +851,22 @@ fn read_checkpoint(
         took(t)
     ));
     let t = monotonic_clock::now();
+    // Its kind, version and machine are checked as soon as they are read, before its body and
+    // pages are inflated and hashed.
     let snap =
-        wasmshim_linux::Snapshot::decode_compact(&bytes).map_err(|e| bad(format!("{e:?}")))?;
+        wasmshim_linux::Snapshot::decode_compact_checked(&bytes, &mut |kind, version, meta| {
+            if kind != wasmshim_linux::SNAPSHOT_KIND || version != wasmshim_linux::SNAPSHOT_VERSION
+            {
+                return Err(format!(
+                    "the snapshot's format is {kind} version {version}, this node's {} version {}",
+                    wasmshim_linux::SNAPSHOT_KIND,
+                    wasmshim_linux::SNAPSHOT_VERSION
+                ));
+            }
+            crate::checkpoint::check(meta, ours)
+        })
+        .map_err(|e| bad(e.to_string()))?;
     drop(bytes);
-    if snap.kind != wasmshim_linux::SNAPSHOT_KIND
-        || snap.version != wasmshim_linux::SNAPSHOT_VERSION
-    {
-        return Err(bad(format!(
-            "the snapshot's format is {} version {}, this node's {} version {}",
-            snap.kind,
-            snap.version,
-            wasmshim_linux::SNAPSHOT_KIND,
-            wasmshim_linux::SNAPSHOT_VERSION
-        )));
-    }
-    crate::checkpoint::check(&snap.meta, ours).map_err(bad)?;
     let saved = crate::checkpoint::state(&snap.meta).map_err(bad)?;
     host.diag(&format!(
         "restore: decoded {} pages in {} ms",
