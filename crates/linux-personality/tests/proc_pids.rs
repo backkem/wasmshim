@@ -1,6 +1,7 @@
 //! What `/proc/<n>` is for a number that is not a live process's: a thread's own id (its view
 //! of its process, though the listing shows processes only), and a zombie (until it is waited
-//! for). Each answer is what a reference arm64 machine (Linux 6.12) gave.
+//! for); and `stat`'s state and resident size. Each answer is what a reference arm64 machine
+//! (Linux 6.12) gave.
 
 mod support;
 
@@ -262,5 +263,56 @@ fn a_write_through_a_threads_own_directory_reaches_it() {
             text(g, &format!("/proc/{tgid}/oom_score_adj")).unwrap(),
             "300\n"
         );
+    });
+}
+
+/// `stat`'s state as `status` says it (a child asleep `S`, the reader `R`), and the resident
+/// size of `statm`, `stat` and `status` counting the pages that hold bytes: a mapping made adds
+/// none, a page written adds one.
+#[test]
+fn stat_says_the_state_and_the_resident_pages() {
+    run(|g| {
+        let c = g.fork(|c| {
+            c.nanosleep(1_000_000_000);
+        });
+        assert!(g.nanosleep(1_000_000) >= 0);
+        let stat = text(g, &format!("/proc/{c}/stat")).unwrap();
+        assert_eq!(stat_field(&stat, 3), "S");
+        let status = text(g, &format!("/proc/{c}/status")).unwrap();
+        assert_eq!(field(&status, "State:"), "S (sleeping)");
+        assert_eq!(g.wait4(c, 0).0, c);
+        let stat = text(g, "/proc/self/stat").unwrap();
+        assert_eq!(stat_field(&stat, 3), "R");
+        let statm = |g: &mut Guest| -> (u64, u64) {
+            let s = text(g, "/proc/self/statm").unwrap();
+            let v: Vec<u64> = s.split_whitespace().map(|x| x.parse().unwrap()).collect();
+            (v[0], v[1])
+        };
+        let (size0, res0) = statm(g);
+        assert!(res0 < size0, "{res0} {size0}");
+        let len = 64u64 << 20;
+        let p = g.mmap(0, len, 3, 0x22, -1, 0);
+        assert!(p > 0);
+        let (size1, res1) = statm(g);
+        assert_eq!(size1 - size0, 16384);
+        let page = [1u8; 1];
+        for off in (0..len / 2).step_by(4096) {
+            g.write_mem(p as u64 + off, &page);
+        }
+        let (_, res2) = statm(g);
+        // The reads of the file add a page or two of their own.
+        assert!((8192..8200).contains(&(res2 - res1)), "{res1} {res2}");
+        let status = text(g, "/proc/self/status").unwrap();
+        let stat = text(g, "/proc/self/stat").unwrap();
+        let (_, res3) = statm(g);
+        let kb: u64 = field(&status, "VmRSS:")
+            .trim_end_matches(" kB")
+            .parse()
+            .unwrap();
+        assert!(kb.abs_diff(res3 * 4) <= 16, "{kb} {res3}");
+        // The reference's `stat` read 38 pages below its `statm` (gk: per-CPU counts summed
+        // approximately); here both read one count.
+        let rss: u64 = stat_field(&stat, 24).parse().unwrap();
+        assert!(rss.abs_diff(res3) <= 4, "{rss} {res3}");
     });
 }

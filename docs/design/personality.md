@@ -646,7 +646,11 @@ them; empty unless set), `mounts`, `cgroups` ([cgroup.md](cgroup.md#in-the-perso
 `cgroup`, `cmdline`, `comm`, `environ`, `auxv`, `maps`, `mounts`, `mountinfo`, `stat`, `statm`,
 `status`, `limits`, `oom_score_adj`, `exe`, `cwd`, `root`, `fd/`, `task/`; and `net/dev`,
 `net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`; the counters
-are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`). A description
+are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`). A process's
+`stat` says `S` for a thread blocked and `R` otherwise, and counts all of its CPU time as
+`utime`; `statm`'s resident, `stat`'s rss and `status`'s `VmRSS` count the pages that hold bytes
+(written, or filled from their file), and every page of a shared mapping (gk: Linux counts the
+pages a process touched). A description
 keeps its key, `self` and `thread-self` resolved at its open, and a read from its start (offset
 0, by `read` after a seek or by `pread`) makes the file again by the same generator, as Linux's
 handlers make their text at each read from the start: a setting written through another

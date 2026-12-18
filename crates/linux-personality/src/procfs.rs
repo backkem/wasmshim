@@ -814,6 +814,16 @@ pub(crate) fn made_at_every_read(key: &[u8]) -> bool {
     key == b"/proc/sys/kernel/random/uuid"
 }
 
+/// The pages of address space `mm` that hold bytes: those written or filled from their file, and
+/// every page of a shared mapping (gk: Linux counts only the pages of one a process touched). A
+/// page never touched, read as zeros or not yet read from its file is not counted. `statm`'s
+/// resident, `stat`'s rss and `status`'s `VmRSS`.
+fn resident_pages(mm: &crate::mm::AddressSpace) -> u64 {
+    let mut own = 0u64;
+    let shared = mm.mem.census(&mut |_| own += 1).unwrap_or(0);
+    own + shared
+}
+
 /// What a file of a process that has gone reads from its start, as Linux 6.12 was seen to
 /// (a description opened while it lived, read again after it was reaped): `mounts` and
 /// `mountinfo` still read the table (Linux holds the namespace from the open; here, what the
@@ -1515,7 +1525,8 @@ impl Kernel {
                         .vmas()
                         .map(|v| (v.end - v.start) / 4096)
                         .sum::<u64>();
-                file(format!("{pages} {pages} 0 0 0 {pages} 0\n"))
+                let rss = resident_pages(&p.mm.borrow());
+                file(format!("{pages} {rss} 0 0 0 {pages} 0\n"))
             }
             ["stat"] => {
                 let comm =
@@ -1525,6 +1536,14 @@ impl Kernel {
                 let id = tid.unwrap_or(pid);
                 // In clock ticks (`USER_HZ`, 100) since boot.
                 let start = p.start_ns / 10_000_000;
+                let state = match self.core.tasks.get(&id).map(|t| t.state) {
+                    Some(ThreadState::Blocked(_)) => 'S',
+                    _ => 'R',
+                };
+                // CPU time in clock ticks (100 a second, proc(5)): the guest's work is all
+                // counted as the user's.
+                let utime = self.cpu_time(pid, tid) / 10_000_000;
+                let rss = resident_pages(&p.mm.borrow());
                 // The controlling terminal's device number and foreground group (`ps`'s TTY).
                 let (tty_nr, tpgid) = match self.ctty_of(pid) {
                     Some(t) => {
@@ -1534,11 +1553,8 @@ impl Kernel {
                     None => (0, -1),
                 };
                 let mut s = format!(
-                    "{id} ({comm}) R {} {} {} {tty_nr} {tpgid} 4194304 0 0 0 0 0 0 0 0 20 0 {threads} 0 {start} {vsize} {} 18446744073709551615",
-                    p.ppid,
-                    p.pgid,
-                    p.sid,
-                    vsize / 4096
+                    "{id} ({comm}) {state} {} {} {} {tty_nr} {tpgid} 4194304 0 0 0 0 {utime} 0 0 0 20 0 {threads} 0 {start} {vsize} {rss} 18446744073709551615",
+                    p.ppid, p.pgid, p.sid,
                 );
                 // Fields 26 to 52: 0, but for `startstack` (28), an address in the `[stack]`
                 // mapping (a C library finds its first thread's stack in `maps` by it), and
@@ -1563,6 +1579,7 @@ impl Kernel {
                 };
                 let sigmask = t.map_or(0, |t| t.sigmask);
                 let vsize: u64 = p.mm.borrow().vmas().map(|v| v.end - v.start).sum::<u64>() / 1024;
+                let rss_kb = resident_pages(&p.mm.borrow()) * 4;
                 let c = &p.creds;
                 let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
                 // The thread's sets, or for a process the first live thread's.
@@ -1575,7 +1592,7 @@ impl Kernel {
                 let mut s = String::new();
                 let _ = write!(
                     s,
-                    "Name:\t{}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{id}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\nVmPeak:\t{vsize} kB\nVmSize:\t{vsize} kB\nVmRSS:\t{vsize} kB\nThreads:\t{}\nSigQ:\t0/15000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{sigmask:016x}\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{sc_mode}\nSeccomp_filters:\t{sc_filters}\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n",
+                    "Name:\t{}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{id}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\nVmPeak:\t{vsize} kB\nVmSize:\t{vsize} kB\nVmRSS:\t{rss_kb} kB\nThreads:\t{}\nSigQ:\t0/15000\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{sigmask:016x}\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{sc_mode}\nSeccomp_filters:\t{sc_filters}\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n",
                     String::from_utf8_lossy(&self.thread_name(id)),
                     p.umask,
                     p.ppid,
