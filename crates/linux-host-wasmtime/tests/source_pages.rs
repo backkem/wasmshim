@@ -123,6 +123,7 @@ both_tiers!(
     reads_writes_and_listing,
     a_source_over_an_engine_object,
     zeroing_a_range_makes_no_pages,
+    pages_written_in_bulk,
     truncating_inside_a_page_never_held,
     a_load_across_two_pages_whose_sources_read_the_engine,
     loads_from_a_shared_page_a_source_holds
@@ -154,6 +155,30 @@ fn zeroing_a_range_makes_no_pages(tier: Tier) {
     assert_eq!(b, [0; 4]);
     o.read(0, &mut b).unwrap();
     assert_eq!(b, [0; 4]);
+}
+
+/// Whole pages written to an object in bulk (a restore's) read back alike, through a mapping
+/// too.
+fn pages_written_in_bulk(tier: Tier) {
+    let mut t = ready(tier, &[ADD_X5, SVC]);
+    let object = t.object(b"first");
+    let pages: Vec<Vec<u8>> = (0..300u32)
+        .map(|i| vec![(i % 251) as u8 + 1; PAGE])
+        .collect();
+    let records: Vec<(u64, &[u8])> = pages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| ((2 * i as u64 + 1) * PAGE as u64, &p[..]))
+        .collect();
+    t.write_pages(object, &records);
+    t.map_shared_page(SRC_CODE, Perms::R, object, 1);
+    assert_eq!(t.read(SRC_CODE, 4), [1; 4]);
+    let mut b = [0; 4];
+    let o = t.engine_object(object);
+    o.read(599 * PAGE as u64, &mut b).unwrap();
+    assert_eq!(b, [(299 % 251) as u8 + 1; 4]);
+    o.read(0, &mut b).unwrap();
+    assert_eq!(&b, b"firs");
 }
 
 /// An object over a source truncated inside a page it never held, as a file is truncated

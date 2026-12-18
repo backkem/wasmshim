@@ -255,6 +255,10 @@ pub mod service {
     /// regions dropped: translations let go, most because their page's code changed; steps by
     /// class: as `wasmshim_aarch64_engine::dispatch::step_classes` (zeros without step statistics).
     pub const CAUSES: u32 = 42;
+    /// `(id) -> status`, input: records of an offset (a little-endian `u64`) and the bytes of a
+    /// page to write there: many pages of an object in one call (a restore); status 0: all
+    /// written.
+    pub const SHARED_WRITE_PAGES: u32 = 43;
     /// `()`: the call that wanted pages ([`super::abi::WANTED`]) is done: the engine lets go of
     /// the pages and failures given for it ([`SOURCE_PUT`]). Until then a call made again finds
     /// every page given since, however often it reads one.
@@ -1519,6 +1523,36 @@ impl<L: Link> Drop for RemoteShared<L> {
             .conn
             .borrow_mut()
             .call(service::SHARED_FREE, &[self.id], &[]);
+    }
+}
+
+impl<L: Link + 'static> RemoteShared<L> {
+    /// Writes whole pages of the object, each at its offset, a MiB of them a call
+    /// ([`service::SHARED_WRITE_PAGES`]): a restore's pages in a few calls rather than one each.
+    pub fn write_pages(&self, pages: &[(u64, &[u8])]) -> Result<(), PageSourceError> {
+        const CHUNK: usize = 256;
+        let mut input = Vec::new();
+        for chunk in pages.chunks(CHUNK) {
+            input.clear();
+            for &(offset, bytes) in chunk {
+                if bytes.len() != PAGE_SIZE as usize {
+                    return Err(PageSourceError);
+                }
+                input.extend_from_slice(&offset.to_le_bytes());
+                input.extend_from_slice(bytes);
+            }
+            self.remote
+                .call(
+                    service::SHARED_WRITE_PAGES,
+                    &[self.id],
+                    &input,
+                    |r| match r.values.first() {
+                        Some(0) => Ok(()),
+                        _ => Err(PageSourceError),
+                    },
+                )?;
+        }
+        Ok(())
     }
 }
 

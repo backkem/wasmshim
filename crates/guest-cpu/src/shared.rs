@@ -304,9 +304,20 @@ impl SharedMemory for SharedPages {
             return Err(PageSourceError);
         }
         for (index, at, start, n) in pieces(offset, data.len()) {
-            self.with_page_mut(index, |p| {
-                p[at..at + n].copy_from_slice(&data[start..start + n]);
-            })?;
+            let bytes = &data[start..start + n];
+            if n == PAGE && !self.frames.borrow().contains_key(&index) {
+                // A whole page written over: what the source held there is never read.
+                let mut page = [0u8; PAGE];
+                page.copy_from_slice(bytes);
+                self.frames
+                    .borrow_mut()
+                    .insert(index, Box::new(RefCell::new(page)));
+                SHARED_FRAMES.fetch_add(1, Ordering::Relaxed);
+                self.stored(index);
+                self.mark(index);
+                continue;
+            }
+            self.with_page_mut(index, |p| p[at..at + n].copy_from_slice(bytes))?;
         }
         Ok(())
     }
@@ -529,5 +540,29 @@ mod tests {
         assert_eq!(b, [1, 1, 0, 0]);
         o.read(3 * PAGE_SIZE, &mut b).unwrap();
         assert_eq!(b, [0; 4], "source pages past the truncation read as zeros");
+    }
+
+    /// A source that fails every page: whatever reads it fails.
+    struct Failing;
+
+    impl PageSource for Failing {
+        fn page(&self, _index: u64) -> Result<PageRef, PageSourceError> {
+            Err(PageSourceError)
+        }
+    }
+
+    #[test]
+    fn a_whole_page_written_never_reads_the_source() {
+        let o = SharedPages::new(Some(Rc::new(Failing)));
+        let page = [7u8; PAGE];
+        o.write(PAGE_SIZE, &page).unwrap();
+        o.write(3 * PAGE_SIZE + 1, &[0; 2 * PAGE - 1]).unwrap_err();
+        let mut b = [0u8; PAGE];
+        o.read(PAGE_SIZE, &mut b).unwrap();
+        assert_eq!(b, page);
+        assert!(
+            o.read(0, &mut b).is_err(),
+            "a page not written reads the source"
+        );
     }
 }

@@ -323,6 +323,22 @@ impl Engine {
                 self.input = input;
                 self.values.push(u64::from(!ok));
             }
+            service::SHARED_WRITE_PAGES => {
+                let input = core::mem::take(&mut self.input);
+                let records = input.get(..input_len).unwrap_or_default();
+                let ok = self.shared(at(0)).is_some_and(|o| {
+                    records.chunks(8 + PAGE_SIZE as usize).all(|r| {
+                        match r.split_first_chunk::<8>() {
+                            Some((offset, page)) => {
+                                o.write(u64::from_le_bytes(*offset), page).is_ok()
+                            }
+                            None => false,
+                        }
+                    })
+                });
+                self.input = input;
+                self.values.push(u64::from(!ok));
+            }
             service::SHARED_ZERO_FROM => {
                 let ok = self
                     .shared(at(0))

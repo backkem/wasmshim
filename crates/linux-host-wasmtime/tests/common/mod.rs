@@ -524,6 +524,19 @@ impl Pair {
         self.objects[object].1.clone()
     }
 
+    /// Writes whole pages of memory object `object` on both sides, the engine's in bulk.
+    pub fn write_pages(&self, object: usize, pages: &[(u64, &[u8])]) {
+        let (mine, theirs) = self.objects[object].clone();
+        for &(offset, bytes) in pages {
+            mine.write(offset, bytes).unwrap();
+        }
+        let theirs = theirs
+            .into_any()
+            .downcast::<wasmshim_cpu_remote::RemoteShared<EngineInstance>>()
+            .unwrap();
+        theirs.write_pages(pages).unwrap();
+    }
+
     /// The engine's memory counts.
     pub fn engine_counts(&self) -> (u64, u64, u64, u64) {
         self.remote.memory_counts()
