@@ -118,9 +118,12 @@ its tmpfs.
 
 A mountpoint is busy: `rmdir`, `unlink` and `rename` of it or onto it are `EBUSY` (after the
 name's type: `unlink` of a directory is `EISDIR`, `rmdir` of a file `ENOTDIR`). A mountpoint
-is an inode a mount is on, through whichever mount it is reached; only directories are
-mountpoints (a bind mount of a file is not made here), so a file's other names are no question
-yet. A read-only mount, or one whose
+is an inode a mount of the caller's mount namespace is on, through whichever mount it is
+reached, as Linux's `is_local_mountpoint` asks; only directories are mountpoints (a bind mount
+of a file is not made here), so a file's other names are no question yet. A mount on it in
+another namespace does not make it busy: when the name is removed or replaced, the mounts on
+the inode are taken out of their trees with what is under them, as `umount2(MNT_DETACH)` takes
+them (Linux's `detach_mounts`). A read-only mount, or one whose
 superblock is read-only, refuses every change to its files with `EROFS`: opening one for writing
 or with `O_TRUNC` (a device is opened for writing all the same), `truncate`, `chmod`, `chown`,
 `utimensat`, `setxattr`, `removexattr`, and making, removing or renaming a name (a name removed

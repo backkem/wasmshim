@@ -931,3 +931,32 @@ fn a_mount_on_a_covered_root_goes_to_the_top() {
         g.exit(0);
     });
 }
+
+/// rmdir(2) of a mountpoint is `EBUSY` only for a mount of the caller's namespace: a directory
+/// another namespace mounts on is removed, and that mount goes with it (Linux's
+/// `is_local_mountpoint` and `detach_mounts`).
+#[test]
+fn a_mount_in_another_namespace_does_not_hold_a_name() {
+    run(|g| {
+        assert_eq!(g.mkdir("/data/u", 0o755), 0);
+        let (r, to_parent_r, to_parent_w) = g.pipe2(0);
+        assert_eq!(r, 0);
+        let (r, to_child_r, to_child_w) = g.pipe2(0);
+        assert_eq!(r, 0);
+        let child = g.clone_with(CLONE_NEWNS, move |g| {
+            assert_eq!(mount(g, "none", "/data/u", "tmpfs", 0), 0);
+            // Its own mount makes it busy here.
+            assert_eq!(g.unlinkat(AT_FDCWD, "/data/u", 0x200), -EBUSY);
+            assert_eq!(g.write_all(to_parent_w, b"m"), 1);
+            assert_eq!(g.read_vec(to_child_r, 1), b"r");
+            assert!(!points(g).contains(&"/data/u".to_owned()));
+            g.exit(0);
+        });
+        assert!(child > 0, "{child}");
+        assert_eq!(g.read_vec(to_parent_r, 1), b"m");
+        assert_eq!(g.unlinkat(AT_FDCWD, "/data/u", 0x200), 0);
+        assert_eq!(g.write_all(to_child_w, b"r"), 1);
+        assert_eq!(reap(g, child), 0);
+        g.exit(0);
+    });
+}

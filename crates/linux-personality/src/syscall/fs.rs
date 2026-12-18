@@ -2208,12 +2208,14 @@ impl Kernel {
                 _ => {}
             }
         }
-        self.not_a_mountpoint(parent, &name)?;
+        self.not_a_mountpoint(tid, parent, &name)?;
+        let gone = self.vfs.lookup(dir, &name).ok();
         #[cfg(feature = "binder")]
         self.binderfs_may_unlink(dir, &name, flags & at::AT_REMOVEDIR != 0)?;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs
             .remove(dir, &name, flags & at::AT_REMOVEDIR != 0, now)?;
+        self.detach_mounts_on(gone);
         self.reap_dirs();
         Ok(0)
     }
@@ -2252,8 +2254,8 @@ impl Kernel {
             }
         }
         let (oparent, nparent) = (old?, new?);
-        self.not_a_mountpoint(oparent, &oname)?;
-        self.not_a_mountpoint(nparent, &nname)?;
+        self.not_a_mountpoint(tid, oparent, &oname)?;
+        self.not_a_mountpoint(tid, nparent, &nname)?;
         let (odir, ndir) = (oparent.ino, nparent.ino);
         #[cfg(feature = "binder")]
         self.binderfs_may_rename(odir, &oname, ndir, &nname)?;
@@ -2261,7 +2263,9 @@ impl Kernel {
             return Err(Errno::EEXIST);
         }
         let now = Timespec::from_nanos(host.realtime_ns());
+        let replaced = self.vfs.lookup(ndir, &nname).ok();
         self.vfs.rename(odir, &oname, ndir, &nname, now)?;
+        self.detach_mounts_on(replaced);
         self.reap_dirs();
         Ok(0)
     }
@@ -2322,18 +2326,38 @@ impl Kernel {
         self.vfs.link(ino, dir, &name, now).map(|_| 0)
     }
 
-    /// rmdir(2), unlink(2), rename(2): `EBUSY` for a name in `dir` that a mount is attached at.
-    fn not_a_mountpoint(&self, dir: Loc, name: &[u8]) -> Result<(), Errno> {
-        // A mount on the inode through any mount makes it busy, as Linux's mountpoint
-        // dentry is one for every mount that shows it.
+    /// rmdir(2), unlink(2), rename(2): `EBUSY` for a name in `dir` that a mount of the caller's
+    /// namespace is attached at. A mount on it in another namespace does not make it busy: it
+    /// is taken away when the name is ([`Self::detach_mounts_on`]), as Linux does.
+    fn not_a_mountpoint(&self, tid: Tid, dir: Loc, name: &[u8]) -> Result<(), Errno> {
+        let ns = self.procs[&self.pid_of(tid)].mnt_ns;
         match self.vfs.lookup(dir.ino, name) {
             Ok(ino)
-                if name != b"." && name != b".." && self.vfs.mounts.is_mountpoint_inode(ino) =>
+                if name != b"."
+                    && name != b".."
+                    && self.vfs.mounts.is_local_mountpoint_inode(ino, ns) =>
             {
                 Err(Errno::EBUSY)
             }
             _ => Ok(()),
         }
+    }
+
+    /// After a name was removed or replaced: the mounts still attached on the inode it named,
+    /// all in other namespaces ([`Self::not_a_mountpoint`]), taken out of their trees with
+    /// what is under them, as `umount2(MNT_DETACH)` takes them. The inode is the mountpoint, not
+    /// the name: a mount on a file with another name left goes too.
+    fn detach_mounts_on(&mut self, ino: Option<Ino>) {
+        let Some(ino) = ino else { return };
+        let on: Vec<crate::vfs::mounts::MntId> = self.vfs.mounts.mounts_on_inode(ino).collect();
+        if on.is_empty() {
+            return;
+        }
+        for m in on {
+            self.vfs.mounts.detach(m);
+        }
+        self.reap_mounts();
+        self.object_changed(crate::objects::MOUNT_TABLE);
     }
 
     /// The inode descriptor `fd` holds, for a change to it (`EROFS` on a read-only mount).

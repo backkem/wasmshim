@@ -638,13 +638,19 @@ impl Mounts {
         self.mounts.get(&at.mnt).is_some_and(|m| m.root == at.ino)
     }
 
-    /// Whether inode `ino` is a mountpoint through any mount: what `rmdir`, `unlink` and
-    /// `rename` refuse with `EBUSY`.
-    pub fn is_mountpoint_inode(&self, ino: Ino) -> bool {
+    /// Whether inode `ino` is a mountpoint of namespace `ns`: what `rmdir`, `unlink` and
+    /// `rename` refuse with `EBUSY` (Linux's `is_local_mountpoint`). A mount on it in another
+    /// namespace does not make it busy.
+    pub fn is_local_mountpoint_inode(&self, ino: Ino, ns: NsId) -> bool {
+        self.mounts_on_inode(ino)
+            .any(|top| self.ns_of(top) == Some(ns))
+    }
+
+    /// The mounts attached on inode `ino`, in any namespace.
+    pub fn mounts_on_inode(&self, ino: Ino) -> impl Iterator<Item = MntId> + '_ {
         self.over
             .range((ino, 0)..=(ino, MntId::MAX))
-            .next()
-            .is_some()
+            .map(|(_, &top)| top)
     }
 
     /// Whether mount `mnt` has flag `flag` ([`flags`]).
