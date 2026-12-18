@@ -252,10 +252,11 @@ A checkpoint is bound to the machine, not to the program that saved it
 
 - **Another build of the node.** A node built from other sources restores it when it has the same
   [`SNAPSHOT_VERSION`], the same personality features and the same layout of the node's own
-  record (`meta-format`; 2 since the saved randomness is a count of bytes): a fix that changes what the kernel
-  does from now on, and not what it saves, is tried on a saved machine at once. A change to what
-  is saved, or to what a saved field means, raises `SNAPSHOT_VERSION`; a checkpoint of another
-  version, or of other features, is refused in words, and a new one must be made.
+  record (`meta-format`; 2 since the saved randomness is a count of bytes): a fix that changes
+  what the kernel does from now on, and not what it saves, is tried on a saved machine at once. A
+  change to what is saved, or to what a saved field means, raises `SNAPSHOT_VERSION`; a
+  checkpoint of another version, or of other features, is refused in words, and a new one must
+  be made.
 - **Another engine.** The interpreter's checkpoint restores on the translated node and the
   reverse (`cargo xtask checkpoint` restores the interpreter's file on the translated node):
   decoded and translated code is not saved. An engine whose memory is reached over a link does
