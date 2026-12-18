@@ -13,6 +13,8 @@ pub mod dns;
 mod fdtrace;
 #[cfg(all(not(test), feature = "jit"))]
 mod jit;
+#[cfg(all(not(test), feature = "engine-link"))]
+pub mod link;
 #[cfg(all(not(test), feature = "net"))]
 pub mod net;
 
@@ -386,9 +388,10 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                     "interp" => EngineChoice::Interp,
                     "dbt" => EngineChoice::Dbt,
                     "profile" => EngineChoice::Profile,
+                    "link" => EngineChoice::Link,
                     e => {
                         return Err(format!(
-                            "--engine: unknown engine {e} (auto, interp, dbt, profile)"
+                            "--engine: unknown engine {e} (auto, interp, dbt, profile, link)"
                         ));
                     }
                 }
@@ -560,6 +563,10 @@ pub enum EngineChoice {
     /// translation. An embedder reads the profile with [`profile`]; a `profile-out` build
     /// writes it to a file (`--profile-out`).
     Profile,
+    /// The two-tier engine in the host, through `wasmshim:engine/link` (feature `engine-link`):
+    /// its run-time tier translates what ahead-of-time translation did not cover. `auto` in a
+    /// build with the feature.
+    Link,
 }
 
 thread_local! {
@@ -573,14 +580,41 @@ pub fn profile() -> Option<wasmshim_aarch64_engine::profile::Profile> {
     PROFILER.with(|p| p.borrow().as_ref().map(|p| p.profile()))
 }
 
-/// The frontend for `choice`, and the engine counters when it is the two-tier engine.
+/// The frontend for `choice`, and the engine counters when it is the two-tier engine in this
+/// node. `link` (and `auto` in a build with `engine-link`) whose engine the host cannot run
+/// falls back to the interpreter here; [`try_frontend`] says why instead.
 pub fn frontend(
     choice: EngineChoice,
 ) -> (
     Box<dyn Frontend>,
     Option<wasmshim_aarch64_engine::local::SharedTier>,
 ) {
+    try_frontend(choice).unwrap_or_else(|_| (Box::new(InterpFrontend), None))
+}
+
+/// Whether `choice` runs the engine in the host (`link`, or `auto` in a build with `engine-link`).
+pub fn is_link(choice: EngineChoice) -> bool {
+    choice == EngineChoice::Link || (cfg!(feature = "engine-link") && choice == EngineChoice::Auto)
+}
+
+/// [`frontend`], or why the engine in the host cannot run.
+pub fn try_frontend(
+    choice: EngineChoice,
+) -> Result<
+    (
+        Box<dyn Frontend>,
+        Option<wasmshim_aarch64_engine::local::SharedTier>,
+    ),
+    String,
+> {
+    if is_link(choice) {
+        #[cfg(all(not(test), feature = "engine-link"))]
+        return Ok((Box::new(link::LinkFrontend::new(link::remote()?)), None));
+        #[cfg(any(test, not(feature = "engine-link")))]
+        return Err("--engine link: this node is built without `engine-link`".into());
+    }
     let dbt = match choice {
+        EngineChoice::Link => false,
         EngineChoice::Auto => {
             wasmshim_aarch64_engine::local::has_translations()
                 || wasmshim_aarch64_engine::jit::stats().is_some()
@@ -592,15 +626,15 @@ pub fn frontend(
                 wasmshim_aarch64_engine::profile::DEFAULT_THRESHOLD,
             );
             PROFILER.with(|slot| *slot.borrow_mut() = Some(p.clone()));
-            return (Box::new(ProfFrontend(p)), None);
+            return Ok((Box::new(ProfFrontend(p)), None));
         }
     };
-    if dbt {
+    Ok(if dbt {
         let tier = wasmshim_aarch64_engine::local::SharedTier::default();
         (Box::new(DbtFrontend { tier: tier.clone() }), Some(tier))
     } else {
         (Box::new(InterpFrontend), None)
-    }
+    })
 }
 
 /// The two-tier engine in-process (`wasmshim-aarch64-engine`).

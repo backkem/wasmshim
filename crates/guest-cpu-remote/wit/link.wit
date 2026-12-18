@@ -1,0 +1,32 @@
+/// `wasmshim:engine/link`: the engine core ABI (`wasmshim_cpu_remote::abi`) between a component
+/// and an execution engine its host runs beside it. The component hands the host the engine's
+/// core module once, then drives it one service at a time (`wasmshim_cpu_remote::service`); the
+/// host runs the module in a store of its own and compiles what the engine asks it to (run-time
+/// translations), which a component cannot do for itself: no host can instantiate a module
+/// against a component's own memory.
+///
+/// ISA-neutral: the host never learns what the services mean or which guest ISA the engine runs.
+/// Opt-in: a component imports it only in a build that wants it (`wasmshim-linux-node` with its
+/// `engine-link` feature).
+///
+/// One engine per component instance: the calls carry no identity of their caller.
+package wasmshim:engine@0.1.0;
+
+interface link {
+    /// Starts the engine from `module`, a core module that imports nothing and exports the
+    /// engine core ABI. Called once, before any `call`. An error says in words why the host
+    /// could not compile or instantiate it; the component then has no engine.
+    open: func(module: list<u8>) -> result<_, string>;
+
+    /// One call of the engine core ABI: `service` with up to 16 `args` and `input`, answered
+    /// with the call's values and output once the engine has finished it (the host serves the
+    /// engine's compile and release requests on the way). Synchronous: the host never suspends
+    /// here and never calls back into the component. A broken engine (a trap, a call before
+    /// `open`) traps the caller: a CPU has no way to report that to its guest.
+    call: func(service: u32, args: list<u64>, input: list<u8>) -> tuple<list<u64>, list<u8>>;
+}
+
+/// What a component that drives an engine through its host imports.
+world client {
+    import link;
+}

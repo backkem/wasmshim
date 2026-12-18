@@ -604,6 +604,17 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         opts.jit_max_funcs,
         opts.jit_policy,
     );
+    // The engine in the host: opened, and its run-time tier set as the in-node one would be.
+    #[cfg(feature = "engine-link")]
+    if crate::is_link(opts.engine) {
+        crate::link::configure(
+            &crate::link::remote()?,
+            opts.jit_threshold,
+            opts.jit_max_records,
+            opts.jit_max_funcs,
+            opts.jit_policy,
+        );
+    }
 
     let image = opts.image.clone();
     let size = blob_size(&image).map_err(|e| format!("image {image:?}: {e}"))?;
@@ -626,7 +637,7 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         stdio: stdio.clone(),
         fdtrace: opts.trace_fds.as_deref().map(crate::fdtrace::FdTrace::new),
     };
-    let (frontend, tier) = crate::frontend(opts.engine);
+    let (frontend, tier) = crate::try_frontend(opts.engine)?;
     // `--profile-out` on the two-tier engine: record the code pages it interprets.
     #[cfg(feature = "profile-out")]
     if opts.profile_out.is_some() && opts.engine != crate::EngineChoice::Profile {
@@ -720,7 +731,7 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
                 let mut cfg = cfg.to_config();
                 provider_interfaces(ext2.as_ref(), &mut cfg);
                 ext2.config(&mut cfg);
-                Ok((vfs, crate::frontend(engine).0, cfg))
+                Ok((vfs, crate::try_frontend(engine)?.0, cfg))
             }),
         });
         while !ext.restored() {
@@ -742,6 +753,8 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     // for it.
     let measuring = opts.stats || opts.stats_every.is_some();
     let (mut next_tick, mut next_threads) = (0u64, 0u64);
+    #[cfg(feature = "engine-link")]
+    let mut link_calls_seen = 0u64;
     // What the engine had interpreted by code page at the last second.
     let mut interp_seen = std::collections::BTreeMap::new();
     if opts.stats_every.is_some() && tier.is_some() {
@@ -801,6 +814,20 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
                     w[1],
                     w[2]
                 ));
+                // The engine in the host: its counters, and the link's calls since the last line.
+                #[cfg(feature = "engine-link")]
+                if crate::is_link(opts.engine) {
+                    let c = kernel.borrow().engine_counters();
+                    let get = |n: &str| c.iter().find(|(k, _)| *k == n).map_or(0, |(_, v)| *v);
+                    let calls = crate::link::calls();
+                    host.diag(&format!(
+                        "link: t={now} translated={} interpreted={} calls={calls} calls-since={}",
+                        get("insns-translated"),
+                        get("insns-interpreted"),
+                        calls - link_calls_seen,
+                    ));
+                    link_calls_seen = calls;
+                }
                 // Each second: the live threads (retired, last syscall, state) and the
                 // syscalls entered so far, so a timeline shows which thread ran and how.
                 if now >= next_threads {
@@ -965,6 +992,17 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             for (name, n) in crate::step_stats() {
                 host.diag(&format!("step-stats: {name} {n}"));
             }
+        }
+        // The engine in the host: its counters and the link's calls.
+        #[cfg(feature = "engine-link")]
+        if crate::is_link(opts.engine) {
+            let c: Vec<String> = kernel
+                .borrow()
+                .engine_counters()
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            host.diag(&format!("link: {}", c.join(" ")));
         }
         if let Some(p) =
             crate::profile().or_else(wasmshim_aarch64_engine::dispatch::interpreted_profile)

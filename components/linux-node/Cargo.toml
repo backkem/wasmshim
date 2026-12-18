@@ -50,6 +50,11 @@ jit = []
 # Measurement: the run-time tier counts its work and runs nothing it translates (the
 # interpreter runs it instead; `wasmshim_aarch64_engine::model`). `cargo xtask build --jit-model`.
 jit-model = ["jit", "wasmshim-aarch64-engine/model"]
+# The two-tier engine in the host (`--engine link`, `auto` in this build): imports
+# `wasmshim:engine/link` (crates/guest-cpu-remote/wit) and carries the engine's core module
+# (`$WASMSHIM_ENGINE_MODULE`, built with the same ahead-of-time translations), which the host runs
+# beside the node and whose run-time translations it compiles. `cargo xtask build --engine-link`.
+engine-link = ["dep:wasmshim-cpu-remote"]
 # Dev diagnostics: `stat:engine` adds the slow-path steps by class and the most
 # frequent stepped shapes (slower: every step is classified).
 step-stats = ["wasmshim-aarch64-engine/step-stats"]
@@ -98,6 +103,8 @@ wasmshim-aarch64.workspace = true
 # The two-tier engine (interpreter + ahead-of-time translated code). build.rs links
 # the translations: $LINUX_AOT_OBJ (an object the translator produced), or an empty object.
 wasmshim-aarch64-engine.workspace = true
+# `engine-link`: the client of the engine in the host.
+wasmshim-cpu-remote = { workspace = true, optional = true }
 wasmshim-linux-abi.workspace = true
 wasmshim-linux.workspace = true
 wasip3.workspace = true

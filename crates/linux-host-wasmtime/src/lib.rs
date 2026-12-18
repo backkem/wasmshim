@@ -1,9 +1,11 @@
-//! A wasmtime host for the engine as a core module, with run-time translation: for an
-//! embedder that keeps the personality native and runs only the engine as Wasm. (It is not a
-//! host for the node's `translate:jit` import; nothing in this repository serves that.)
+//! A wasmtime host for the engine as a core module, with run-time translation: the engine of a
+//! node built with `engine-link`, which `wasmshim-run` serves through `wasmshim:engine/link`
+//! (crates/guest-cpu-remote/wit), or of an embedder that keeps the personality native and runs
+//! only the engine as Wasm. (It is not a host for the node's `translate:jit` import; nothing in
+//! this repository serves that.)
 //!
-//! **Embedder surface, unstable**: no program in this repository uses [`EngineInstance`]; the
-//! node runs its engine in-process and `wasmshim-run` uses only [`blob`] from this crate.
+//! `wasmshim-run` relies on [`EngineInstance`] for every node built with `engine-link`, and on
+//! [`blob`] for every node; the rest of the surface is for embedders and unstable.
 //!
 //! The host side of the engine core ABI ([`wasmshim_cpu_remote::abi`]): an [`EngineInstance`]
 //! instantiates a guest-supplied engine module (no imports allowed) in its **own** [`Store`],

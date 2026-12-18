@@ -17,6 +17,8 @@ reproducible down to the retired-instruction count.
   between two composed components about eight times faster than a byte list;
 - with `net`: `wasi:sockets@0.3` (`types`) for traffic that leaves the node;
 - with `jit`: `translate:jit` ([engines-and-translation.md](engines-and-translation.md));
+- with `engine-link`: `wasmshim:engine/link` (crates/guest-cpu-remote/wit), through which the node
+  runs its engine in the host ([below](#the-engine-in-the-host));
 - with `profile-out`: `wasi:filesystem@0.2.9` (`types`, `preopens`), for the one file
   `--profile-out` writes. The plain node imports no file system.
 
@@ -33,7 +35,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--stats` | off | retired instructions, elapsed time, MIPS and blob traffic at exit, where the guest's memory is (`memory:`: processes and address spaces; pages the address spaces hold, counted per address space and per page, so pages shared copy-on-write count once in the second; the clean file pages mappings share; the pages of memory objects (page caches, shared memory); page-table leaves, the CPUs' decoded code pages and written files, each with its MiB), and the node's waits by why (`waits:`: yields, between quanta and, under a real clock, for a deadline at most 1 ms ahead ([below](#pacing-under-a-real-clock)); waits for a deadline on a host timer; waits for input only; how many and how long on the host's clock); with the two-tier engine, its split of the instructions (`engine:`) and its dispatcher's counters (`dispatch:`; with `step-stats`, `step-stats:` lines: steps by class and shape and the most interpreted blocks and pages) |
 | `--stats-every MS` | off | a `tick:` line on stderr at most every `MS` milliseconds of the host's monotonic clock while the guest runs: the clock (ns), retired instructions, and the engine's translated, interpreted and stepped counts so far; each second also a `threads:` line per live thread (instructions retired, last syscall, its pc as the mapping it is in and the offset there, `/proc/<pid>/maps`' names with `[anon]` for an unnamed one, what it waits for), a `memory:` line as at exit, a `syscalls:` line (entries and blocked entries so far, by name) and, on the two-tier engine, an `interpreted:` line: the instructions interpreted since the last second in code mapped from a file (`file`), in other code (`anon`: anonymous or shared memory, code made at run time), where no process maps the page now (`unmapped`), and the five mappings that interpreted the most (counting them costs one map lookup per interpreted run); nothing while the guest waits. For timelines of a run under a real clock |
 | `--trace-fds COMM` | off | the descriptor calls (`openat`, `close`, `dup3`, `fcntl`, `socket`, `accept4`, `pipe2`, `ioctl`, `recvmsg`, `execve` and the others that make or drop one) of the processes whose `comm`, or pid, is `COMM`: one `[fds]` line each on stderr, from report-only probes of the debug hooks ([debug-hooks.md](debug-hooks.md)), with the arguments, the result and what the descriptor table gained and lost since that process's last line; a `SIGABRT` it sends itself and a `close` answered `EBADF` add the thread's stack, walked by its frame records. For finding who closes whose descriptor |
-| `--engine auto\|interp\|dbt\|profile` | `auto` | `auto` is `dbt` when translations are linked or the run-time tier is on |
+| `--engine auto\|interp\|dbt\|profile\|link` | `auto` | `auto` is `link` in an `engine-link` build, else `dbt` when translations are linked or the run-time tier is on; `link` runs the two-tier engine in the host ([below](#the-engine-in-the-host)) and takes the `--jit-*` options as a `jit` build does |
 | `--profile-out PATH` | none | write a profile file there when the guest exits (`profile-out` builds only): with `--engine profile`, the blocks the run showed hot; with the two-tier engine, the code pages it still ran in the interpreter, whole ([engines-and-translation.md](engines-and-translation.md), "What a translated run still interprets"). Not with `--engine interp` |
 | `--jit-threshold N` | none | a block trigger besides the policy's page trigger: interpreted executions of a block before its page is translated; 0 turns the run-time tier off (`jit` builds only) |
 | `--jit-max-records N` | 65536 | the run-time tier's live records (page states and cached translations) in the node's memory, about 165 bytes each; past it, idle translations are evicted (at least 2; `jit` builds only) |
@@ -76,6 +78,7 @@ that could wake one).
 | `net` | the `wasi:sockets` network provider; without it, non-loopback `AF_INET`/`AF_INET6` traffic is `ENETUNREACH` |
 | `blob-words` | reads the image through `blob-words`; for a node composed with its image provider |
 | `jit` | the run-time translation tier over `translate:jit`; the core module exports its function table and `linux_jit_step`/`linux_jit_fill` |
+| `engine-link` | the two-tier engine in the host: imports `wasmshim:engine/link` and carries the engine's core module, built with the same ahead-of-time translations (`cargo xtask build --engine-link` builds both, into `target/engine-link/`) |
 | `step-stats` | diagnostics: engine slow-path steps by class and shape in the engine counters (slower) |
 | `profile-out` | tooling: `--profile-out PATH` writes the profile of an `--engine profile` run, or of what a translated run interpreted, when the guest exits, through `wasi:filesystem` (`cargo xtask build --profiler` builds it into `target/profiler/`) |
 | `binder` | Linux's binder driver and binderfs in the personality (`wasmshim-linux`'s `binder`; [binder.md](binder.md)); `cargo xtask build --binder` builds it into `target/binder/` |
@@ -294,6 +297,37 @@ was translated ahead of time and the interpreter for the rest. wasmtime gives a 
 on a component's memory and table, which serving the import would need, and nothing a guest
 observes depends on the tier: `wasmshim-run` is the reference a host that serves it is
 compared with.
+
+## The engine in the host
+
+A node built with `engine-link` runs guest code in the two-tier engine as a core module beside
+it: the node hands the module to the host once (`open`) and drives it one call of the engine core
+ABI at a time (`call`; `wasmshim_cpu_remote::service`), its CPUs, address spaces and memory
+objects being `wasmshim_cpu_remote`'s clients. `wasmshim-run` serves the link with
+`wasmshim_wasmtime::EngineInstance` ([`link.rs`](../../crates/linux-run/src/link.rs)) in a store of
+its own, and compiles what the engine's run-time tier translates, which no host can do against a
+component's own memory. The compiled module is cached as the node's artifact is. The runner never
+learns the guest ISA.
+
+Nothing a guest observes changes: the engine retires the same instructions, so a run gives the
+same output, retired count and virtual time as with `--engine interp` in the same node, twice
+alike. `--stats` adds a `link:` line (the engine's split of instructions, its tier's work and
+the link's calls); `--stats-every` a `link:` line per tick (translated, interpreted, calls so far
+and since the last tick); `wasmshim-run` prints the calls it served, by service, the time inside
+them and the module's compile. `--trace-fds` works as in the other engines, its stack walks
+included (registers and memory are read through the client).
+
+What each call costs is the link's tax: about 1 µs on a desktop host (the component boundary
+with its lists, and the call into the engine's store), and a system call that reads or writes
+guest memory takes one call more per buffer. `dd bs=1` (200,000 system calls, three calls each)
+runs 3.6 times as long as in the node's own interpreter with the tier off; md5sum of 1 MiB, 5 %
+longer with it off and 5 times faster with it on.
+
+Not yet over the link: the debugger's instruction, pc and watch stops (`RemoteCpu` has no
+`DebugCpu`; a debugging run uses `--engine interp`), the `interpreted:` line, `userfaultfd`
+(an address space that cannot list its pages), lazily filled file mappings (a private mapping
+of a file is copied in when it is mapped) and the memory counts of `/proc/meminfo` (they
+count the node's own pages).
 
 ## Limits
 

@@ -152,6 +152,13 @@ fn build_node_with(root: &Path, aot: Option<&Path>, features: &[&str]) -> Result
         Some(object) => cmd.env("LINUX_AOT_OBJ", object),
         None => cmd.env_remove("LINUX_AOT_OBJ"),
     };
+    // `engine-link`: the node carries the engine's core module, built with the same
+    // translations.
+    if features.contains(&"engine-link") {
+        cmd.env("WASMSHIM_ENGINE_MODULE", build_engine_module(root, aot)?);
+    } else {
+        cmd.env_remove("WASMSHIM_ENGINE_MODULE");
+    }
     let status = cmd.status()?;
     if !status.success() {
         bail!("cargo build -p wasmshim-linux-node failed: {status}");
@@ -179,15 +186,17 @@ fn build_node_with(root: &Path, aot: Option<&Path>, features: &[&str]) -> Result
 
 /// The usage of `cargo xtask build`.
 const BUILD_USAGE: &str = "usage: cargo xtask build [--jit | --jit-model | [--profiler] \
-     [--binder] [--selinux] [--drm] [--ext4] [--bpf] [--netfilter] [--erofs] [--ashmem] [--evdev]]";
+     [--engine-link] [--binder] [--selinux] [--drm] [--ext4] [--bpf] [--netfilter] [--erofs] [--ashmem] \
+     [--evdev]]";
 
-/// The flavour of node `--profiler`, `--binder`, `--selinux`, `--drm`, `--ext4`, `--bpf`,
+/// The flavour of node `--profiler`, `--engine-link`, `--binder`, `--selinux`, `--drm`, `--ext4`, `--bpf`,
 /// `--netfilter`, `--erofs`, `--ashmem` and `--evdev` ask for, each at most once and in any order: its directory under `target/`
 /// (the names in that order, joined by `-`) and its features. `None` for anything else, or for
 /// none of them.
 fn node_flavour(flags: &[String]) -> Option<(String, Vec<&'static str>)> {
-    const FLAVOURS: [(&str, &str); 10] = [
+    const FLAVOURS: [(&str, &str); 11] = [
         ("profiler", "profile-out"),
+        ("engine-link", "engine-link"),
         ("binder", "binder"),
         ("selinux", "selinux"),
         ("drm", "drm"),
@@ -198,7 +207,7 @@ fn node_flavour(flags: &[String]) -> Option<(String, Vec<&'static str>)> {
         ("ashmem", "ashmem"),
         ("evdev", "evdev"),
     ];
-    let mut given = [false; 10];
+    let mut given = [false; FLAVOURS.len()];
     for f in flags {
         let i = FLAVOURS
             .iter()
@@ -407,6 +416,36 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Builds the engine's core module (`wasmshim-aarch64-engine-module`, `wasm32-wasip2`, release)
+/// with the translations of `aot` linked in when given, for a node with `engine-link` to carry;
+/// returns its path.
+fn build_engine_module(root: &Path, aot: Option<&Path>) -> Result<PathBuf> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(root).args([
+        "build",
+        "--release",
+        "--target",
+        TARGET,
+        "-p",
+        "wasmshim-aarch64-engine-module",
+    ]);
+    match aot {
+        Some(object) => cmd.env("LINUX_AOT_OBJ", object),
+        None => cmd.env_remove("LINUX_AOT_OBJ"),
+    };
+    let status = cmd.status()?;
+    if !status.success() {
+        bail!("cargo build -p wasmshim-aarch64-engine-module failed: {status}");
+    }
+    let target =
+        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    Ok(target
+        .join(TARGET)
+        .join("release")
+        .join("wasmshim_aarch64_engine_module.wasm"))
 }
 
 #[cfg(test)]

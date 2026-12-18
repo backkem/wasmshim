@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 wasmshim-wasmtime.workspace = true
+# `wasmshim:engine/link`: the engine core ABI's reply.
+wasmshim-cpu-remote.workspace = true
 # The stream traits wasmtime-wasi's standard streams are written against.
 async-trait = "0.1"
 bytes = { version = "1", default-features = false }

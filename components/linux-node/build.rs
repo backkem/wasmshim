@@ -4,6 +4,7 @@
 //! carries no ahead-of-time translations.
 fn main() {
     println!("cargo:rerun-if-env-changed=LINUX_AOT_OBJ");
+    engine_module();
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
         return;
     }
@@ -38,4 +39,27 @@ fn main() {
             println!("cargo:rustc-link-arg={arg}");
         }
     }
+}
+
+/// Feature `engine-link`: the engine's core module the node carries, `$WASMSHIM_ENGINE_MODULE`
+/// (`cargo xtask build --engine-link` builds it); an empty file without it, which the node
+/// refuses at run time in words.
+fn engine_module() {
+    println!("cargo:rerun-if-env-changed=WASMSHIM_ENGINE_MODULE");
+    let path = match std::env::var("WASMSHIM_ENGINE_MODULE") {
+        Ok(path) if std::env::var_os("CARGO_FEATURE_ENGINE_LINK").is_some() => {
+            println!("cargo:rerun-if-changed={path}");
+            std::path::PathBuf::from(path)
+        }
+        _ => {
+            let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+            let path = out.join("no-engine-module");
+            std::fs::write(&path, []).expect("write the empty engine module");
+            path
+        }
+    };
+    println!(
+        "cargo:rustc-env=WASMSHIM_ENGINE_MODULE_FILE={}",
+        path.display()
+    );
 }

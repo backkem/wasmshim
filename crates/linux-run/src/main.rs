@@ -42,6 +42,7 @@
 #![deny(unsafe_code)]
 
 mod jit;
+mod link;
 mod stdio;
 
 use std::cmp::Reverse;
@@ -244,6 +245,8 @@ struct State {
     blobs: FileBlobs,
     /// `translate:jit` for a node built with `jit`: declined ([`jit`]).
     jit: jit::Decline,
+    /// `wasmshim:engine/link` for a node built with `engine-link` ([`link`]).
+    link: link::EngineLink,
 }
 
 impl WasiView for State {
@@ -518,6 +521,10 @@ fn real_main() -> Result<u8> {
     wasmshim_wasmtime::blob::add_to_linker(&mut linker, |s: &mut State| &mut s.blobs)?;
     // Only a node built with `jit` imports it; the plain node never sees it.
     jit::add_to_linker::<State, HasSelf<jit::Decline>>(&mut linker, |s: &mut State| &mut s.jit)?;
+    // Only a node built with `engine-link` imports it.
+    link::add_to_linker::<State, HasSelf<link::EngineLink>>(&mut linker, |s: &mut State| {
+        &mut s.link
+    })?;
 
     let clock = Arc::new(VirtualClock::default());
     let stdin = HostInput::default();
@@ -571,6 +578,7 @@ fn real_main() -> Result<u8> {
         clock: clock.clone(),
         blobs,
         jit: jit::Decline,
+        link: link::EngineLink::new(cache_dir().filter(|_| a.cache)),
     };
     let mut store = Store::new(&engine, state);
     store.set_epoch_deadline(1 << 62);
@@ -593,6 +601,7 @@ fn real_main() -> Result<u8> {
     .and_then(|r| r);
     let run_time = t1.elapsed().saturating_sub(instantiate_time);
     perf_control("disable\n");
+    let link = std::mem::take(&mut store.data_mut().link);
     // Closes the preopened profile directory: an open directory cannot be removed on every
     // host.
     drop(store);
@@ -621,6 +630,25 @@ fn real_main() -> Result<u8> {
             run_time.as_secs_f64(),
             clock.now(),
         );
+        if let Some(h) = link.host_stats() {
+            eprintln!(
+                "wasmshim-run: link calls={} busy={:.6}s open={:.6}s ({}) compiled={} cache-hits={} compile={:.6}s wasm={}B",
+                link.calls,
+                link.busy.as_secs_f64(),
+                link.opened_in.as_secs_f64(),
+                if link.cached { "cache hit" } else { "compiled" },
+                h.compiled,
+                h.cache_hits,
+                h.compile_time.as_secs_f64(),
+                h.wasm_bytes,
+            );
+            let by: Vec<String> = link
+                .by_service
+                .iter()
+                .map(|(s, n)| format!("{s}={n}"))
+                .collect();
+            eprintln!("wasmshim-run: link calls by service: {}", by.join(" "));
+        }
     }
     // `{:?}` keeps the Wasm backtrace; `main` then prints the message chain and exits 125.
     let code = code.inspect_err(|e| eprintln!("wasmshim-run: {e:?}"))?;
