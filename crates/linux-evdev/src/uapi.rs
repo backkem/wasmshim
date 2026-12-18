@@ -34,6 +34,8 @@ pub const EVIOCGVERSION: u32 = ioc(READ, 0x01, 4);
 pub const EVIOCGID: u32 = ioc(READ, 0x02, ID_SIZE as u32);
 /// `EVIOCGREP`: `_IOR('E', 0x03, unsigned int[2])`.
 pub const EVIOCGREP: u32 = ioc(READ, 0x03, 8);
+/// `EVIOCSREP`: `_IOW('E', 0x03, unsigned int[2])`.
+pub const EVIOCSREP: u32 = ioc(WRITE, 0x03, 8);
 /// `EVIOCGRAB`: `_IOW('E', 0x90, int)`, the argument the value itself.
 pub const EVIOCGRAB: u32 = ioc(WRITE, 0x90, 4);
 /// `EVIOCREVOKE`: `_IOW('E', 0x91, int)`, the argument the value itself (0).

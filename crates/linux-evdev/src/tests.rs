@@ -302,6 +302,7 @@ fn the_queries_say_what_the_device_is() {
     // What is not evdev's, or a write the device has no use for.
     assert_eq!(d.ioctl(a, 0x5401, 0x1000, &mut m), Err(Errno::EINVAL));
     assert_eq!(d.ioctl(a, EVIOCGREP, 0x1000, &mut m), Err(Errno::ENOSYS));
+    assert_eq!(d.ioctl(a, EVIOCSREP, 0x1000, &mut m), Err(Errno::ENOSYS));
     assert_eq!(d.ioctl(a, EVIOCGVERSION, 0x10, &mut m), Err(Errno::EFAULT));
 }
 
@@ -590,4 +591,76 @@ fn a_checkpoint_holding_a_frame_past_its_bound_is_refused() {
     assert!(Device::load(&d.save()).is_ok());
     d.pending.push(Event::new(EV_KEY, KEY_POWER, 0));
     assert!(Device::load(&d.save()).is_err());
+}
+
+/// A scripted swipe read as a device manager's reader reads it: opened, asked what the device
+/// is, then read in batches as packets come. The contact presses (`BTN_TOUCH` and a pressure
+/// in the down packet, before its `SYN_REPORT`), the key state asked mid-touch has `BTN_TOUCH`
+/// down and the slot's pressure is the contact's, and the up packet lifts both.
+#[test]
+fn a_scripted_swipe_presses_as_a_reader_sees_it() {
+    let mut d = screen();
+    let mut m = mem();
+    let r = d.open();
+    // What a reader asks at open: name, ids, bits, axes, properties, the keys down.
+    for cmd in [
+        eviocg(NR_GNAME, 80),
+        EVIOCGID,
+        eviocgbit(0, 8),
+        eviocgbit(EV_KEY, 96),
+        eviocgbit(EV_ABS, 8),
+        eviocg(NR_GPROP, 4),
+        eviocgabs(ABS_MT_PRESSURE),
+        eviocg(NR_GKEY, 96),
+    ] {
+        d.ioctl(r, cmd, 0x1000, &mut m).unwrap();
+    }
+    assert_eq!(m.0[..96], [0; 96], "no key down at open");
+    let key_down = |d: &mut Device, m: &mut Mem| {
+        d.ioctl(r, eviocg(NR_GKEY, 96), 0x1000, m).unwrap();
+        m.0[usize::from(BTN_TOUCH / 8)] & (1 << (BTN_TOUCH % 8)) != 0
+    };
+    let pressure = |d: &mut Device, m: &mut Mem| {
+        m.0[..4].copy_from_slice(&u32::from(ABS_MT_PRESSURE).to_le_bytes());
+        d.ioctl(r, eviocg(NR_GMTSLOTS, 8), 0x1000, m).unwrap();
+        i32::from_le_bytes(m.0[4..8].try_into().unwrap())
+    };
+    let steps = crate::script::parse("swipe 9000 360 1100 360 300 300", Some((720, 1280))).unwrap();
+    let mut packets = Vec::new();
+    for (i, s) in steps.iter().enumerate() {
+        let crate::script::When::At(t) = s.when else {
+            unreachable!()
+        };
+        d.emit(&s.events, t);
+        let got = tcv(&d.read(r, 256 * EVENT_SIZE, now(t / 1_000_000)).unwrap());
+        assert!(!got.contains(&(EV_SYN, SYN_DROPPED, 0)));
+        if i + 1 < steps.len() {
+            assert!(key_down(&mut d, &mut m), "BTN_TOUCH down after packet {i}");
+            assert_eq!(
+                pressure(&mut d, &mut m),
+                128,
+                "the slot's pressure after packet {i}"
+            );
+        }
+        packets.push(got);
+    }
+    let first = &packets[0];
+    let report = first
+        .iter()
+        .position(|&e| e == (EV_SYN, SYN_REPORT, 0))
+        .unwrap();
+    for want in [(EV_KEY, BTN_TOUCH, 1), (EV_ABS, ABS_MT_PRESSURE, 128)] {
+        assert!(
+            first[..report].contains(&want),
+            "{want:?} in the down packet: {first:?}"
+        );
+    }
+    let last = packets.last().unwrap();
+    assert!(
+        last.contains(&(EV_KEY, BTN_TOUCH, 0)) && last.contains(&(EV_ABS, ABS_MT_TRACKING_ID, -1))
+    );
+    assert!(
+        !key_down(&mut d, &mut m),
+        "BTN_TOUCH up after the up packet"
+    );
 }

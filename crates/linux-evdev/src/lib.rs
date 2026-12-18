@@ -715,8 +715,8 @@ impl Device {
                 env.write(arg, &b)?;
                 return Ok(0);
             }
-            // No autorepeat (`EV_REP`) on these devices (gk: `ENOSYS`).
-            EVIOCGREP => return Err(Errno::ENOSYS),
+            // No autorepeat (`EV_REP`) on these devices, to read or to set (gk: `ENOSYS`).
+            EVIOCGREP | EVIOCSREP => return Err(Errno::ENOSYS),
             // No force feedback: none play at once.
             EVIOCGEFFECTS => {
                 env.write(arg, &0i32.to_le_bytes())?;

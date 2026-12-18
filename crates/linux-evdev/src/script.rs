@@ -11,9 +11,12 @@
 //! * `key MS NAME`: a key pressed at `MS` and released 100 ms later. `NAME` is `power`,
 //!   `volumeup`, `volumedown` or a key code.
 //! * `after-open MS COMMAND ARGS`: `COMMAND` with its time left out, at `MS` after its device is
-//!   first opened.
+//!   first opened. Any open counts: a device manager that opens the node to look at it (to name
+//!   it, label it or read its bits) starts the time, not only the reader that will take the
+//!   events; where that matters, give the time since boot.
 //!
-//! The 100 ms of a press and the 10 ms between moves are this module's choice, not a device's.
+//! A contact presses with a fixed pressure and width. The 100 ms of a press, the 10 ms between
+//! moves and the pressure and width are this module's choice, not a device's.
 
 use crate::Event;
 use crate::uapi::*;
@@ -53,6 +56,11 @@ pub struct Step {
 const PRESS_MS: u64 = 100;
 /// The time between a swipe's moves (ms).
 const MOVE_MS: u64 = 10;
+/// A contact's pressure (`ABS_MT_PRESSURE`, of 0 to 255). The screen says it has a pressure
+/// axis, and a reader may take a contact whose pressure is 0 for one hovering above the screen.
+const PRESSURE: i32 = 128;
+/// A contact's width (`ABS_MT_TOUCH_MAJOR`, in the screen's units).
+const TOUCH_MAJOR: i32 = 8;
 
 /// The frames of `script` for a touch screen of `screen` (width, height) pixels, if there is
 /// one, in the order the commands give them; an error names the command it could not take.
@@ -170,13 +178,16 @@ pub fn parse(script: &str, screen: Option<(u32, u32)>) -> Result<Vec<Step>, Stri
     Ok(steps)
 }
 
-/// Contact `id` down at `p` in slot 0, and the single-touch axes and keys with it.
+/// Contact `id` down at `p` in slot 0, pressing ([`PRESSURE`], [`TOUCH_MAJOR`]), and the
+/// single-touch axes and keys with it.
 fn down(id: i32, (x, y): (i32, i32)) -> Vec<Event> {
     vec![
         Event::new(EV_ABS, ABS_MT_SLOT, 0),
         Event::new(EV_ABS, ABS_MT_TRACKING_ID, id),
         Event::new(EV_ABS, ABS_MT_POSITION_X, x),
         Event::new(EV_ABS, ABS_MT_POSITION_Y, y),
+        Event::new(EV_ABS, ABS_MT_PRESSURE, PRESSURE),
+        Event::new(EV_ABS, ABS_MT_TOUCH_MAJOR, TOUCH_MAJOR),
         Event::new(EV_KEY, BTN_TOUCH, 1),
         Event::new(EV_KEY, BTN_TOOL_FINGER, 1),
         Event::new(EV_ABS, ABS_X, x),

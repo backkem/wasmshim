@@ -59,7 +59,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--display-out PATH` | off | with `--drm`, the display's latest picture written to `PATH` as a binary PPM whenever it changes, and once when the display first shows something (a WASI path in a directory the host preopened; `drm` builds only) |
 | `--touch WxH` | off | a multi-touch screen of that many pixels (1 to 8192 a side, ten contacts) attached at boot as the first `/dev/input/event<n>` ([personality.md](personality.md#input-devices); `evdev` builds only) |
 | `--keys` | off | buttons attached at boot, after the touch screen: power, volume up and volume down (`evdev` builds only) |
-| `--input SCRIPT` | none | taps, swipes and key presses for those devices at virtual times, commands between `;` or on lines of their own: `tap MS X Y`, `swipe MS X1 Y1 X2 Y2 DURATION`, `key MS power\|volumeup\|volumedown\|CODE`, and `after-open MS COMMAND ARGS` for a time after the device is first opened (`wasmshim_linux_evdev::script`; times in milliseconds since boot; `evdev` builds only) |
+| `--input SCRIPT` | none | taps, swipes and key presses for those devices at virtual times, commands between `;` or on lines of their own: `tap MS X Y`, `swipe MS X1 Y1 X2 Y2 DURATION`, `key MS power\|volumeup\|volumedown\|CODE`, and `after-open MS COMMAND ARGS` for a time after the device is first opened, by anyone (a device manager's look counts) (`wasmshim_linux_evdev::script`; times in milliseconds since boot; `evdev` builds only) |
 
 The exit status is the guest's (128 + signal number for a signal death). When the guest calls
 `reboot(2)` to restart, halt or power off, the node exits 0, as a virtual machine told not to
