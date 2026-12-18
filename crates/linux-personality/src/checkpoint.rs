@@ -2530,17 +2530,23 @@ impl Kernel {
     }
 
     /// After [`Kernel::restore`] and [`Kernel::set_network`]: hands the restored provider
-    /// sockets back to the provider, its own record first, in the order they were saved. A
-    /// machine restored without provider sockets needs no call.
+    /// sockets back to the provider, its own record first, in the order they were saved. Called
+    /// after every restore: a machine with provider sockets is refused where no provider was
+    /// set; without them, a provider's own record is dropped there.
     pub fn reattach_network(&mut self) -> Result<(), CkptError> {
         let (provider, socks) = std::mem::take(&mut self.net_restored);
         if provider.is_none() && socks.is_empty() {
             return Ok(());
         }
-        let net = self
-            .net
-            .as_mut()
-            .ok_or_else(|| CkptError::new("restored sockets need a network provider"))?;
+        let Some(net) = self.net.as_mut() else {
+            if socks.is_empty() {
+                return Ok(());
+            }
+            return Err(CkptError(format!(
+                "the snapshot holds {} socket(s) of a network provider, and this machine has none",
+                socks.len()
+            )));
+        };
         if let Some(p) = provider {
             net.restore_provider(&p)
                 .map_err(|e| CkptError(format!("restoring the network: {e}")))?;
@@ -6200,6 +6206,82 @@ pub(crate) mod tests {
             (read(&r, parent, 0x13000), read(&r, child, 0x13000)),
             (3, 9)
         );
+    }
+
+    /// A provider that keeps nothing: its records are fixed bytes.
+    struct Recorded;
+
+    impl crate::net::Network for Recorded {
+        fn bind(
+            &mut self,
+            _: &crate::net::NetRef,
+            _: std::net::SocketAddr,
+        ) -> Result<(), wasmshim_linux_abi::Errno> {
+            Ok(())
+        }
+        fn listen(&mut self, _: &crate::net::NetRef) -> Result<(), wasmshim_linux_abi::Errno> {
+            Ok(())
+        }
+        fn connect(
+            &mut self,
+            _: &crate::net::NetRef,
+            _: std::net::SocketAddr,
+        ) -> Result<(), wasmshim_linux_abi::Errno> {
+            Ok(())
+        }
+        fn kick(&mut self, _: &crate::net::NetRef) {}
+        fn set_option(
+            &mut self,
+            _: &crate::net::NetRef,
+            _: crate::net::NetOption,
+        ) -> Result<(), wasmshim_linux_abi::Errno> {
+            Ok(())
+        }
+        fn take_changed(&mut self) -> Vec<u64> {
+            Vec::new()
+        }
+        fn checkpoint(&self, _: &crate::net::NetRef) -> Result<Vec<u8>, String> {
+            Ok(b"socket".to_vec())
+        }
+        fn restore(&mut self, _: &crate::net::NetRef, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn checkpoint_provider(&self) -> Result<Vec<u8>, String> {
+            Ok(b"provider".to_vec())
+        }
+        fn restore_provider(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A machine saved with a provider: restored where no provider is set, its provider
+    /// sockets are refused in words; without them, the provider's own record is dropped.
+    #[test]
+    fn provider_sockets_need_a_provider_on_restore() {
+        use crate::net::{NetSocket, Proto};
+        let mut k = machine();
+        k.set_network(Box::new(Recorded));
+        let bare = saved(&mut k);
+        let mut r = restored(&bare).expect("restore");
+        assert!(
+            r.reattach_network().is_ok(),
+            "no sockets: nothing to refuse"
+        );
+        let sock = Rc::new(RefCell::new(NetSocket::new(9, Proto::Tcp, false)));
+        let f = open_file(FileKind::Inet(sock), 2, b"socket:[tcp]");
+        let pid = *k.procs.keys().next().unwrap();
+        k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert_at(30, f, false)
+            .unwrap();
+        let with = saved(&mut k);
+        let mut r = restored(&with).expect("restore");
+        let e = r.reattach_network().expect_err("a socket with no provider");
+        assert!(e.0.contains("1 socket(s) of a network provider"), "{}", e.0);
+        let mut r = restored(&with).expect("restore");
+        r.set_network(Box::new(Recorded));
+        assert!(r.reattach_network().is_ok());
     }
 
     /// A pressure file with a trigger keeps the window its trigger last reported: a restored

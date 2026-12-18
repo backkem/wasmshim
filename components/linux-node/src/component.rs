@@ -1032,12 +1032,14 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         kernel
             .borrow_mut()
             .set_network(Box::new(crate::net::WasiNet::new(shared.clone())));
-        if is_restored {
-            kernel
-                .borrow_mut()
-                .reattach_network()
-                .map_err(|e| format!("--restore: {}", e.0))?;
-        }
+    }
+    // After every restore: a node built without `net` refuses a machine whose sockets were
+    // a network provider's.
+    if is_restored {
+        kernel
+            .borrow_mut()
+            .reattach_network()
+            .map_err(|e| format!("--restore: {}", e.0))?;
     }
     // `--console-loglevel`: the kernel log's console, on standard error.
     kernel
