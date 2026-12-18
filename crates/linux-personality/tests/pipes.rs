@@ -557,3 +557,53 @@ fn anonymous_descriptors_share_one_inode_for_locks() {
         g.exit(0);
     });
 }
+
+/// A writer blocked on a full pipe is told when the last reader goes (pipe(7)): its write ends
+/// with `SIGPIPE`, which kills it by default. The reader never read and exited; the parent
+/// holds no end. With 30 such writers on one pipe, each is told.
+#[test]
+fn writers_blocked_on_a_full_pipe_are_told_when_the_last_reader_goes() {
+    for writers in [1, 30] {
+        run(move |g| {
+            let (_, rd, wr) = g.pipe2(0);
+            let pids: Vec<i64> = (0..writers)
+                .map(|_| {
+                    g.fork(move |c| {
+                        c.close(rd);
+                        let big = c.put(&[7u8; 1 << 16]);
+                        // As `dd` does: again after each short count.
+                        while c.write(wr, big, 1 << 16) > 0 {}
+                        c.exit(0);
+                    })
+                })
+                .collect();
+            let reader = g.fork(move |c| {
+                c.close(wr);
+                c.nanosleep(2_000_000);
+                c.exit(0);
+            });
+            g.close(rd);
+            g.close(wr);
+            assert_eq!(g.wait4(reader, 0), (reader, 0));
+            for pid in pids {
+                let (r, status) = g.wait4(pid, 0);
+                assert_eq!((r, status & 0x7f), (pid, SIGPIPE), "{writers}");
+            }
+        });
+    }
+}
+
+/// The write end of a pipe whose readers are all gone polls as an error, with room (pipe(7),
+/// poll(2)).
+#[test]
+fn a_write_end_without_readers_polls_as_an_error() {
+    run(|g| {
+        let (_, rd, wr) = g.pipe2(0);
+        assert_eq!(ppoll(g, &[(wr, POLLOUT)], Some(0)), (1, vec![POLLOUT]));
+        g.close(rd);
+        assert_eq!(
+            ppoll(g, &[(wr, POLLOUT)], Some(0)),
+            (1, vec![POLLOUT | POLLERR])
+        );
+    });
+}
