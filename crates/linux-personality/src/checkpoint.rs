@@ -21,8 +21,8 @@
 //! message queues, loop devices in use, a disk held in memory, a thread with a descriptor table of
 //! its own, provider sockets that are connecting, connected, closing, failed or have data
 //! queued, local sockets with descriptors in flight, a shared mapping of a file outside the
-//! filesystem, more memory objects than a checkpoint holds, and sockets of a provider that cannot
-//! checkpoint them.
+//! filesystem, more memory objects than a checkpoint holds, sockets of a provider that cannot
+//! checkpoint them, and guest memory held by an engine in the host (`Frontend::checkpoints`).
 //!
 //! The design note, with the restore protocol and the trust model, is
 //! `docs/design/checkpoints.md` in this repository.
@@ -2311,6 +2311,10 @@ impl Kernel {
                 self.core.tasks.values().any(|t| t.fds.is_some()),
                 "a thread with a descriptor table of its own",
             ),
+            (
+                !self.frontend.checkpoints(),
+                "guest memory held by an engine in the host",
+            ),
         ] {
             if bad {
                 add(what);
@@ -2363,6 +2367,10 @@ impl Kernel {
             (
                 self.core.tasks.values().any(|t| t.fds.is_some()),
                 "a thread with a descriptor table of its own",
+            ),
+            (
+                !self.frontend.checkpoints(),
+                "guest memory held by an engine in the host",
             ),
         ];
         match checks.iter().find(|(bad, _)| *bad) {

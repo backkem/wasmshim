@@ -200,6 +200,14 @@ pub trait PageSource {
     /// The contents of page `index` (in the source's own numbering). A source may hand the
     /// same page to several callers: address spaces copy a page before writing to it.
     fn page(&self, index: u64) -> Result<PageRef, PageSourceError>;
+    /// A name for page `index`'s bytes that every source handing out the same bytes gives too,
+    /// for as long as one of them lives: so that memory kept elsewhere (an engine in its host)
+    /// holds one copy of a page many mappings read, as the sources' own pages are shared here.
+    /// `None` (the default): no such name.
+    fn key(&self, index: u64) -> Option<[u64; 3]> {
+        let _ = index;
+        None
+    }
 }
 
 /// Mapped pages as a checkpoint sees them ([`GuestMemory::for_each_mapped`]). Only
@@ -453,6 +461,20 @@ pub trait GuestMemory {
             let (s, e) = (addr.max(start), last.min(end));
             f(s, (e - s) / PAGE_SIZE, perms, view);
         })
+    }
+
+    /// For a report of where memory is: calls `data(id)` for every mapped page with bytes of its
+    /// own, `id` the same for pages that share their bytes (copy-on-write), and answers how many
+    /// pages are mapped shared. Changes nothing the guest can observe. The default lists the
+    /// pages ([`GuestMemory::for_each_mapped`]); the id is where the bytes are.
+    fn census(&self, data: &mut dyn FnMut(u64)) -> Result<u64, MapError> {
+        let mut shared = 0;
+        self.for_each_mapped(&mut |_, n, _, view| match view {
+            PageView::Data(d) => data(d.as_ptr() as u64),
+            PageView::Shared(_) => shared += n,
+            PageView::Zero | PageView::Source(..) => {}
+        })?;
+        Ok(shared)
     }
 
     /// Reads a byte.

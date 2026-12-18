@@ -5,4 +5,4 @@
 //! own. Everything nondeterministic or external comes through [`Host`], so the same seed and the
 //! same host answers always give the same guest behaviour.
 
-pub use wasmshim_kernel::{Blob, BlobError, Frontend, Host};
+pub use wasmshim_kernel::{Blob, BlobError, Frontend, Host, MemoryCounts};

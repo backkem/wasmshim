@@ -303,11 +303,14 @@ pub fn parse_memory(s: &str) -> Result<u64, String> {
 impl Kernel {
     /// What holds the guest's memory now.
     pub(crate) fn memory_usage(&self) -> Usage {
-        let (leaves, leaf_bytes) = wasmshim_cpu::page_table_leaves();
+        let m = self.frontend.memory_counts();
         Usage {
-            anon: wasmshim_cpu::private_pages(),
-            objects: wasmshim_cpu::shared_pages(),
-            page_tables: leaves.saturating_mul(leaf_bytes as u64).div_ceil(PAGE),
+            anon: m.private_pages,
+            objects: m.object_pages,
+            page_tables: m
+                .page_table_leaves
+                .saturating_mul(m.leaf_bytes)
+                .div_ceil(PAGE),
             files: self.vfs.written_bytes().div_ceil(PAGE),
         }
     }

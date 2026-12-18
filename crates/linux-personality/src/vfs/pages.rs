@@ -116,8 +116,9 @@ struct FilePages {
     end: u64,
 }
 
-impl PageSource for FilePages {
-    fn page(&self, index: u64) -> Result<PageRef, PageSourceError> {
+impl FilePages {
+    /// Page `index`'s place: its first byte, and its key if the file is frozen.
+    fn place(&self, index: u64) -> Result<(u64, u64, Option<CleanKey>), PageSourceError> {
         let from = index
             .checked_mul(PAGE_SIZE)
             .and_then(|o| o.checked_add(self.start))
@@ -129,6 +130,13 @@ impl PageSource for FilePages {
             offset: base.wrapping_add(from),
             len: to.saturating_sub(from) as u16,
         });
+        Ok((from, to, key))
+    }
+}
+
+impl PageSource for FilePages {
+    fn page(&self, index: u64) -> Result<PageRef, PageSourceError> {
+        let (from, to, key) = self.place(index)?;
         if let Some(p) = key.as_ref().and_then(clean_page) {
             return Ok(p);
         }
@@ -144,6 +152,18 @@ impl PageSource for FilePages {
             keep_clean_page(key, &page);
         }
         Ok(page)
+    }
+
+    /// A frozen file's page is named by where its bytes are (what holds them, the file's number
+    /// there, the offset and how many are the file's): every mapping of those bytes names it so,
+    /// and what holds them lives while a mapping does.
+    fn key(&self, index: u64) -> Option<[u64; 3]> {
+        let k = self.place(index).ok()?.2?;
+        Some([
+            k.owner as u64,
+            u64::from(k.file) << 16 | u64::from(k.len),
+            k.offset,
+        ])
     }
 }
 

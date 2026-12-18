@@ -160,6 +160,8 @@ sockets that are idle or listening with nothing queued, together with the provid
 - a local socket with descriptors in flight (`SCM_RIGHTS` not yet received);
 - a network provider that cannot checkpoint its sockets;
 - a shared mapping of a file outside the filesystem, or more than 2^15 memory objects.
+- guest memory held by an engine in the host (a node built with `engine-link`;
+  [node.md](node.md#the-engine-in-the-host)).
 
 A provider may also refuse one socket. In `wasmshim-linux-node`, a socket whose query to the DNS
 stub (`--dns-stub`, [node.md](node.md#the-dns-stub)) waits for the embedder's lookup is refused

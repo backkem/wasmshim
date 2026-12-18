@@ -73,6 +73,19 @@ impl core::fmt::Display for BlobError {
 
 impl core::error::Error for BlobError {}
 
+/// How much memory the guest's pages take ([`Frontend::memory_counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryCounts {
+    /// Pages of address spaces' own (anonymous and copied-on-write), each counted once.
+    pub private_pages: u64,
+    /// Pages of memory objects (page caches, shared memory).
+    pub object_pages: u64,
+    /// Page-table leaves.
+    pub page_table_leaves: u64,
+    /// Bytes of one page-table leaf.
+    pub leaf_bytes: u64,
+}
+
 /// An execution frontend: how guest code runs. A personality never names an ISA backend;
 /// the embedder injects one (e.g. the `wasmshim-aarch64` interpreter with `PagedMemory`).
 pub trait Frontend {
@@ -94,5 +107,24 @@ pub trait Frontend {
         source: Option<(Rc<dyn PageSource>, u64)>,
     ) -> Result<Rc<dyn SharedMemory>, PageSourceError> {
         Ok(Rc::new(SharedPages::new(source.map(|(s, _)| s))))
+    }
+    /// Whether a checkpoint can save and restore what this frontend holds (`true`, the default):
+    /// a frontend whose address spaces live elsewhere says `false`, and a checkpoint is refused.
+    fn checkpoints(&self) -> bool {
+        true
+    }
+
+    /// How much memory the guest's pages take where this frontend keeps them. The default is
+    /// what `wasmshim_cpu::PagedMemory` and [`SharedPages`] count in this instance; a frontend
+    /// whose pages live elsewhere (an engine in its host) asks there. Guest-visible
+    /// (`/proc/meminfo`, `sysinfo`, memory pressure): an engine's counts must be its pages'.
+    fn memory_counts(&self) -> MemoryCounts {
+        let (page_table_leaves, leaf_bytes) = wasmshim_cpu::page_table_leaves();
+        MemoryCounts {
+            private_pages: wasmshim_cpu::private_pages(),
+            object_pages: wasmshim_cpu::shared_pages(),
+            page_table_leaves,
+            leaf_bytes: leaf_bytes as u64,
+        }
     }
 }

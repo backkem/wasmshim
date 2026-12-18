@@ -677,7 +677,6 @@ impl Kernel {
     /// (page caches, shared memory); the page tables; the CPUs' decoded code; the bytes of
     /// written files. Bytes are of the node's own memory. For `--stats` and on demand.
     pub fn memory_report(&self) -> String {
-        use wasmshim_cpu::PageView;
         let page = wasmshim_cpu::PAGE_SIZE;
         let mut spaces = BTreeSet::new();
         let mut distinct = BTreeSet::new();
@@ -687,19 +686,18 @@ impl Kernel {
                 continue;
             }
             let mm = p.mm.borrow();
-            let _ = mm.mem.for_each_mapped(&mut |_, n, _, view| match view {
-                PageView::Data(d) => {
+            shared_maps += mm
+                .mem
+                .census(&mut |id| {
                     mapped += 1;
-                    distinct.insert(d.as_ptr() as usize);
-                }
-                PageView::Shared(_) => shared_maps += n,
-                PageView::Zero | PageView::Source(..) => {}
-            });
+                    distinct.insert(id);
+                })
+                .unwrap_or(0);
         }
         let pages = distinct.len() as u64;
         let (clean, _) = crate::vfs::clean_pages();
-        let objects = wasmshim_cpu::shared_pages();
-        let (leaves, leaf_bytes) = wasmshim_cpu::page_table_leaves();
+        let m = self.frontend.memory_counts();
+        let (objects, leaves, leaf_bytes) = (m.object_pages, m.page_table_leaves, m.leaf_bytes);
         let (code, code_bytes) = self
             .core
             .tasks
@@ -713,7 +711,7 @@ impl Kernel {
             spaces.len(),
             mib(pages * page),
             mib(objects * page),
-            mib(leaves * leaf_bytes as u64),
+            mib(leaves * leaf_bytes),
             mib(code as u64 * code_bytes as u64),
             mib(self.vfs.written_bytes()),
         )

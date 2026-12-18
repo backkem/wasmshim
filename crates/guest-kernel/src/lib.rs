@@ -33,7 +33,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 
-pub use host::{Blob, BlobError, Frontend, Host};
+pub use host::{Blob, BlobError, Frontend, Host, MemoryCounts};
 pub use sched::{Flow, Isa, Personality, SchedConfig, Space, Status, run};
 pub use task::{Task, TaskState, Tid};
 pub use wait::{Blocker, ObjectDeadlines, WaitKey};
