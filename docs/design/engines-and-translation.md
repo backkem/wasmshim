@@ -346,10 +346,13 @@ below). A lookup miss in such a page is not cached and a block that reaches
 the run-time threshold there counts again from zero, so the page is translated once it becomes
 executable. A shared page is translated by its code version: its bytes can change through
 another mapping or address space, so `PagedMemory::page_bytes` gives no content key for it and
-the profiles never record it, but the run-time tier reads it (`PagedMemory::code_bytes`, a copy
-of the object's page) and keys its translation by the page's version, which a store to that
-page of the object moves (`SharedPages`, per page; a truncation of the object's source moves
-every page's).
+the profiles never record it, but the run-time tier and the directory read it
+(`PagedMemory::code_bytes`, a copy of the object's page): the tier keys its translation by the
+page's version, and a page the directory holds is recorded at that version (in a copy made by
+`fork` too), which a store to that page of the object moves, through any mapping in any address
+space (`SharedPages`, per page; a truncation of the object's source moves every page's). Such a
+store also makes each address space that runs the page or asked the directory for it forget
+what it looked up there, so its new bytes are asked of the directory again.
 
 **What a code-epoch move drops.** The epoch moves for a change listed per page (a store into
 code, a `protect`) and with every store to a shared object that some mapping made executable

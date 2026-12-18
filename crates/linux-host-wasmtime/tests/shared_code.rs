@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{PAGE, Pair, Tier};
+use common::{PAGE, Pair, Tier, page_p};
 use wasmshim_cpu::{CpuContext, GuestCpu, Perms};
 
 /// The guest's copy routine: `x4` words from `x2` to `x3`, then a system call.
@@ -268,4 +268,47 @@ fn a_trim_between_two_versions_runs_the_new_one() {
         p.engine_trim();
         call(&mut p, k);
     }
+}
+
+/// The first 64 bytes of a page the ahead-of-time directory holds (its code; the rest is zeros,
+/// as the object's page starts), with its first instruction made a `nop` if `changed`: bytes
+/// the directory does not hold.
+fn directory_code(changed: bool) -> Vec<u8> {
+    let mut b = page_p()[..64].to_vec();
+    if changed {
+        b[..4].copy_from_slice(&0xd503_201f_u32.to_le_bytes());
+    }
+    b
+}
+
+/// A shared page whose bytes are a page the ahead-of-time directory holds is found there and
+/// runs its translation, in the address space that found it and in a copy of it (`fork`, which
+/// inherits the record). A store through the writable view from either moves the page's
+/// version in both: bytes the directory does not hold run interpreted in each, never the old
+/// record, and the directory's bytes stored again are found again.
+#[test]
+fn a_shared_page_the_directory_holds_runs_translated_until_it_changes() {
+    let mut p = machine(Tier::Aot);
+    let run = |p: &mut Pair| p.translated_insns(|p| p.syscall(CODE_X));
+    let found = |p: &mut Pair| (0..4).map(|_| run(p)).last().unwrap_or(0);
+    store(&mut p, CODE_W, &directory_code(false));
+    assert!(found(&mut p) > 0, "found in the directory");
+    p.fork();
+    assert!(run(&mut p) > 0, "the copy runs the record it inherited");
+    p.swap_parent();
+    store(&mut p, CODE_W, &directory_code(true));
+    assert_eq!(
+        found(&mut p),
+        0,
+        "the writer runs the new bytes interpreted"
+    );
+    p.swap_parent();
+    assert_eq!(found(&mut p), 0, "the copy runs the new bytes interpreted");
+    store(&mut p, CODE_W, &directory_code(false));
+    assert!(
+        found(&mut p) > 0,
+        "the copy finds the directory's bytes again"
+    );
+    p.swap_parent();
+    assert!(found(&mut p) > 0, "the writer finds them again");
 }

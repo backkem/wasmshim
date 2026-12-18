@@ -168,8 +168,9 @@ pub struct EngineMem {
     free_regions: Vec<u32>,
     /// The live regions of each page, so a page whose code changes loses them at once.
     page_regions: BTreeMap<u64, Vec<u32>>,
-    /// Pages mapped from shared objects that were given regions (some may have none left):
-    /// the only pages a store to a shared object can change ([`Self::sync`]).
+    /// Pages mapped from shared objects that were given regions (some may have none left) or
+    /// asked of the directory: the only pages a store to a shared object can change for this
+    /// address space ([`Self::sync`]).
     shared_region_pages: BTreeSet<u64>,
     /// The run-time tier has seen this address space (a hot page): it must hear when it goes.
     tier_seen: Cell<bool>,
@@ -282,9 +283,10 @@ impl EngineMem {
     /// Correct because a page record holds exactly while the page's code version is the one it
     /// was made at: it was made while the page was executable and its bytes were the directory
     /// page's, and any later store into it, change of its execute permission or remapping
-    /// moves the version (shared pages, whose bytes change elsewhere, are never recorded).
-    /// The copy shares those bytes and permissions, so a record still current here holds there
-    /// at the copy's version of the page. Nothing else carries over: entries are resolved
+    /// moves the version. A shared page is recorded too (the directory reads its object's page):
+    /// its version includes the object page's, which a store through any mapping in any address
+    /// space moves. The copy shares those bytes, permissions and objects, so a record still
+    /// current here holds there at the copy's version of the page. Nothing else carries over: entries are resolved
     /// again, each still checked for execute permission and code version when it is.
     pub fn fork(&self) -> Self {
         // The pages become shared: no direct writes through this TLB any more.
@@ -590,7 +592,9 @@ impl EngineMem {
                     if shared_moved {
                         let shared: Vec<u64> = self.shared_region_pages.iter().copied().collect();
                         for vpn in shared {
-                            if self.page_regions.contains_key(&vpn) {
+                            if self.page_regions.contains_key(&vpn)
+                                || self.aot_pages.contains_key(&vpn)
+                            {
                                 self.code_changed(vpn);
                             } else {
                                 self.shared_region_pages.remove(&vpn);
@@ -623,6 +627,11 @@ impl EngineMem {
     fn code_changed(&mut self, vpn: u64) {
         self.unchain_page(vpn);
         self.kill_page(vpn);
+        // Its misses go too: the directory is asked again for its new code (which may be a
+        // page it holds), at the next untranslated entries.
+        if self.aot_pages.contains_key(&vpn) {
+            self.forget_misses(vpn);
+        }
         if self.tier_seen.get() {
             crate::jit::note(crate::jit::Gone::Page(self.space(), vpn << 12));
         }
@@ -789,6 +798,10 @@ impl EngineMem {
         };
         let vpn = pc >> 12;
         let version = self.mem.code_version(pc);
+        // A store to its object from anywhere changes its code: [`Self::sync`] follows it.
+        if self.mem.is_shared(pc) {
+            self.shared_region_pages.insert(vpn);
+        }
         let st = *self
             .aot_pages
             .entry(vpn)
@@ -851,6 +864,12 @@ impl EngineMem {
     fn record_page(&mut self, vpn: u64, version: u64) -> u32 {
         let region = self.new_region(vpn, version, AOT);
         self.stats.aot_regions += 1;
+        self.forget_misses(vpn);
+        region
+    }
+
+    /// Forgets the lookups of page `vpn` cached in `fast`, misses among them.
+    fn forget_misses(&mut self, vpn: u64) {
         // The page's 1 024 instruction slots index 1 024 consecutive fast slots.
         let first = ((vpn << 10) as usize) & (FAST - 1);
         for slot in &mut self.fast[first..first + 1024] {
@@ -858,7 +877,6 @@ impl EngineMem {
                 *slot = (u64::MAX, NONE);
             }
         }
-        region
     }
 
     /// Drops `region` and every way to reach it: its entries in `map`, `fast` and the chain
