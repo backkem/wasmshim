@@ -274,6 +274,13 @@ pub trait SharedMemory {
         }
         Ok(())
     }
+    /// Whether page `index` counts in the memory the guest is told of ([`crate::shared_pages`]):
+    /// held to be written, not only read. A checkpoint stores such a page even when its bytes are
+    /// its source's, so that the restored object, which counts the pages written into it, counts it
+    /// again. The default: none does (an object that does not count its pages).
+    fn counted(&self, _index: u64) -> bool {
+        false
+    }
     /// This object as [`Any`], for the address space implementation that recognises it.
     fn into_any(self: Rc<Self>) -> Rc<dyn Any>;
 

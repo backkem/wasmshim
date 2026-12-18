@@ -402,6 +402,10 @@ impl SharedMemory for SharedPages {
         Ok(())
     }
 
+    fn counted(&self, index: u64) -> bool {
+        self.frames.borrow().contains_key(&index) && !self.read_only.borrow().contains(&index)
+    }
+
     fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
         self
     }

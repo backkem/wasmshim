@@ -55,9 +55,8 @@ A page cache (a file mapped shared) keeps only its pages that differ from the by
 from, in the image or on a mounted disk (version 28 adds the disk; its origin names the disk by
 its loop device): a restore makes the object over those bytes again and writes the saved pages
 over them: a page the guest only read comes back not yet held, and counts as it did, nothing;
-a page it wrote is stored and counts (the memory the guest is told of, `/proc/meminfo`'s `Shmem`
-and `Cached` and `sysinfo`'s, follows these counts). A page written with the bytes it already
-had is not stored and comes back uncounted. A page cache of a disk's file gets its saved pages
+a page it wrote is stored, even with the bytes it already had, and counts (the memory the guest
+is told of, `/proc/meminfo`'s `Shmem` and `Cached` and `sysinfo`'s, follows these counts). A page cache of a disk's file gets its saved pages
 once the disk's reader is back.
 
 Memory keeps its sharing too. A page that `fork` left held by several address spaces (copy on

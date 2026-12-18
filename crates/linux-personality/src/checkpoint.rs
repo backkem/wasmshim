@@ -563,7 +563,9 @@ fn save_object_pages(
             }
             None => page.iter().any(|&b| b != 0),
         };
-        if differs {
+        // A page the guest wrote counts in its memory: stored even with its source's bytes, so that
+        // the restore, which counts what it writes, counts it as the saved machine did.
+        if differs || obj.pages.counted(i) {
             out.pages
                 .put_page(space | (i * wasmshim_cpu::PAGE_SIZE), &page)
                 .map_err(|e| CkptError(format!("snapshot pages: {e:?}")))?;
@@ -5739,9 +5741,10 @@ pub(crate) mod tests {
         file
     }
 
-    /// A file of a mounted file system mapped shared (its page cache now, which nothing wrote):
-    /// the checkpoint stores none of its pages, as each is the file's on the disk, and the
-    /// restored page cache reads them from the disk again.
+    /// A file of a mounted file system mapped shared (its page cache now): the checkpoint stores
+    /// the pages written (one with the bytes it had among them, as it counts in the guest's memory)
+    /// and no other, as each is the file's on the disk; the restored page cache counts the same
+    /// pages and reads the rest from the disk again.
     #[cfg(feature = "erofs")]
     #[test]
     fn a_page_cache_of_a_disk_s_file_keeps_only_what_differs_from_the_file() {
@@ -5777,16 +5780,25 @@ pub(crate) mod tests {
         let pages = crate::mm::page_up(want.len() as u64) / wasmshim_cpu::PAGE_SIZE;
         assert!(pages > 4, "{pages}");
         let obj = k.file_object(blob).unwrap();
-        // One page written: the one the checkpoint stores.
+        // Two pages written: one with new bytes, one with the bytes it had (it counts all the same).
         obj.pages
             .write(wasmshim_cpu::PAGE_SIZE, b"written")
             .unwrap();
+        obj.pages
+            .write(2 * wasmshim_cpu::PAGE_SIZE, &want[8192..8199])
+            .unwrap();
+        assert!(obj.pages.counted(2) && !obj.pages.counted(3));
         let snap = k.checkpoint().unwrap();
-        assert_eq!(snap.page_count(), 1, "the page written, and no other");
+        assert_eq!(snap.page_count(), 2, "the pages written, and no other");
         let bytes = snap.encode();
         let mut r = restored_on(&bytes, &image, Config::default()).expect("restore");
         assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
         let mut got = r.vfs.read_all(blob).unwrap();
+        let back = r.file_object(blob).unwrap();
+        assert!(
+            back.pages.counted(1) && back.pages.counted(2) && !back.pages.counted(3),
+            "the restored page cache counts the pages written, and no other"
+        );
         assert_eq!(&got[4096..4103], b"written");
         got[4096..4103].copy_from_slice(&want[4096..4103]);
         assert_eq!(got, want, "the rest read from the disk again");
