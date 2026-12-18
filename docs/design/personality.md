@@ -340,6 +340,8 @@ capability as Linux does ([capabilities.md](capabilities.md)), and set-user-ID p
 capabilities change ids and capabilities at `execve`. Permission bits and owners are recorded and
 reported (`stat`, `getuid`, `/proc/<pid>/status`) but not enforced on files, except that `execve`
 needs an execute bit: a process without `CAP_DAC_OVERRIDE` reads and writes what any other does.
+POSIX ACLs are kept as their extended attributes and decide nothing either
+([syscalls.md](../syscalls.md)).
 File locks (POSIX, open-file-description and `flock`), inotify (synthesised from VFS events, exact
 and delivered before the writing syscall returns), extended attributes in the `user.`, `trusted.`
 and `security.` namespaces, and `MAP_SHARED` file mappings with a page cache shared with

@@ -12,6 +12,7 @@
 //! Walks go through the mount table ([`mounts`]): a walk stands at a [`Loc`], a mount and an
 //! inode.
 
+pub mod acl;
 pub(crate) mod ckpt;
 // Its makers are the file systems of features (`ext4`, `erofs`).
 #[cfg_attr(not(any(feature = "ext4", feature = "erofs")), allow(dead_code))]
@@ -1817,10 +1818,13 @@ impl Vfs {
         Ok(())
     }
 
-    /// Changes permission bits.
+    /// Changes permission bits, and an access list's entries with them ([`acl::chmod`]).
     pub fn chmod(&mut self, ino: Ino, perm: u32, now: Timespec) {
         let i = self.inode_mut(ino);
         i.mode = (i.mode & mode::S_IFMT) | (perm & 0o7777);
+        if let Some(list) = i.xattrs.get(acl::ACCESS).and_then(|v| acl::chmod(v, perm)) {
+            i.xattrs.insert(acl::ACCESS.to_vec(), list);
+        }
         i.ctime = now;
         self.note(ino, fsmask::IN_ATTRIB);
     }

@@ -2,7 +2,9 @@
 //! `vmsplice`, `openat2`, `execveat`, `readahead`, `sync_file_range` and `fallocate`.
 //!
 //! The VFS behaves like tmpfs (what `statfs` reports): `user.`, `trusted.` and `security.`
-//! attributes are kept per inode, `fallocate` supports allocating and punching holes only.
+//! attributes are kept per inode, and POSIX ACLs (`system.posix_acl_access` and
+//! `system.posix_acl_default`, [`acl`]) checked and kept, deciding nothing; `fallocate`
+//! supports allocating and punching holes only.
 
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::capability::CAP_SYS_ADMIN;
@@ -17,7 +19,7 @@ use crate::host::Host;
 use crate::kernel::{Kernel, Tid, WaitKey};
 use crate::pipe::{End, PipeRef};
 use crate::uaccess::{MAX_IO, read_bytes, read_cstr_max, write_bytes};
-use crate::vfs::{Ino, Node, Restrict};
+use crate::vfs::{Ino, Node, Restrict, acl};
 use crate::walk::{Found, GenLoc, MagicLink, OpenWalk, Rules};
 
 const XATTR_CREATE: u64 = 1;
@@ -168,8 +170,14 @@ impl Kernel {
             Ok(())
         } else if name.starts_with(b"security.") {
             Ok(())
+        } else if acl::is_acl(name) {
+            // POSIX ACLs, kept and decided on by nothing ([`acl`]); a symbolic link has none.
+            if matches!(self.vfs.inode(ino).node, Node::Symlink(_)) {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            Ok(())
         } else {
-            // `system.` (POSIX ACLs) and unknown namespaces.
+            // Another `system.` name, or an unknown namespace.
             Err(Errno::EOPNOTSUPP)
         }
     }
@@ -216,6 +224,17 @@ impl Kernel {
             return r.map(|_| 0);
         }
         self.xattr_check(tid, ino, &name, true)?;
+        if acl::is_acl(&name) {
+            // The flags ask nothing of a list (gk: Linux's `vfs_set_acl` takes none).
+            let set = acl::set(&name, &data, self.vfs.inode(ino).is_dir())?;
+            let now = Timespec::from_nanos(host.realtime_ns());
+            if let Some(perm) = set.perm {
+                let mode = self.vfs.inode(ino).mode;
+                self.vfs.chmod(ino, (mode & 0o7000) | perm, now);
+            }
+            self.vfs.set_xattr(ino, &name, set.value, now);
+            return Ok(0);
+        }
         let data = self
             .security_xattr_write(tid, &name, Some(&data))?
             .unwrap_or(data);
@@ -379,6 +398,12 @@ impl Kernel {
             return r.map(|_| 0);
         }
         self.xattr_check(tid, ino, &name, true)?;
+        if acl::is_acl(&name) {
+            // No list to remove is no error (gk: Linux's `vfs_remove_acl` sets none).
+            let now = Timespec::from_nanos(host.realtime_ns());
+            self.vfs.set_xattr(ino, &name, None, now);
+            return Ok(0);
+        }
         self.security_xattr_write(tid, &name, None)?;
         #[cfg(feature = "selinux")]
         if name == crate::selinux::XATTR_NAME {
