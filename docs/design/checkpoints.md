@@ -171,8 +171,10 @@ as the device, its number there and its size: the file system's bytes are not sa
 filesystem's record opens with the disks its files are read from (device, depth, format); a
 restore makes a disk for each whose reader is given once the loop devices are back, made again
 over the device's file, shallowest first (a disk on another disk's file reads through it). The
-checkpoint holds only a disk whose device is still the bytes it was at the mount (the same
-frozen bytes: an image file, a file of another disk, or a file in memory not written since).
+checkpoint holds only a disk whose device is still the bytes it was at the mount: the same
+frozen bytes (an image file, a file of another disk, or a file in memory not written since), or
+bytes equal to them, compared whole (a file that became a page cache when a process mapped it
+shared, as a reader of an archive does). The refusal names the device, its file and why.
 
 A disk held in memory (`--disk`) saves its partitions, read-only settings and read-ahead, and
 its written pages in the last object space's keys (by their first byte on the disk; a disk
@@ -186,7 +188,8 @@ another set, or none, is refused naming `--disk`.
 
 - pseudo-terminals or an attached console;
 - SysV semaphores or message queues, POSIX message queues;
-- a file system mounted from a loop device whose bytes changed since the mount (its file written),
+- a file system mounted from a loop device whose bytes changed since the mount (its file written;
+  named),
   whose device was let go while its files are held, or a second one mounted from the same device
   while the first's files are held;
 - a thread with a descriptor table of its own (made without `CLONE_FILES`);

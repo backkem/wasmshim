@@ -2017,7 +2017,7 @@ impl Kernel {
             save_object_pages(mem, *len, base.as_ref(), out, &mut w)?;
         }
         if let Some(why) = self.disks_blocker() {
-            return Err(unsupported(why));
+            return Err(unsupported(&why));
         }
         self.vfs.save(&mut w)?;
         self.core.save(&mut w);
@@ -2413,7 +2413,7 @@ impl Kernel {
             }
         }
         if let Some(why) = self.disks_blocker() {
-            add(why);
+            add(&why);
         }
         let mut seen = std::collections::BTreeSet::new();
         for p in self.procs.values() {
@@ -2452,24 +2452,36 @@ impl Kernel {
 
     /// What keeps the disks of mounted file systems from a checkpoint, if anything: a restore
     /// makes each one's reader again over its loop device's file, so the device must still be
-    /// the bytes it was at the mount, and one device may hold one disk.
-    fn disks_blocker(&self) -> Option<&'static str> {
+    /// the bytes it was at the mount, and one device may hold one disk. The answer names the
+    /// device, the file it was bound to (its name as `LOOP_SET_STATUS64` gave it) and why.
+    fn disks_blocker(&self) -> Option<String> {
         let Ok(disks) = self.vfs.disks() else {
-            return Some("files of two file systems mounted from one loop device");
+            return Some("files of two file systems mounted from one loop device".into());
         };
         for (n, disk) in disks {
             let Some((ino, base, size)) = self.loops.window(&self.vfs, n) else {
-                return Some("files of a file system whose loop device was let go");
+                return Some(format!(
+                    "files of a file system whose loop device was let go (loop{n})"
+                ));
             };
-            let same = self
-                .vfs
-                .file_contents(ino)
-                .is_ok_and(|now| disk.reads(&now, base, size));
-            if !same {
-                return Some(
-                    "a file system whose loop device's bytes changed since it was mounted",
-                );
-            }
+            let name = self
+                .loops
+                .0
+                .get(&n)
+                .and_then(|l| l.bound.as_ref())
+                .map_or_else(String::new, |b| {
+                    let end = b.file_name.iter().position(|&c| c == 0).unwrap_or(64);
+                    String::from_utf8_lossy(&b.file_name[..end]).into_owned()
+                });
+            let why = match self.vfs.file_contents(ino) {
+                Err(_) => "is not a file of the file system's",
+                Ok(now) if !disk.reads(&now, base, size) => "changed since the mount",
+                Ok(_) => continue,
+            };
+            return Some(format!(
+                "a file system whose loop device's bytes changed since it was mounted \
+                 (loop{n}, inode {ino} {name:?}: its file {why})"
+            ));
         }
         None
     }
@@ -5545,6 +5557,10 @@ pub(crate) mod tests {
         let blob = k.vfs.lookup(d, b"blob").unwrap();
         let want = k.vfs.read_all(blob).unwrap();
         assert!(want.starts_with(b"line 00000 of a file"));
+        // The device's file mapped shared after the mount (its own page cache now, which nothing
+        // wrote): the same bytes, and the restored device reads them from the page cache.
+        k.file_object(ino).unwrap();
+        assert!(k.vfs.file_pages(ino).is_some());
         assert_eq!(k.checkpoint_blockers(), []);
         let bytes = saved(&mut k);
         let mut r = restored_on(&bytes, &image, Config::default()).expect("restore");
@@ -5580,9 +5596,12 @@ pub(crate) mod tests {
         let mut r = restored_on(&bytes, &image, Config::default()).expect("restore");
         assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
         k.vfs.write(mem, 0, b"x", t).unwrap();
-        let why = "a file system whose loop device's bytes changed since it was mounted";
-        assert_eq!(k.checkpoint_blockers(), [(why.to_owned(), 1)]);
-        assert!(k.checkpoint().unwrap_err().0.contains(why));
+        let why = format!(
+            "a file system whose loop device's bytes changed since it was mounted (loop4, inode \
+             {mem} \"/img/rw.img\": its file changed since the mount)"
+        );
+        assert_eq!(k.checkpoint_blockers(), [(why.clone(), 1)]);
+        assert!(k.checkpoint().unwrap_err().0.contains(&why));
     }
 
     /// A file system mounted from a file of another (an image on an image): the inner one's

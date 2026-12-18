@@ -20,9 +20,32 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    /// Whether it is `now`'s bytes from `base`, `size` of them: the same frozen bytes.
+    /// Whether it is `now`'s bytes from `base`, `size` of them: the same frozen bytes, or bytes
+    /// equal to them (a file that became a page cache when it was mapped shared, which nothing
+    /// wrote since). Compares at most `size` bytes, a chunk at a time.
     pub(crate) fn is(&self, now: &FileContents, base: u64, size: u64) -> bool {
-        self.data.same(now) && self.base == base && self.size == size
+        if self.base != base || self.size != size {
+            return false;
+        }
+        if self.data.same(now) {
+            return true;
+        }
+        const CHUNK: u64 = 64 * 1024;
+        let (mut a, mut b) = (vec![0u8; CHUNK as usize], vec![0u8; CHUNK as usize]);
+        let mut at = 0;
+        while at < size {
+            let n = (size - at).min(CHUNK) as usize;
+            let (a, b) = (&mut a[..n], &mut b[..n]);
+            let Some(from) = base.checked_add(at) else {
+                return false;
+            };
+            let ok = self.data.read_at(from, a) == Ok(n) && now.read_at(from, b) == Ok(n);
+            if !ok || a != b {
+                return false;
+            }
+            at += n as u64;
+        }
+        true
     }
 
     /// Fills `buf` from `offset` within the device: `false` past its end or on a failed read.
