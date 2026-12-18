@@ -1,6 +1,7 @@
 //! Loop devices (loop(4)): `/dev/loop-control` hands out numbers, a device is bound to a
 //! window of a regular file and reads and writes its bytes, the block layer's ioctls say its
-//! size, and an autoclear device lets its file go at its last close.
+//! size, an autoclear device lets its file go at its last close, and a bound device's `loop`
+//! directory in `/sys` says what it is bound to.
 
 mod support;
 
@@ -242,5 +243,74 @@ fn loop_control_adds_and_removes_devices() {
         assert_eq!(mknod(g, "/data/blk", S_IFBLK | 0o660, 250, 0), 0);
         assert_eq!(g.open("/data/blk", O_RDONLY), -ENXIO);
         g.exit(0);
+    });
+}
+
+/// A bound loop device's `loop` directory in `/sys` says what it is bound to: the file's path,
+/// the window's offset and size limit, and its autoclear, partscan and direct I/O flags; it is
+/// there only while the device is bound.
+#[test]
+fn a_bound_device_says_what_it_is_bound_to() {
+    fn read(g: &mut Guest, path: &str) -> Result<String, i64> {
+        let fd = g.open(path, O_RDONLY);
+        if fd < 0 {
+            return Err(fd);
+        }
+        let text = String::from_utf8(g.read_vec(fd, 4096)).unwrap();
+        g.close(fd);
+        Ok(text)
+    }
+    run(|g| {
+        setup(g);
+        let dir = "/sys/block/loop0/loop";
+        assert_eq!(g.stat(dir).0, -ENOENT);
+        let dev = g.open("/data/loop0", O_RDWR);
+        assert!(dev >= 0, "{dev}");
+        let img = g.open("/data/img", O_RDWR);
+        let c = config(img, 0, &info(512, 1024, LO_FLAGS_AUTOCLEAR, b"x"));
+        let at = g.put(&c);
+        assert_eq!(ioctl(g, dev, LOOP_CONFIGURE, at), 0);
+        g.close(img);
+        let fd = g.open(dir, O_RDONLY | O_DIRECTORY);
+        assert!(fd >= 0, "{fd}");
+        let mut names: Vec<String> = g
+            .list_dir(fd)
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        names.sort();
+        g.close(fd);
+        assert_eq!(
+            names,
+            [
+                "autoclear",
+                "backing_file",
+                "dio",
+                "offset",
+                "partscan",
+                "sizelimit"
+            ]
+        );
+        for (attr, value) in [
+            ("backing_file", "/data/img\n"),
+            ("offset", "512\n"),
+            ("sizelimit", "1024\n"),
+            ("autoclear", "1\n"),
+            ("partscan", "0\n"),
+            ("dio", "0\n"),
+        ] {
+            assert_eq!(
+                read(g, &format!("{dir}/{attr}")),
+                Ok(value.to_string()),
+                "{attr}"
+            );
+        }
+        assert_eq!(read(g, &format!("{dir}/nothing")), Err(-ENOENT));
+        // An unbound device has none.
+        assert_eq!(g.stat("/sys/block/loop1/loop").0, -ENOENT);
+        // Cleared (autoclear, at the last close), the directory goes.
+        g.close(dev);
+        assert_eq!(g.stat(dir).0, -ENOENT);
     });
 }

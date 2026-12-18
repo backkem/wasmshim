@@ -128,7 +128,8 @@ pub(crate) fn decode_dev(dev: u32) -> (u32, u32) {
 }
 
 impl Device {
-    fn rdev(self) -> (u32, u32) {
+    /// Its device number: major and minor.
+    pub(crate) fn rdev(self) -> (u32, u32) {
         match self {
             Self::Null => (1, 3),
             Self::Zero => (1, 5),

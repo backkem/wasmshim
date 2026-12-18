@@ -569,7 +569,18 @@ the driver names a mode) and the link `subsystem`; `/sys/class/<subsystem>/<name
 links as it does symlinks. A loop device's `queue/scheduler` reads `[none] ` and takes `none`
 alone (any other name `EINVAL`, as on a Linux without that scheduler); its `queue/nr_requests`
 (128) is kept and read back, raised to 4 and refused above 128, and changes nothing: a loop device
-here does its reads and writes as they are asked. A checkpoint keeps it.
+here does its reads and writes as they are asked. A checkpoint keeps it. A bound loop device has
+a `loop` directory, made when it is bound and gone when it is cleared, whose files say what it is
+bound to: `backing_file` (the file's path as `/proc/<pid>/fd` named it to the process that bound
+it), `offset` and `sizelimit` (bytes) and `autoclear`, `partscan` and `dio` (`0` or `1`; Linux's
+`loop` attribute group, from general knowledge, not checked).
+
+With the `drm` feature an attached display's devices are in the table, each with its `add` when
+it is attached: `card0` and `renderD128` in class `drm`, `uevent` naming their nodes
+`dri/card0` and `dri/renderD128` with `DEVTYPE=drm_minor`, and the system heap `system` in
+class `dma_heap`, its node `dma_heap/system`. They are virtual devices here, where Linux has them
+under their parent device (a platform or PCI device's `drm` directory); a device manager names a
+node by `DEVNAME`, not by that path (the names and `DEVTYPE` from general knowledge, not checked).
 
 A write of an action (`add`, `remove`, `change`, `move`, `online`, `offline`, `bind`, `unbind`,
 then an optional UUID and `KEY=VALUE` arguments) to a device's `uevent` sends its message, as
@@ -592,11 +603,12 @@ from general knowledge, not checked). The machine mounts `/sys` read-only; a dev
 mounts its own, or remounts it.
 
 What Linux 6.12 has that the table does not: each device's `power/` and the console's `active`;
-a loop device's attributes but `dev`, `uevent` and the two queue settings; the disk sequence
+a loop device's attributes but `dev`, `uevent`, the two queue settings and the `loop`
+directory; the disk sequence
 number (`DISKSEQ`, `BLKGETDISKSEQ`); the backing-device directories (`/sys/devices/virtual/bdi`)
 and their own `add` and `remove`, which Linux sends beside a loop device's; a loop device's
-`change` when it is bound or cleared; the devices of `/dev/pts`; and the devices the embedder
-attaches (framebuffers, HID and DRM devices), which have nodes in `/dev` and nothing in `/sys`.
+`change` when it is bound or cleared; the devices of `/dev/pts`; and the framebuffers and HID
+devices the embedder attaches, which have nodes in `/dev` and nothing in `/sys`.
 
 The network interfaces ([`sysnet.rs`](../../crates/linux-personality/src/sysnet.rs)) are in
 `/sys` from the same table rtnetlink's `RTM_GETLINK` answers from: `lo` and each configured

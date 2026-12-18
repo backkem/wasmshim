@@ -5,17 +5,25 @@
 //! `/sys/devices/virtual/<subsystem>/<name>`, holding `dev`, `uevent` and a `subsystem` link,
 //! with the links to it from `/sys/class/<subsystem>`, `/sys/block` (a block device) and
 //! `/sys/dev/{char,block}/<major>:<minor>`. A loop device has a `queue` directory of the two
-//! settings a device manager tunes. The table holds the fixed devices and the loop devices
-//! there are now (`LOOP_CTL_ADD` and `LOOP_CTL_REMOVE` change it, each with its uevent).
+//! settings a device manager tunes and, while it is bound, a `loop` directory that says to what.
+//! The table holds the fixed devices and the loop devices there are now (`LOOP_CTL_ADD` and
+//! `LOOP_CTL_REMOVE` change it, each with its uevent).
 //!
 //! A write of an action to a device's `uevent` sends that action's message to every uevent
 //! socket listening ([`crate::objects::netlink`]), as Linux's synthetic uevents are, with the
 //! next sequence number. What Linux 6.12 has and this table does not: the `power` directory of
-//! each device and the console's `active`, any attribute of a loop device but `dev`, `uevent`
-//! and its two queue settings, the disk sequence number (`DISKSEQ`, and `BLKGETDISKSEQ`), the
-//! backing-device directory (`/sys/devices/virtual/bdi`) and its messages, a loop device's
-//! `change` messages when it is bound and cleared, and every device the embedder attaches
-//! (framebuffers, HID and DRM devices), which have nodes in `/dev` and nothing in `/sys`.
+//! each device and the console's `active`, any attribute of a loop device but `dev`, `uevent`,
+//! its two queue settings and, while it is bound, its `loop` directory, the disk sequence
+//! number (`DISKSEQ`, and `BLKGETDISKSEQ`), the backing-device directory
+//! (`/sys/devices/virtual/bdi`) and its messages, a loop device's `change` messages when it
+//! is bound and cleared, and the framebuffers and HID devices the embedder attaches, which
+//! have nodes in `/dev` and nothing in `/sys`.
+//!
+//! An attached display (`Kernel::attach_drm`, with the `drm` feature) is in the table: its
+//! card, its render node and the system heap, each with its `add` when it is attached. Its
+//! devices are virtual here too, where Linux has them under their parent device (a platform or
+//! PCI device's `drm` directory); a device manager names their nodes by `DEVNAME`, not by
+//! that path.
 
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::dtype;
@@ -28,7 +36,7 @@ use crate::vfs::Device;
 /// One device of the table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Dev {
-    /// Its class: `mem`, `tty`, `misc` or `block`.
+    /// Its class: `mem`, `tty`, `misc`, `block`, or the display's `drm` and `dma_heap`.
     pub(crate) subsystem: &'static str,
     /// Its name, in `/dev` and `/sys`.
     pub(crate) name: String,
@@ -38,6 +46,8 @@ pub(crate) struct Dev {
     pub(crate) rdev: (u32, u32),
     /// The mode its driver gives its node (`DEVMODE`), if any: 0600 else.
     pub(crate) devmode: Option<u32>,
+    /// Its node's path below `/dev` (`DEVNAME`) when that is not its name: `dri/card0`.
+    pub(crate) devname: Option<&'static str>,
 }
 
 impl Dev {
@@ -62,10 +72,14 @@ impl Dev {
         let mut env = vec![
             format!("MAJOR={}", self.rdev.0),
             format!("MINOR={}", self.rdev.1),
-            format!("DEVNAME={}", self.name),
+            format!("DEVNAME={}", self.devname.unwrap_or(&self.name)),
         ];
         if self.block() {
             env.push("DEVTYPE=disk".into());
+        }
+        // A DRM device is one of its card's minors (`drm_sysfs_device_minor`; gk).
+        if self.subsystem == "drm" {
+            env.push("DEVTYPE=drm_minor".into());
         }
         if let Some(m) = self.devmode {
             env.push(format!("DEVMODE=0{m:o}"));
@@ -97,8 +111,9 @@ const FIXED: [Fixed; 10] = [
     ),
 ];
 
-/// The table of a machine whose loop devices are `loops`.
-fn table(loops: impl Iterator<Item = u32>) -> Vec<Dev> {
+/// The table of a machine whose loop devices are `loops`, with the display's devices when one
+/// is attached (`display`).
+fn table(loops: impl Iterator<Item = u32>, display: bool) -> Vec<Dev> {
     let fixed = FIXED
         .iter()
         .map(|&(subsystem, name, device, rdev, devmode)| Dev {
@@ -107,8 +122,35 @@ fn table(loops: impl Iterator<Item = u32>) -> Vec<Dev> {
             device,
             rdev,
             devmode,
+            devname: None,
         });
-    fixed.chain(loops.map(loop_dev)).collect()
+    let display = display.then(display_devs).into_iter().flatten();
+    fixed.chain(loops.map(loop_dev)).chain(display).collect()
+}
+
+/// The display's devices ([`Kernel::attach_drm`]): its card and render node in class `drm` and
+/// the system heap in class `dma_heap`, their nodes in directories of `/dev` as their drivers
+/// name them, with no mode of their own (Linux 6.18's vkms and system heap; gk).
+#[cfg(feature = "drm")]
+fn display_devs() -> Vec<Dev> {
+    let dev = |subsystem, name: &str, devname, device: Device| Dev {
+        subsystem,
+        name: name.into(),
+        device,
+        rdev: device.rdev(),
+        devmode: None,
+        devname: Some(devname),
+    };
+    vec![
+        dev("drm", "card0", "dri/card0", Device::DrmCard),
+        dev("drm", "renderD128", "dri/renderD128", Device::DrmRender),
+        dev("dma_heap", "system", "dma_heap/system", Device::DmaHeap),
+    ]
+}
+
+#[cfg(not(feature = "drm"))]
+fn display_devs() -> Vec<Dev> {
+    Vec::new()
 }
 
 /// Loop device `n`.
@@ -119,12 +161,13 @@ pub(crate) fn loop_dev(n: u32) -> Dev {
         device: Device::Loop(n),
         rdev: (crate::block::LOOP_MAJOR, n),
         devmode: None,
+        devname: None,
     }
 }
 
 /// The devices at boot: the nodes of the built-in `/dev`.
 pub(crate) fn at_boot() -> Vec<Dev> {
-    table(crate::block::Loops::default().0.into_keys())
+    table(crate::block::Loops::default().0.into_keys(), false)
 }
 
 /// The actions a `uevent` file takes (`kobject_action_type`; Linux 6.12 was seen to take
@@ -195,6 +238,16 @@ fn message(dev: &Dev, action: &str, synth: Option<(&str, &[String])>, seqnum: u6
     m
 }
 
+/// The files of a bound loop device's `loop` directory (Linux's `loop` attribute group; gk).
+const LOOP_ATTRS: [&str; 6] = [
+    "autoclear",
+    "backing_file",
+    "dio",
+    "offset",
+    "partscan",
+    "sizelimit",
+];
+
 /// A loop device's `queue/scheduler` with no scheduler but `none`: what Linux 6.12 reads
 /// while no other is loaded. A loop device here has no queue to schedule.
 const SCHEDULER: &str = "[none] \n";
@@ -217,9 +270,26 @@ fn dir(entries: impl IntoIterator<Item = (String, u8)>) -> ProcNode {
 }
 
 impl Kernel {
+    /// Whether a display is attached (its devices are in the table).
+    fn has_display(&self) -> bool {
+        #[cfg(feature = "drm")]
+        return self.drm.is_some();
+        #[cfg(not(feature = "drm"))]
+        false
+    }
+
     /// The devices there are now.
     pub(crate) fn devices_now(&self) -> Vec<Dev> {
-        table(self.loops.0.keys().copied())
+        table(self.loops.0.keys().copied(), self.has_display())
+    }
+
+    /// The display's devices were added: each one's `add` sent, as their drivers send it when
+    /// they register them.
+    #[cfg(feature = "drm")]
+    pub(crate) fn display_uevents(&mut self) {
+        for d in display_devs() {
+            self.uevent_send(&d, "add", None);
+        }
     }
 
     /// The device of the table at `subsystem` and `name`.
@@ -335,6 +405,36 @@ impl Kernel {
         }
     }
 
+    /// The file and window loop device `d` is bound to, if it is a bound loop device.
+    fn loop_bound(&self, d: &Dev) -> Option<&crate::block::Bound> {
+        match d.device {
+            Device::Loop(n) => self.loops.0.get(&n)?.bound.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// A file of a bound loop device's `loop` directory, as Linux shows it: the backing file's
+    /// path (as `/proc/<pid>/fd` named it to the process that bound it), the window's offset and
+    /// size limit in bytes, and three of its flags as `0` or `1`. `None` for a name not of the
+    /// group.
+    fn loop_attr(b: &crate::block::Bound, attr: &str) -> Option<Vec<u8>> {
+        use crate::block::lo::{AUTOCLEAR, DIRECT_IO, PARTSCAN};
+        let flag = |f: u32| format!("{}\n", u8::from(b.flags & f != 0)).into_bytes();
+        Some(match attr {
+            "backing_file" => {
+                let mut p = b.file.borrow().path.clone();
+                p.push(b'\n');
+                p
+            }
+            "offset" => format!("{}\n", b.offset).into_bytes(),
+            "sizelimit" => format!("{}\n", b.sizelimit).into_bytes(),
+            "autoclear" => flag(AUTOCLEAR),
+            "partscan" => flag(PARTSCAN),
+            "dio" => flag(DIRECT_IO),
+            _ => return None,
+        })
+    }
+
     /// A node in device `d`'s directory, at `rest` below it.
     fn device_node(&self, d: &Dev, rest: &[&str]) -> Result<ProcNode, Errno> {
         let file = |s: String| Ok(ProcNode::File(s.into_bytes()));
@@ -348,8 +448,21 @@ impl Kernel {
                 if d.block() {
                     entries.push(("queue".to_string(), dtype::DT_DIR));
                 }
+                // Linux adds the group when it binds the device and takes it away when it is
+                // cleared.
+                if self.loop_bound(d).is_some() {
+                    entries.push(("loop".to_string(), dtype::DT_DIR));
+                }
                 Ok(dir(entries))
             }
+            ["loop"] if self.loop_bound(d).is_some() => {
+                Ok(dir(LOOP_ATTRS.map(|n| (n.to_string(), dtype::DT_REG))))
+            }
+            ["loop", attr] => self
+                .loop_bound(d)
+                .and_then(|b| Self::loop_attr(b, attr))
+                .map(ProcNode::File)
+                .ok_or(Errno::ENOENT),
             ["dev"] => file(format!("{}:{}\n", d.rdev.0, d.rdev.1)),
             ["uevent"] => file(d.env().iter().map(|v| format!("{v}\n")).collect()),
             ["subsystem"] => Ok(ProcNode::Link(

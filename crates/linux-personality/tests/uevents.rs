@@ -2,8 +2,9 @@
 //! links of `/sys/class`, `/sys/block` and `/sys/dev` to each device's directory, its `dev` and
 //! `uevent`, the message a write of an action to `uevent` sends to a listening socket (with the
 //! kernel's address and credentials), a loop device's messages when it is added and removed, a
-//! listener's receive buffer filling, and a loop device's two queue settings. Each compared with
-//! what Linux 6.12 was seen to do.
+//! listener's receive buffer filling, a loop device's two queue settings, and with the `drm`
+//! feature an attached display's devices. Each compared with what Linux 6.12 was seen to do,
+//! but the display's, which are from knowledge (gk).
 
 mod support;
 
@@ -382,5 +383,109 @@ fn a_loop_devices_queue() {
             assert_eq!(write_file(g, &nr, bad), -EINVAL);
         }
         assert_eq!(read_file(g, "/sys/block/loop1/queue/nr_requests"), "128\n");
+    });
+}
+
+/// An attached display's devices are in the table: the card and render node in class `drm`,
+/// the system heap in class `dma_heap`, each `uevent` naming its node below `/dev` as their
+/// drivers do; a written action is heard with that name.
+#[cfg(feature = "drm")]
+#[test]
+fn a_displays_devices() {
+    use wasmshim_linux::ExitStatus;
+    use wasmshim_linux::devices::FbMode;
+    const MODE: FbMode = FbMode {
+        width: 16,
+        height: 8,
+        refresh_num: 60,
+        refresh_den: 1,
+    };
+    let out = Machine {
+        setup: Some(Box::new(|k| {
+            assert_eq!(k.attach_drm(MODE, START_NS), Ok(0));
+        })),
+        ..Machine::default()
+    }
+    .run(|g| {
+        let names = |g: &mut Guest, dir: &str| {
+            let fd = g.open(dir, O_RDONLY);
+            assert!(fd >= 0, "{dir}: {fd}");
+            let mut names: Vec<String> = g
+                .list_dir(fd)
+                .into_iter()
+                .map(|(n, _)| n)
+                .filter(|n| !n.starts_with('.'))
+                .collect();
+            names.sort();
+            g.close(fd);
+            names
+        };
+        assert_eq!(
+            names(g, "/sys/class/drm"),
+            strings(&["card0", "renderD128"])
+        );
+        assert_eq!(names(g, "/sys/class/dma_heap"), strings(&["system"]));
+        for (link, target) in [
+            ("/sys/class/drm/card0", "../../devices/virtual/drm/card0"),
+            (
+                "/sys/dev/char/226:128",
+                "../../devices/virtual/drm/renderD128",
+            ),
+            (
+                "/sys/dev/char/242:0",
+                "../../devices/virtual/dma_heap/system",
+            ),
+        ] {
+            assert_eq!(
+                g.readlink(link),
+                (target.len() as i64, target.into()),
+                "{link}"
+            );
+        }
+        for (path, uevent) in [
+            (
+                "/sys/class/drm/card0/uevent",
+                "MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n",
+            ),
+            (
+                "/sys/class/drm/renderD128/uevent",
+                "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n",
+            ),
+            (
+                "/sys/class/dma_heap/system/uevent",
+                "MAJOR=242\nMINOR=0\nDEVNAME=dma_heap/system\n",
+            ),
+        ] {
+            assert_eq!(read_file(g, path), uevent, "{path}");
+        }
+        sys_writable(g);
+        let s = listener(g);
+        assert_eq!(write_file(g, "/sys/class/drm/card0/uevent", b"add"), 3);
+        let (vars, _) = without_seqnum(receive(g, s).message.unwrap());
+        assert_eq!(
+            vars,
+            strings(&[
+                "add@/devices/virtual/drm/card0",
+                "ACTION=add",
+                "DEVPATH=/devices/virtual/drm/card0",
+                "SUBSYSTEM=drm",
+                "SYNTH_UUID=0",
+                "MAJOR=226",
+                "MINOR=0",
+                "DEVNAME=dri/card0",
+                "DEVTYPE=drm_minor",
+            ])
+        );
+        g.exit(0);
+    });
+    assert_eq!(out.status, ExitStatus::Code(0), "{:?}", out.diag);
+}
+
+/// Without a display, no class of its own.
+#[test]
+fn no_display_no_drm_class() {
+    run(|g| {
+        assert_eq!(g.stat("/sys/class/drm").0, -2);
+        assert_eq!(g.stat("/sys/class/dma_heap").0, -2);
     });
 }
