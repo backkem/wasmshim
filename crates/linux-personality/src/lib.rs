@@ -45,6 +45,8 @@ mod locks;
 mod mm;
 mod mntns;
 pub mod net;
+#[cfg(feature = "netfilter")]
+mod nflog;
 mod objects;
 mod pipe;
 mod procfs;

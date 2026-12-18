@@ -92,9 +92,39 @@ const BODY_DRM: u64 = 4;
 /// The body holds bpf(2)'s section (a build with the feature `bpf` writes it once its objects or
 /// settings are not those of a fresh machine).
 const BODY_BPF: u64 = 8;
+/// The body holds nfnetlink_log's section (a build with the feature `netfilter` writes it while
+/// a log group is bound).
+const BODY_NETFILTER: u64 = 16;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
+}
+
+/// A log group's instance: its socket, then its settings.
+#[cfg(feature = "netfilter")]
+impl Ckpt for crate::nflog::Instance {
+    fn save(&self, w: &mut Writer) {
+        self.owner.save(w);
+        (self.mode, self.nlbufsiz, self.timeout).save(w);
+        (self.qthresh, self.flags).save(w);
+    }
+    fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
+        let owner = Ckpt::load(r)?;
+        let (mode, nlbufsiz, timeout) = Ckpt::load(r)?;
+        let (qthresh, flags) = Ckpt::load(r)?;
+        let i = Self {
+            owner,
+            mode,
+            nlbufsiz,
+            timeout,
+            qthresh,
+            flags,
+        };
+        if !i.valid() {
+            return Err(CkptError::new("a log group's settings out of their bounds"));
+        }
+        Ok(i)
+    }
 }
 
 impl Ckpt for LinuxKey {
@@ -794,10 +824,14 @@ impl Saver<'_> {
                 11u8.save(w);
                 self.unix_socket(w, u)?;
             }
-            // Another protocol's socket (a uevent socket) says its protocol; a route socket's
-            // record is the one it always was.
+            // Another protocol's socket (a uevent socket) says its protocol, as does a route
+            // socket given a receive buffer or credentials, or that dropped an answer; a plain
+            // route socket's record is the one it always was.
             FileKind::Netlink(n)
-                if n.borrow().protocol != crate::objects::netlink::NETLINK_ROUTE =>
+                if n.borrow().protocol != crate::objects::netlink::NETLINK_ROUTE
+                    || n.borrow().rcvbuf.is_some()
+                    || n.borrow().passcred
+                    || n.borrow().overrun =>
             {
                 18u8.save(w);
                 self.rc(w, n, |_, w| {
@@ -1127,6 +1161,9 @@ struct Loader<'k> {
     /// object once (none in a build without the feature `bpf`).
     #[cfg_attr(not(feature = "bpf"), allow(dead_code))]
     bpf_files: Vec<u32>,
+    /// The ids of the `NETLINK_NETFILTER` sockets loaded: the only owners a log group may have.
+    #[cfg_attr(not(feature = "netfilter"), allow(dead_code))]
+    netfilter_socks: Vec<u64>,
     /// How many object definitions enclose the one being read.
     depth: u32,
 }
@@ -1417,12 +1454,21 @@ impl Loader<'_> {
                     crate::objects::userfaultfd::Userfaultfd { id, mm, features },
                 )))
             })?),
-            18 => FileKind::Netlink(self.rc(r, |_, r| {
-                use crate::objects::netlink::{NETLINK_KOBJECT_UEVENT, NETLINK_XFRM, Netlink};
+            18 => FileKind::Netlink(self.rc(r, |l, r| {
+                #[cfg(not(feature = "netfilter"))]
+                let _ = l;
+                use crate::objects::netlink::{
+                    NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, NETLINK_XFRM, Netlink,
+                };
                 let ((id, port), (groups, protocol)) = Ckpt::load(r)?;
                 let known = match protocol {
                     NETLINK_KOBJECT_UEVENT => groups <= 1,
-                    NETLINK_XFRM => true,
+                    NETLINK_ROUTE | NETLINK_XFRM => true,
+                    #[cfg(feature = "netfilter")]
+                    crate::nflog::NETLINK_NETFILTER => {
+                        l.netfilter_socks.push(id);
+                        true
+                    }
                     _ => false,
                 };
                 if !known {
@@ -1440,7 +1486,7 @@ impl Loader<'_> {
                     overrun: Ckpt::load(r)?,
                 };
                 if !n.within_its_buffer() {
-                    return Err(CkptError::new("a uevent socket past its receive buffer"));
+                    return Err(CkptError::new("a netlink socket past its receive buffer"));
                 }
                 Ok(Rc::new(RefCell::new(n)))
             })?),
@@ -1760,6 +1806,14 @@ impl Kernel {
             } else {
                 0
             };
+        // nfnetlink_log's groups while one is bound.
+        #[cfg(feature = "netfilter")]
+        let held = held
+            | if self.nflog.groups.is_empty() {
+                0
+            } else {
+                BODY_NETFILTER
+            };
         held.save(&mut w);
         self.boot_id.save(&mut w);
         self.sysctl.save(&mut w);
@@ -2042,6 +2096,11 @@ impl Kernel {
                 g.raw().save(&mut w);
             }
         }
+        // nfnetlink_log's groups, by group, rising: each one's instance.
+        #[cfg(feature = "netfilter")]
+        if held & BODY_NETFILTER != 0 {
+            self.nflog.groups.save(&mut w);
+        }
         w.bytes(&seccomp);
         w.bytes(&cgroups);
         w.bytes(&roots);
@@ -2200,7 +2259,7 @@ impl Kernel {
         let r = &mut Reader::new(&snap.body);
         read_header(r)?;
         let held = u64::load(r)?;
-        if held & !(BODY_BINDER | BODY_SELINUX | BODY_DRM | BODY_BPF) != 0 {
+        if held & !(BODY_BINDER | BODY_SELINUX | BODY_DRM | BODY_BPF | BODY_NETFILTER) != 0 {
             return Err(CkptError(format!(
                 "a checkpoint holding features this build does not know ({held:#x})"
             )));
@@ -2227,6 +2286,12 @@ impl Kernel {
             return Err(CkptError::new(
                 "a checkpoint holding bpf(2)'s objects, which this build does not have (the \
                  feature `bpf`)",
+            ));
+        }
+        if held & BODY_NETFILTER != 0 && !cfg!(feature = "netfilter") {
+            return Err(CkptError::new(
+                "a checkpoint holding nfnetlink_log's groups, which this build does not have \
+                 (the feature `netfilter`)",
             ));
         }
         k.boot_id = Ckpt::load(r)?;
@@ -2351,6 +2416,7 @@ impl Kernel {
             fifos: Vec::new(),
             names: Vec::new(),
             bpf_files: Vec::new(),
+            netfilter_socks: Vec::new(),
             depth: 0,
         };
         let n = u64::load(r)?;
@@ -2732,6 +2798,17 @@ impl Kernel {
                 }
             }
         }
+        // nfnetlink_log's groups: each held by a `NETLINK_NETFILTER` socket the snapshot has.
+        #[cfg(feature = "netfilter")]
+        if held & BODY_NETFILTER != 0 {
+            k.nflog.groups = Ckpt::load(r)?;
+            let socks = &l.netfilter_socks;
+            if k.nflog.groups.is_empty()
+                || k.nflog.groups.values().any(|i| !socks.contains(&i.owner))
+            {
+                return Err(CkptError::new("a log group held by no netfilter socket"));
+            }
+        }
         if !l.pages.is_empty() {
             return Err(CkptError::new(
                 "pages of an address space or object the snapshot does not have",
@@ -3104,7 +3181,7 @@ pub(crate) mod tests {
         assert_eq!(restored(&plain).unwrap().boot_id, None);
         k.boot_id = Some([7; 16]);
         assert_eq!(restored(&saved(&mut k)).unwrap().boot_id, Some([7; 16]));
-        let e = restored(&with_held(&plain, 16)).err().unwrap();
+        let e = restored(&with_held(&plain, 32)).err().unwrap();
         assert!(
             e.to_string().contains("features this build does not know"),
             "{e}"
@@ -3124,6 +3201,10 @@ pub(crate) mod tests {
         if !cfg!(feature = "bpf") {
             let e = restored(&with_held(&plain, BODY_BPF)).err().unwrap();
             assert!(e.to_string().contains("holding bpf(2)"), "{e}");
+        }
+        if !cfg!(feature = "netfilter") {
+            let e = restored(&with_held(&plain, BODY_NETFILTER)).err().unwrap();
+            assert!(e.to_string().contains("nfnetlink_log's groups"), "{e}");
         }
     }
 
@@ -3313,6 +3394,7 @@ pub(crate) mod tests {
             fifos: Vec::new(),
             names: Vec::new(),
             bpf_files: Vec::new(),
+            netfilter_socks: Vec::new(),
             depth: 0,
         };
         let e = l.file(&mut Reader::new(&bytes)).expect_err("refused");
@@ -3355,6 +3437,7 @@ pub(crate) mod tests {
                 fifos: Vec::new(),
                 names: Vec::new(),
                 bpf_files: Vec::new(),
+                netfilter_socks: Vec::new(),
                 depth: 0,
             };
             // The body ends after the key, so even a good one fails, later.
@@ -3653,6 +3736,114 @@ pub(crate) mod tests {
         };
         let n = n.borrow();
         assert_eq!((n.protocol, n.port, n.queue.len()), (NETLINK_XFRM, 78, 1));
+    }
+
+    /// A route socket given a receive buffer, or that dropped an answer for want of room, keeps
+    /// both; a plain one keeps the record it always had.
+    #[test]
+    fn a_route_socket_keeps_its_buffer_and_its_drop() {
+        use crate::objects::netlink::{NETLINK_ROUTE, Netlink};
+        let mut k = machine();
+        let pid = *k.procs.keys().next().unwrap();
+        for (fd, rcvbuf, overrun) in [(20, None, false), (21, Some(4608), true)] {
+            let nl = open_file(
+                FileKind::Netlink(Rc::new(RefCell::new(Netlink {
+                    id: k.new_object_id(),
+                    port: 78,
+                    protocol: NETLINK_ROUTE,
+                    queue: VecDeque::from(vec![b"answer".to_vec()]),
+                    rcvbuf,
+                    overrun,
+                    ..Default::default()
+                }))),
+                2,
+                b"socket:[netlink]",
+            );
+            k.procs[&pid]
+                .fds
+                .borrow_mut()
+                .insert_at(fd, nl, false)
+                .unwrap();
+        }
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        for (fd, rcvbuf, overrun) in [(20, None, false), (21, Some(4608), true)] {
+            let f = r.procs[&pid].fds.borrow().get(fd).unwrap();
+            let FileKind::Netlink(n) = &f.borrow().kind else {
+                panic!("not a netlink socket")
+            };
+            let n = n.borrow();
+            assert_eq!(
+                (n.protocol, n.rcvbuf, n.overrun, n.queue.len()),
+                (NETLINK_ROUTE, rcvbuf, overrun, 1)
+            );
+        }
+    }
+
+    /// nfnetlink_log's groups are kept with the socket that holds each and its settings; a group
+    /// held by no netfilter socket, or with settings no message could give, is refused.
+    #[cfg(feature = "netfilter")]
+    #[test]
+    fn log_groups_round_trip_with_their_sockets() {
+        use crate::nflog::{Instance, NETLINK_NETFILTER};
+        use crate::objects::netlink::Netlink;
+        let mut k = machine();
+        let pid = *k.procs.keys().next().unwrap();
+        let id = k.new_object_id();
+        let nl = open_file(
+            FileKind::Netlink(Rc::new(RefCell::new(Netlink {
+                id,
+                port: 79,
+                protocol: NETLINK_NETFILTER,
+                ..Default::default()
+            }))),
+            2,
+            b"socket:[netlink]",
+        );
+        k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert_at(20, nl, false)
+            .unwrap();
+        let plain = saved(&mut k);
+        k.nflog.groups.insert(
+            0,
+            Instance {
+                owner: id,
+                mode: Some((2, 0xffff)),
+                timeout: Some(100),
+                flags: Some(1),
+                ..Instance::default()
+            },
+        );
+        k.nflog.groups.insert(
+            7,
+            Instance {
+                owner: id,
+                ..Instance::default()
+            },
+        );
+        let bytes = saved(&mut k);
+        assert_ne!(bytes, plain);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        assert_eq!(r.nflog, k.nflog);
+        // A machine with no group writes no section.
+        let mut r = restored(&plain).expect("restore");
+        assert!(r.nflog.groups.is_empty());
+        assert_eq!(saved(&mut r), plain);
+        // Held by a socket the snapshot does not have; settings out of bounds.
+        k.nflog.groups.get_mut(&7).unwrap().owner = id + 1000;
+        let e = restored(&saved(&mut k)).err().unwrap();
+        assert!(e.to_string().contains("no netfilter socket"), "{e}");
+        k.nflog.groups.get_mut(&7).unwrap().owner = id;
+        k.nflog.groups.get_mut(&0).unwrap().mode = Some((3, 0));
+        let e = restored(&saved(&mut k)).err().unwrap();
+        assert!(
+            e.to_string().contains("settings out of their bounds"),
+            "{e}"
+        );
     }
 
     /// Local sockets keep whether they ask for credentials and the credentials their queued

@@ -2726,8 +2726,14 @@ impl Kernel {
                 });
                 self.inet_closed(&s)
             }
-            #[cfg(feature = "bpf")]
-            FileKind::Netlink(n) => self.bpf_sock_closed(n.borrow().id, || None),
+            FileKind::Netlink(n) => {
+                let _id = n.borrow().id;
+                #[cfg(feature = "bpf")]
+                self.bpf_sock_closed(_id, || None);
+                // The log groups it held are free.
+                #[cfg(feature = "netfilter")]
+                self.nflog.closed(_id);
+            }
             FileKind::Userfaultfd(u) => self.userfaultfd_closed(&u),
             FileKind::MntNs { ns } => self.release_ns(ns),
             #[cfg(feature = "binder")]

@@ -45,6 +45,10 @@ drm = ["dep:wasmshim-linux-drm"]
 # and found again, and programs attached to cgroups run at their socket hooks (those of packets
 # and TCP segments are attached and never run). Off by default; with it off `bpf` is `ENOSYS` and its code is compiled out.
 bpf = ["dep:wasmshim-linux-bpf"]
+# nfnetlink_log's configuration over `NETLINK_NETFILTER` sockets: log groups bound, held and
+# freed, with their settings. Nothing is ever logged to one (no rule is applied). Off by default;
+# with it off `NETLINK_NETFILTER` is `EPROTONOSUPPORT` and its code is compiled out.
+netfilter = []
 
 [lints]
 workspace = true

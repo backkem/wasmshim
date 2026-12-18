@@ -462,6 +462,24 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
   `CAP_NET_ADMIN` (`EPERM`). A message is acknowledged only when it asks (`NLM_F_ACK`) or fails.
   The flushes, the dumps, the counts, the acknowledgements and `EPERM` were compared with Linux
   6.12; `ESRCH` and the structures' sizes are from general knowledge, not checked.
+  With the `netfilter` feature, `NETLINK_NETFILTER` sockets configure nfnetlink_log
+  ([`nflog.rs`](../../crates/linux-personality/src/nflog.rs); without it the protocol is
+  `EPROTONOSUPPORT`, as is `NETLINK_NFLOG` always). `NFULNL_MSG_CONFIG` binds a log group to the
+  socket, which holds it until `NFULNL_CFG_CMD_UNBIND` or its close, and keeps the copy mode and
+  range, buffer size, timeout, queue threshold and flags given with the bind or after it. As
+  Linux 6.12 answered: binding a group the socket holds is `EBUSY`; any command or setting on a
+  group another socket holds is `EPERM`; on a group nobody holds, `ENODEV`; the protocol
+  family's `PF_BIND` and `PF_UNBIND` are taken and do nothing, however often; an unknown command
+  is `ENOTSUPP` (524); a message with no attribute is taken; another ULOG message, another
+  subsystem and an unknown one are `EINVAL`. Every message needs `CAP_NET_ADMIN` (`EPERM`) and is
+  acknowledged only when it asks or fails. A copy mode past `NFULNL_COPY_PACKET`, and an
+  attribute shorter than its value, are `EINVAL` (general knowledge). No packet is ever logged
+  to a group: none is built here, and no rule is applied. Connection tracking, queues and the
+  other subsystems are not there; their multicast groups can be joined, and nothing arrives.
+  Every netlink socket's answers stop at its receive buffer, by one rule: an answer (an
+  acknowledgement, an error, a dump with its end, a uevent) is queued while what is queued is
+  charged no more than `SO_RCVBUF`, each datagram its bytes and 2 KiB; past it the answer is
+  dropped and the next receive, once the queue is read, is `ENOBUFS`, said once (netlink(7)).
 
 `SOCK_RAW` is `EPERM`; other families are `EAFNOSUPPORT`.
 

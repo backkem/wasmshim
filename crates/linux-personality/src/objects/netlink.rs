@@ -257,7 +257,8 @@ pub struct Netlink {
     /// The port id (`nl_pid`): set by `bind`, or the process id on first use.
     pub port: u32,
     pub groups: u32,
-    /// The protocol: [`NETLINK_ROUTE`], [`NETLINK_KOBJECT_UEVENT`] or [`NETLINK_XFRM`].
+    /// The protocol: [`NETLINK_ROUTE`], [`NETLINK_KOBJECT_UEVENT`], [`NETLINK_XFRM`] or (the
+    /// `netfilter` feature) `NETLINK_NETFILTER`.
     pub protocol: u64,
     pub queue: VecDeque<Vec<u8>>,
     /// Bumped whenever an answer is queued (edge-triggered epoll).
@@ -279,35 +280,54 @@ pub const RCVBUF_DEFAULT: u32 = 212_992;
 /// charges its buffers' whole size, which is somewhat more.
 pub(crate) const UEVENT_BUFFER_SIZE: usize = 2048;
 
+/// What any queued datagram is charged beyond its own bytes: a uevent's buffer, the same for
+/// the kernel's answers, whose buffers Linux sizes otherwise (an approximation).
+const OVERHEAD: usize = UEVENT_BUFFER_SIZE;
+
+/// The most datagrams one answer queues together: a dump's messages and its `NLMSG_DONE`.
+const ANSWER_DATAGRAMS: usize = 2;
+
 impl Netlink {
     /// What its queued messages are charged against its receive buffer.
     fn charged(&self) -> usize {
         self.queue
             .iter()
-            .map(|m| m.len().saturating_add(UEVENT_BUFFER_SIZE))
+            .map(|m| m.len().saturating_add(OVERHEAD))
             .fold(0, usize::saturating_add)
     }
 
-    /// Whether its queue is within what [`Netlink::multicast`] lets it hold: all but its last
-    /// message within its receive buffer, which is within its bounds (a checkpoint's is checked).
+    /// Whether its queue is within what [`Netlink::multicast`] and the answers let it hold: all
+    /// but its last answer (at most [`ANSWER_DATAGRAMS`]) within its receive buffer, which is
+    /// within its bounds (a checkpoint's is checked).
     pub(crate) fn within_its_buffer(&self) -> bool {
         let buf = self.rcvbuf.unwrap_or(RCVBUF_DEFAULT);
         let last = self
             .queue
-            .back()
-            .map_or(0, |m| m.len().saturating_add(UEVENT_BUFFER_SIZE));
+            .iter()
+            .rev()
+            .take(ANSWER_DATAGRAMS)
+            .map(|m| m.len().saturating_add(OVERHEAD))
+            .fold(0, usize::saturating_add);
         (2304..=i32::MAX as u32).contains(&buf) && self.charged() - last <= buf as usize
     }
 
-    /// Queues a multicast message, as Linux does while what is queued is within the receive
-    /// buffer: else it is dropped and the drop remembered, for the next receive to say. Linux
-    /// 6.12 was seen to queue two messages at the least buffer and drop the rest.
-    pub(crate) fn multicast(&mut self, message: &[u8]) {
+    /// Queues `datagrams` together, as Linux queues what it sends a socket while what is
+    /// queued is within the receive buffer: else they are dropped and the drop remembered, for
+    /// the next receive to say (`ENOBUFS`, netlink(7)). One rule for every protocol: a
+    /// multicast message, an acknowledgement, an error, an answer, a dump (which Linux makes a
+    /// part at a time as it is read, and here whole).
+    fn queue_within(&mut self, datagrams: impl IntoIterator<Item = Vec<u8>>) {
         if self.charged() > self.rcvbuf.unwrap_or(RCVBUF_DEFAULT) as usize {
             self.overrun = true;
         } else {
-            self.queue.push_back(message.to_vec());
+            self.queue.extend(datagrams);
         }
+    }
+
+    /// Queues a multicast message under [`Netlink::queue_within`]'s rule. Linux 6.12 was seen to
+    /// queue two uevents at the least buffer and drop the rest.
+    pub(crate) fn multicast(&mut self, message: &[u8]) {
+        self.queue_within([message.to_vec()]);
         self.generation += 1;
     }
 }
@@ -592,16 +612,7 @@ impl Netlink {
                             }
                         }
                     }
-                    if !datagram.is_empty() {
-                        self.queue.push_back(datagram);
-                    }
-                    self.queue.push_back(message(
-                        NLMSG_DONE,
-                        NLM_F_MULTI,
-                        seq,
-                        self.port,
-                        &0i32.to_le_bytes(),
-                    ));
+                    self.dump(datagram, seq);
                 }
                 RTM_GETROUTE if dump => {
                     // `rtmsg`'s family byte asks for one family only.
@@ -619,16 +630,7 @@ impl Netlink {
                             ));
                         }
                     }
-                    if !datagram.is_empty() {
-                        self.queue.push_back(datagram);
-                    }
-                    self.queue.push_back(message(
-                        NLMSG_DONE,
-                        NLM_F_MULTI,
-                        seq,
-                        self.port,
-                        &0i32.to_le_bytes(),
-                    ));
+                    self.dump(datagram, seq);
                 }
                 _ => self.error(seq, &h[..16], Errno::EOPNOTSUPP),
             }
@@ -670,13 +672,7 @@ impl Netlink {
                 Some(_) if !admin => Err(Errno::EPERM),
                 // A dump takes any body (Linux 6.12 was seen to dump on an empty one).
                 Some((_, XfrmKind::Dump)) if flags & NLM_F_DUMP == NLM_F_DUMP => {
-                    self.queue.push_back(message(
-                        NLMSG_DONE,
-                        NLM_F_MULTI,
-                        seq,
-                        self.port,
-                        &0i32.to_le_bytes(),
-                    ));
+                    self.dump(Vec::new(), seq);
                     Ok(false)
                 }
                 Some((min, _)) if body < min => Err(Errno::EINVAL),
@@ -686,7 +682,7 @@ impl Netlink {
                 Some((_, XfrmKind::Info(reply))) => {
                     let mut b = 0u32.to_le_bytes().to_vec();
                     xfrm_info(&mut b, reply);
-                    self.queue.push_back(message(reply, 0, seq, self.port, &b));
+                    self.queue_within([message(reply, 0, seq, self.port, &b)]);
                     Ok(false)
                 }
                 Some((_, XfrmKind::Refused)) => Err(Errno::EOPNOTSUPP),
@@ -702,21 +698,70 @@ impl Netlink {
         Ok(())
     }
 
+    /// Handles the messages of one write to a `NETLINK_NETFILTER` socket: each goes to the
+    /// log groups' configuration (`log`; [`crate::nflog`]) and needs `CAP_NET_ADMIN`
+    /// (`admin`; seen), netlink's own types (below `NLMSG_MIN_TYPE`) passed over (gk). A message
+    /// is acknowledged only when it asks (`NLM_F_ACK`) or fails. `Err` only for a write too short
+    /// to hold a header.
+    #[cfg(feature = "netfilter")]
+    pub(crate) fn netfilter_request(
+        &mut self,
+        data: &[u8],
+        admin: bool,
+        log: &mut crate::nflog::Nflog,
+    ) -> Result<(), Errno> {
+        if data.len() < 16 {
+            return Err(Errno::EINVAL);
+        }
+        let mut at = 0;
+        while data.len() - at >= 16 {
+            let h = &data[at..];
+            let ty = u16::from_le_bytes([h[4], h[5]]);
+            let flags = u16::from_le_bytes([h[6], h[7]]);
+            let seq = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
+            let Some(len) = message_len(h) else {
+                self.error(seq, &h[..16], Errno::EINVAL);
+                break;
+            };
+            let answer = if ty < 16 {
+                Ok(false)
+            } else if !admin {
+                Err(Errno::EPERM)
+            } else {
+                log.message(self.id, ty, &h[16..len]).map(|()| true)
+            };
+            match answer {
+                Err(e) => self.error(seq, &h[..16], e),
+                Ok(true) if flags & NLM_F_ACK != 0 => self.ack(seq, &h[..16]),
+                Ok(_) => {}
+            }
+            at += message_advance(len, h.len());
+        }
+        self.generation += 1;
+        Ok(())
+    }
+
+    /// Queues a dump's answer: its messages in one datagram (none when it has none), then
+    /// `NLMSG_DONE` in another, together under [`Netlink::queue_within`]'s rule.
+    fn dump(&mut self, messages: Vec<u8>, seq: u32) {
+        let done = message(NLMSG_DONE, NLM_F_MULTI, seq, self.port, &0i32.to_le_bytes());
+        let messages = Some(messages).filter(|m| !m.is_empty());
+        self.queue_within(messages.into_iter().chain([done]));
+    }
+
     /// Queues the acknowledgement asked for (`NLM_F_ACK`) of the request whose header is
     /// `header`: an `NLMSG_ERROR` of 0.
     fn ack(&mut self, seq: u32, header: &[u8]) {
         let mut body = 0i32.to_le_bytes().to_vec();
         body.extend_from_slice(header);
-        self.queue
-            .push_back(message(NLMSG_ERROR, 0, seq, self.port, &body));
+        self.queue_within([message(NLMSG_ERROR, 0, seq, self.port, &body)]);
     }
 
     /// Queues an `NLMSG_ERROR` for the request whose header is `header`.
     fn error(&mut self, seq: u32, header: &[u8], e: Errno) {
         let mut body = (-i32::from(e.0)).to_le_bytes().to_vec();
         body.extend_from_slice(header);
-        self.queue
-            .push_back(message(NLMSG_ERROR, 0, seq, self.port, &body));
+        self.queue_within([message(NLMSG_ERROR, 0, seq, self.port, &body)]);
     }
 
     /// Readiness: readable while answers wait; always writable.
@@ -773,6 +818,31 @@ mod tests {
         assert!(NetInterface::parse("lo,mac=00:00:00:00:00:00").is_err());
         assert!(NetInterface::parse("eth0,addr=10.0.0.1/33").is_err());
         assert!(NetInterface::parse("eth0,colour=blue").is_err());
+    }
+
+    /// Whatever is asked of a socket that reads nothing, its queue stays within what a
+    /// checkpoint takes back: all but its last answer within its buffer. A dump past it is
+    /// dropped whole, never its end alone.
+    #[test]
+    fn answers_stop_at_the_buffer_and_a_dump_goes_whole() {
+        for rcvbuf in [2304, 9000, RCVBUF_DEFAULT] {
+            let mut nl = Netlink {
+                rcvbuf: Some(rcvbuf),
+                ..Netlink::default()
+            };
+            for i in 0..300u32 {
+                if i % 3 == 0 {
+                    nl.xfrm_request(&message(XFRM_MSG_GETSA, 1 | NLM_F_DUMP, i, 0, &[]), true)
+                        .unwrap();
+                } else {
+                    nl.request(&request(RTM_GETLINK, 0), &[eth0()]).unwrap();
+                }
+                assert!(nl.within_its_buffer(), "{rcvbuf} {i}");
+            }
+            assert!(nl.overrun);
+            let last = messages(nl.queue.back().unwrap());
+            assert_eq!(last[0].0, NLMSG_DONE, "{rcvbuf}");
+        }
     }
 
     #[test]

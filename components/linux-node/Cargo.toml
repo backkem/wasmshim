@@ -77,6 +77,9 @@ ext4 = ["wasmshim-linux/ext4"]
 # programs loaded and pinned, and cgroup programs run at their socket hooks. `cargo xtask build --bpf`, with the others in any
 # combination.
 bpf = ["wasmshim-linux/bpf"]
+# nfnetlink_log's configuration in the personality (`wasmshim-linux`'s `netfilter`).
+# `cargo xtask build --netfilter`, with the others in any combination.
+netfilter = ["wasmshim-linux/netfilter"]
 
 [dependencies]
 wasmshim-cpu.workspace = true

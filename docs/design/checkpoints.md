@@ -101,13 +101,23 @@ attachment and each socket must name a group the hierarchy has.
 An LRU hash's elements are kept in the order they were used, and an LPM trie's with the bits past
 each prefix as written; a body without such elements never holds them, so no version was raised
 for them (a build before them refuses such a body's bpf section, in words).
+With the `netfilter` feature (bit 4) it holds nfnetlink_log's section after bpf(2)'s, while a
+log group is bound: the groups by number, rising, each with the id of the `NETLINK_NETFILTER`
+socket that holds it and the settings it was given (copy mode and range, buffer size, timeout,
+queue threshold, flags; each absent until given). On restore each must be held by a netfilter
+socket the body has, and its copy mode one a message could set. The section is new to bodies
+that hold a group, so the version stays.
 Version 20 keeps `kernel.dmesg_restrict` after the other settings and, after the kernel's log,
 the reading position `/proc/kmsg` and `syslog(2)` share (refused past the log's end) and the
 oldest record whole-log reads give; `dmesg_restrict` and `/proc/kmsg` are settings an open file
 may name. The console's level is the embedder's and is not kept.
 A netlink socket of a protocol other than route is one descriptor kind that names its protocol
 and holds its port, groups and queue: a uevent socket, and, in a body of version 20 or later, an XFRM
-socket (a kind a body without one never holds, so it raised no version).
+socket (a kind a body without one never holds, so it raised no version). The same kind holds a
+netfilter socket (with the `netfilter` feature), and a route socket given a receive buffer or
+`SO_PASSCRED`, or holding a drop not yet said, which the route socket's own kind cannot; a plain
+route socket keeps its kind, so no version was raised. On restore every netlink socket's queue
+must be within its receive buffer but for its last answer (two datagrams for a dump).
 Version 21 keeps a local socket's peer's credentials (`SO_PEERCRED`) in place of the process
 that made it, its `SO_PASSCRED` after its labels, the credentials its queued stream bytes carry
 (runs of positions, each of one sender's) after those bytes, and the credentials each queued
@@ -123,7 +133,8 @@ Host stdio; VFS files and directories; pipes; `/proc` files (their generated con
 timerfds, epoll sets, signalfds, pidfds, userfaultfds, inotify instances and watches; every address
 space; private file mappings (replayed from the restored filesystem); shared anonymous memory, files
 mapped shared and memfds (including ones unlinked while mapped); SysV shared memory; native AIO
-contexts; file locks; netlink sockets (route, uevent and XFRM); binder devices with everything the driver
+contexts; file locks; netlink sockets (route, uevent, XFRM and, with the `netfilter` feature,
+netfilter with nfnetlink_log's groups); binder devices with everything the driver
 holds (with the `binder` feature); SELinux's policy, contexts, selinuxfs and its open files (with
 the `selinux` feature); the DRM display with its device's state, buffers, dma-bufs and sync files
 (with the `drm` feature); bpf(2)'s maps, programs, BTF, descriptors and pins (with the `bpf`

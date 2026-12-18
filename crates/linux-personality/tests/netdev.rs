@@ -416,3 +416,72 @@ fn an_xfrm_socket_sees_an_empty_database() {
     });
     assert_eq!(out.status.shell_code(), 0);
 }
+
+/// Answers a socket never reads stop at its receive buffer: those past it are dropped, the
+/// drop said once (`ENOBUFS`) after what was queued is read, and the socket answers again
+/// (netlink(7)). One rule for a route socket's dumps and an XFRM socket's acknowledgements, as
+/// for uevents.
+#[test]
+fn unread_answers_stop_at_the_receive_buffer() {
+    const AF_NETLINK: u64 = 16;
+    const SOCK_RAW: u64 = 3;
+    const SOCK_NONBLOCK: u64 = 0o4000;
+    const NETLINK_XFRM: u64 = 6;
+    const SOL_SOCKET: u64 = 1;
+    const SO_RCVBUF: u64 = 8;
+    const ENOBUFS: i64 = -105;
+    const EAGAIN: i64 = -11;
+    let out = machine().run(|g| {
+        let route = g.syscall(Sysno::socket, &[AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, 0]);
+        let xfrm = g.syscall(
+            Sysno::socket,
+            &[AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_XFRM],
+        );
+        assert!(route >= 0 && xfrm >= 0, "{route} {xfrm}");
+        // The least buffer: one dump (its links and its end) is queued, the rest dropped.
+        let one = g.put(&1i32.to_le_bytes());
+        assert_eq!(
+            g.syscall(
+                Sysno::setsockopt,
+                &[route as u64, SOL_SOCKET, SO_RCVBUF, one, 4]
+            ),
+            0
+        );
+        let dump = nlmsg(18, 1 | 0x300, 1, &[0; 16]);
+        let p = g.put(&dump);
+        for _ in 0..3 {
+            assert_eq!(g.write(route, p, dump.len() as u64), dump.len() as i64);
+        }
+        let buf = g.alloc(8192);
+        let mut types = Vec::new();
+        let ends = loop {
+            let n = g.read(route, buf, 8192);
+            if n < 0 {
+                break n;
+            }
+            types.push(u16::from_le_bytes([g.bytes(buf, 6)[4], g.bytes(buf, 6)[5]]));
+        };
+        assert_eq!((types, ends), (vec![16, 3], ENOBUFS));
+        assert_eq!(g.read(route, buf, 8192), EAGAIN, "said once");
+        assert_eq!(g.write(route, p, dump.len() as u64), dump.len() as i64);
+        assert!(g.read(route, buf, 8192) > 0, "answered again");
+        // The default buffer: a flush acknowledged many times, never read, keeps some.
+        let flush = nlmsg(28, 1 | 4, 2, &[255]);
+        let p = g.put(&flush);
+        for _ in 0..400 {
+            assert_eq!(g.write(xfrm, p, flush.len() as u64), flush.len() as i64);
+        }
+        let mut acks = 0;
+        let ends = loop {
+            let n = g.read(xfrm, buf, 8192);
+            if n < 0 {
+                break n;
+            }
+            acks += 1;
+        };
+        assert!((50..400).contains(&acks), "{acks}");
+        assert_eq!(ends, ENOBUFS);
+        assert_eq!(g.read(xfrm, buf, 8192), EAGAIN);
+    });
+    assert_eq!(out.status.shell_code(), 0);
+}

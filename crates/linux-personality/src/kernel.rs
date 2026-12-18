@@ -481,6 +481,9 @@ pub struct Kernel {
     /// for; let go at its last close.
     #[cfg(feature = "bpf")]
     pub(crate) bpf_socks: BTreeMap<u64, wasmshim_linux_cgroup::GroupId>,
+    /// nfnetlink_log's groups bound by `NETLINK_NETFILTER` sockets, with their settings.
+    #[cfg(feature = "netfilter")]
+    pub(crate) nflog: crate::nflog::Nflog,
     /// The task whose call is letting go of descriptions (`close`, `close_range`, `dup3`, an
     /// exec or an exit) while a socket is kept: the release programs run as it. Only within
     /// that call, so never saved.
@@ -583,6 +586,8 @@ impl Kernel {
             bpf_rings: Default::default(),
             #[cfg(feature = "bpf")]
             bpf_socks: BTreeMap::new(),
+            #[cfg(feature = "netfilter")]
+            nflog: Default::default(),
             #[cfg(feature = "bpf")]
             bpf_closer: None,
             #[cfg(all(test, feature = "bpf"))]

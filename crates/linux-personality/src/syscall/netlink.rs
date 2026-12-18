@@ -1,4 +1,4 @@
-//! `AF_NETLINK` sockets (`NETLINK_ROUTE`): the syscall side of
+//! `AF_NETLINK` sockets (route, uevent, XFRM and netfilter): the syscall side of
 //! [`crate::objects::netlink`]. The socket calls of `net.rs` hand a netlink descriptor here
 //! first.
 
@@ -46,7 +46,11 @@ impl Kernel {
         if !matches!(ty & SOCK_TYPE_MASK, SOCK_DGRAM | SOCK_RAW) {
             return Err(Errno::ESOCKTNOSUPPORT);
         }
-        if ![NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT, NETLINK_XFRM].contains(&proto) {
+        #[cfg(feature = "netfilter")]
+        let netfilter = proto == crate::nflog::NETLINK_NETFILTER;
+        #[cfg(not(feature = "netfilter"))]
+        let netfilter = false;
+        if ![NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT, NETLINK_XFRM].contains(&proto) && !netfilter {
             return Err(Errno::EPROTONOSUPPORT);
         }
         let s = Rc::new(RefCell::new(Netlink {
@@ -150,6 +154,12 @@ impl Kernel {
                 NETLINK_XFRM => s.xfrm_request(
                     data,
                     self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_NET_ADMIN),
+                )?,
+                #[cfg(feature = "netfilter")]
+                crate::nflog::NETLINK_NETFILTER => s.netfilter_request(
+                    data,
+                    self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_NET_ADMIN),
+                    &mut self.nflog,
                 )?,
                 _ => s.request(data, &self.cfg.interfaces)?,
             }

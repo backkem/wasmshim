@@ -54,8 +54,17 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   ([design/bpf.md](design/bpf.md#hooks)).
 - **`kill(-1)` and `kill(-pgid)` do not count zombies**, so they can return `ESRCH` where Linux
   returns success.
-- **Netlink:** a malformed message is answered with an error where Linux drops it, and the
-  replies to one large write of dump requests are not bounded by a receive buffer.
+- **Netlink:** a malformed message is answered with an error where Linux drops it. Answers
+  are queued against the receive buffer by an approximate charge (each datagram its bytes and
+  2 KiB), and a dump is made whole when it is asked, where Linux makes it a part at a time as
+  it is read: a dump asked of a socket whose queue is already past its buffer is dropped and
+  `ENOBUFS` said, where Linux would wait for the reader. `NETLINK_NO_ENOBUFS` is taken and
+  changes nothing.
+- **nfnetlink_log's groups log nothing** (the `netfilter` feature): a group is bound to its
+  socket and keeps its copy mode and settings, as Linux answers, and no packet is ever logged to
+  it, because no packet is built in this kernel and no rule is applied. Other netfilter
+  subsystems (connection tracking, queues, accounting) are absent, as in a kernel built without
+  them ([personality.md](design/personality.md#sockets)).
 - **`/sys/class/net` has no `statistics/`** and its attributes are read-only: root's write of
   `mtu` and the other settings is `EACCES`, where Linux changes the interface
   ([personality.md](design/personality.md#devices-in-sys-and-their-uevents)).

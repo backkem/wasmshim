@@ -75,7 +75,8 @@ that could wake one).
 | `binder` | Linux's binder driver and binderfs in the personality (`wasmshim-linux`'s `binder`; [binder.md](binder.md)); `cargo xtask build --binder` builds it into `target/binder/` |
 | `selinux` | SELinux in the personality (`wasmshim-linux`'s `selinux`; [selinux.md](selinux.md)), alone or with `binder`; `cargo xtask build --selinux` builds it into `target/selinux/`, `--binder --selinux` into `target/binder-selinux/` |
 | `drm` | the DRM display in the personality (`wasmshim-linux`'s `drm`), and `--drm` and `--display-out`, which write through `wasi:filesystem`; with the others or alone, `cargo xtask build --drm` builds it into `target/drm/` (`--binder --selinux --drm` into `target/binder-selinux-drm/`) |
-| `bpf` | bpf(2) and the bpf file system in the personality (`wasmshim-linux`'s `bpf`; [bpf.md](bpf.md)): maps, BTF and programs loaded and pinned, none run; with the others or alone, `cargo xtask build --bpf` builds it into `target/bpf/` (`--binder --selinux --bpf` into `target/binder-selinux-bpf/`) |
+| `bpf` | bpf(2) and the bpf file system in the personality (`wasmshim-linux`'s `bpf`; [bpf.md](bpf.md)): maps, BTF and programs loaded and pinned, cgroup programs run at their socket hooks; with the others or alone, `cargo xtask build --bpf` builds it into `target/bpf/` (`--binder --selinux --bpf` into `target/binder-selinux-bpf/`) |
+| `netfilter` | nfnetlink_log's configuration in the personality (`wasmshim-linux`'s `netfilter`; [personality.md](personality.md#sockets)): log groups bound and kept, nothing logged; with the others or alone, `cargo xtask build --netfilter` builds it into `target/netfilter/` (`--bpf --netfilter` into `target/bpf-netfilter/`) |
 
 **The profiling node.** The node's contract is WASI plus `linux:host`, and the plain node
 writes nothing but its standard streams. A profile is tooling output, so it leaves through a
