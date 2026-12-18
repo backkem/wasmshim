@@ -2371,8 +2371,7 @@ impl Kernel {
 
     /// After a name was removed or replaced: the mounts still attached on the inode it named,
     /// all in other namespaces ([`Self::not_a_mountpoint`]), taken out of their trees with
-    /// what is under them, as `umount2(MNT_DETACH)` takes them. The inode is the mountpoint, not
-    /// the name: a mount on a file with another name left goes too.
+    /// what is under them, as `umount2(MNT_DETACH)` takes them, unless the inode still has a name.
     fn detach_mounts_on(&mut self, ino: Option<Ino>) {
         let Some(ino) = ino else { return };
         // Linux attaches a mount to a name (gk), this tree to an inode: an inode that keeps a name

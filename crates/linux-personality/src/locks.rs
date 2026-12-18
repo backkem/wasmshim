@@ -25,8 +25,8 @@ pub(crate) enum Owner {
     /// A process's descriptor table (`fcntl` POSIX locks), by pid.
     Posix(u32),
     /// A thread's own descriptor table (`fcntl` POSIX locks), by its process and the table's
-    /// identity.
-    Table { pid: u32, table: usize },
+    /// lock id ([`crate::fd::FdTable::lock_id`]).
+    Table { pid: u32, table: u64 },
     /// An open file description (`F_OFD_*`), by identity.
     Ofd(usize),
     /// An open file description's `flock`.
@@ -148,6 +148,12 @@ impl LockTable {
     /// Drops every POSIX lock of a process that exited, its threads' own tables' too.
     pub fn drop_posix(&mut self, pid: u32) {
         self.locks.retain(|l| l.owner.pid() != Some(pid));
+    }
+
+    /// Drops the POSIX locks of a thread's own table that is gone (`id`, its lock id).
+    pub fn drop_table(&mut self, id: u64) {
+        self.locks
+            .retain(|l| !matches!(l.owner, Owner::Table { table, .. } if table == id));
     }
 
     /// The POSIX locks `from` holds are `to`'s from now on (a table that became the process's).

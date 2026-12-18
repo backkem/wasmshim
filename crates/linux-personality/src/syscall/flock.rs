@@ -206,7 +206,7 @@ impl Kernel {
         match self.core.tasks.get(&tid).and_then(|t| t.fds.as_ref()) {
             Some(own) => Owner::Table {
                 pid,
-                table: Rc::as_ptr(own) as usize,
+                table: own.borrow().lock_id(),
             },
             None => Owner::Posix(pid),
         }

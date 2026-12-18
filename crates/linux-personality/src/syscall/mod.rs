@@ -155,13 +155,15 @@ impl Kernel {
         if !shared && !(others && !own_now) {
             return;
         }
-        let copy = Rc::new(RefCell::new(table.borrow().clone()));
+        let copy = table.borrow().clone();
         if own_now || others {
+            let id = self.new_object_id();
+            let copy = Rc::new(RefCell::new(copy.with_lock_id(id)));
             if let Some(t) = self.core.tasks.get_mut(&tid) {
                 t.fds = Some(copy);
             }
         } else if let Some(p) = self.procs.get_mut(&pid) {
-            p.fds = copy;
+            p.fds = Rc::new(RefCell::new(copy));
         }
     }
 

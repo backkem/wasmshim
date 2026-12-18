@@ -89,7 +89,10 @@ impl Kernel {
         let thread_fds = if flags & clone::CLONE_FILES != 0 {
             self.core.tasks.get(&tid).and_then(|t| t.fds.clone())
         } else {
-            Some(Rc::new(RefCell::new(table.borrow().clone())))
+            let id = self.new_object_id();
+            Some(Rc::new(RefCell::new(
+                table.borrow().clone().with_lock_id(id),
+            )))
         };
         if !thread {
             let mm_id = self.alloc_mm_id();
@@ -243,13 +246,16 @@ impl Kernel {
         if let Some(p) = self.procs.get_mut(&t.pid) {
             p.threads.remove(&tid);
         }
+        // What it closes below, it closes: a socket's release programs run as it.
+        #[cfg(feature = "bpf")]
+        self.bpf_closing_as(tid, t.pid);
         // A table of its own goes with it, its descriptors closed if no one else holds them.
         if let Some(table) = t.fds.clone()
             && Rc::strong_count(&table) == 2
         {
             let owner = Owner::Table {
                 pid: t.pid,
-                table: Rc::as_ptr(&table) as usize,
+                table: table.borrow().lock_id(),
             };
             self.release_table(&table, owner);
         }
@@ -268,6 +274,8 @@ impl Kernel {
                 self.release_table(&old, Owner::Posix(t.pid));
             }
         }
+        #[cfg(feature = "bpf")]
+        self.bpf_closing_done();
         if t.clear_child_tid != 0
             && let Some(p) = self.procs.get(&t.pid)
         {
@@ -289,6 +297,11 @@ impl Kernel {
                 self.locks_fd_closed(owner, &slot.file);
                 self.release_file(&slot.file);
             }
+        }
+        // A thread's own table that is gone takes every lock kept under it.
+        let id = table.borrow().lock_id();
+        if id != 0 {
+            self.locks.drop_table(id);
         }
     }
 
@@ -321,6 +334,8 @@ impl Kernel {
         #[cfg(feature = "selinux")]
         self.sel_exit(pid);
         let fds: Vec<_> = p.fds.borrow().iter().map(|(_, f)| f.file.clone()).collect();
+        // A thread's own table this process shared (`CLONE_FILES`), gone with it: its locks go.
+        let gone_table = (Rc::strong_count(&p.fds) == 1).then(|| p.fds.borrow().lock_id());
         let semundo = p.semundo.clone();
         let uid = p.creds.ruid;
         #[cfg(feature = "bpf")]
@@ -336,6 +351,9 @@ impl Kernel {
         let mnt_ns = p.mnt_ns;
         drop(p);
         self.sem_exit(pid, semundo);
+        if let Some(id) = gone_table.filter(|&id| id != 0) {
+            self.locks.drop_table(id);
+        }
         #[cfg(feature = "bpf")]
         if !self.bpf_socks.is_empty() {
             self.bpf_closer = Some(wasmshim_linux_bpf::Task {

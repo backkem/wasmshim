@@ -163,15 +163,39 @@ pub struct Fd {
 }
 
 /// A process's descriptor table.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct FdTable {
     fds: BTreeMap<i32, Fd>,
+    /// For a thread's own table, the id its POSIX record locks are kept under (an object id,
+    /// never reused); 0 for a process's.
+    lock_id: u64,
+}
+
+/// A copy is a new table: its locks are not the original's.
+impl Clone for FdTable {
+    fn clone(&self) -> Self {
+        Self {
+            fds: self.fds.clone(),
+            lock_id: 0,
+        }
+    }
 }
 
 impl FdTable {
     /// An empty table.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// This table as a thread's own, its POSIX record locks kept under `id`.
+    pub(crate) fn with_lock_id(mut self, id: u64) -> Self {
+        self.lock_id = id;
+        self
+    }
+
+    /// The id its POSIX record locks are kept under, if it is a thread's own (0 if not).
+    pub(crate) fn lock_id(&self) -> u64 {
+        self.lock_id
     }
 
     /// The description behind `fd`.

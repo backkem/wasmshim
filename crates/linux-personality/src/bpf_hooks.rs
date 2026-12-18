@@ -21,7 +21,7 @@ use wasmshim_linux_bpf::{Context, Hooked, ObjId, RunEnv, Task, attach};
 use wasmshim_linux_cgroup::GroupId;
 
 use crate::fd::{FileKind, FileRef};
-use crate::kernel::{Kernel, Tid, WaitKey};
+use crate::kernel::{Kernel, Pid, Tid, WaitKey};
 use crate::net::Proto;
 use crate::objects::unix::{SockName, UnixRef, UnixSocket};
 use crate::syscall::{OptSrc, SysResult};
@@ -199,10 +199,16 @@ impl Kernel {
     /// Descriptions are let go of by `tid`'s call from here until [`Kernel::bpf_closing_done`]: a
     /// socket's release programs run as it. Nothing is looked up while no socket is kept.
     pub(crate) fn bpf_closing(&mut self, tid: Tid) {
+        let tgid = self.pid_of(tid);
+        self.bpf_closing_as(tid, tgid);
+    }
+
+    /// [`Kernel::bpf_closing`] for thread `tid` of process `tgid`, named where the thread is no
+    /// longer in the task table (a thread that ends).
+    pub(crate) fn bpf_closing_as(&mut self, tid: Tid, tgid: Pid) {
         if self.bpf_socks.is_empty() {
             return;
         }
-        let tgid = self.pid_of(tid);
         let Some(p) = self.procs.get(&tgid) else {
             return;
         };
@@ -1248,5 +1254,71 @@ mod tests {
         put(&k, SCRATCH, &a);
         assert_eq!(call(&mut k, BPF, [1, SCRATCH, 32, 0, 0, 0]), 0);
         assert_eq!(get(&k, SCRATCH + 0x200, 8), (1u64 << 32 | 1).to_le_bytes());
+    }
+
+    /// A thread with a table of its own that ends closes what only that table held: a socket's
+    /// release programs run as it, not as the kernel.
+    #[test]
+    fn a_release_program_runs_as_the_thread_whose_end_closes() {
+        const CLONE: u64 = 220;
+        // CLONE_VM | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD: a table of its own.
+        const NO_FILES: u64 = 0x100 | 0x200 | 0x800 | 0x10000;
+        let (mut k, cg) = with_cgroups();
+        let mut a = vec![0u8; 32];
+        for (o, v) in [(0, 2u32), (4, 4), (8, 8), (12, 1)] {
+            a[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        put(&k, SCRATCH, &a);
+        let m = call(&mut k, BPF, [0, SCRATCH, 32, 0, 0, 0]);
+        assert!(m >= 0, "the map: {m}");
+        let rel = load(
+            &mut k,
+            9,
+            34,
+            &[
+                ins(0x85, 0, 0, 0, 14), // r0 = pid and tgid
+                ins(0x7b, 10, 0, -8, 0),
+                ins(0x62, 10, 0, -12, 0),
+                ins(0x18, 1, 1, 0, m as i32), // r1 = the map
+                0,
+                ins(0xbf, 2, 10, 0, 0),
+                ins(0x07, 2, 0, 0, -12),
+                ins(0xbf, 3, 10, 0, 0),
+                ins(0x07, 3, 0, 0, -8),
+                ins(0xb7, 4, 0, 0, 0),
+                ins(0x85, 0, 0, 0, 2), // map_update_elem
+                RET1[0],
+                RET1[1],
+            ],
+        );
+        assert_eq!(attach(&mut k, cg, rel, 34, 0), 0);
+        let s = udp(&mut k);
+        let frame = |number, args| wasmshim_cpu::SyscallFrame {
+            number,
+            pc: 0,
+            args,
+        };
+        let flow = k.dispatch(
+            1,
+            frame(CLONE, [NO_FILES, SCRATCH + 0x8000, 0, 0, 0, 0]),
+            &mut Clock,
+        );
+        let wasmshim_kernel::sched::Flow::Ret(t) = flow else {
+            panic!("clone does not return")
+        };
+        assert!(t > 1, "clone: {}", t as i64);
+        // The socket is the thread's alone; its end closes it.
+        assert_eq!(call(&mut k, CLOSE, [s as u64, 0, 0, 0, 0, 0]), 0);
+        k.exit_thread(t as u32, 0);
+        assert!(!k.core.tasks.contains_key(&(t as u32)), "the thread ended");
+        assert!(k.bpf_closer.is_none());
+        let mut a = vec![0u8; 32];
+        a[0..4].copy_from_slice(&(m as u32).to_le_bytes());
+        a[8..16].copy_from_slice(&(SCRATCH + 0x100).to_le_bytes());
+        a[16..24].copy_from_slice(&(SCRATCH + 0x200).to_le_bytes());
+        put(&k, SCRATCH + 0x100, &[0; 4]);
+        put(&k, SCRATCH, &a);
+        assert_eq!(call(&mut k, BPF, [1, SCRATCH, 32, 0, 0, 0]), 0);
+        assert_eq!(get(&k, SCRATCH + 0x200, 8), (1u64 << 32 | t).to_le_bytes());
     }
 }

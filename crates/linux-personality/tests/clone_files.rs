@@ -11,6 +11,8 @@ use wasmshim_linux_abi::consts::clone::*;
 use wasmshim_linux_abi::consts::open::{O_CREAT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR};
 
 const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const FD_CLOEXEC: u64 = 1;
 const CLOSE_RANGE_UNSHARE: u64 = 2;
 /// A thread made with everything shared but the descriptor table.
 const NO_FILES: u64 = CLONE_VM | CLONE_FS | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
@@ -188,6 +190,64 @@ fn an_exec_from_a_thread_with_its_own_table_closes_the_old_one() {
         let (r, status) = g.wait4(child, 0);
         assert_eq!(r, child);
         assert_eq!(status, 0, "the old table's write end stayed open");
+    });
+}
+
+/// An `execve` by a thread with a table of its own closes its close-on-exec descriptors: a
+/// pipe's write end only its table held reads as closed after.
+#[test]
+fn an_exec_from_a_thread_with_its_own_table_closes_its_cloexec_descriptors() {
+    run(|g| {
+        let (r, rd, wr) = g.pipe2(O_NONBLOCK);
+        assert_eq!(r, 0);
+        let child = g.fork(move |g| {
+            assert_eq!(g.close(rd), 0);
+            g.spawn_thread_with(NO_FILES, move |t| {
+                // The main thread closes its copy meanwhile.
+                assert_eq!(t.nanosleep(2_000_000), 0);
+                assert_eq!(
+                    t.syscall(Sysno::fcntl, &[wr as u64, F_SETFD, FD_CLOEXEC]),
+                    0
+                );
+                t.execve(PROGRAM, &[PROGRAM], |g| g.exit(0));
+            });
+            assert_eq!(g.close(wr), 0);
+            assert_eq!(g.nanosleep(100_000_000), 0);
+            unreachable!("the exec ends this thread");
+        });
+        assert_eq!(g.close(wr), 0);
+        let (r, status) = g.wait4(child, 0);
+        assert_eq!((r, status), (child, 0));
+        let buf = g.alloc(8);
+        assert_eq!(g.read(rd, buf, 8), 0, "the write end stayed open");
+    });
+}
+
+/// A thread's own table shared with a process it made (`CLONE_FILES`): the thread's record
+/// locks stay while that process holds the table, and go with the table when it ends.
+#[test]
+fn an_own_tables_locks_go_with_its_last_holder() {
+    run(|g| {
+        let fd = g.openat(AT_FDCWD, "/data/held", O_RDWR | O_CREAT, 0o644);
+        assert!(fd >= 0, "{fd}");
+        g.spawn_thread_with(NO_FILES, move |t| {
+            assert_eq!(lock(t, fd, 0, 10), 0);
+            let c = t.clone_with(CLONE_FILES, |c| {
+                assert_eq!(c.nanosleep(4_000_000), 0);
+                c.exit(0);
+            });
+            assert!(c > 0, "{c}");
+        });
+        // The thread has ended; the process it made holds its table.
+        assert_eq!(g.nanosleep(2_000_000), 0);
+        assert_eq!(lock(g, fd, 0, 10), -EAGAIN, "the shared table's lock stays");
+        let (r, _) = g.wait4(-1, 0);
+        assert!(r > 0, "{r}");
+        assert_eq!(
+            lock(g, fd, 0, 10),
+            0,
+            "the table went, and its lock with it"
+        );
     });
 }
 

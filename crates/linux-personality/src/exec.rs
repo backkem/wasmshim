@@ -342,9 +342,12 @@ impl Kernel {
         let mut others = Vec::new();
         // The table the caller uses becomes the process's (a thread with one of its own).
         let table = caller.map(|t| self.fds(t));
+        // Only its lock id is kept: a reference held to the caller's old table would keep its
+        // close-on-exec descriptions from their release below.
         let own = caller
             .and_then(|t| self.core.tasks.get(&t))
-            .and_then(|t| t.fds.clone());
+            .and_then(|t| t.fds.as_ref())
+            .map(|t| t.borrow().lock_id());
         let mut old_table = None;
         if let Some(t) = caller.and_then(|t| self.core.tasks.get_mut(&t)) {
             t.fds = None;
@@ -382,16 +385,17 @@ impl Kernel {
         }
         // A thread with a table of its own: the process's old one goes, if no one else uses it
         // (closing what only it held), and the locks of the caller's are the process's now.
-        if let Some(own) = &own {
+        if let Some(own) = own {
             if let Some(old) = old_table.take()
                 && Rc::strong_count(&old) == 1
             {
+                #[cfg(feature = "bpf")]
+                self.bpf_closing(caller.unwrap_or(pid));
                 self.release_table(&old, Owner::Posix(pid));
+                #[cfg(feature = "bpf")]
+                self.bpf_closing_done();
             }
-            let from = Owner::Table {
-                pid,
-                table: Rc::as_ptr(own) as usize,
-            };
+            let from = Owner::Table { pid, table: own };
             self.locks.hand_over(from, Owner::Posix(pid));
         }
         drop(old_table);
