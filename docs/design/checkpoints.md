@@ -44,6 +44,13 @@ back by replaying the mappings: the personality says what each mapping holds aft
 (`Baseline::Zero`, `Source` for a private file mapping, `Shared` for an object saved with the
 object). `Objects` keeps sharing: each shared object (`Rc`) is saved once and referenced by
 index, so `dup`ed descriptors, fork-shared tables and epoll interests stay shared.
+A private file mapping's baseline is the file's bytes whether or not the file also has a page
+cache (a process mapped it shared): a page read from the file and never written is not stored,
+however many spaces map it. Replaying such a file as zeros instead stored its pages once per
+space that mapped them, and a restore made each one a private copy: a machine whose ~38
+processes forked from one server that had mapped large files stored 483,000 of its 760,000
+pages so, three times the memory the live machine held, and its restore ran out of the node's
+4 GiB.
 
 Memory keeps its sharing too. A page that `fork` left held by several address spaces (copy on
 write) is one frame: the save numbers frames in the order it meets them, across all spaces, and
