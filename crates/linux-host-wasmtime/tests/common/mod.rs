@@ -548,6 +548,16 @@ impl Pair {
         &self.remote
     }
 
+    /// The decoded code pages the engine holds, as its client asks the kernel's budget of them.
+    pub fn engine_code_pages(&self) -> usize {
+        wasmshim_cpu::GuestCpu::code_cache_pages(&self.ecpu).0
+    }
+
+    /// The engine's CPU gives back its decoded code, as the kernel asks past its budget.
+    pub fn engine_trim(&mut self) {
+        wasmshim_cpu::GuestCpu::trim(&mut self.ecpu);
+    }
+
     pub fn engine_counts(&self) -> (u64, u64, u64, u64) {
         self.remote.memory_counts()
     }

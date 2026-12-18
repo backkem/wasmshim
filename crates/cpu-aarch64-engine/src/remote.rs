@@ -549,6 +549,13 @@ impl Engine {
                 let ctx = cpu.context();
                 encode_context(&ctx, &mut self.output);
             }
+            service::CODE_CACHE => {
+                let (pages, bytes) = wasmshim_aarch64::code_cache_pages();
+                self.values.extend_from_slice(&[pages as u64, bytes as u64]);
+            }
+            service::TRIM => {
+                wasmshim_cpu::GuestCpu::trim(self.cpu(at(0)));
+            }
             service::SET_CONTEXT => {
                 let ctx = decode_context(&self.input[..input_len]);
                 self.cpu(at(0)).set_context(&ctx);

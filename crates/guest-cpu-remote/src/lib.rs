@@ -289,6 +289,12 @@ pub mod service {
     /// handle (`u64::MAX`: one freed since). `start` 1 starts the count afresh; until then it is off
     /// and the list empty.
     pub const INTERPRETED_PAGES: u32 = 49;
+    /// `() -> [pages, bytes per page]`: the decoded code pages every CPU of the engine holds
+    /// ([`wasmshim_cpu::GuestCpu::code_cache_pages`]).
+    pub const CODE_CACHE: u32 = 50;
+    /// `(cpu)`: the CPU gives back its share of decoded code ([`wasmshim_cpu::GuestCpu::trim`]),
+    /// which changes nothing the guest sees.
+    pub const TRIM: u32 = 51;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
@@ -729,6 +735,8 @@ fn reads_only(svc: u32) -> bool {
             | service::CENSUS
             | service::COUNTS
             | service::TABLE_LEAVES
+            | service::CODE_CACHE
+            | service::TRIM
     )
 }
 
@@ -1737,6 +1745,22 @@ impl<L: Link + 'static> GuestCpu for RemoteCpu<L> {
             cached,
             vtime: self.vtime,
         })
+    }
+
+    /// The engine's ([`service::CODE_CACHE`]), so the kernel's budget for decoded code holds
+    /// for the engine's memory too.
+    fn code_cache_pages(&self) -> (usize, usize) {
+        self.remote.call(service::CODE_CACHE, &[], &[], |r| {
+            let at = |i: usize| r.values.get(i).copied().unwrap_or(0);
+            (
+                usize::try_from(at(0)).unwrap_or(usize::MAX),
+                usize::try_from(at(1)).unwrap_or(usize::MAX),
+            )
+        })
+    }
+
+    fn trim(&mut self) {
+        self.remote.call(service::TRIM, &[self.id], &[], |_| ());
     }
 }
 

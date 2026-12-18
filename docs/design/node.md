@@ -432,7 +432,9 @@ first: the engine keeps one copy of it while an address space holds it, as the n
 library's pages between processes. Address spaces list their pages in the engine
 (`service::LIST`, a MiB of records a call: `userfaultfd`, copies between processes), and the
 counts of `/proc/meminfo`, `sysinfo` and memory pressure are the engine's (`service::COUNTS`,
-`Frontend::memory_counts`). `--stats` counts the pages given (`link-pages-given`) and those the
+`Frontend::memory_counts`); the kernel's budget for decoded code (past 3,072 pages, every other
+process's is given back) counts and trims the engine's (`service::CODE_CACHE`, `service::TRIM`),
+whose memory also holds the guest's. `--stats` counts the pages given (`link-pages-given`) and those the
 engine held already (`link-pages-shared`).
 
 Not yet over the link: the debugger's instruction, pc and watch stops (`RemoteCpu` has no
