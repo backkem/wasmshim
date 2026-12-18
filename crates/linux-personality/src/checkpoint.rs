@@ -286,6 +286,11 @@ impl Ckpt for Zombie {
         self.creds.save(w);
         self.comm.save(w);
         self.status.save(w);
+        crate::caps::save_caps(&self.caps, w);
+        self.no_new_privs.save(w);
+        self.seccomp.save(w);
+        self.exit_signal.save(w);
+        self.start_ns.save(w);
     }
     fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
         Ok(Self {
@@ -295,6 +300,11 @@ impl Ckpt for Zombie {
             creds: Ckpt::load(r)?,
             comm: Ckpt::load(r)?,
             status: Ckpt::load(r)?,
+            caps: crate::caps::load_caps(r)?,
+            no_new_privs: Ckpt::load(r)?,
+            seccomp: Ckpt::load(r)?,
+            exit_signal: Ckpt::load(r)?,
+            start_ns: Ckpt::load(r)?,
         })
     }
 }
@@ -1370,6 +1380,7 @@ impl Saver<'_> {
         p.oom_score_adj.save(w);
         p.oom_score_adj_min.save(w);
         p.dumpable.save(w);
+        p.start_ns.save(w);
         Ok(())
     }
 }
@@ -2051,6 +2062,7 @@ impl Loader<'_> {
             oom_score_adj: oom_adj(r)?,
             oom_score_adj_min: oom_adj(r)?,
             dumpable: Ckpt::load(r)?,
+            start_ns: Ckpt::load(r)?,
         })
     }
 }
@@ -3527,6 +3539,7 @@ pub(crate) mod tests {
             oom_score_adj: 0,
             oom_score_adj_min: 0,
             dumpable: true,
+            start_ns: 0,
         }
     }
 

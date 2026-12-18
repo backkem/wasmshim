@@ -187,3 +187,47 @@ fn a_zombies_task_is_one_level_and_names_are_plain_numbers() {
         assert_eq!(g.wait4(pid, 0).0, pid);
     });
 }
+
+/// A zombie that set `no_new_privs`, put itself under a filter that allows everything and
+/// dropped `CAP_SYS_ADMIN` from its bounding set before it exited: its `status` and `stat`
+/// keep those, its start time and its exit signal, as the reference machine's did.
+#[test]
+fn a_zombie_keeps_its_sets_its_filter_count_and_its_start() {
+    run(|g| {
+        let mine = text(g, "/proc/self/stat").unwrap();
+        assert_eq!(stat_field(&mine, 38), "17", "{mine}");
+        assert!(g.nanosleep(20_000_000) >= 0);
+        let pid = g.fork(|c| {
+            assert_eq!(c.syscall(Sysno::prctl, &[38, 1, 0, 0, 0]), 0);
+            assert_eq!(c.syscall(Sysno::prctl, &[24, 21, 0, 0, 0]), 0);
+            // One instruction, `ret #SECCOMP_RET_ALLOW`.
+            let insn = c.put(&0x7fff_0000_0000_0006u64.to_le_bytes());
+            let mut prog = 1u64.to_le_bytes().to_vec();
+            prog.extend(insn.to_le_bytes());
+            let prog = c.put(&prog);
+            assert_eq!(c.syscall(Sysno::seccomp, &[1, 0, prog]), 0);
+            c.exit(3);
+        });
+        assert!(g.nanosleep(1_000_000) >= 0);
+        let status = text(g, &format!("/proc/{pid}/status")).unwrap();
+        for (key, want) in [
+            ("CapInh:", "0000000000000000"),
+            ("CapPrm:", "000001ffffffffff"),
+            ("CapEff:", "000001ffffffffff"),
+            ("CapBnd:", "000001ffffdfffff"),
+            ("CapAmb:", "0000000000000000"),
+            ("NoNewPrivs:", "1"),
+            ("Seccomp:", "2"),
+            ("Seccomp_filters:", "1"),
+        ] {
+            assert_eq!(field(&status, key), want, "{key}");
+        }
+        let stat = text(g, &format!("/proc/{pid}/stat")).unwrap();
+        assert_eq!(stat_field(&stat, 9), "4194316", "{stat}");
+        assert_eq!(stat_field(&stat, 38), "17", "{stat}");
+        assert_eq!(stat_field(&stat, 52).trim(), (3 << 8).to_string(), "{stat}");
+        let start = |s: &str| stat_field(s, 22).parse::<u64>().unwrap();
+        assert!(start(&stat) >= start(&mine) + 2, "{mine}\n{stat}");
+        assert_eq!(g.wait4(pid, 0).0, pid);
+    });
+}

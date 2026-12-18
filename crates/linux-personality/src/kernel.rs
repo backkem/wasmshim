@@ -371,6 +371,9 @@ pub(crate) struct Process {
     /// ids change, set again by an `execve` that leaves the effective ids the real ones and gains
     /// no permitted capability (the clearing otherwise), kept by `fork`.
     pub dumpable: bool,
+    /// When it was made (`fork`, `clone` or the first program), in nanoseconds of the monotonic
+    /// clock since boot; `execve` keeps it. `stat`'s `starttime`.
+    pub start_ns: u64,
 }
 
 /// A process that exited and has not been waited for: what `wait` reports, and what `/proc/<pid>`
@@ -385,6 +388,15 @@ pub(crate) struct Zombie {
     /// Its name (`comm`).
     pub comm: Vec<u8>,
     pub status: ExitStatus,
+    /// Its first live thread's capability sets and `no_new_privs` as it exited.
+    pub caps: crate::caps::Caps,
+    pub no_new_privs: bool,
+    /// That thread's seccomp mode and how many filters it had (`Seccomp:`, `Seccomp_filters:`).
+    pub seccomp: (u8, u32),
+    /// The signal its parent was sent (`stat`'s `exit_signal`).
+    pub exit_signal: u32,
+    /// [`Process::start_ns`].
+    pub start_ns: u64,
 }
 
 /// Arguments for starting a program.
@@ -903,6 +915,7 @@ impl Kernel {
                 oom_score_adj: 0,
                 oom_score_adj_min: 0,
                 dumpable: true,
+                start_ns: host.monotonic_ns(),
             },
         );
         let mut cpu = self.frontend.new_cpu();

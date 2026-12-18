@@ -91,7 +91,8 @@ compares the two can tell ([cpu.md](design/cpu.md)).
 - **A zombie's `/proc/<pid>` is a reduced one:** `stat`, `status`, `comm`, empty `cmdline`,
   `environ`, `auxv`, `maps` and `fd`, and `task`, as Linux shows them; Linux's other entries of a
   zombie's directory are missing, and the directory and its entries are root's rather than its
-  effective user's.
+  effective user's. Its `status` shows no signal sets, and its `stat` no fault counts or signal
+  masks. A thread's `stat` gives its process's start time, not its own.
 - **Credentials are per process, not per thread:** a thread's `setresuid` through the raw system
   call (C libraries change every thread anyway) changes the whole process here, and
   `/proc/<pid>/task/<tid>` is the process's user's; on Linux it is that thread's alone, its

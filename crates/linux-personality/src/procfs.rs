@@ -1355,9 +1355,9 @@ impl Kernel {
                         if !self.procs[&pid].threads.contains(&tid) {
                             return Err(Errno::ENOENT);
                         }
-                        self.proc_pid(pid, Some(tid), more, now_ns)
+                        self.proc_pid(pid, Some(tid), more)
                     }
-                    _ => self.proc_pid(pid, as_thread, rest, now_ns),
+                    _ => self.proc_pid(pid, as_thread, rest),
                 }
             }
         }
@@ -1369,7 +1369,6 @@ impl Kernel {
         pid: Pid,
         tid: Option<Tid>,
         rest: &[&str],
-        now_ns: u64,
     ) -> Result<ProcNode, Errno> {
         let p = &self.procs[&pid];
         let file = |s: String| Ok(ProcNode::File(s.into_bytes()));
@@ -1524,7 +1523,8 @@ impl Kernel {
                 let threads = p.threads.len();
                 let vsize: u64 = p.mm.borrow().vmas().map(|v| v.end - v.start).sum();
                 let id = tid.unwrap_or(pid);
-                let start = now_ns / 10_000_000;
+                // In clock ticks (`USER_HZ`, 100) since boot.
+                let start = p.start_ns / 10_000_000;
                 // The controlling terminal's device number and foreground group (`ps`'s TTY).
                 let (tty_nr, tpgid) = match self.ctty_of(pid) {
                     Some(t) => {
@@ -1541,12 +1541,13 @@ impl Kernel {
                     vsize / 4096
                 );
                 // Fields 26 to 52: 0, but for `startstack` (28), an address in the `[stack]`
-                // mapping. A C library finds its first thread's stack in `maps` by it.
+                // mapping (a C library finds its first thread's stack in `maps` by it), and
+                // `exit_signal` (38).
                 for field in 26..=52 {
-                    let value = if field == 28 {
-                        crate::mm::STACK_TOP - 16
-                    } else {
-                        0
+                    let value = match field {
+                        28 => crate::mm::STACK_TOP - 16,
+                        38 => u64::from(p.exit_signal),
+                        _ => 0,
                     };
                     let _ = write!(s, " {value}");
                 }
@@ -1643,16 +1644,22 @@ impl Kernel {
             ["cmdline" | "environ" | "auxv" | "maps"] => Ok(ProcNode::File(Vec::new())),
             ["comm"] => file(format!("{comm}\n")),
             ["stat"] => {
+                // Flags: a live process's, and 0xc, which every zombie of the reference machine
+                // showed and its live process did not (Linux 6.12).
                 let mut s = format!(
-                    "{pid} ({comm}) Z {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 18446744073709551615",
-                    z.ppid, z.pgid, z.sid
+                    "{pid} ({comm}) Z {} {} {} 0 -1 4194316 0 0 0 0 0 0 0 0 20 0 1 0 {} 0 0 18446744073709551615",
+                    z.ppid,
+                    z.pgid,
+                    z.sid,
+                    z.start_ns / 10_000_000
                 );
-                // Fields 26 to 52: 0, but the exit code (52) as `waitpid` reports it.
+                // Fields 26 to 52: 0, but `exit_signal` (38) and the exit code (52) as `waitpid`
+                // reports it.
                 for field in 26..=52 {
-                    let value = if field == 52 {
-                        z.status.wait_status()
-                    } else {
-                        0
+                    let value = match field {
+                        38 => z.exit_signal,
+                        52 => z.status.wait_status(),
+                        _ => 0,
                     };
                     let _ = write!(s, " {value}");
                 }
@@ -1663,8 +1670,24 @@ impl Kernel {
                 let c = &z.creds;
                 let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
                 file(format!(
-                    "Name:\t{comm}\nState:\tZ (zombie)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t0\nGroups:\t{groups}\nThreads:\t1\nSigQ:\t0/15000\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n",
-                    z.ppid, c.ruid, c.euid, c.suid, c.fsuid, c.rgid, c.egid, c.sgid, c.fsgid,
+                    "Name:\t{comm}\nState:\tZ (zombie)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t0\nGroups:\t{groups}\nThreads:\t1\nSigQ:\t0/15000\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n",
+                    z.ppid,
+                    c.ruid,
+                    c.euid,
+                    c.suid,
+                    c.fsuid,
+                    c.rgid,
+                    c.egid,
+                    c.sgid,
+                    c.fsgid,
+                    z.caps.inheritable(),
+                    z.caps.permitted(),
+                    z.caps.effective(),
+                    z.caps.bounding(),
+                    z.caps.ambient(),
+                    u8::from(z.no_new_privs),
+                    z.seccomp.0,
+                    z.seccomp.1,
                 ))
             }
             _ => Err(Errno::ENOENT),

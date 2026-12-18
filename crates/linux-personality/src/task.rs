@@ -31,7 +31,7 @@ impl Kernel {
         ptid: u64,
         tls: u64,
         ctid: u64,
-        _host: &mut dyn Host,
+        host: &mut dyn Host,
     ) -> Flow {
         let thread = flags & clone::CLONE_THREAD != 0;
         let sighand = flags & clone::CLONE_SIGHAND != 0;
@@ -149,6 +149,7 @@ impl Kernel {
                 oom_score_adj: parent.oom_score_adj,
                 oom_score_adj_min: parent.oom_score_adj_min,
                 dumpable: parent.dumpable,
+                start_ns: host.monotonic_ns(),
             };
             self.procs.insert(child, proc_);
             let ns = self.procs[&child].mnt_ns;
@@ -324,6 +325,17 @@ impl Kernel {
         let Some(threads) = self.procs.get(&pid).map(|p| p.threads.clone()) else {
             return;
         };
+        // What its status says of its first live thread, kept for the zombie.
+        let (caps, no_new_privs, seccomp) = threads
+            .first()
+            .and_then(|t| self.core.tasks.get(t))
+            .map_or((crate::caps::Caps::NONE, false, (0, 0)), |t| {
+                (
+                    t.caps,
+                    t.no_new_privs,
+                    (t.seccomp.mode() as u8, t.seccomp.filters()),
+                )
+            });
         for tid in threads {
             self.drop_thread(tid);
         }
@@ -350,6 +362,7 @@ impl Kernel {
         let leader = p.sid == pid;
         let mnt_ns = p.mnt_ns;
         let (sid, comm, creds) = (p.sid, p.comm.clone(), p.creds.clone());
+        let start_ns = p.start_ns;
         drop(p);
         self.sem_exit(pid, semundo);
         if let Some(id) = gone_table.filter(|&id| id != 0) {
@@ -415,6 +428,11 @@ impl Kernel {
                     creds,
                     comm,
                     status,
+                    caps,
+                    no_new_privs,
+                    seccomp,
+                    exit_signal,
+                    start_ns,
                 },
             );
             self.wake(

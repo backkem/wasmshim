@@ -278,7 +278,7 @@ impl Kernel {
     pub fn descriptor(&self, pid: Pid, fd: i32) -> Option<Descriptor> {
         let file = self.procs.get(&pid)?.fds.borrow().get(fd).ok()?;
         let f = file.borrow();
-        let path = match self.proc_pid(pid, None, &["fd", &fd.to_string()], self.core.slice_now) {
+        let path = match self.proc_pid(pid, None, &["fd", &fd.to_string()]) {
             Ok(ProcNode::Link(l)) => l,
             _ => f.path.clone(),
         };
