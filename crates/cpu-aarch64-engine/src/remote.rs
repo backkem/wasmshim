@@ -85,6 +85,8 @@ pub struct Engine {
     sources: Vec<Option<alloc::rc::Weak<LinkSource>>>,
     /// What the sources share: the page a call wanted, and the handles of dropped sources.
     links: Rc<SourceLinks>,
+    /// The frames of a restore ([`service::SET_FRAMES`]), by the client's number, until it is done.
+    frames: alloc::collections::BTreeMap<u64, Rc<dyn core::any::Any>>,
 }
 
 impl Default for Engine {
@@ -122,6 +124,7 @@ impl Engine {
             stats: Stats::default(),
             sources: Vec::new(),
             links: Rc::default(),
+            frames: alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -322,6 +325,67 @@ impl Engine {
                     .is_some_and(|o| o.write(at(1), &input[..input_len]).is_ok());
                 self.input = input;
                 self.values.push(u64::from(!ok));
+            }
+            service::SET_FRAMES => {
+                let input = core::mem::take(&mut self.input);
+                let mut rest = input.get(..input_len).unwrap_or_default();
+                // The frames these records send are made first, then each page given its frame.
+                let mut pairs = Vec::new();
+                while let Some((head, tail)) = rest.split_first_chunk::<24>() {
+                    let w = |i: usize| {
+                        u64::from_le_bytes(head[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]))
+                    };
+                    rest = tail;
+                    if w(2) == 1 {
+                        let Some((page, tail)) = rest.split_first_chunk::<{ PAGE_SIZE as usize }>()
+                        else {
+                            break;
+                        };
+                        rest = tail;
+                        self.frames
+                            .insert(w(1), wasmshim_cpu::new_frame(Rc::new(*page)));
+                    }
+                    pairs.push((w(0), w(1)));
+                }
+                let mem = self
+                    .mems
+                    .get_mut(at(0) as usize)
+                    .and_then(Option::as_mut)
+                    .expect("no such address space");
+                let mut failed = (u64::MAX, 0);
+                for (i, &(addr, number)) in pairs.iter().enumerate() {
+                    let r = match self.frames.get(&number) {
+                        Some(frame) => mem.set_frame(addr, &**frame),
+                        None => Err(wasmshim_cpu::MapError::Unsupported),
+                    };
+                    if r.is_err() {
+                        failed = (i as u64, map_error_code(r));
+                        break;
+                    }
+                }
+                self.input = input;
+                self.values.extend_from_slice(&[failed.0, failed.1]);
+            }
+            service::FRAMES_DONE => self.frames.clear(),
+            service::TABLE_LEAVES => {
+                let mut out = core::mem::take(&mut self.output);
+                for a in self.mem(at(0)).table_leaves() {
+                    out.extend_from_slice(&a.to_le_bytes());
+                }
+                self.output = out;
+            }
+            service::MAKE_TABLE_LEAVES => {
+                let at_list: Vec<u64> = self
+                    .input
+                    .get(..input_len)
+                    .unwrap_or_default()
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|w| u64::from_le_bytes(*w))
+                    .collect();
+                let r = self.mem(at(0)).make_table_leaves(&at_list);
+                self.values.push(map_error_code(r));
             }
             service::SHARED_WRITE_PAGES => {
                 let input = core::mem::take(&mut self.input);

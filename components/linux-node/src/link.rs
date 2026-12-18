@@ -184,9 +184,15 @@ impl Frontend for LinkFrontend {
         ]
     }
 
-    /// Not yet: the address spaces' pages and page-table leaves are in the engine.
+    /// A save, not yet: it is refused in words. A restore is made in the engine: its frames
+    /// ([`Frontend::new_frame`]), pages and page-table leaves go over the link in bulk.
     fn checkpoints(&self) -> bool {
         false
+    }
+
+    /// A frame the engine holds once an address space is given it ([`Remote::new_frame`]).
+    fn new_frame(&self, page: wasmshim_cpu::PageRef) -> Rc<dyn std::any::Any> {
+        self.remote.new_frame(page)
     }
 
     /// The engine's counts ([`wasmshim_cpu_remote::service::COUNTS`]): the guest's pages are there.

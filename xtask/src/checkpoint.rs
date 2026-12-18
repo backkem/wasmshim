@@ -11,6 +11,8 @@
 //! * a second restored run is the first, byte for byte (standard output and the node's lines);
 //! * a restore on the translated node (the image's code translated ahead of time) of the file the
 //!   interpreter saved prints the same and retires the same, and runs translated code;
+//! * a restore on a node whose engine runs in its host (`--engine link`, `engine-link`) of that
+//!   file prints the same and retires the same;
 //! * a restore with another `--memory`, and one over another image, is refused in words naming
 //!   it, with the node's status 125;
 //! * a machine whose processes hold 960 MiB of private pages (thirty `dd`s, each with a buffer
@@ -18,10 +20,13 @@
 //!   its guest's memory as the restore finds it the saved one's, and the node's own memory within its bounds: a save adds at most the file's size
 //!   and [`SLACK_MIB`], a restore reaches at most the saving run's memory before the save, twice
 //!   the file's size and [`SLACK_MIB`].
+//!   Restored on the node whose engine runs in its host, it goes on likewise, its guest's memory
+//!   the saved one's.
 //!
 //! Without `--no-build` it builds what it runs: the toybox image, the node with the
 //! `checkpoint` feature (`target/checkpoint/`), the translated node with it
-//! (`target/aot/toybox-checkpoint/`) and `wasmshim-run`. Its files go to
+//! (`target/aot/toybox-checkpoint/`), the node with its engine in its host and the `checkpoint`
+//! feature (`target/engine-link-checkpoint/`) and `wasmshim-run`. Its files go to
 //! `target/checkpoint-check/`.
 
 use std::path::{Path, PathBuf};
@@ -62,6 +67,16 @@ const HELD: &str = "/checkpoint/held";
 /// save, twice the file's size (the file read, and the snapshot decoded from it) and this.
 const SLACK_MIB: u64 = 64;
 
+/// How long a restore took, by the node's line (`?` without one).
+fn back_ms(o: &Outcome) -> String {
+    o.lines
+        .lines()
+        .find_map(|l| l.split("the machine is back in ").nth(1))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or("?")
+        .to_owned()
+}
+
 /// One run: its standard output, the node's lines (the runner's own left out), its status.
 struct Outcome {
     stdout: Vec<u8>,
@@ -98,6 +113,7 @@ struct Setup {
     image: PathBuf,
     interpreted: PathBuf,
     translated: PathBuf,
+    linked: PathBuf,
     dir: PathBuf,
 }
 
@@ -147,6 +163,7 @@ pub fn check(args: &[String]) -> Result<()> {
         ])?;
         crate::aot::build(&root, &request)?;
         crate::build(&["--checkpoint".to_owned()])?;
+        crate::build(&["--engine-link".to_owned(), "--checkpoint".to_owned()])?;
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         crate::run(Command::new(cargo).current_dir(&root).args([
             "build",
@@ -162,9 +179,16 @@ pub fn check(args: &[String]) -> Result<()> {
         image: crate::aot::image_path(&root, "toybox"),
         interpreted: root.join("target/checkpoint/wasmshim_linux_node.wasm"),
         translated: aot_dir.join("wasmshim_linux_node.wasm"),
+        linked: root.join("target/engine-link-checkpoint/wasmshim_linux_node.wasm"),
         dir: root.join("target/checkpoint-check"),
     };
-    for p in [&s.runner, &s.image, &s.interpreted, &s.translated] {
+    for p in [
+        &s.runner,
+        &s.image,
+        &s.interpreted,
+        &s.translated,
+        &s.linked,
+    ] {
         if !p.is_file() {
             bail!("{} is missing: run without --no-build", p.display());
         }
@@ -192,6 +216,11 @@ pub fn check(args: &[String]) -> Result<()> {
     let restored = s.run(&s.interpreted, &s.image, &["--restore", SAVED])?;
     let again = s.run(&s.interpreted, &s.image, &["--restore", SAVED])?;
     let translated = s.run(&s.translated, &s.image, &["--restore", SAVED])?;
+    let linked = s.run(
+        &s.linked,
+        &s.image,
+        &["--engine", "link", "--restore", SAVED],
+    )?;
     let lines = |o: &Outcome| String::from_utf8_lossy(&o.stdout).lines().count();
     println!(
         "xtask checkpoint: the saving run printed {} lines, the restored runs {}, {} and {} \
@@ -234,6 +263,15 @@ pub fn check(args: &[String]) -> Result<()> {
     expect(
         translated.translated() > 0,
         "translated: no instruction ran as translated code".into(),
+    );
+    expect(
+        linked.status == Some(0)
+            && linked.stdout == restored.stdout
+            && linked.retired()? == restored.retired()?,
+        format!(
+            "over the link: its output or retired count is not the interpreter's:\n{}",
+            linked.lines
+        ),
     );
 
     // Refusals: another machine, another image.
@@ -337,6 +375,36 @@ pub fn check(args: &[String]) -> Result<()> {
         restored <= before + 2 * file + SLACK_MIB,
         format!(
             "holding: a restore took the node to {restored} MiB, saved at {before}, file {file} MiB"
+        ),
+    );
+    // The same machine restored on the node whose engine runs in its host: the pages go there.
+    let linked_back = s.run(
+        &s.linked,
+        &s.image,
+        &["--engine", "link", "--restore", HELD],
+    )?;
+    println!(
+        "xtask checkpoint: the holding machine restored over the link in {} ms (the interpreted \
+         node: {} ms)",
+        back_ms(&linked_back),
+        back_ms(&back)
+    );
+    expect(
+        linked_back.status == Some(0)
+            && linked_back.stdout == back.stdout
+            && linked_back.retired()? == back.retired()?,
+        format!(
+            "holding over the link: the restored run does not go on as the saving run:\n{}",
+            linked_back.lines
+        ),
+    );
+    expect(
+        guest(&linked_back, "[linux] restore:") == guest(&held, "[linux] checkpoint:"),
+        format!(
+            "holding over the link: the restored guest's memory differs: {:?} restored, {:?} \
+             saved",
+            guest(&linked_back, "[linux] restore:"),
+            guest(&held, "[linux] checkpoint:")
         ),
     );
 

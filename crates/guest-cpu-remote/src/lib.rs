@@ -24,11 +24,11 @@ use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use wasmshim_cpu::{
     A64Context, Access, CpuContext, Event, Fault, GuestCpu, GuestMemory, MapError, MemFault,
-    MemFaultKind, PAGE_SIZE, PageSource, PageSourceError, PageView, Perms, SharedMemory,
+    MemFaultKind, PAGE_SIZE, PageRef, PageSource, PageSourceError, PageView, Perms, SharedMemory,
     SyscallFrame,
 };
 
@@ -264,6 +264,22 @@ pub mod service {
     /// the pages and failures given for it ([`SOURCE_PUT`]). Until then a call made again finds
     /// every page given since, however often it reads one.
     pub const SOURCE_SETTLE: u32 = 44;
+    /// `(mem) -> [failed, error]`, input: records of `addr, frame, given` (`u64`s) and, where
+    /// `given` is 1, the frame's page after the record: each page at `addr` holds frame `frame`
+    /// ([`wasmshim_cpu::GuestMemory::set_frames`]), a frame's page sent with the first record that
+    /// names it. Every address space given one frame holds one page, shared copy-on-write.
+    /// `failed`: the index of the record that failed (`u64::MAX`: none) and its
+    /// [`super::map_error_code`].
+    pub const SET_FRAMES: u32 = 45;
+    /// `()`: no frame of [`SET_FRAMES`] is named again (the restore is done); the engine lets go
+    /// of them, and the pages stay with the address spaces that hold them.
+    pub const FRAMES_DONE: u32 = 46;
+    /// `(mem)`, output: the address space's page-table leaves, each by the first address it maps
+    /// (`u64`s; [`wasmshim_cpu::GuestMemory::table_leaves`]).
+    pub const TABLE_LEAVES: u32 = 47;
+    /// `(mem) -> status`, input: addresses (`u64`s): the leaves that map each are made
+    /// ([`wasmshim_cpu::GuestMemory::make_table_leaves`]); status a [`super::map_error_code`].
+    pub const MAKE_TABLE_LEAVES: u32 = 48;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
@@ -584,6 +600,10 @@ pub struct Conn<L> {
     depth: u32,
     /// Pages were given since the last settle.
     unsettled: bool,
+    /// The next frame's number ([`service::SET_FRAMES`]), and how many frames are alive: the
+    /// engine lets go of its frames when the last is dropped.
+    next_frame: u64,
+    live_frames: u64,
 }
 
 /// Where a listing of every page ends: the last page's address.
@@ -699,6 +719,7 @@ fn reads_only(svc: u32) -> bool {
             | service::LIST
             | service::CENSUS
             | service::COUNTS
+            | service::TABLE_LEAVES
     )
 }
 
@@ -795,6 +816,8 @@ impl<L: Link + 'static> Remote<L> {
                 shared_given: 0,
                 depth: 0,
                 unsettled: false,
+                next_frame: 0,
+                live_frames: 0,
             })),
         }
     }
@@ -983,6 +1006,67 @@ impl<L: Link + 'static> Remote<L> {
     /// The dispatcher's counters by cause ([`service::CAUSES`]; empty from an engine without it).
     pub fn causes(&self) -> Vec<u64> {
         self.call(service::CAUSES, &[], &[], |r| r.values.clone())
+    }
+
+    /// A frame of `page` for a restore into this engine's address spaces ([`RemoteFrame`]).
+    pub fn new_frame(&self, page: PageRef) -> Rc<dyn Any> {
+        let number = {
+            let mut c = self.conn.borrow_mut();
+            c.live_frames += 1;
+            c.next_frame += 1;
+            c.next_frame - 1
+        };
+        Rc::new(RemoteFrame {
+            remote: self.clone(),
+            page,
+            number,
+            sent: Cell::new(false),
+        })
+    }
+}
+
+/// A frame for a restore into an engine reached over a link ([`Remote::new_frame`];
+/// [`GuestMemory::set_frame`]): its page goes to the engine with the first address space given
+/// it ([`service::SET_FRAMES`]), and the engine lets go of its frames when the last of them is
+/// dropped ([`service::FRAMES_DONE`]).
+pub struct RemoteFrame<L: Link> {
+    remote: Remote<L>,
+    page: PageRef,
+    number: u64,
+    sent: Cell<bool>,
+}
+
+impl<L: Link> Drop for RemoteFrame<L> {
+    fn drop(&mut self) {
+        let mut c = self.remote.conn.borrow_mut();
+        c.live_frames -= 1;
+        if c.live_frames == 0 {
+            c.next_frame = 0;
+            let mut reply = Reply::default();
+            c.link.call(service::FRAMES_DONE, &[], &[], &mut reply);
+        }
+    }
+}
+
+/// Bytes of [`service::SET_FRAMES`] records sent in one call, at least.
+const FRAME_BYTES: usize = 1 << 20;
+
+impl<L: Link + 'static> RemoteMemory<L> {
+    /// Sends records of [`service::SET_FRAMES`], the first of them for pair `first`.
+    fn send_frames(&self, input: &[u8], first: usize) -> Result<(), (usize, MapError)> {
+        let (failed, code) = self
+            .remote
+            .call(service::SET_FRAMES, &[self.id], input, |r| {
+                let v = |i: usize| r.values.get(i).copied().unwrap_or(0);
+                (v(0), v(1))
+            });
+        match failed {
+            u64::MAX => Ok(()),
+            k => Err((
+                first.saturating_add(usize::try_from(k).unwrap_or(usize::MAX)),
+                map_error_of(code).err().unwrap_or(MapError::Unsupported),
+            )),
+        }
     }
 }
 
@@ -1260,6 +1344,66 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
         Ok(())
     }
 
+    fn set_frame(&mut self, addr: u64, frame: &dyn Any) -> Result<(), MapError> {
+        self.set_frames(&[(addr, frame)]).map_err(|(_, e)| e)
+    }
+
+    /// A MiB of records a call ([`service::SET_FRAMES`]), each frame's page with the first
+    /// record that names it. Frames of another frontend are refused.
+    fn set_frames(&mut self, at: &[(u64, &dyn Any)]) -> Result<(), (usize, MapError)> {
+        let mut input = Vec::new();
+        let mut first = 0;
+        for (i, &(addr, frame)) in at.iter().enumerate() {
+            let Some(frame) = frame
+                .downcast_ref::<RemoteFrame<L>>()
+                .filter(|f| Rc::ptr_eq(&f.remote.conn, &self.remote.conn))
+            else {
+                if !input.is_empty() {
+                    self.send_frames(&input, first)?;
+                }
+                return Err((i, MapError::Unsupported));
+            };
+            let given = !frame.sent.replace(true);
+            for w in [addr, frame.number, u64::from(given)] {
+                input.extend_from_slice(&w.to_le_bytes());
+            }
+            if given {
+                input.extend_from_slice(&frame.page[..]);
+            }
+            if input.len() >= FRAME_BYTES {
+                self.send_frames(&input, first)?;
+                input.clear();
+                first = i + 1;
+            }
+        }
+        if !input.is_empty() {
+            self.send_frames(&input, first)?;
+        }
+        Ok(())
+    }
+
+    fn table_leaves(&self) -> Vec<u64> {
+        self.remote
+            .call(service::TABLE_LEAVES, &[self.id], &[], |r| {
+                r.output
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|w| u64::from_le_bytes(*w))
+                    .collect()
+            })
+    }
+
+    fn make_table_leaves(&mut self, at: &[u64]) -> Result<(), MapError> {
+        let input: Vec<u8> = at.iter().flat_map(|a| a.to_le_bytes()).collect();
+        map_error_of(
+            self.remote
+                .call(service::MAKE_TABLE_LEAVES, &[self.id], &input, |r| {
+                    r.values.first().copied().unwrap_or(u64::MAX)
+                }),
+        )
+    }
+
     fn census(&self, data: &mut dyn FnMut(u64)) -> Result<u64, MapError> {
         let (shared, ids) = self.remote.call(service::CENSUS, &[self.id], &[], |r| {
             (r.values.first().copied().unwrap_or(0), r.output.clone())
@@ -1527,10 +1671,10 @@ impl<L: Link> Drop for RemoteShared<L> {
     }
 }
 
-impl<L: Link + 'static> RemoteShared<L> {
-    /// Writes whole pages of the object, each at its offset, a MiB of them a call
-    /// ([`service::SHARED_WRITE_PAGES`]): a restore's pages in a few calls rather than one each.
-    pub fn write_pages(&self, pages: &[(u64, &[u8])]) -> Result<(), PageSourceError> {
+impl<L: Link + 'static> SharedMemory for RemoteShared<L> {
+    /// A MiB of pages a call ([`service::SHARED_WRITE_PAGES`]): a restore's pages in a few calls
+    /// rather than one each.
+    fn write_pages(&self, pages: &[(u64, &[u8])]) -> Result<(), PageSourceError> {
         const CHUNK: usize = 256;
         let mut input = Vec::new();
         for chunk in pages.chunks(CHUNK) {
@@ -1555,9 +1699,7 @@ impl<L: Link + 'static> RemoteShared<L> {
         }
         Ok(())
     }
-}
 
-impl<L: Link + 'static> SharedMemory for RemoteShared<L> {
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), PageSourceError> {
         self.remote.call(
             service::SHARED_READ,

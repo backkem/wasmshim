@@ -420,8 +420,14 @@ counts of `/proc/meminfo`, `sysinfo` and memory pressure are the engine's (`serv
 engine held already (`link-pages-shared`).
 
 Not yet over the link: the debugger's instruction, pc and watch stops (`RemoteCpu` has no
-`DebugCpu`; a debugging run uses `--engine interp`), the `interpreted:` line, and checkpoints
-(an address space's pages and page-table leaves are in the engine: a checkpoint is refused).
+`DebugCpu`; a debugging run uses `--engine interp`), the `interpreted:` line, and saving a
+checkpoint (refused in words). A checkpoint another node saved is restored into the engine
+(`--restore` with `--engine link`): each page a restore makes one frame of (pages a `fork` left
+shared, a file's clean pages) goes over once and every address space given it holds that one page
+(`service::SET_FRAMES`, a MiB of records a call), a memory object's pages go in bulk
+(`service::SHARED_WRITE_PAGES`) and the page-table leaves are listed and made there
+(`service::TABLE_LEAVES`, `service::MAKE_TABLE_LEAVES`), so the restored guest's memory counts
+are the saved ones (`cargo xtask checkpoint`).
 
 ## Limits
 

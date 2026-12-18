@@ -218,7 +218,8 @@ another set, or none, is refused naming `--disk`.
 - a network provider that cannot checkpoint its sockets;
 - a shared mapping of a file outside the filesystem, or more than 2^15 - 1 memory objects;
 - guest memory held by an engine in the host (a node built with `engine-link`;
-  [node.md](node.md#the-engine-in-the-host)).
+  [node.md](node.md#the-engine-in-the-host)): a checkpoint saved elsewhere is restored
+  there.
 
 A provider may also refuse one socket. In `wasmshim-linux-node`, a socket whose query to the DNS
 stub (`--dns-stub`, [node.md](node.md#the-dns-stub)) waits for the embedder's lookup is refused

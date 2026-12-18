@@ -530,14 +530,15 @@ impl Pair {
         for &(offset, bytes) in pages {
             mine.write(offset, bytes).unwrap();
         }
-        let theirs = theirs
-            .into_any()
-            .downcast::<wasmshim_cpu_remote::RemoteShared<EngineInstance>>()
-            .unwrap();
         theirs.write_pages(pages).unwrap();
     }
 
     /// The engine's memory counts.
+    /// The engine's client, for address spaces and frames of its own.
+    pub fn remote(&self) -> &Remote<EngineInstance> {
+        &self.remote
+    }
+
     pub fn engine_counts(&self) -> (u64, u64, u64, u64) {
         self.remote.memory_counts()
     }
