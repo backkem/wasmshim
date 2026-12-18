@@ -152,6 +152,18 @@ pub fn private_pages() -> u64 {
 pub(crate) struct PagedFrame {
     pub(crate) page: PageRef,
     held: Cell<bool>,
+    /// The page counted in [`private_pages`] when an address space first took it.
+    counted: Cell<bool>,
+}
+
+/// A frame let go of last (a restore that failed drops its address spaces before its frames):
+/// the page it counted is gone from the count, as a slot let go of last would have said.
+impl Drop for PagedFrame {
+    fn drop(&mut self) {
+        if self.counted.get() && Rc::strong_count(&self.page) == 1 {
+            LIVE_PAGES.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// A frame of `page` for [`GuestMemory::set_frame`]: every address space given it holds that
@@ -162,6 +174,7 @@ pub fn new_frame(page: PageRef) -> Rc<dyn core::any::Any> {
     Rc::new(PagedFrame {
         page,
         held: Cell::new(false),
+        counted: Cell::new(false),
     })
 }
 
@@ -1175,6 +1188,7 @@ impl GuestMemory for PagedMemory {
         // The frame and this slot hold it: no one else does, so it is a page more.
         if first && Rc::strong_count(&page) == 2 {
             LIVE_PAGES.fetch_add(1, Ordering::Relaxed);
+            frame.counted.set(true);
         }
         let _ = slot.data.set(page);
         if fresh {
