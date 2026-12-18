@@ -76,7 +76,7 @@ fn the_guest_is_told_its_memory_and_feels_it_run_short() {
     let machine = Machine {
         config: Config {
             memory: 64 * MIB,
-            ns_per_insn: 0,
+            ps_per_insn: 0,
             ..Config::default()
         },
         ..Machine::default()
