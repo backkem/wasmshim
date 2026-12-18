@@ -689,7 +689,8 @@ impl Pair {
     }
 
     /// Runs both from `pc` (under the watch view, if one is set); they must agree on the
-    /// event, every register and the retired count.
+    /// event, every register, the retired count and the pages their memory objects count
+    /// ([`SharedPages::counted_pages`]: an engine's reads count none).
     pub fn run(&mut self, pc: u64) -> Event {
         self.run_with(pc, BUDGET)
     }
@@ -719,6 +720,16 @@ impl Pair {
             self.ecpu.retired(),
             self.icpu.retired(),
             "retired count after a run from {pc:#x}"
+        );
+        let counted: usize = self
+            .objects
+            .iter()
+            .map(|(mine, _)| mine.counted_pages())
+            .sum();
+        assert_eq!(
+            self.engine_counts().1,
+            counted as u64,
+            "memory objects' counted pages after a run from {pc:#x}"
         );
         want
     }

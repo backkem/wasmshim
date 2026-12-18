@@ -171,9 +171,10 @@ impl SharedPages {
         Ok(())
     }
 
-    /// The pages this object counts in [`shared_pages`].
-    #[cfg(test)]
-    pub(crate) fn counted_pages(&self) -> usize {
+    /// The pages this object counts in [`shared_pages`]: those written, or allocated to be
+    /// written, and not those allocated only to be read. Two engines that ran the same guest
+    /// count the same here.
+    pub fn counted_pages(&self) -> usize {
         self.frames.borrow().len() - self.read_only.borrow().len()
     }
 
