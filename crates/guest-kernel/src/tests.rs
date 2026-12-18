@@ -1199,6 +1199,30 @@ mod checkpoints {
             assert_eq!(ra.mem.read_u8(0x10000).ok(), Some(1));
         }
 
+        /// What is left of a large anonymous mapping (kept as a range, with no page table) after
+        /// most of it is unmapped is a mapping too small to be kept so when it is made; a restore
+        /// makes no page-table leaf for it that the space did not have.
+        #[test]
+        fn a_restore_makes_no_leaf_a_lazy_remnant_never_had() {
+            let src = file();
+            let leaf = 0x100_0000;
+            let mut a = AddressSpace::<Kind>::new(1, Box::new(PagedMemory::new()));
+            a.map(
+                0x1000_0000,
+                0x1000_0000 + leaf + 16 * P,
+                Perms::RW,
+                Kind::Anon,
+            )
+            .unwrap();
+            a.unmap(0x1000_0000, 0x1000_0000 + leaf).unwrap();
+            assert_eq!(a.mem.table_leaves(), Vec::<u64>::new());
+            let bytes = save_space(&a, &src);
+            let r = load_space(&bytes, &src).unwrap();
+            assert_eq!(contents(&r), contents(&a));
+            assert_eq!(r.mem.table_leaves(), a.mem.table_leaves());
+            assert_eq!(save_space(&r, &src), bytes, "save(restore(s)) == s");
+        }
+
         #[test]
         fn address_spaces_round_trip_with_only_the_pages_a_replay_cannot_give() {
             let src = file();

@@ -491,9 +491,10 @@ pub trait GuestMemory {
         Vec::new()
     }
 
-    /// Makes the page-table leaves that map each of `at` (addresses as
-    /// [`GuestMemory::table_leaves`] gives them), where there is none, for a restore. Maps
-    /// nothing. The default does nothing.
+    /// Makes the page-table leaves be those of `at` (addresses as [`GuestMemory::table_leaves`]
+    /// gives them), for a restore: one made for each where there is none, and one the restore
+    /// made elsewhere that holds only fresh anonymous pages given back to what it was before it
+    /// (a range kept without a page table). Maps nothing. The default does nothing.
     fn make_table_leaves(&mut self, at: &[u64]) -> Result<(), MapError> {
         let _ = at;
         Ok(())

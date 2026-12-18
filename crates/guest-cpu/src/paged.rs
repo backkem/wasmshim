@@ -1211,6 +1211,56 @@ impl GuestMemory for PagedMemory {
             }
             self.slot_create(addr >> PAGE_SHIFT);
         }
+        // A leaf the replay made that the space did not have holds fresh anonymous pages of a
+        // mapping kept as a range (what is left of a large one, too small to be kept so when
+        // it is made again): they go back to ranges, and the leaf away.
+        let keep: alloc::collections::BTreeSet<u64> = at.iter().map(|&a| a >> PAGE_SHIFT).collect();
+        for (a, mid) in self.root.iter_mut().enumerate() {
+            let Some(mid) = mid else { continue };
+            for (b, leaf) in mid.iter_mut().enumerate() {
+                let first = ((a as u64) << (2 * LEVEL_BITS)) | ((b as u64) << LEVEL_BITS);
+                let Some(l) = leaf else { continue };
+                let fresh = l.iter().all(|s| {
+                    s.data.get().is_none()
+                        && s.backing == Backing::Anon
+                        && !s.perms.is_some_and(Perms::exec)
+                });
+                if keep.contains(&first) || !fresh {
+                    continue;
+                }
+                let mut run: Option<(u64, Perms)> = None;
+                for (c, s) in l.iter().enumerate() {
+                    let vpn = first + c as u64;
+                    if let Some((start, p)) = run
+                        && s.perms != Some(p)
+                    {
+                        self.lazy.insert(
+                            start,
+                            Ranged {
+                                end: vpn,
+                                of: p,
+                                first: 0,
+                            },
+                        );
+                        run = None;
+                    }
+                    if run.is_none() {
+                        run = s.perms.map(|p| (vpn, p));
+                    }
+                }
+                if let Some((start, p)) = run {
+                    self.lazy.insert(
+                        start,
+                        Ranged {
+                            end: first + LEVEL_LEN as u64,
+                            of: p,
+                            first: 0,
+                        },
+                    );
+                }
+                *leaf = None;
+            }
+        }
         Ok(())
     }
 
