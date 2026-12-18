@@ -39,8 +39,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace   # the docs build, l
   depends only on `wasmshim-cpu`; a personality never names a CPU.
 - **Interpreter and translator agree.** A change to one comes with the other, and the
   differential test (`crates/cpu-aarch64-translate/tests/differential.rs`) covers it.
-- **`unsafe` stays where it is**: the engine's dispatch files and generated bindings, each
-  block with a `SAFETY` comment.
+- **`unsafe` stays where it is**, each block with a `SAFETY` comment: the engine's dispatch
+  and state files (`crates/cpu-aarch64-engine`), the engine module's glue
+  (`crates/cpu-aarch64-engine-module`), the runner's loads of what it compiled before
+  (`wasmtime`'s `deserialize_file`, in `crates/linux-run`), and generated bindings.
 
 ## License
 

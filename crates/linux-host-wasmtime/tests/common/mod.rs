@@ -556,8 +556,6 @@ impl Pair {
         theirs.write_uncounted(pages).unwrap();
     }
 
-    /// The engine's memory counts.
-    /// The engine's client, for address spaces and frames of its own.
     /// The engine's handle of the current address space.
     pub fn engine_space(&self) -> u64 {
         self.emem
@@ -567,6 +565,7 @@ impl Pair {
             .expect("a remote memory")
     }
 
+    /// The engine's client, for address spaces and frames of its own.
     pub fn remote(&self) -> &Remote<EngineInstance> {
         &self.remote
     }
@@ -581,6 +580,7 @@ impl Pair {
         wasmshim_cpu::GuestCpu::trim(&mut self.ecpu);
     }
 
+    /// The engine's memory counts.
     pub fn engine_counts(&self) -> (u64, u64, u64, u64) {
         self.remote.memory_counts()
     }
