@@ -910,6 +910,7 @@ impl Kernel {
                 let label =
                     self.sel_new_label(tid, dir, &base, wasmshim_linux_selinux::Class::SockFile)?;
                 let ino = self.vfs.mksock(dir, &base, 0o777 & !umask, now)?;
+                self.own_new(tid, dir, ino);
                 #[cfg(feature = "selinux")]
                 self.sel_set_label(ino, label, now);
                 (SockName::Unix(p), UnixName::Ino(ino))

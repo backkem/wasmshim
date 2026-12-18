@@ -491,6 +491,33 @@ fn without_enforce_a_refusal_is_logged_and_let_through_once() {
     });
 }
 
+/// `access(2)` asks the policy once the permission bits allow: root, in `kernel`, may read a
+/// `file_t` file but not write it, refused `EACCES` with the line Linux logs; nothing is asked
+/// for `F_OK`.
+#[test]
+fn access_asks_the_files_class_after_the_bits() {
+    run(|g| {
+        loaded(g);
+        // An image's file without a label of its own is `file_t`.
+        let p = g.cstr("/bin/prog");
+        let at = |g: &mut Guest, mode: u64| g.syscall(Sysno::faccessat, &[-100i64 as u64, p, mode]);
+        assert_eq!(at(g, 0), 0);
+        assert_eq!(at(g, 4), 0);
+        assert_eq!(at(g, 2), EACCES);
+        let log = kernel_log(g);
+        assert!(
+            log.iter()
+                .any(|l| l.contains("avc:  denied  { write } for  pid=1")
+                    && l.contains("path=\"/bin/prog\"")
+                    && l.ends_with(
+                        "scontext=u:r:kernel:s0 tcontext=u:object_r:file_t:s0 tclass=file \
+                     permissive=0\n"
+                    )),
+            "{log:?}"
+        );
+    });
+}
+
 #[test]
 fn a_files_label_is_its_sids_context_once_a_policy_is_loaded() {
     run(|g| {

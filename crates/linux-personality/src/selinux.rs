@@ -412,6 +412,61 @@ impl Kernel {
         )
     }
 
+    /// The check of `access(2)` once the permission bits allowed it: the inode's class
+    /// permissions for what is asked (`read`, `write`, and `execute`, or `search` for a
+    /// directory; `want` in `MAY_*` bits), refused `EACCES` with its line unless the policy
+    /// quiets `audit_access` for the pair ([`Security::has_perm_access`]).
+    ///
+    /// [`Security::has_perm_access`]: wasmshim_linux_selinux::Security::has_perm_access
+    pub(crate) fn sel_access(
+        &mut self,
+        tid: Tid,
+        ino: Ino,
+        want: u32,
+        host: &mut dyn Host,
+    ) -> Result<(), Errno> {
+        use crate::dac::{MAY_EXEC, MAY_READ, MAY_WRITE};
+        let class = self.sel_inode_class(ino);
+        let mut perms = 0;
+        if want & MAY_READ != 0 {
+            perms |= bit(class, "read");
+        }
+        if want & MAY_WRITE != 0 {
+            perms |= bit(class, "write");
+        }
+        if want & MAY_EXEC != 0 {
+            perms |= bit(
+                class,
+                if class == Class::Dir {
+                    "search"
+                } else {
+                    "execute"
+                },
+            );
+        }
+        if perms == 0 {
+            return Ok(());
+        }
+        let source = self.sel_task(self.pid_of(tid)).sid;
+        let target = self.sel_inode_sid(ino);
+        let d = self.selinux.server.has_perm_access(
+            source,
+            target,
+            class,
+            perms,
+            bit(class, "audit_access"),
+        );
+        if let Some(a) = &d.audit {
+            let fields = self.sel_file_fields(ino);
+            self.sel_log(Some(tid), a, &fields, host);
+        }
+        if d.allowed {
+            Ok(())
+        } else {
+            Err(Errno::EACCES)
+        }
+    }
+
     // ---- exec ----
 
     /// Whether the policy lets a task under `no_new_privs` (`nnp`), or a program of a `nosuid`

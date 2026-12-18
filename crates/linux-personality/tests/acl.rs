@@ -1,7 +1,7 @@
 //! POSIX ACLs as extended attributes (acl(5)): a default list kept on a directory and read
 //! back, an access list setting the permission bits and kept only when it says more than they
 //! can, `chmod` rewriting it, the lists a symbolic link or a file may not have, and lists out
-//! of order refused. None of them decides an access.
+//! of order refused. `access(2)`'s answers by them are in `access.rs`.
 
 mod support;
 

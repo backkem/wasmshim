@@ -805,3 +805,28 @@ fn a_genfs_path_given_twice_is_refused() {
     spec.genfs.push(("proc", "/x", 3, 1, 1, 6));
     assert!(Security::new().load_policy(&write(&spec)).is_ok());
 }
+
+/// A refusal asked for `access(2)` is audited as any other, unless the policy does not audit
+/// `audit_access` for the pair; a refusal asked otherwise is audited all the same.
+#[test]
+fn a_dontaudit_of_audit_access_quiets_access_probes() {
+    let mut spec = base();
+    // `file`'s own permissions gain `audit_access` (its ninth bit in this policy).
+    spec.classes[2].2.push("audit_access");
+    let mut s = loaded(&spec);
+    let sm = sid(&mut s, "u:r:sm:s0");
+    let file = sid(&mut s, "u:object_r:file_t:s0");
+    let write = Class::File.bit("write").unwrap();
+    let probe = Class::File.bit("audit_access").unwrap();
+    let d = s.has_perm_access(sm, file, Class::File, write, probe);
+    assert!(!d.allowed && d.audit.is_some_and(|a| a.denied && a.perms == ["write"]));
+    // dontaudit sm file_t:file audit_access;
+    spec.rules.push((4, 6, 3, 4, !(1 << 8)));
+    let mut s = loaded(&spec);
+    let sm = sid(&mut s, "u:r:sm:s0");
+    let file = sid(&mut s, "u:object_r:file_t:s0");
+    let d = s.has_perm_access(sm, file, Class::File, write, probe);
+    assert_eq!((d.allowed, d.audit), (false, None));
+    let d = s.has_perm(sm, file, Class::File, write);
+    assert!(!d.allowed && d.audit.is_some());
+}

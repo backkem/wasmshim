@@ -108,6 +108,9 @@ fn every_change_keeps_the_invariants() {
         let mut n = c;
         n.fix_setfsuid(old.uid[3], new.uid[3]);
         assert!(valid(&n));
+        let a = c.for_access(old.uid[0]);
+        assert!(valid(&a));
+        assert_eq!(a.permitted(), c.permitted());
         let mut n = c;
         let option = 20 + r.next() % 30;
         let args = [r.next() % 50, r.next() % 50, r.next() % 2, 0];
@@ -309,4 +312,22 @@ fn keepcaps_keeps_permitted_through_leaving_root() {
     let mut c = Caps::INIT;
     c.fix_setuid([0, 0, 0], [1000, 1000, 1000]);
     assert_eq!(c.parts().0, [0, 0, 0, CAP_VALID, 0]);
+}
+
+/// `access(2)` checks root's permitted set and nothing for another real user, whatever the
+/// effective set; with `SECBIT_NO_SETUID_FIXUP` the effective set as it is.
+#[test]
+fn access_checks_root_by_its_permitted_set() {
+    let p = bit(CAP_DAC_OVERRIDE) | bit(CAP_DAC_READ_SEARCH);
+    let c = Caps::from_parts([p, 0, 0, CAP_VALID, 0], 0).unwrap();
+    assert!(c.for_access(0).has(CAP_DAC_OVERRIDE));
+    let c = Caps::from_parts([p, p, 0, CAP_VALID, 0], 0).unwrap();
+    assert!(!c.for_access(1000).has(CAP_DAC_READ_SEARCH));
+    let fixed = Caps::from_parts(
+        [p, bit(CAP_DAC_READ_SEARCH), 0, CAP_VALID, 0],
+        SECBIT_NO_SETUID_FIXUP,
+    )
+    .unwrap();
+    assert_eq!(fixed.for_access(1000), fixed);
+    assert_eq!(fixed.for_access(0), fixed);
 }

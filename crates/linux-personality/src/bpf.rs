@@ -219,6 +219,7 @@ impl Kernel {
         let label =
             self.sel_new_label(tid, parent.ino, &name, wasmshim_linux_selinux::Class::File)?;
         let _pin = self.vfs.mkpin(parent.ino, &name, perm, obj.0, now)?;
+        self.own_new(tid, parent.ino, _pin);
         #[cfg(feature = "selinux")]
         self.sel_set_label(_pin, label, now);
         self.bpf.hold(obj);

@@ -111,6 +111,15 @@ label: the first file, so a script's rather than its interpreter's. Then:
 Every check is made before the point of no return, so a refused `exec` leaves the process as it
 was (`EACCES`). The other attributes are cleared.
 
+### access
+
+`access(2)`, `faccessat(2)` and `faccessat2(2)`, once the permission bits allowed what is asked
+([personality.md](personality.md#permissions)), ask the file's class for `read`, `write` and
+`execute` (`search` for a directory), as the caller's domain. A refusal is `EACCES`, and its line
+is logged unless the policy does not audit `audit_access` for the pair, which is how a policy
+quiets the probes programs make with `access` (general knowledge, gk). The directories of the path
+are not asked `search`, as no walk asks it.
+
 ### Labels
 
 A file's label is its `security.selinux` attribute, from the image, given at its making or set
@@ -267,7 +276,7 @@ The crate states these as laws:
 - **The checks made are the ones above**:
   - `security` for selinuxfs;
   - `process` for the attributes and `exec`;
-  - a file's class for `exec` and relabelling;
+  - a file's class for `exec`, `access(2)` and relabelling;
   - binder's hooks and the passed descriptor's.
 
   Linux checks much more: opening, reading, writing, mapping and creating files and

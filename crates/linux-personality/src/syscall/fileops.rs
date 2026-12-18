@@ -3,7 +3,7 @@
 //!
 //! The VFS behaves like tmpfs (what `statfs` reports): `user.`, `trusted.` and `security.`
 //! attributes are kept per inode, and POSIX ACLs (`system.posix_acl_access` and
-//! `system.posix_acl_default`, [`acl`]) checked and kept, deciding nothing; `fallocate`
+//! `system.posix_acl_default`, [`acl`]) checked and kept, deciding only `access(2)`; `fallocate`
 //! supports allocating and punching holes only.
 
 use wasmshim_linux_abi::Errno;
@@ -171,7 +171,8 @@ impl Kernel {
         } else if name.starts_with(b"security.") {
             Ok(())
         } else if acl::is_acl(name) {
-            // POSIX ACLs, kept and decided on by nothing ([`acl`]); a symbolic link has none.
+            // POSIX ACLs, kept, and decided on by `access(2)` alone ([`acl`]); a symbolic link
+            // has none.
             if matches!(self.vfs.inode(ino).node, Node::Symlink(_)) {
                 return Err(Errno::EOPNOTSUPP);
             }
@@ -872,6 +873,7 @@ impl Kernel {
                 no_xdev: resolve & RESOLVE_NO_XDEV != 0,
             },
             no_magiclinks: resolve & RESOLVE_NO_MAGICLINKS != 0,
+            search: None,
         };
         let r = rules.restrict;
         if !(r.beneath || r.in_root || r.no_symlinks || r.no_xdev || rules.no_magiclinks) {

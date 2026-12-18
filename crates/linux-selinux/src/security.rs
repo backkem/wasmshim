@@ -604,6 +604,32 @@ impl Security {
     /// the cache. A refusal with `enforce` off or by a permissive domain is let through and
     /// remembered, so it is audited once until the cache is emptied.
     pub fn has_perm(&mut self, source: Sid, target: Sid, class: Class, perms: u32) -> Decision {
+        self.check(source, target, class, perms, 0)
+    }
+
+    /// [`Security::has_perm`] for `access(2)`: a refusal is audited only if the policy would also
+    /// audit a refusal of `audit_access` (`audit_access`, bits of `class`'s own numbering) for
+    /// the pair, so that a policy's `dontaudit` of `audit_access` quiets what a program's probes
+    /// of `access(2)` are refused (general knowledge, gk: the SELinux permission's purpose).
+    pub fn has_perm_access(
+        &mut self,
+        source: Sid,
+        target: Sid,
+        class: Class,
+        perms: u32,
+        audit_access: u32,
+    ) -> Decision {
+        self.check(source, target, class, perms, audit_access)
+    }
+
+    fn check(
+        &mut self,
+        source: Sid,
+        target: Sid,
+        class: Class,
+        perms: u32,
+        audit_access: u32,
+    ) -> Decision {
         // A check of no permission is a mistake of the kernel's (Linux's `avc_has_perm` stops
         // on it): it is refused, never allowed.
         if perms == 0 {
@@ -633,7 +659,11 @@ impl Security {
         let denied = perms & !entry.allowed;
         let permissive = !self.enforcing || entry.permissive;
         let audited = if denied != 0 {
-            denied & entry.auditdeny
+            if entry.auditdeny & audit_access == audit_access {
+                denied & entry.auditdeny
+            } else {
+                0
+            }
         } else {
             perms & entry.auditallow
         };

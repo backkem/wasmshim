@@ -311,8 +311,8 @@ impl Kernel {
             Sysno::statfs => self.sys_statfs(tid, a[0], a[1]),
             Sysno::fstatfs => self.sys_fstatfs(tid, a[0], a[1]),
             Sysno::readlinkat => self.sys_readlinkat(tid, a[0], a[1], a[2], a[3]),
-            Sysno::faccessat => self.sys_faccessat(tid, a[0], a[1], a[2], 0),
-            Sysno::faccessat2 => self.sys_faccessat(tid, a[0], a[1], a[2], a[3]),
+            Sysno::faccessat => self.sys_faccessat(tid, a[0], a[1], a[2], 0, host),
+            Sysno::faccessat2 => self.sys_faccessat(tid, a[0], a[1], a[2], a[3], host),
             Sysno::mkdirat => self.sys_mkdirat(tid, a[0], a[1], a[2], host),
             Sysno::mount => {
                 let now = wasmshim_linux_abi::structs::Timespec::from_nanos(host.realtime_ns());

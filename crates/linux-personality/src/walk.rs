@@ -64,6 +64,10 @@ pub(crate) struct Rules {
     pub restrict: Restrict,
     /// `RESOLVE_NO_MAGICLINKS`: following a magic link is `ELOOP`.
     pub no_magiclinks: bool,
+    /// Search permission checked on each directory of the VFS a name is looked up in, as the
+    /// caller by these ids (`EACCES` where it has none); unchecked without (path_resolution(7)).
+    /// A generated file system's directories are not checked.
+    pub search: Option<crate::dac::As>,
 }
 
 /// What a magic link followed in the middle of a path leads to.
@@ -357,6 +361,7 @@ impl Kernel {
         let trailing_slash = path.ends_with(b"/");
         let mut todo: VecDeque<Vec<u8>> = components(path).map(<[u8]>::to_vec).collect();
         let mut links = 0;
+        let searcher = rules.search.map(|ids| self.dac_subject(tid, ids));
         // A link met in a `nosymfollow` mount is not followed (mount(2): `ELOOP`), as
         // `RESOLVE_NO_SYMLINKS` follows none.
         let link = |n: &mut u32, symlink: bool, mnt: MntId| -> Result<(), Errno> {
@@ -378,6 +383,11 @@ impl Kernel {
                 && !self.vfs.inode(l.ino).is_dir()
             {
                 return Err(Errno::ENOTDIR);
+            }
+            if let (Place::Vfs(l), Some(s)) = (&cur, &searcher)
+                && !self.dac_permits(s, l.ino, crate::dac::MAY_EXEC)
+            {
+                return Err(Errno::EACCES);
             }
             match name.as_slice() {
                 b"." => continue,

@@ -1879,6 +1879,18 @@ impl Vfs {
         self.note(ino, fsmask::IN_ATTRIB);
     }
 
+    /// Gives an inode just made its owner, user `uid` and group `gid`, and the set-group-ID bit
+    /// with `setgid` (a directory made in a set-group-ID directory): no event, as its making
+    /// was one.
+    pub fn init_owner(&mut self, ino: Ino, uid: u32, gid: u32, setgid: bool) {
+        let i = self.inode_mut(ino);
+        i.uid = uid;
+        i.gid = gid;
+        if setgid {
+            i.mode |= 0o2000;
+        }
+    }
+
     /// Changes ownership (`u32::MAX` keeps a field).
     pub fn chown(&mut self, ino: Ino, uid: u32, gid: u32, now: Timespec) {
         let i = self.inode_mut(ino);

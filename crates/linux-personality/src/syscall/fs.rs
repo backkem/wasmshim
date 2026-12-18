@@ -133,9 +133,21 @@ impl Kernel {
         path: &[u8],
         follow: bool,
     ) -> Result<Place, Errno> {
+        self.find_at_by(tid, dirfd, path, follow, Rules::default())
+    }
+
+    /// [`Kernel::find_at`] under `rules`.
+    pub(crate) fn find_at_by(
+        &self,
+        tid: Tid,
+        dirfd: u64,
+        path: &[u8],
+        follow: bool,
+        rules: Rules,
+    ) -> Result<Place, Errno> {
         match Self::dev_alias(path, follow) {
-            Some(alias) => self.find(tid, at::AT_FDCWD as u64, &alias, follow, Rules::default()),
-            None => self.find(tid, dirfd, path, follow, Rules::default()),
+            Some(alias) => self.find(tid, at::AT_FDCWD as u64, &alias, follow, rules),
+            None => self.find(tid, dirfd, path, follow, rules),
         }
     }
 
@@ -151,6 +163,18 @@ impl Kernel {
         dirfd: u64,
         path_ptr: u64,
         flags: u64,
+    ) -> Result<Found, Errno> {
+        self.found_at_by(tid, dirfd, path_ptr, flags, Rules::default())
+    }
+
+    /// [`Kernel::found_at`] under `rules`.
+    pub(crate) fn found_at_by(
+        &self,
+        tid: Tid,
+        dirfd: u64,
+        path_ptr: u64,
+        flags: u64,
+        rules: Rules,
     ) -> Result<Found, Errno> {
         let path = self.read_path_arg(tid, path_ptr)?;
         if path.is_empty() {
@@ -174,7 +198,7 @@ impl Kernel {
             });
         }
         let follow = flags & at::AT_SYMLINK_NOFOLLOW == 0;
-        Ok(match self.find_at(tid, dirfd, &path, follow)? {
+        Ok(match self.find_at_by(tid, dirfd, &path, follow, rules)? {
             Place::Vfs(l) => Found::Loc(l),
             Place::Gen(g) => Found::Gen(g),
         })
@@ -1305,6 +1329,7 @@ impl Kernel {
                 #[cfg(feature = "selinux")]
                 let label = self.sel_new_label(tid, parent, &name, SelClass::File)?;
                 let ino = self.vfs.create(parent, &name, perm, now)?;
+                self.own_new(tid, parent, ino);
                 #[cfg(feature = "selinux")]
                 self.sel_set_label(ino, label, now);
                 let mut p = self.vfs.path_of(Loc { mnt, ino: parent });
@@ -2091,6 +2116,12 @@ impl Kernel {
         Ok(n as u64)
     }
 
+    /// `faccessat2(dirfd, path, amode, flags)` (and `faccessat`, `access`: no flags). The file's
+    /// permission bits, its access list and the capabilities that override them decide, as the
+    /// caller's real ids with the capabilities `access(2)` gives them, or its file system ids and
+    /// effective capabilities with `AT_EACCESS`; search permission on each directory of the path;
+    /// then, with the `selinux` feature, the policy. `F_OK` asks only that the file is there. A
+    /// file of a generated file system (`/proc`, `/sys`) is not checked but for `EROFS`.
     pub(super) fn sys_faccessat(
         &mut self,
         tid: Tid,
@@ -2098,8 +2129,25 @@ impl Kernel {
         path: u64,
         amode: u64,
         flags: u64,
+        host: &mut dyn Host,
     ) -> SysResult {
-        let at = match self.found_at(tid, dirfd, path, flags)? {
+        #[cfg(not(feature = "selinux"))]
+        let _ = host;
+        if amode & !(access::R_OK | access::W_OK | access::X_OK) != 0
+            || flags & !(at::AT_EACCESS | at::AT_SYMLINK_NOFOLLOW | at::AT_EMPTY_PATH) != 0
+        {
+            return Err(Errno::EINVAL);
+        }
+        let ids = if flags & at::AT_EACCESS != 0 {
+            crate::dac::As::Fs
+        } else {
+            crate::dac::As::Real
+        };
+        let rules = Rules {
+            search: Some(ids),
+            ..Rules::default()
+        };
+        let at = match self.found_at_by(tid, dirfd, path, flags, rules)? {
             Found::Gen(g) => {
                 self.proc_stat(tid, &g, flags & at::AT_SYMLINK_NOFOLLOW == 0)?;
                 // access(2): EROFS for write access on a read-only file system.
@@ -2112,24 +2160,33 @@ impl Kernel {
             Found::Desc => return Err(Errno::EBADF),
         };
         let i = self.vfs.inode(at.ino);
-        // access(2): EROFS for write access to a file (not a device, FIFO or socket) on a
-        // read-only file system; a regular file on a noexec one is not executable (EACCES).
+        // access(2): a regular file on a noexec mount is not executable (EACCES); EROFS for
+        // write access to a file (not a device, FIFO or socket) on a read-only file system.
+        if amode & access::X_OK != 0
+            && matches!(i.node, Node::File(_))
+            && self
+                .vfs
+                .mounts
+                .has_flag(at.mnt, crate::vfs::mounts::flags::NOEXEC)
+        {
+            return Err(Errno::EACCES);
+        }
         if amode & access::W_OK != 0
             && self.vfs.mounts.read_only(at.mnt)
             && matches!(i.node, Node::File(_) | Node::Dir(_) | Node::Symlink(_))
         {
             return Err(Errno::EROFS);
         }
-        if amode & access::X_OK != 0 && !i.is_dir() {
-            let noexec = matches!(i.node, Node::File(_))
-                && self
-                    .vfs
-                    .mounts
-                    .has_flag(at.mnt, crate::vfs::mounts::flags::NOEXEC);
-            if noexec || i.mode & 0o111 == 0 {
-                return Err(Errno::EACCES);
-            }
+        let want = amode as u32;
+        if want == 0 {
+            return Ok(0);
         }
+        let subject = self.dac_subject(tid, ids);
+        if !self.dac_permits(&subject, at.ino, want) {
+            return Err(Errno::EACCES);
+        }
+        #[cfg(feature = "selinux")]
+        self.sel_access(tid, at.ino, want, host)?;
         Ok(0)
     }
 
@@ -2165,6 +2222,7 @@ impl Kernel {
         #[cfg(feature = "selinux")]
         let label = self.sel_new_label(tid, dir, &name, SelClass::Dir)?;
         let _ino = self.vfs.mkdir(dir, &name, perm, now)?;
+        self.own_new(tid, dir, _ino);
         #[cfg(feature = "selinux")]
         self.sel_set_label(_ino, label, now);
         Ok(0)
@@ -2216,6 +2274,7 @@ impl Kernel {
         } else {
             self.vfs.create(dir, &name, perm, now)?
         };
+        self.own_new(tid, dir, _ino);
         #[cfg(feature = "selinux")]
         self.sel_set_label(_ino, label, now);
         Ok(0)
@@ -2331,6 +2390,7 @@ impl Kernel {
         #[cfg(feature = "selinux")]
         let label = self.sel_new_label(tid, dir, &name, SelClass::LnkFile)?;
         let _ino = self.vfs.symlink(dir, &name, &target, now)?;
+        self.own_new(tid, dir, _ino);
         #[cfg(feature = "selinux")]
         self.sel_set_label(_ino, label, now);
         Ok(0)

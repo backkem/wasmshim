@@ -372,10 +372,11 @@ embedder's and is not kept.
 The guest's first process runs as root with every capability. Calls that need a privilege ask for a
 capability as Linux does ([capabilities.md](capabilities.md)), and set-user-ID programs and file
 capabilities change ids and capabilities at `execve`. Permission bits and owners are recorded and
-reported (`stat`, `getuid`, `/proc/<pid>/status`) but not enforced on files, except that `execve`
-needs an execute bit: a process without `CAP_DAC_OVERRIDE` reads and writes what any other does.
-POSIX ACLs are kept as their extended attributes and decide nothing either
-([syscalls.md](../syscalls.md)).
+reported (`stat`, `getuid`, `/proc/<pid>/status`), a new file owned by its maker's file system
+ids (its directory's group in a set-group-ID directory, open(2) and mkdir(2)); `access(2)`
+decides by them, by POSIX ACLs (kept as their extended attributes) and by the capabilities that
+override them as Linux does, but most other calls do not ([Permissions](#permissions)): a process without `CAP_DAC_OVERRIDE`
+opens, reads and writes what any other does.
 File locks (POSIX, open-file-description and `flock`), inotify (synthesised from VFS events, exact
 and delivered before the writing syscall returns), extended attributes in the `user.`, `trusted.`
 and `security.` namespaces, and `MAP_SHARED` file mappings with a page cache shared with
@@ -384,6 +385,30 @@ own (eventfd, timerfd, epoll, signalfd, pidfd, userfaultfd, inotify, a sync file
 takes them on the one anonymous inode they all share, as Linux's `anon_inode_getfd` gives them
 one, so a lock through one meets a lock through another on the same range. Pipes and sockets,
 which have inodes of their own on Linux, take none (`EBADF`; `flock` does nothing).
+
+### Permissions
+
+Discretionary access, the permission bits, owners, access lists and the capabilities that override
+them, is decided in one place (`dac.rs`, by path_resolution(7), capabilities(7) and acl(5)), and
+so far only `access(2)` asks it. The other calls Linux checks by the same rules check less, or
+nothing, here. A program that probes with `access` and then opens the file is told no and then
+let in. What each call checks:
+
+| Call | Linux checks | Here |
+|---|---|---|
+| `access`, `faccessat`, `faccessat2` | the bits, the access list, search on the path, the capabilities, the security module | all of it, as a reference arm64 machine (Linux 6.12) answers; `/proc` and `/sys` files by `EROFS` alone |
+| `open`, `openat`, `openat2`, `creat` | read or write by the bits and the list; search on the path; write and search on the directory to create; `O_NOATIME` and `O_TRUNC` by owner | nothing, but `EROFS` and the settings of `/proc` that are root's or their owner's ([`/proc` and `/sys`](#proc-and-sys)) |
+| `execve` | execute by the bits and the list (root: an execute bit anywhere); search on the path | an execute bit anywhere, for anyone; `noexec`; the security module's checks ([selinux.md](selinux.md)) |
+| `mkdir`, `mknod`, `link`, `symlink`, `unlink`, `rmdir`, `rename` | write and search on the directory; the sticky bit (only the file's or the directory's owner, or `CAP_FOWNER`, removes or renames) | `EROFS`; device nodes need `CAP_MKNOD` |
+| `chmod`, `chown`, `utimensat`, `setxattr` of `user.` | the owner or `CAP_FOWNER`; `chown` to another owner `CAP_CHOWN`, to a group the caller is not in too | anyone; `trusted.` names need `CAP_SYS_ADMIN`, `security.capability` `CAP_SETFCAP` |
+| `getdents64`, `stat` | read on the directory; search on the path | nothing |
+| `kill`, `tgkill`, `rt_sigqueueinfo` | the sender's real or effective id is the target's real or saved id, or `CAP_KILL` | anyone signals anyone |
+
+The search permission `access` checks covers the directories of the VFS; a generated file
+system's directories are not checked, and nor are its files' bits. A capability that overrides the
+bits is asked of the thread's sets alone, never of the security module's `capability` class. An
+access list is evaluated where `access` asks; the default list of a directory is kept and not given
+to the files made in it.
 
 ## The display (`drm`)
 

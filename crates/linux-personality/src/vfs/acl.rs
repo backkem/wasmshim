@@ -1,9 +1,10 @@
 //! POSIX access control lists as extended attributes (`system.posix_acl_access` and
 //! `system.posix_acl_default`, acl(5)): their bytes checked as Linux's
 //! `posix_acl_from_xattr` and `posix_acl_valid` check them, kept in a canonical form, and the
-//! permission bits an access list gives the inode's mode. They decide nothing: no access is
-//! checked against them, as none is against the permission bits (`docs/design/personality.md`),
-//! and a new file does not inherit its directory's default list.
+//! permission bits an access list gives the inode's mode. `access(2)` checks an access list
+//! ([`permits`]) as it checks the permission bits; nothing else does yet, as nothing else
+//! checks the bits (`docs/design/personality.md`), and a new file does not inherit its
+//! directory's default list.
 //!
 //! The form, from Linux's uapi header `posix_acl_xattr.h` (general knowledge, gk): a 4-byte
 //! little-endian version, 2, then entries of 8 bytes each: a tag (`u16`), permissions (`u16`,
@@ -193,6 +194,52 @@ pub fn chmod(value: &[u8], perm: u32) -> Option<Vec<u8>> {
         e.perm = ((perm >> shift) & 7) as u16;
     }
     Some(bytes(&entries))
+}
+
+/// Whether access list `value` grants `want` (`rwx` as 4, 2, 1) to a caller that is not the
+/// file's owner (the owner's entry is its mode's owner bits, which decide first): acl(5)'s
+/// access check. A named user entry of `uid` decides, within the mask; else the owning group's
+/// entry (if `in_group(owning group)`, that is `owning_group`) and the named group entries of
+/// the caller's groups: granted if one of them grants all of `want` within the mask, refused
+/// if any matched and none does; else the others' entry. `None` for bytes that are no list.
+pub fn permits(
+    value: &[u8],
+    uid: u32,
+    owning_group: bool,
+    in_group: impl Fn(u32) -> bool,
+    want: u32,
+) -> Option<bool> {
+    let entries = parse(value).ok()??;
+    let mask = entries
+        .iter()
+        .find(|e| e.tag == MASK)
+        .map_or(7, |e| u32::from(e.perm));
+    let grants = |e: &Entry, masked: bool| {
+        let perm = u32::from(e.perm) & if masked { mask } else { 7 };
+        want & !perm == 0
+    };
+    if let Some(e) = entries.iter().find(|e| e.tag == USER && e.id == uid) {
+        return Some(grants(e, true));
+    }
+    let mut matched = false;
+    for e in &entries {
+        let member = match e.tag {
+            GROUP_OBJ => owning_group,
+            GROUP => in_group(e.id),
+            _ => false,
+        };
+        if member {
+            if grants(e, true) {
+                return Some(true);
+            }
+            matched = true;
+        }
+    }
+    if matched {
+        return Some(false);
+    }
+    let other = entries.iter().find(|e| e.tag == OTHER)?;
+    Some(grants(other, false))
 }
 
 /// Whether `name` is one of the two lists' attributes.

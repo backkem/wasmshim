@@ -31,6 +31,7 @@ mod bpf_hooks;
 mod caps;
 mod cgroupfs;
 mod checkpoint;
+mod dac;
 pub mod debug;
 pub mod devices;
 #[cfg(feature = "drm")]

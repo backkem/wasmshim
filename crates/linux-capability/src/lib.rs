@@ -165,6 +165,19 @@ impl Caps {
         self.securebits & flag != 0
     }
 
+    /// The sets `access(2)` checks with when it checks as the real user id `ruid` (without
+    /// `AT_EACCESS`): a real id of 0 has its permitted set effective, any other an empty set
+    /// (access(2), NOTES). With `SECBIT_NO_SETUID_FIXUP` the sets stay as they are (general
+    /// knowledge, gk: the fixup a change of user id makes, which access's change of ids skips
+    /// likewise).
+    pub fn for_access(&self, ruid: u32) -> Self {
+        let mut c = *self;
+        if !self.secure(SECBIT_NO_SETUID_FIXUP) {
+            c.effective = if ruid == 0 { self.permitted } else { 0 };
+        }
+        c
+    }
+
     /// What `capset` makes of these sets (capset(2)): the permitted set only shrinks; the
     /// effective set stays within the new permitted set; the inheritable set within the old
     /// inheritable and bounding sets, and without `CAP_SETPCAP` within the old inheritable and
