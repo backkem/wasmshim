@@ -231,7 +231,8 @@ pub struct Kept {
     pub total: u64,
 }
 
-/// The profile's pages, hottest first (ties by key), at most `max` of them (all without one).
+/// The profile's pages, hottest first (ties by key), at most `max` of them (all without one),
+/// each with its recorded entries and those this build's sweep finds.
 pub fn hottest(profile: &Profile, max: Option<usize>) -> (Vec<PageProfile>, Kept) {
     let heat = |key: &PageKey| profile.heat.get(key).copied().unwrap_or(0);
     let mut ranked: Vec<_> = profile.pages.iter().collect();
@@ -241,7 +242,19 @@ pub fn hottest(profile: &Profile, max: Option<usize>) -> (Vec<PageProfile>, Kept
         heat: ranked.iter().map(|&(key, _)| heat(key)).sum(),
         total: profile.pages.keys().map(heat).sum(),
     };
-    (ranked.into_iter().map(|(_, p)| p.clone()).collect(), kept)
+    // A profile keeps the entries the sweep found when it was recorded; this build's sweep
+    // may find more (it ends blocks at padding since profiles of an earlier build).
+    let pages = ranked
+        .into_iter()
+        .map(|(_, p)| {
+            let mut p = p.clone();
+            let mut all: BTreeSet<u16> = p.entries.iter().copied().collect();
+            all.extend(static_entries::<A64>(&p.bytes));
+            p.entries = all.into_iter().collect();
+            p
+        })
+        .collect();
+    (pages, kept)
 }
 
 /// `e_machine` of an AArch64 file.
@@ -651,6 +664,23 @@ mod tests {
         let mut cold = p.clone();
         cold.record(&page(4), 0);
         assert_eq!(hottest(&cold, Some(4)).0[3].bytes, page(4));
+    }
+
+    #[test]
+    fn entries_of_an_earlier_sweep_gain_this_ones() {
+        // ret, padding, then code reached only indirectly: an earlier sweep took the padding
+        // for code and kept no entry after it.
+        let mut bytes = vec![0u8; PAGE];
+        bytes[..4].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&0x8b01_0000u32.to_le_bytes());
+        let mut p = Profile::default();
+        p.record(&bytes, 0);
+        for page in p.pages.values_mut() {
+            page.entries = vec![0];
+        }
+        let (pages, _) = hottest(&p, None);
+        assert!(pages[0].entries.contains(&0), "the recorded entry stays");
+        assert!(pages[0].entries.contains(&12), "{:?}", pages[0].entries);
     }
 
     #[test]
