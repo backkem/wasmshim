@@ -204,8 +204,9 @@ pub(crate) struct Sizes {
 /// [`Sizes`] of `mm`, whose program is `exe`. `VmData` counts private writable mappings but
 /// the stack, `VmExe` the program's executable mappings and `VmLib` every other one not
 /// writable (gk: Linux takes `VmExe` from the program's text segment's bounds). `VmPTE` is
-/// what page tables for the mappings would take: one table of 4 kB per 2 MiB, 1 GiB and
-/// 512 GiB any mapping reaches, and the root (gk: Linux counts the tables it made).
+/// what page tables for the resident pages take: one table of 4 kB per 2 MiB, 1 GiB and
+/// 512 GiB that holds one, and the root, as Linux makes tables where pages are touched (gk: it
+/// keeps them after the pages go), so a reservation never touched costs none.
 pub(crate) fn sizes(mm: &AddressSpace, exe: &[u8]) -> Sizes {
     let mut s = Sizes {
         size: 0,
@@ -232,12 +233,18 @@ pub(crate) fn sizes(mm: &AddressSpace, exe: &[u8]) -> Sizes {
                 _ => s.lib += kb,
             }
         }
+    }
+    let _ = mm.mem.for_each_mapped(&mut |addr, n, _, view| {
+        if matches!(view, PageView::Zero | PageView::Source(..)) {
+            return;
+        }
+        let last = addr + (n.max(1) - 1) * wasmshim_cpu::PAGE_SIZE;
         for (level, shift) in [21u32, 30, 39].into_iter().enumerate() {
-            for block in (v.start >> shift)..=((v.end - 1) >> shift) {
+            for block in (addr >> shift)..=(last >> shift) {
                 tables[level].push(block);
             }
         }
-    }
+    });
     let mut pte = 4;
     for t in &mut tables {
         t.sort_unstable();
@@ -462,6 +469,31 @@ mod tests {
         assert!(rollup.contains("[rollup]\nRss:  "), "{rollup}");
         assert_eq!(kb(&rollup, "Rss:"), rss + 12);
         assert_eq!(kb(&rollup, "Anonymous:"), kb(&after, "RssAnon:"));
+    }
+
+    /// A reservation of 4 GiB and 64 MiB made accessible in part, as a WebAssembly runtime's
+    /// linear memory is, takes no page tables in `VmPTE` until a page of it is written: then one
+    /// table for its 2 MiB and one for its 1 GiB (Linux makes them where pages are touched).
+    #[test]
+    fn an_untouched_reservation_takes_no_page_tables() {
+        let mut k = machine();
+        let pte = |k: &Kernel| kb(&text(k, "status"), "VmPTE:");
+        let before = pte(&k);
+        let at = 0x10_0000_0000u64;
+        {
+            let p = k.procs.get_mut(&1).unwrap();
+            let mut mm = p.mm.borrow_mut();
+            mm.map(at, at + (4 << 30) + (64 << 20), Perms::NONE, VmaKind::Anon)
+                .unwrap();
+            mm.protect(at + (32 << 20), at + (33 << 20), Perms::RW)
+                .unwrap();
+        }
+        assert_eq!(pte(&k), before, "nothing touched");
+        {
+            let p = k.procs.get_mut(&1).unwrap();
+            p.mm.borrow_mut().mem.write_u8(at + (32 << 20), 1).unwrap();
+        }
+        assert_eq!(pte(&k), before + 8, "one page written");
     }
 
     /// After a fork, a page written before it is the two processes': each reads it as shared,
