@@ -63,8 +63,8 @@ thread_local! {
     /// The node's clock minus the host's: zero, unless the node was restored from a state,
     /// whose instant its clock then reads at the moment of the restore.
     pub static SHIFT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
-    /// The host's randomness, as the guest gets it ([`Entropy`]).
-    static ENTROPY: std::cell::RefCell<Entropy> = std::cell::RefCell::new(Entropy::default());
+    /// The bytes of randomness drawn from the host so far ([`draw_random`]).
+    static RANDOM_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn shifted(t: u64, by: i64) -> u64 {
@@ -81,49 +81,32 @@ fn host_time(t: u64) -> u64 {
     shifted(t, -SHIFT.with(std::cell::Cell::get))
 }
 
-/// The host's randomness as the guest gets it: drawn in blocks of [`ENTROPY_BLOCK`] bytes, one
-/// `get-random-bytes` call each, and handed out from the block in order. A host's stream then
-/// stands at a place a count of blocks says, whatever the guest asked for and however the host
-/// makes bytes from its generator: a checkpoint keeps the count and the block's unread bytes,
-/// and a restore makes the same calls before it goes on (`--restore`).
-#[derive(Default)]
-struct Entropy {
-    block: Vec<u8>,
-    used: usize,
-    blocks: u64,
+/// Fills `buf` from the host's randomness, one `get-random-bytes` call of its size, as the guest
+/// asked: the guest's bytes are the host's, call by call, as they were before checkpoints. The
+/// bytes drawn are counted. Wasmtime makes each byte of `get-random-bytes` by one draw of its
+/// generator, whatever the calls' sizes, so its stream stands where that count says, and a
+/// restore draws as many before it goes on (`resume_random`).
+fn draw_random(buf: &mut [u8]) {
+    let bytes = wasip3::random::random::get_random_bytes(buf.len() as u64);
+    let n = bytes.len().min(buf.len());
+    buf[..n].copy_from_slice(&bytes[..n]);
+    RANDOM_BYTES.with(|b| b.set(b.get() + n as u64));
 }
 
-/// Bytes per draw from the host ([`Entropy`]).
-const ENTROPY_BLOCK: u64 = 4096;
-
-impl Entropy {
-    fn fill(&mut self, buf: &mut [u8]) {
-        let mut at = 0;
-        while at < buf.len() {
-            if self.used == self.block.len() {
-                self.block = wasip3::random::random::get_random_bytes(ENTROPY_BLOCK);
-                self.used = 0;
-                self.blocks += 1;
-                if self.block.is_empty() {
-                    return;
-                }
-            }
-            let n = (buf.len() - at).min(self.block.len() - self.used);
-            buf[at..at + n].copy_from_slice(&self.block[self.used..self.used + n]);
-            at += n;
-            self.used += n;
+/// Draws and drops the host's randomness, 1 MiB a call, until `bytes` were drawn in all: where a
+/// saved run's stream stood ([`draw_random`]).
+#[cfg(feature = "checkpoint")]
+fn resume_random(bytes: u64) {
+    const CALL: u64 = 1 << 20;
+    let mut left = bytes.saturating_sub(RANDOM_BYTES.with(std::cell::Cell::get));
+    while left > 0 {
+        let got = wasip3::random::random::get_random_bytes(left.min(CALL)).len() as u64;
+        if got == 0 {
+            break;
         }
+        left = left.saturating_sub(got);
     }
-
-    /// Where a saved run's stood: `blocks` drawn, `left` of the last unread.
-    fn resume(&mut self, blocks: u64, left: Vec<u8>) {
-        for _ in self.blocks..blocks {
-            let _ = wasip3::random::random::get_random_bytes(ENTROPY_BLOCK);
-        }
-        self.blocks = self.blocks.max(blocks);
-        self.block = left;
-        self.used = 0;
-    }
+    RANDOM_BYTES.with(|b| b.set(b.get().max(bytes)));
 }
 
 /// What a restore needs from [`run`]: the machine to replace, the loop to wake, and how to make
@@ -195,9 +178,8 @@ pub trait NodeExt {
         true
     }
 
-    /// The personality asks for `words` words of randomness (8 bytes each, rounded up per call),
-    /// just before it gets them. The node draws from the host in blocks of 4096 bytes, one
-    /// `get-random-bytes` call each, and hands the guest its bytes from them in order.
+    /// The personality drew `words` words of host randomness (8 bytes each, rounded up per
+    /// call), just before the draw.
     fn drew_random(&self, words: u64) {
         let _ = words;
     }
@@ -276,7 +258,7 @@ impl Host for WasiHost {
     }
     fn random(&mut self, buf: &mut [u8]) {
         self.ext.drew_random((buf.len() as u64).div_ceil(8));
-        ENTROPY.with(|e| e.borrow_mut().fill(buf));
+        draw_random(buf);
     }
     fn stdout(&mut self, data: &[u8]) {
         if let Some(io) = &self.stdio {
@@ -807,17 +789,12 @@ fn check_checkpoint(
     };
     #[cfg(feature = "checkpoint")]
     {
-        use crate::checkpoint::{AT, RANDOM_BLOCKS, RANDOM_LEFT};
+        use crate::checkpoint::{AT, RANDOM_BYTES as DRAWN};
         use wasmshim_cbor::Value;
         snap.meta = machine.clone();
         snap.meta.insert(AT.into(), Value::Uint(at));
-        ENTROPY.with(|e| {
-            let e = e.borrow();
-            snap.meta
-                .insert(RANDOM_BLOCKS.into(), Value::Uint(e.blocks));
-            snap.meta
-                .insert(RANDOM_LEFT.into(), Value::Bytes(e.block[e.used..].to_vec()));
-        });
+        let drawn = RANDOM_BYTES.with(std::cell::Cell::get);
+        snap.meta.insert(DRAWN.into(), Value::Uint(drawn));
         let t = monotonic_clock::now();
         let bytes = write_file_whole(path, &mut |sink| snap.write_deflated(sink))
             .map_err(|e| format!("--checkpoint-out {path}: {e}"))?;
@@ -1002,10 +979,7 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             drop(snap);
             let shift = i128::from(at) - i128::from(monotonic_clock::now());
             SHIFT.with(|s| s.set(shift.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64));
-            ENTROPY.with(|e| {
-                e.borrow_mut()
-                    .resume(state.random_blocks, state.random_left)
-            });
+            resume_random(state.random_bytes);
             host.diag(&format!(
                 "restore: t={at} the machine is back in {} ms; node memory {} MiB",
                 monotonic_clock::now().saturating_sub(t) / 1_000_000,
