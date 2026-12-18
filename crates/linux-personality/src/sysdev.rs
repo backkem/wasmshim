@@ -386,6 +386,12 @@ impl Kernel {
             ["devices", "virtual"] | ["class"] => Ok(dir(subsystems()
                 .into_iter()
                 .map(|s| (s.to_string(), dtype::DT_DIR)))),
+            // The input devices: each `input<n>` with its event handler below it (before the
+            // listing by subsystem, which would list the handlers).
+            #[cfg(feature = "evdev")]
+            ["devices", "virtual", "input", rest @ ..] if !self.input.is_empty() => {
+                self.input_sys(rest)
+            }
             ["devices", "virtual", sub] => {
                 let names: Vec<(String, u8)> = devs
                     .iter()
@@ -397,11 +403,6 @@ impl Kernel {
                 } else {
                     Ok(dir(names))
                 }
-            }
-            // The input devices: each `input<n>` with its event handler below it.
-            #[cfg(feature = "evdev")]
-            ["devices", "virtual", "input", rest @ ..] if !self.input.is_empty() => {
-                self.input_sys(rest)
             }
             #[cfg(feature = "evdev")]
             ["class", "input"] if !self.input.is_empty() => Ok(dir(self.input_class())),

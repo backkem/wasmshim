@@ -11,7 +11,7 @@ mod support;
 use support::*;
 use wasmshim_linux::evdev::{Capabilities, Event, uapi};
 use wasmshim_linux_abi::Sysno;
-use wasmshim_linux_abi::consts::open::{O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY};
+use wasmshim_linux_abi::consts::open::{O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY};
 
 const EAGAIN: i64 = -11;
 const EPOLLIN: u32 = 1;
@@ -132,6 +132,45 @@ fn a_device_is_found_where_a_device_manager_looks() {
             "MINOR=64",
         ] {
             assert!(vars.contains(&var), "{var} in {vars:?}");
+        }
+    });
+}
+
+/// A device manager's coldboot walks `/sys/devices` by `readdir` alone, never following a link:
+/// every entry it lists is there (`lstat`), and the walk reaches each device's `uevent` and its
+/// event handler's.
+#[test]
+fn a_walk_of_sys_devices_reaches_every_input_uevent() {
+    machine(|_| {}).run(|g| {
+        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+        const DT_DIR: u8 = 4;
+        let mut uevents = Vec::new();
+        let mut todo = vec!["/sys/devices".to_owned()];
+        while let Some(d) = todo.pop() {
+            let fd = g.open(&d, O_RDONLY | O_DIRECTORY);
+            assert!(fd >= 0, "{d}: {fd}");
+            for (name, ty) in g.list_dir(fd) {
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let path = format!("{d}/{name}");
+                let (r, _) = g.stat_at(AT_FDCWD, &path, AT_SYMLINK_NOFOLLOW);
+                assert_eq!(r, 0, "{path} is listed and not there");
+                if ty == DT_DIR {
+                    todo.push(path);
+                } else if name == "uevent" {
+                    uevents.push(path);
+                }
+            }
+            g.close(fd);
+        }
+        for want in [
+            "/sys/devices/virtual/input/input0/uevent",
+            "/sys/devices/virtual/input/input0/event0/uevent",
+            "/sys/devices/virtual/input/input1/uevent",
+            "/sys/devices/virtual/input/input1/event1/uevent",
+        ] {
+            assert!(uevents.iter().any(|u| u == want), "{want} not reached");
         }
     });
 }
