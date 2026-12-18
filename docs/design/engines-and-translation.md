@@ -679,8 +679,8 @@ shared pages get no translations at all (above). Covering them is the run-time t
 nodes without it as well: translate a page once it is hot and its bytes are those of its
 current code version, key the translation by that version, and drop it when the version
 moves. A store to a shared object already drops exactly the pages it backs (**What a
-code-epoch move drops**), so that half is in place. The rest is a rung of its own: a hot page
-whose bytes keep changing must not be translated again on every change, and a shared page
+code-epoch move drops**), so that half is in place. What is left is work of its own: a hot
+page whose bytes keep changing must not be translated again on every change, and a shared page
 needs bytes that stay put while it is translated.
 
 ## Limits
