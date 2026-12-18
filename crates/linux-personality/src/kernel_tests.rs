@@ -143,3 +143,43 @@ fn blockers_trace_spelling() {
         assert_eq!(format!("{b:?}"), want);
     }
 }
+
+/// An address is named as `/proc/<pid>/maps` names its mapping, with its offset in a file or
+/// from an anonymous mapping's start; an unnamed anonymous one is `[anon]`.
+#[test]
+fn an_address_is_named_by_its_mapping() {
+    use crate::mm::VmaKind;
+    use wasmshim_cpu::Perms;
+    let k = crate::checkpoint::tests::machine();
+    let pid = *k.procs.keys().next().unwrap();
+    for (start, kind) in [
+        (
+            0x40_0000,
+            VmaKind::File {
+                path: b"/lib/libx.so".to_vec(),
+                offset: 0x1000,
+            },
+        ),
+        (
+            0x50_0000,
+            VmaKind::AnonNamed {
+                name: b"jit".to_vec(),
+            },
+        ),
+        (0x60_0000, VmaKind::Anon),
+    ] {
+        let mm = k.procs[&pid].mm.clone();
+        mm.borrow_mut()
+            .map(start, start + 0x2000, Perms::R | Perms::X, kind)
+            .unwrap();
+    }
+    let named = |at| k.mapping_at(pid, at);
+    assert_eq!(
+        named(0x40_1234),
+        Some(("/lib/libx.so".into(), 0x2234, true))
+    );
+    assert_eq!(named(0x50_0010), Some(("[anon:jit]".into(), 0x10, false)));
+    assert_eq!(named(0x60_1008), Some(("[anon]".into(), 0x1008, false)));
+    assert_eq!(named(0x70_0000), None);
+    assert_eq!(k.mapping_at(pid + 100, 0x40_0000), None);
+}

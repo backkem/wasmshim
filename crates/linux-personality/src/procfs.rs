@@ -1337,25 +1337,7 @@ impl Kernel {
                 let mut out = String::new();
                 for v in mm.vmas() {
                     let perms = |on: bool, c: char| if on { c } else { '-' };
-                    let (offset, name) = match &v.kind {
-                        VmaKind::File { path, offset } => {
-                            (*offset, String::from_utf8_lossy(path).into_owned())
-                        }
-                        VmaKind::Heap => (0, "[heap]".to_owned()),
-                        VmaKind::Stack => (0, "[stack]".to_owned()),
-                        VmaKind::Anon => (0, String::new()),
-                        VmaKind::AnonNamed { name } => {
-                            (0, format!("[anon:{}]", String::from_utf8_lossy(name)))
-                        }
-                        VmaKind::UserFault { name: None, .. } => (0, String::new()),
-                        VmaKind::UserFault {
-                            name: Some(name), ..
-                        } => (0, format!("[anon:{}]", String::from_utf8_lossy(name))),
-                        VmaKind::Vdso => (0, "[vdso]".to_owned()),
-                        VmaKind::Shared { offset, name, .. } => {
-                            (*offset, String::from_utf8_lossy(name).into_owned())
-                        }
-                    };
+                    let (offset, name) = maps_name(&v.kind);
                     let mut line = format!(
                         "{:08x}-{:08x} {}{}{}{} {:08x} 00:00 0",
                         v.start,
@@ -1496,4 +1478,23 @@ fn bootconfig_text(keys: &[(String, Vec<String>)]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// A mapping's offset and name as `/proc/<pid>/maps` gives them: a file's path and the offset of
+/// the mapping in it, `[heap]`, `[stack]`, `[vdso]`, `[anon:<name>]`, or no name.
+pub(crate) fn maps_name(kind: &VmaKind) -> (u64, String) {
+    match kind {
+        VmaKind::File { path, offset } => (*offset, String::from_utf8_lossy(path).into_owned()),
+        VmaKind::Heap => (0, "[heap]".to_owned()),
+        VmaKind::Stack => (0, "[stack]".to_owned()),
+        VmaKind::Anon | VmaKind::UserFault { name: None, .. } => (0, String::new()),
+        VmaKind::AnonNamed { name }
+        | VmaKind::UserFault {
+            name: Some(name), ..
+        } => (0, format!("[anon:{}]", String::from_utf8_lossy(name))),
+        VmaKind::Vdso => (0, "[vdso]".to_owned()),
+        VmaKind::Shared { offset, name, .. } => {
+            (*offset, String::from_utf8_lossy(name).into_owned())
+        }
+    }
 }

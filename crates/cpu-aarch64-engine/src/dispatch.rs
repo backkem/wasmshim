@@ -707,9 +707,47 @@ pub fn record_interpreted(floor: u64) {
     }
 }
 
-/// Counts `ran` instructions interpreted from `pc` (when recording).
+instance_state! {
+    /// Instructions interpreted by (address space, page number): on once
+    /// [`count_interpreted_pages`] turned it on.
+    fn page_counts_cell() -> *mut Option<alloc::collections::BTreeMap<(u64, u64), u64>> = None;
+}
+
+/// Turns on the count of interpreted instructions by code page, for [`interpreted_pages`]. Off
+/// by default; its cost when on is one map lookup per interpreted run.
+pub fn count_interpreted_pages() {
+    // SAFETY: one thread reaches the cell (`state`), and no reference into it is live.
+    unsafe { *page_counts_cell() = Some(alloc::collections::BTreeMap::new()) }
+}
+
+/// Instructions interpreted so far, by address space (as [`space_of`] tags it) and page number,
+/// every version of a page together. Empty unless [`count_interpreted_pages`] turned the count
+/// on. A tag is the address space's place in memory: one that goes may leave its tag to a new
+/// one, whose pages then add to its counts.
+pub fn interpreted_pages() -> alloc::vec::Vec<((u64, u64), u64)> {
+    // SAFETY: one thread reaches the cell (`state`), and no reference into it is live.
+    let counts = unsafe { (*page_counts_cell()).as_ref() };
+    counts.map_or_else(Default::default, |c| {
+        c.iter().map(|(&k, &n)| (k, n)).collect()
+    })
+}
+
+/// The tag [`interpreted_pages`] gives the address space `mem`, if it is this engine's.
+pub fn space_of(mem: &dyn GuestMemory) -> Option<u64> {
+    mem.as_any()?
+        .downcast_ref::<EngineMem>()
+        .map(EngineMem::space)
+}
+
+/// Counts `ran` instructions interpreted from `pc` (when counting pages, when recording).
 fn note_interpreted(mem: &EngineMem, pc: u64, ran: u64) {
     use wasmshim_cpu::GuestMemory;
+    // SAFETY: one thread reaches the cell (`state`); nothing here re-enters the engine.
+    if let Some(c) = unsafe { &mut *page_counts_cell() }
+        && ran > 0
+    {
+        *c.entry((mem.space(), pc >> 12)).or_default() += ran;
+    }
     // SAFETY: one thread reaches the cell (`state`); nothing here re-enters the engine.
     let Some(r) = (unsafe { &mut *recorder_cell() }) else {
         return;

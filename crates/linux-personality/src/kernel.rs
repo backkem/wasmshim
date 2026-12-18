@@ -722,8 +722,13 @@ impl Kernel {
                     },
                 );
                 let exe = self.procs.get(&t.pid).map_or(&[][..], |p| p.exe.as_slice());
+                let pc = t.cpu.pc();
+                let pc = self.mapping_at(t.pid, pc).map_or_else(
+                    || format!("{pc:#x}"),
+                    |(name, off, _)| format!("{name}+{off:#x}"),
+                );
                 format!(
-                    "thread {} (pid {}, {:?}, {:?}): last={last} retired={} {state}",
+                    "thread {} (pid {}, {:?}, {:?}): last={last} retired={} pc={pc} {state}",
                     t.tid,
                     t.pid,
                     String::from_utf8_lossy(&t.name),
@@ -731,6 +736,36 @@ impl Kernel {
                     t.own_retired()
                 )
             })
+            .collect()
+    }
+
+    /// Where `addr` is in process `pid`'s address space, as `/proc/<pid>/maps` names its mapping
+    /// (a file's path, `[anon:<name>]`, `[heap]`, `[stack]`, `[vdso]`; `[anon]` for an anonymous
+    /// mapping with no name), and its offset: in the file for a file, else from the mapping's
+    /// start; and whether it maps a file (a shared mapping, of memfd or ashmem too, does not).
+    /// `None` where nothing is mapped.
+    pub fn mapping_at(&self, pid: Pid, addr: u64) -> Option<(String, u64, bool)> {
+        let mm = self.procs.get(&pid)?.mm.borrow();
+        let v = mm.vma_at(addr)?;
+        let (offset, name) = crate::procfs::maps_name(&v.kind);
+        let name = if name.is_empty() {
+            "[anon]".to_owned()
+        } else {
+            name
+        };
+        let file = matches!(v.kind, crate::mm::VmaKind::File { .. });
+        Some((name, offset + (addr - v.start), file))
+    }
+
+    /// Each live process with what `tag` says of its memory (an engine's tag for an address
+    /// space), for joining what an engine counts by address space to the processes.
+    pub fn memory_tags(
+        &self,
+        tag: impl Fn(&dyn wasmshim_cpu::GuestMemory) -> Option<u64>,
+    ) -> Vec<(u64, Pid)> {
+        self.procs
+            .iter()
+            .filter_map(|(&pid, p)| Some((tag(p.mm.borrow().mem.as_ref())?, pid)))
             .collect()
     }
 

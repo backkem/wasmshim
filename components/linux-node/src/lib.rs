@@ -51,7 +51,9 @@ pub struct Options {
     pub trace_fds: Option<String>,
     /// `--stats-every MS` (measuring): also a `tick` line on stderr at most every `MS`
     /// milliseconds of the host's monotonic clock while the guest runs: the clock, the retired
-    /// instructions and the engine's split so far. Idle stretches print nothing.
+    /// instructions and the engine's split so far. Idle stretches print nothing. Each second also
+    /// the threads (with where each one's pc is), memory, syscalls and, on the two-tier engine,
+    /// the instructions interpreted since by mapping (`docs/design/node.md`).
     pub stats_every: Option<u64>,
     /// The execution engine (`--engine`).
     pub engine: EngineChoice,

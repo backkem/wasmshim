@@ -740,6 +740,11 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     // for it.
     let measuring = opts.stats || opts.stats_every.is_some();
     let (mut next_tick, mut next_threads) = (0u64, 0u64);
+    // What the engine had interpreted by code page at the last second.
+    let mut interp_seen = std::collections::BTreeMap::new();
+    if opts.stats_every.is_some() && tier.is_some() {
+        wasmshim_aarch64_engine::dispatch::count_interpreted_pages();
+    }
     // Waits by why: a yield between quanta, until a deadline (a guest timer or the quantum's
     // charge), for input only. Each: how many, and nanoseconds of the host's clock.
     let mut waited = [(0u64, 0u64); 3];
@@ -809,6 +814,9 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
                         .map(|(name, n, blocked)| format!("{name}={n}/{blocked}"))
                         .collect();
                     host.diag(&format!("syscalls: t={now} {}", calls.join(" ")));
+                    if tier.is_some() {
+                        interpreted_by_mapping(&k, &mut interp_seen, now, &mut host);
+                    }
                 }
             }
         }
@@ -1004,6 +1012,50 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
 }
 
 /// The line the node prints when the guest ended the machine with `reboot(2)`.
+/// `--stats-every`, each second: the instructions interpreted since the last second by where they
+/// ran, code mapped from a file or other code (anonymous memory, shared memory of memfd or ashmem:
+/// code made at run time), what ran where no process maps it now, and the five mappings that
+/// ran the most.
+fn interpreted_by_mapping(
+    k: &Kernel,
+    seen: &mut std::collections::BTreeMap<(u64, u64), u64>,
+    now: u64,
+    host: &mut dyn Host,
+) {
+    use wasmshim_aarch64_engine::dispatch::{interpreted_pages, space_of};
+    let spaces: std::collections::BTreeMap<u64, u32> =
+        k.memory_tags(space_of).into_iter().collect();
+    let (mut file, mut anon, mut unmapped) = (0u64, 0u64, 0u64);
+    let mut by: std::collections::BTreeMap<String, u64> = Default::default();
+    for (page, n) in interpreted_pages() {
+        let ran = n - seen.insert(page, n).unwrap_or(0);
+        if ran == 0 {
+            continue;
+        }
+        match spaces
+            .get(&page.0)
+            .and_then(|&pid| k.mapping_at(pid, page.1 << 12))
+        {
+            Some((name, _, of_file)) => {
+                *if of_file { &mut file } else { &mut anon } += ran;
+                *by.entry(name).or_default() += ran;
+            }
+            None => unmapped += ran,
+        }
+    }
+    let mut top: Vec<(String, u64)> = by.into_iter().collect();
+    top.sort_by_key(|t| std::cmp::Reverse(t.1));
+    let top: Vec<String> = top
+        .iter()
+        .take(5)
+        .map(|(name, n)| format!("{name}={n}"))
+        .collect();
+    host.diag(&format!(
+        "interpreted: t={now} file={file} anon={anon} unmapped={unmapped} top: {}",
+        top.join(" ")
+    ));
+}
+
 fn reboot_line(how: wasmshim_linux::Reboot, command: Option<&[u8]>) -> String {
     use wasmshim_linux::Reboot;
     match (how, command) {
