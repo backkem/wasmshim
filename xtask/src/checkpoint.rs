@@ -15,6 +15,7 @@
 //!   file prints the same and retires the same;
 //! * a restore with another `--memory`, and one over another image, is refused in words naming
 //!   it, with the node's status 125;
+//! * a file cut short and a file with one byte changed are refused in words, status 125;
 //! * a machine whose processes hold 960 MiB of private pages (thirty `dd`s, each with a buffer
 //!   of 32 MiB read from `/dev/urandom`) saved and restored goes on as the run that saved it,
 //!   its guest's memory as the restore finds it the saved one's, and the node's own memory
@@ -368,6 +369,28 @@ pub fn check(args: &[String]) -> Result<()> {
         image.status == Some(125) && image.lines.contains("image (the snapshot's"),
         format!("another image: not refused naming it:\n{}", image.lines),
     );
+
+    // A file cut short and a file with one byte changed: refused in words, status 125, the
+    // machine never started.
+    let whole = std::fs::read(s.dir.join("saved").join("saved"))?;
+    let mut damaged = whole.clone();
+    let mid = damaged.len() / 2;
+    damaged[mid] ^= 0x40;
+    for (name, bytes) in [
+        ("short", whole[..whole.len() / 2].to_vec()),
+        ("damaged", damaged),
+    ] {
+        std::fs::write(s.dir.join("saved").join(name), bytes)?;
+        let path = format!("/checkpoint/{name}");
+        let o = s.run(&s.interpreted, &s.image, &["--restore", &path])?;
+        expect(
+            o.status == Some(125)
+                && o.lines.contains(&format!("--restore {path}: "))
+                && o.stdout.is_empty(),
+            format!("a {name} file: not refused in words:\n{}", o.lines),
+        );
+        std::fs::remove_file(s.dir.join("saved").join(name))?;
+    }
 
     // A file handed to a restored machine on its disk: the saving run reads zeros where the
     // restored one reads the file.
