@@ -181,6 +181,10 @@ impl Frontend for LinkFrontend {
             ("link-carried-reads", self.remote.carried_reads()),
             ("link-pages-given", self.remote.pages_given().0),
             ("link-pages-shared", self.remote.pages_given().1),
+            // Memory, in MiB, each the most it has held (a linear memory only grows): the
+            // engine's (of its 4 GiB) and the node's own.
+            ("engine-memory-mib", self.remote.engine_memory() >> 20),
+            ("node-memory-mib", crate::component::node_memory() >> 20),
         ]
     }
 

@@ -400,7 +400,13 @@ guest would: a write after the first to a page costs no call of its own. `dd bs=
 system calls) takes 1.5 calls each and runs 2.9 times as long as in the node's own interpreter
 with the tier off, 2 times with it on; md5sum of 1 MiB, 15 % longer with it off and 5 times
 faster with it on. `--stats` counts the writes held back (`link-held-writes`) and the reads the
-runs carried (`link-carried-reads`).
+runs carried (`link-carried-reads`). Whether accesses ignore an address's top byte, which the
+personality turns on and off around each system call of a thread that uses tagged addresses, is
+kept by the client and sent only before an access that depends on it: two calls a system call
+before, at most one now, and none for a call that touches no memory (an init boot's first
+110 ms: 154,858 calls, then 84,708). `--stats` also gives the engine's and the node's memory
+(`engine-memory-mib`, `node-memory-mib`: each linear memory's size, the most it has held; the
+engine's is at most 4 GiB), and `--stats-every` every counter on each `link:` line.
 
 A mapping of a file is filled as in the node: the engine maps a source of its own
 (`service::MAP_SOURCE`, a memory object's first pages likewise) and, when an access first wants

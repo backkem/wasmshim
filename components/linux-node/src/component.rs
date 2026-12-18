@@ -1254,11 +1254,14 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
                 // The engine in the host: its counters, and the link's calls since the last line.
                 #[cfg(feature = "engine-link")]
                 if crate::is_link(opts.engine) {
+                    // Every counter so far, as the line at exit has them (differences between two
+                    // lines are the interval's).
                     let c = kernel.borrow().engine_counters();
                     let get = |n: &str| c.iter().find(|(k, _)| *k == n).map_or(0, |(_, v)| *v);
                     let calls = crate::link::calls();
+                    let all: String = c.iter().map(|(k, v)| format!(" {k}={v}")).collect();
                     host.diag(&format!(
-                        "link: t={now} translated={} interpreted={} calls={calls} calls-since={}",
+                        "link: t={now} translated={} interpreted={} calls={calls} calls-since={}{all}",
                         get("insns-translated"),
                         get("insns-interpreted"),
                         calls - link_calls_seen,
@@ -1597,7 +1600,7 @@ fn reboot_line(how: wasmshim_linux::Reboot, command: Option<&[u8]>) -> String {
 
 /// The node's own memory, in bytes: its linear memory, which only grows, so the most it has
 /// held so far (0 off wasm).
-fn node_memory() -> u64 {
+pub(crate) fn node_memory() -> u64 {
     #[cfg(target_family = "wasm")]
     {
         core::arch::wasm32::memory_size(0) as u64 * 65536

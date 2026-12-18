@@ -27,6 +27,18 @@ use crate::dispatch::{Stop, Tier, dispatch};
 use crate::mem::EngineMem;
 use wasmshim_translate::tier::{Installed, Plan, Policy, Request, Tier as RunTier};
 
+/// The engine's linear memory in bytes (0 off WebAssembly).
+fn engine_memory() -> u64 {
+    #[cfg(target_family = "wasm")]
+    {
+        core::arch::wasm32::memory_size(0) as u64 * 65536
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        0
+    }
+}
+
 /// How the host's call ended.
 pub enum Outcome {
     Done,
@@ -296,6 +308,7 @@ impl Engine {
                         .values()
                         .filter(|w| w.strong_count() > 0)
                         .count() as u64,
+                    engine_memory(),
                 ]);
             }
             service::MAP => {

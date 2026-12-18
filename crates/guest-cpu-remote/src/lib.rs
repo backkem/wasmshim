@@ -243,9 +243,10 @@ pub mod service {
     /// `(mem) -> [pages mapped shared]`, output: an id per page with bytes of its own:
     /// [`wasmshim_cpu::GuestMemory::census`].
     pub const CENSUS: u32 = 39;
-    /// `() -> [private pages, object pages, page-table leaves, bytes per leaf, clean pages]`: the
-    /// engine's memory counts ([`wasmshim_cpu::private_pages`] and the others; clean pages: those
-    /// held under their names, [`SOURCE_PUT`], that an address space holds).
+    /// `() -> [private pages, object pages, page-table leaves, bytes per leaf, clean pages, memory]`:
+    /// the engine's memory counts ([`wasmshim_cpu::private_pages`] and the others; clean pages:
+    /// those held under their names, [`SOURCE_PUT`], that an address space holds; memory: the
+    /// bytes of its linear memory).
     pub const COUNTS: u32 = 40;
     /// `(id, offset, len) -> status`: zeroes `len` bytes of the object from `offset`, making no
     /// page it does not hold.
@@ -922,6 +923,7 @@ impl<L: Link + 'static> Remote<L> {
         RemoteMemory {
             remote: self.clone(),
             id: self.value(service::NEW_MEM, &[]),
+            top_byte: Cell::new((false, false)),
         }
     }
 
@@ -986,6 +988,14 @@ impl<L: Link + 'static> Remote<L> {
     pub fn clean_pages(&self) -> u64 {
         self.call(service::COUNTS, &[], &[], |r| {
             r.values.get(4).copied().unwrap_or(0)
+        })
+    }
+
+    /// The engine's memory, in bytes: its linear memory, which only grows, so the most it has held
+    /// ([`service::COUNTS`]' sixth value; 0 from an engine not in WebAssembly).
+    pub fn engine_memory(&self) -> u64 {
+        self.call(service::COUNTS, &[], &[], |r| {
+            r.values.get(5).copied().unwrap_or(0)
         })
     }
 
@@ -1089,6 +1099,11 @@ impl<L: Link + 'static> RemoteMemory<L> {
 pub struct RemoteMemory<L: Link> {
     remote: Remote<L>,
     id: u64,
+    /// Whether accesses ignore the top byte of an address: as the personality last set it, and as
+    /// the engine last heard it. The engine hears it before an access it changes
+    /// ([`RemoteMemory::sync_top_byte`]): a kernel turns it on and off around each system call
+    /// of a thread that uses tagged addresses, most of which access no memory.
+    top_byte: Cell<(bool, bool)>,
 }
 
 impl<L: Link> RemoteMemory<L> {
@@ -1108,6 +1123,19 @@ impl<L: Link> Drop for RemoteMemory<L> {
 }
 
 impl<L: Link + 'static> RemoteMemory<L> {
+    /// Tells the engine whether accesses ignore the top byte, if that changed since it last
+    /// heard: before each access that depends on it (a read, a write, a check, a zeroing).
+    fn sync_top_byte(&self) {
+        let (want, sent) = self.top_byte.get();
+        if want != sent {
+            self.remote
+                .value(service::SET_TOP_BYTE_IGNORE, &[self.id, u64::from(want)]);
+            self.top_byte.set((want, want));
+        }
+    }
+}
+
+impl<L: Link + 'static> RemoteMemory<L> {
     fn fault_call(&self, service: u32, args: &[u64], input: &[u8]) -> Result<(), MemFault> {
         self.remote
             .call(service, args, input, |r| decode_fault(&r.values).0)
@@ -1120,6 +1148,7 @@ impl<L: Link + 'static> RemoteMemory<L> {
 
 impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
+        self.sync_top_byte();
         if self
             .remote
             .conn
@@ -1145,6 +1174,7 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     }
 
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
+        self.sync_top_byte();
         let mut c = self.remote.conn.borrow_mut();
         // Any address space may share the carried bytes' pages.
         c.carried.bytes.clear();
@@ -1173,6 +1203,7 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     }
 
     fn check(&self, addr: u64, len: u64, access: Access) -> Result<(), MemFault> {
+        self.sync_top_byte();
         let r = self.fault_call(
             service::CHECK,
             &[self.id, addr, len, access_code(access)],
@@ -1273,10 +1304,11 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
             })
     }
 
+    /// Kept here, and sent before the next access that depends on it.
     fn set_top_byte_ignore(&mut self, on: bool) -> bool {
-        self.remote
-            .value(service::SET_TOP_BYTE_IGNORE, &[self.id, u64::from(on)])
-            == 1
+        let (was, sent) = self.top_byte.get();
+        self.top_byte.set((on, sent));
+        was
     }
 
     fn address_limit(&self) -> u64 {
@@ -1295,6 +1327,7 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
         Box::new(RemoteMemory {
             remote: self.remote.clone(),
             id: self.remote.value(service::DUP_MEM, &[self.id]),
+            top_byte: Cell::new((false, false)),
         })
     }
 
@@ -1444,6 +1477,7 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     }
 
     fn read_cstr(&self, addr: u64, max: usize) -> Result<Option<Vec<u8>>, MemFault> {
+        self.sync_top_byte();
         if let Some(s) = self
             .remote
             .conn
@@ -1461,6 +1495,7 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     }
 
     fn zero(&mut self, addr: u64, len: u64) -> Result<(), MemFault> {
+        self.sync_top_byte();
         self.fault_call(service::ZERO, &[self.id, addr, len], &[])
     }
 }
