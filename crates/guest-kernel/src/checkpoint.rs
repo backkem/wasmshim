@@ -958,7 +958,7 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
         }
         // Each mapping's baseline, made when a frame first needs one.
         let mut bases: BTreeMap<u64, Baseline> = BTreeMap::new();
-        for (addr, number) in held {
+        for &(addr, number) in &held {
             let made = frames.made.len() as u64;
             if number > made {
                 return Err(CkptError::new("a frame numbered before it is met"));
@@ -988,15 +988,23 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
                 };
                 frames.made.push((frames.new_frame)(page));
             }
-            let frame = frames
-                .made
-                .get(number as usize)
-                .ok_or_else(|| CkptError::new("a frame numbered before it is met"))?;
-            space
-                .mem
-                .set_frame(addr, &**frame)
-                .map_err(|_| CkptError::new("a held page outside the restored mappings"))?;
         }
+        // Every held page given its frame in one call (a memory reached over a link sends them
+        // together).
+        let at = held
+            .iter()
+            .map(|&(addr, number)| {
+                let frame = frames
+                    .made
+                    .get(number as usize)
+                    .ok_or_else(|| CkptError::new("a frame numbered before it is met"))?;
+                Ok((addr, &**frame))
+            })
+            .collect::<Result<Vec<(u64, &dyn Any)>, CkptError>>()?;
+        space
+            .mem
+            .set_frames(&at)
+            .map_err(|_| CkptError::new("a held page outside the restored mappings"))?;
         for (addr, bytes) in stored {
             space
                 .mem

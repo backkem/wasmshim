@@ -689,13 +689,15 @@ fn load_object_pages(
     let mem = frontend
         .new_shared_memory(baseline)
         .map_err(|_| CkptError::new("a shared object could not be made"))?;
-    for (offset, bytes) in pages.take(OBJECT_SPACES + n)? {
-        if bytes.len() as u64 != wasmshim_cpu::PAGE_SIZE || offset >= crate::mm::page_up(len) {
-            return Err(CkptError::new("a bad page of a shared object"));
-        }
-        mem.write(offset, &bytes)
-            .map_err(|_| CkptError::new("a shared object's page could not be written"))?;
+    let held = pages.take(OBJECT_SPACES + n)?;
+    if held.iter().any(|(offset, bytes)| {
+        bytes.len() as u64 != wasmshim_cpu::PAGE_SIZE || *offset >= crate::mm::page_up(len)
+    }) {
+        return Err(CkptError::new("a bad page of a shared object"));
     }
+    let at: Vec<(u64, &[u8])> = held.iter().map(|(o, b)| (*o, &b[..])).collect();
+    mem.write_pages(&at)
+        .map_err(|_| CkptError::new("a shared object's page could not be written"))?;
     Ok(mem)
 }
 

@@ -239,6 +239,15 @@ pub trait SharedMemory {
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), PageSourceError>;
     /// Writes `data` at byte `offset` of the object (every mapping sees it at once).
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), PageSourceError>;
+    /// [`SharedMemory::write`] for each of `pages` (offset, bytes), in order: what a restore writes
+    /// into an object in one call (an object reached over a link sends them together). The
+    /// default calls `write` for each.
+    fn write_pages(&self, pages: &[(u64, &[u8])]) -> Result<(), PageSourceError> {
+        for &(offset, data) in pages {
+            self.write(offset, data)?;
+        }
+        Ok(())
+    }
     /// Every byte at or after `offset` reads as zero from now on (a file truncated there).
     /// Pages stay allocated while the object lives: mappings may still point at them.
     fn zero_from(&self, offset: u64) -> Result<(), PageSourceError>;
@@ -446,6 +455,17 @@ pub trait GuestMemory {
         }
         self.poke(addr, &frame.page[..])
             .map_err(|_| MapError::NotMapped)
+    }
+
+    /// [`GuestMemory::set_frame`] for each of `at` (address, frame), in order: what a restore gives
+    /// an address space in one call (a memory reached over a link sends them together). On a
+    /// failure, the index of the pair that failed and why; the pairs before it are done. The
+    /// default calls `set_frame` for each.
+    fn set_frames(&mut self, at: &[(u64, &dyn Any)]) -> Result<(), (usize, MapError)> {
+        for (i, &(addr, frame)) in at.iter().enumerate() {
+            self.set_frame(addr, frame).map_err(|e| (i, e))?;
+        }
+        Ok(())
     }
 
     /// The page-table leaves this address space holds, each by the first address it maps,
