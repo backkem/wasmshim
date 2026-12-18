@@ -27,6 +27,8 @@ const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
 const SELINUX_MAGIC: u64 = 0xf97c_ff8c;
 const BINDERFS_SUPER_MAGIC: u64 = 0x6c6f_6f70;
 const EXT4_SUPER_MAGIC: u64 = 0xef53;
+/// `EROFS_SUPER_MAGIC_V1`, the same number as the superblock's.
+const EROFS_SUPER_MAGIC: u64 = 0xe0f5_e1e2;
 /// `ST_VALID`: `f_flags` holds the mount's flags (statfs(2)).
 const ST_VALID: u64 = 0x20;
 
@@ -1870,6 +1872,23 @@ impl Kernel {
                     flags: f,
                 }
             }
+            // In blocks of 4096 bytes too; nothing of an EROFS image is free.
+            (
+                FsKind::Erofs,
+                &SbOpts::Erofs {
+                    block_size,
+                    blocks,
+                    inodes,
+                    ..
+                },
+            ) => FsStat {
+                magic: EROFS_SUPER_MAGIC,
+                blocks: blocks.saturating_mul(u64::from(block_size)) / 4096,
+                bfree: 0,
+                files: inodes,
+                ffree: 0,
+                flags: f,
+            },
             _ => FsStat {
                 magic: TMPFS_MAGIC,
                 blocks: 1 << 20,

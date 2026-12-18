@@ -66,7 +66,8 @@ of at least 1 (`EINVAL` otherwise), and a checkpoint keeps it.
 `mount(2)` ([`syscall/mount.rs`](../../crates/linux-personality/src/syscall/mount.rs)) mounts
 `tmpfs`, `proc`, `sysfs`, `devpts` and `cgroup2` ([cgroup.md](cgroup.md#in-the-personality)) on a
 directory, and with their features `selinuxfs` ([selinux.md](selinux.md#selinuxfs)), `binder`
-([binder.md](binder.md)) and `ext4` ([ext4](#ext4)), with `CAP_SYS_ADMIN`. The target is looked up
+([binder.md](binder.md)), `ext4` ([ext4](#ext4)) and `erofs` ([EROFS](#erofs)), with
+`CAP_SYS_ADMIN`. The target is looked up
 first (its `ENOENT` and the like come before all else), then `EPERM` without the capability, then
 the flags; a new mount with no type is `EINVAL`, one of a type there is none of `ENODEV`; every
 inode belongs to one superblock, whose device number `stat` reports. A tmpfs takes tmpfs(5)'s `size`
@@ -176,6 +177,22 @@ unmounted and closed. Not modelled: writing, the journal (an image that needs re
 and a later write to the loop's file showing in the mount. A checkpoint is refused while it is
 mounted (its loop device is in use). The errors are from general knowledge of Linux 6.12, not
 checked.
+
+### EROFS
+
+With the `erofs` feature (off by default; `cargo xtask build --erofs`), `mount -t erofs` mounts
+the EROFS image on a loop device ([`erofs.rs`](../../crates/linux-personality/src/erofs.rs), read by
+[`wasmshim-linux-erofs`](../../crates/linux-erofs/src/lib.rs), which says what it reads and
+refuses: plain, inline and LZ4-compressed data among them). It is ext4's mount in all but these:
+the options taken are `user_xattr`, `acl` and their negations, `dax`, `dax=`, `directio` and
+`cache_strategy=` (`device=` and `fsid=`, which name other devices or a cache, are `EINVAL`);
+a mount without `MS_RDONLY` is made read-only, since EROFS has no way to write; an inode keeps one
+time, given as all three; a file's compressed bytes are decompressed at each `read` and page fault,
+and nothing decompressed is kept between reads; `statfs` gives `EROFS_SUPER_MAGIC_V1`
+(0xE0F5E1E2), the image's size in 4096-byte blocks, and nothing free. The device code both share
+(the source, the device's bytes, the depth of images in images, the budget of the tree) is
+[`loopfs.rs`](../../crates/linux-personality/src/loopfs.rs). The errors are from general knowledge
+of Linux 6.12, not checked.
 
 ### Loop devices
 

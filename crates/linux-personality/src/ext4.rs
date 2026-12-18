@@ -11,26 +11,14 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use wasmshim_linux_abi::Errno;
-use wasmshim_linux_abi::consts::{at, mode};
 use wasmshim_linux_abi::structs::Timespec;
 use wasmshim_linux_ext4 as ext4;
 
-use crate::kernel::{Kernel, Tid};
+use crate::kernel::Kernel;
+use crate::loopfs::{Budget, Window};
 use crate::vfs::disk::{Disk, DiskFiles, DiskInode, DiskNode};
-use crate::vfs::mounts::{FsKind, SbId, SbOpts, flags};
-use crate::vfs::{Device, FileContents, Ino, encode_dev};
-
-/// How many file systems may be mounted one within another's file (an image on an image):
-/// past it, `ELOOP`. Ours; Linux stacks loop devices without a bound of this kind.
-const MAX_DEPTH: u32 = 8;
-
-/// A loop device's bytes as they were when it was mounted.
-struct Window {
-    data: FileContents,
-    /// Where the device starts in its file.
-    base: u64,
-    size: u64,
-}
+use crate::vfs::mounts::{FsKind, SbId, SbOpts};
+use crate::vfs::{Ino, encode_dev};
 
 impl ext4::Source for Window {
     fn size(&self) -> u64 {
@@ -38,10 +26,7 @@ impl ext4::Source for Window {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> bool {
-        let Some(end) = offset.checked_add(buf.len() as u64) else {
-            return false;
-        };
-        end <= self.size && self.data.read_at(self.base + offset, buf) == Ok(buf.len())
+        self.read(offset, buf)
     }
 }
 
@@ -97,44 +82,11 @@ pub(crate) fn takes_option(key: &[u8], value: Option<&[u8]>) -> bool {
 }
 
 impl Kernel {
-    /// The loop device a mount's `source` names: a block device node (`ENOTBLK` otherwise),
-    /// not on a `nodev` mount (`EACCES`), of a loop device (`ENXIO` otherwise).
-    pub(crate) fn ext4_source(&mut self, tid: Tid, source: &[u8]) -> Result<u32, Errno> {
-        if source.is_empty() {
-            return Err(Errno::ENOENT);
-        }
-        let place = self.find_at(tid, at::AT_FDCWD as u64, source, true)?;
-        let loc = self.loc_of(&place).ok_or(Errno::ENOTBLK)?;
-        let inode = self.vfs.inode(loc.ino);
-        if inode.mode & mode::S_IFMT != mode::S_IFBLK {
-            return Err(Errno::ENOTBLK);
-        }
-        let rdev = inode.rdev;
-        if self.vfs.mounts.has_flag(loc.mnt, flags::NODEV) {
-            return Err(Errno::EACCES);
-        }
-        match self.block_device(rdev) {
-            Some(Device::Loop(n)) => Ok(n),
-            _ => Err(Errno::ENXIO),
-        }
-    }
-
     /// A new superblock of the ext4 on `loop<n>`, its tree made: the superblock and its root.
-    /// The device counts it as open until it is freed ([`Kernel::ext4_freed`]).
+    /// The device counts it as open until it is freed ([`Kernel::loop_freed`]).
     pub(crate) fn ext4_mount(&mut self, n: u32, now: Timespec) -> Result<(SbId, Ino), Errno> {
-        // An unbound device has no bytes: no file system is found on it.
-        let (file, base, size) = self.loop_window(n).ok_or(Errno::EINVAL)?;
-        let data = self.vfs.file_contents(file)?;
-        // Each disk the device's file is on is one more call deep on every read (and on the
-        // last drop): a bound of ours, not Linux's.
-        let depth = match &data {
-            FileContents::Disk { disk, .. } => disk.depth().saturating_add(1),
-            _ => 1,
-        };
-        if depth > MAX_DEPTH {
-            return Err(Errno::ELOOP);
-        }
-        let fs = ext4::Ext4::open(Window { data, base, size }).map_err(errno)?;
+        let (window, depth) = self.loop_bytes(n)?;
+        let fs = ext4::Ext4::open(window).map_err(errno)?;
         let u = fs.usage();
         let opts = SbOpts::Ext4 {
             device: n,
@@ -156,13 +108,6 @@ impl Kernel {
         }
         self.loop_used(n);
         Ok((sb, root))
-    }
-
-    /// The device of superblock `sb`, if it is an ext4's, is no longer open by it.
-    pub(crate) fn ext4_freed(&mut self, opts: &SbOpts) {
-        if let SbOpts::Ext4 { device, .. } = *opts {
-            self.loop_unused(device);
-        }
     }
 
     /// Makes the tree of `fs` under `root`. Each directory is read once (a directory reached
@@ -239,16 +184,5 @@ impl Kernel {
             xattrs: xattrs.into_iter().collect(),
             node,
         })
-    }
-}
-
-/// What a mount may still keep of its tree, in bytes.
-struct Budget(u64);
-
-impl Budget {
-    /// Takes `n` bytes: `EINVAL` if fewer are left (ours: Linux keeps no such bound).
-    fn take(&mut self, n: u64) -> Result<(), Errno> {
-        self.0 = self.0.checked_sub(n).ok_or(Errno::EINVAL)?;
-        Ok(())
     }
 }

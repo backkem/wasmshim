@@ -13,8 +13,8 @@
 //! inode.
 
 pub(crate) mod ckpt;
-// Its makers are the file systems of features (`ext4`).
-#[cfg_attr(not(feature = "ext4"), allow(dead_code))]
+// Its makers are the file systems of features (`ext4`, `erofs`).
+#[cfg_attr(not(any(feature = "ext4", feature = "erofs")), allow(dead_code))]
 pub(crate) mod disk;
 pub mod index;
 pub mod mounts;

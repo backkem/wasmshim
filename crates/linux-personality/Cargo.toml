@@ -23,6 +23,7 @@ wasmshim-linux-binder = { workspace = true, optional = true }
 wasmshim-linux-selinux = { workspace = true, optional = true }
 wasmshim-linux-drm = { workspace = true, optional = true }
 wasmshim-linux-ext4 = { workspace = true, optional = true }
+wasmshim-linux-erofs = { workspace = true, optional = true }
 wasmshim-linux-bpf = { workspace = true, optional = true }
 
 [features]
@@ -30,6 +31,10 @@ wasmshim-linux-bpf = { workspace = true, optional = true }
 # default (it adds about 170 KiB to the node); with it off `ext4` is an unknown file system type
 # (`ENODEV`) and its code is compiled out.
 ext4 = ["dep:wasmshim-linux-ext4"]
+# EROFS from a loop device (`mount -t erofs`), through `wasmshim-linux-erofs`: plain, inline and
+# lz4-compressed files. Off by default; with it off `erofs` is an unknown file system type
+# (`ENODEV`) and its code is compiled out.
+erofs = ["dep:wasmshim-linux-erofs"]
 # Linux's binder driver (drivers/android) and binderfs: `mount -t binder`, its devices and
 # their ioctls. Off by default; with it off its code is compiled out and the personality
 # behaves as before (panic locations and debug information carry moved line numbers).

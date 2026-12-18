@@ -84,6 +84,8 @@ pub enum FsKind {
     Ext4,
     /// `bpf`: pins of bpf(2) objects, an instance of its own for each mount (the `bpf` feature).
     Bpf,
+    /// `erofs`, read-only, from a loop device (the `erofs` feature).
+    Erofs,
 }
 
 impl FsKind {
@@ -96,9 +98,13 @@ impl FsKind {
             // A key of its own: sysfs's `fs/selinux` is an empty directory, mounted on or not.
             Self::Selinuxfs => Some(b"/selinuxfs"),
             Self::Cgroup2 => Some(crate::cgroupfs::ROOT_KEY),
-            Self::Rootfs | Self::Tmpfs | Self::Devpts | Self::Binderfs | Self::Ext4 | Self::Bpf => {
-                None
-            }
+            Self::Rootfs
+            | Self::Tmpfs
+            | Self::Devpts
+            | Self::Binderfs
+            | Self::Ext4
+            | Self::Bpf
+            | Self::Erofs => None,
         }
     }
 
@@ -115,6 +121,7 @@ impl FsKind {
             Self::Cgroup2 => "cgroup2",
             Self::Ext4 => "ext4",
             Self::Bpf => "bpf",
+            Self::Erofs => "erofs",
         }
     }
 
@@ -134,6 +141,8 @@ impl FsKind {
             b"ext4" => Self::Ext4,
             #[cfg(feature = "bpf")]
             b"bpf" => Self::Bpf,
+            #[cfg(feature = "erofs")]
+            b"erofs" => Self::Erofs,
             _ => return None,
         })
     }
@@ -150,6 +159,7 @@ impl FsKind {
             Self::Cgroup2 => 7,
             Self::Ext4 => 8,
             Self::Bpf => 9,
+            Self::Erofs => 10,
         }
     }
 
@@ -165,6 +175,7 @@ impl FsKind {
             7 => Self::Cgroup2,
             8 => Self::Ext4,
             9 => Self::Bpf,
+            10 => Self::Erofs,
             _ => return None,
         })
     }
@@ -273,6 +284,14 @@ pub enum SbOpts {
         free_blocks: u64,
         inodes: u32,
         free_inodes: u32,
+    },
+    /// erofs: the loop device it was mounted from, and what its superblock says of its size
+    /// (nothing of it is free).
+    Erofs {
+        device: u32,
+        block_size: u32,
+        blocks: u64,
+        inodes: u64,
     },
 }
 
@@ -939,6 +958,8 @@ impl SbOpts {
             }
             // Never saved: a checkpoint is refused while its loop device is in use.
             Self::Ext4 { .. } => 5u8.save(w),
+            // Never saved either, for the same reason.
+            Self::Erofs { .. } => 7u8.save(w),
         }
     }
 
@@ -969,6 +990,7 @@ impl SbOpts {
                 mode: Ckpt::load(r)?,
             },
             5 => return Err(CkptError::new("an ext4 superblock")),
+            7 => return Err(CkptError::new("an erofs superblock")),
             _ => return Err(CkptError::new("bad superblock options")),
         })
     }
@@ -1276,7 +1298,7 @@ fn type_opts(out: &mut Vec<u8>, opts: &SbOpts) {
         }
         SbOpts::Bpf { mode } if mode != 0o777 => format!(",mode={mode:o}"),
         SbOpts::Bpf { .. } => String::new(),
-        SbOpts::Ext4 { .. } => String::new(),
+        SbOpts::Ext4 { .. } | SbOpts::Erofs { .. } => String::new(),
     };
     out.extend_from_slice(s.as_bytes());
 }

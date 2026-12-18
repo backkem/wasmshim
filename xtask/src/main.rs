@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm] [--ext4]
-//!                   [--bpf] [--netfilter]]
+//!                   [--bpf] [--netfilter] [--erofs]]
 //!                              build the plain node (components/linux-node, wasm32-wasip2,
 //!                              release) and `wasm-tools validate` it; --jit the node with the
 //!                              run-time tier (feature `jit`) into target/jit/ and prints what
@@ -14,10 +14,10 @@
 //!                              `selinux`), --drm with a DRM/KMS display (feature `drm`), --ext4
 //!                              with ext4 from loop devices (feature `ext4`), --bpf with bpf(2)
 //!                              (feature `bpf`), --netfilter with nfnetlink_log's
-//!                              configuration (feature `netfilter`), in any combination and
-//!                              order, into target/<profiler-binder-selinux-drm-ext4-bpf-
-//!                              netfilter>/, the
-//!                              names in that order
+//!                              configuration (feature `netfilter`), --erofs with EROFS from
+//!                              loop devices (feature `erofs`), in any combination and order,
+//!                              into target/<profiler-binder-selinux-drm-ext4-bpf-netfilter-
+//!                              erofs>/, the names in that order
 //!                              (target/binder/, target/profiler-selinux/, ...)
 //! cargo xtask image <recipe>   fetch, verify and assemble images/<recipe>.tar from
 //!                              images/<recipe>.toml into target/images/ (downloads cached in
@@ -177,14 +177,14 @@ fn build_node_with(root: &Path, aot: Option<&Path>, features: &[&str]) -> Result
 
 /// The usage of `cargo xtask build`.
 const BUILD_USAGE: &str = "usage: cargo xtask build [--jit | --jit-model | [--profiler] \
-     [--binder] [--selinux] [--drm] [--ext4] [--bpf] [--netfilter]]";
+     [--binder] [--selinux] [--drm] [--ext4] [--bpf] [--netfilter] [--erofs]]";
 
-/// The flavour of node `--profiler`, `--binder`, `--selinux`, `--drm`, `--ext4`, `--bpf` and
-/// `--netfilter` ask for, each at most once and in any order: its directory under `target/`
+/// The flavour of node `--profiler`, `--binder`, `--selinux`, `--drm`, `--ext4`, `--bpf`,
+/// `--netfilter` and `--erofs` ask for, each at most once and in any order: its directory under `target/`
 /// (the names in that order, joined by `-`) and its features. `None` for anything else, or for
 /// none of them.
 fn node_flavour(flags: &[String]) -> Option<(String, Vec<&'static str>)> {
-    const FLAVOURS: [(&str, &str); 7] = [
+    const FLAVOURS: [(&str, &str); 8] = [
         ("profiler", "profile-out"),
         ("binder", "binder"),
         ("selinux", "selinux"),
@@ -192,8 +192,9 @@ fn node_flavour(flags: &[String]) -> Option<(String, Vec<&'static str>)> {
         ("ext4", "ext4"),
         ("bpf", "bpf"),
         ("netfilter", "netfilter"),
+        ("erofs", "erofs"),
     ];
-    let mut given = [false; 7];
+    let mut given = [false; 8];
     for f in flags {
         let i = FLAVOURS
             .iter()
@@ -383,7 +384,7 @@ fn main() -> ExitCode {
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
             "usage: cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm] \
-             [--ext4] [--bpf] [--netfilter]] | \
+             [--ext4] [--bpf] [--netfilter] [--erofs]] | \
              cargo xtask image <recipe> | \
              cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] [--binder] \
              [--selinux] [--ext4] | \

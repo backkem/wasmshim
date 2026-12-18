@@ -33,6 +33,8 @@ pub mod debug;
 pub mod devices;
 #[cfg(feature = "drm")]
 mod drm;
+#[cfg(feature = "erofs")]
+mod erofs;
 mod exec;
 #[cfg(feature = "ext4")]
 mod ext4;
@@ -42,6 +44,8 @@ mod ipc;
 mod kernel;
 mod kmsg;
 mod locks;
+#[cfg(any(feature = "ext4", feature = "erofs"))]
+mod loopfs;
 mod mm;
 mod mntns;
 pub mod net;

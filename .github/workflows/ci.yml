@@ -39,7 +39,7 @@ jobs:
         run: cargo xtask check-deps
       - name: Build and validate the node
         run: cargo xtask build
-      # binder, SELinux, the DRM display, ext4, bpf(2) and nfnetlink_log are off by default, so nothing above
+      # binder, SELinux, the DRM display, ext4, bpf(2), nfnetlink_log and EROFS are off by default, so nothing above
       # compiles or tests them. One pass with all of them on tests each and how they meet; a
       # fault of one combination alone is looked for before a merge, not here.
       - name: The personality and the node with every optional part
@@ -48,15 +48,15 @@ jobs:
           cargo clippy -p wasmshim-linux-node --features "$PARTS" --all-targets -- -D warnings
           cargo test -p wasmshim-linux --features "$PARTS"
           cargo test -p wasmshim-linux-node --features "$PARTS" --lib
-          cargo xtask build --binder --selinux --drm --ext4 --bpf --netfilter
+          cargo xtask build --binder --selinux --drm --ext4 --bpf --netfilter --erofs
         shell: bash
         env:
-          PARTS: binder,selinux,drm,ext4,bpf,netfilter
+          PARTS: binder,selinux,drm,ext4,bpf,netfilter,erofs
       # Each alone must still compile. Seconds each, and the same on every system.
       - name: Each optional part alone compiles
         if: matrix.os == 'ubuntu-latest'
         run: |
-          for part in binder selinux drm ext4 bpf netfilter; do
+          for part in binder selinux drm ext4 bpf netfilter erofs; do
             cargo clippy -p wasmshim-linux --features "$part" --all-targets -- -D warnings
           done
         shell: bash

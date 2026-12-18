@@ -73,6 +73,9 @@ drm = ["wasmshim-linux/drm", "dep:wasip2"]
 # ext4 read-only from a loop device in the personality (`wasmshim-linux`'s `ext4`): `mount -t ext4`.
 # `cargo xtask build --ext4`, with the others in any combination.
 ext4 = ["wasmshim-linux/ext4"]
+# EROFS from a loop device in the personality (`wasmshim-linux`'s `erofs`): `mount -t erofs`.
+# `cargo xtask build --erofs`, with the others in any combination.
+erofs = ["wasmshim-linux/erofs"]
 # bpf(2) and the bpf file system in the personality (`wasmshim-linux`'s `bpf`): maps, BTF and
 # programs loaded and pinned, and cgroup programs run at their socket hooks. `cargo xtask build --bpf`, with the others in any
 # combination.

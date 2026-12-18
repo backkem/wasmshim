@@ -275,9 +275,9 @@ impl Kernel {
             .collect();
         for m in idle {
             if let Some(sb) = self.vfs.mounts.forget(m) {
-                #[cfg(feature = "ext4")]
+                #[cfg(any(feature = "ext4", feature = "erofs"))]
                 if let Some(opts) = self.vfs.mounts.sbs.get(&sb).map(|s| s.opts.clone()) {
-                    self.ext4_freed(&opts);
+                    self.loop_freed(&opts);
                 }
                 self.vfs.free_superblock(sb);
             }
@@ -405,7 +405,7 @@ impl Kernel {
         let ro = flags & MS_RDONLY != 0;
         #[cfg(feature = "ext4")]
         if kind == FsKind::Ext4 {
-            let n = self.ext4_source(tid, &source)?;
+            let n = self.loop_source(tid, &source)?;
             if !options(&data).all(|(k, v)| crate::ext4::takes_option(k, v)) {
                 return Err(Errno::EINVAL);
             }
@@ -415,6 +415,19 @@ impl Kernel {
             }
             let made = self.ext4_mount(n, now)?;
             let mnt = self.attach_new(at, made, mount_flags(flags), &source);
+            self.propagate_tree(&[mnt], plan);
+            return Ok(0);
+        }
+        #[cfg(feature = "erofs")]
+        if kind == FsKind::Erofs {
+            let n = self.loop_source(tid, &source)?;
+            if !options(&data).all(|(k, v)| crate::erofs::takes_option(k, v)) {
+                return Err(Errno::EINVAL);
+            }
+            // EROFS has no way to write: a mount that does not say read-only is made one
+            // (general knowledge of Linux's erofs, not checked).
+            let made = self.erofs_mount(n, now)?;
+            let mnt = self.attach_new(at, made, mount_flags(flags | MS_RDONLY), &source);
             self.propagate_tree(&[mnt], plan);
             return Ok(0);
         }

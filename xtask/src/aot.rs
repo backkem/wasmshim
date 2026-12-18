@@ -39,8 +39,9 @@ use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entri
 
 /// The usage of `cargo xtask aot`.
 pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] [--selinux] \
-     [--ext4] [--drm] [--bpf] [--netfilter] [--profiler] | cargo xtask aot <recipe> --profile FILE... [--max-pages N] \
-     [--out DIR] [--binder] [--selinux] [--ext4] [--drm] [--bpf] [--netfilter] [--profiler]";
+     [--ext4] [--drm] [--bpf] [--netfilter] [--erofs] [--profiler] | cargo xtask aot <recipe> --profile FILE... \
+     [--max-pages N] [--out DIR] [--binder] [--selinux] [--ext4] [--drm] [--bpf] [--netfilter] [--erofs] \
+     [--profiler]";
 
 /// Where the pages to translate come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +89,7 @@ impl Request {
                 "--drm" => features.push("drm".to_owned()),
                 "--bpf" => features.push("bpf".to_owned()),
                 "--netfilter" => features.push("netfilter".to_owned()),
+                "--erofs" => features.push("erofs".to_owned()),
                 // A node that also records what it still interprets (`--profile-out PATH` on the
                 // two-tier engine), as `cargo xtask build --profiler`'s.
                 "--profiler" => features.push("profile-out".to_owned()),
