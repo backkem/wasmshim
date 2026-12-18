@@ -1,0 +1,130 @@
+//! What `/proc/<n>` is for a number that is not a live process's: a thread's own id (its view
+//! of its process, though the listing shows processes only), and a zombie (until it is waited
+//! for). Each answer is what a reference arm64 machine (Linux 6.12) gave.
+
+mod support;
+
+use support::*;
+use wasmshim_linux_abi::consts::open::*;
+
+/// The whole of file `path`, or the error opening it.
+fn text(g: &mut Guest, path: &str) -> Result<String, i64> {
+    let fd = g.open(path, O_RDONLY);
+    if fd < 0 {
+        return Err(fd);
+    }
+    let bytes = g.read_vec(fd, 8192);
+    g.close(fd);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The names in directory `path`, or the error opening it.
+fn names(g: &mut Guest, path: &str) -> Result<Vec<String>, i64> {
+    let fd = g.open(path, O_RDONLY | O_DIRECTORY);
+    if fd < 0 {
+        return Err(fd);
+    }
+    let mut v: Vec<String> = g
+        .list_dir(fd)
+        .into_iter()
+        .map(|(n, _)| n)
+        .filter(|n| n != "." && n != "..")
+        .collect();
+    g.close(fd);
+    v.sort();
+    Ok(v)
+}
+
+fn field(status: &str, key: &str) -> String {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Field `n` of a stat line (3 onwards: past the name's parentheses).
+fn stat_field(stat: &str, n: usize) -> String {
+    if n == 1 {
+        return stat.split(' ').next().unwrap_or("").into();
+    }
+    let rest = &stat[stat.rfind(')').map_or(0, |i| i + 2)..];
+    rest.split(' ').nth(n - 3).unwrap_or("").into()
+}
+
+/// `/proc/<tid>` of a thread that is not its process's first: its own `stat` and `status`, the
+/// process's `fd` and `task`, absent from the listing; as a crash reporter reads a crashing
+/// thread's process by the thread's id.
+#[test]
+fn a_threads_id_names_its_view_of_its_process() {
+    run(|g| {
+        let tgid = g.syscall(Sysno::getpid, &[]);
+        let tid = g.spawn_thread(|t| {
+            t.nanosleep(10_000_000_000);
+        });
+        assert!(g.nanosleep(1_000_000) >= 0);
+        let p = format!("/proc/{tid}");
+        let (r, st) = g.stat(&p);
+        assert_eq!(r, 0);
+        assert_eq!(st.mode & 0o170000, 0o040000);
+        let status = text(g, &format!("{p}/status")).unwrap();
+        assert_eq!(field(&status, "Tgid:"), tgid.to_string());
+        assert_eq!(field(&status, "Pid:"), tid.to_string());
+        let stat = text(g, &format!("{p}/stat")).unwrap();
+        assert_eq!(stat_field(&stat, 1), tid.to_string());
+        assert_eq!(names(g, &format!("{p}/fd")), names(g, "/proc/self/fd"));
+        let task = names(g, &format!("{p}/task")).unwrap();
+        assert!(
+            task.contains(&tgid.to_string()) && task.contains(&tid.to_string()),
+            "{task:?}"
+        );
+        let all = names(g, "/proc").unwrap();
+        assert!(all.contains(&tgid.to_string()));
+        assert!(!all.contains(&tid.to_string()));
+        assert!(g.stat(&format!("/proc/self/task/{tid}")).0 == 0);
+        // A number that is no thread is none of these.
+        assert!(g.stat("/proc/999999").0 < 0);
+    });
+}
+
+/// A child that exited and was not waited for keeps `/proc/<pid>`: in the listing, `stat` and
+/// `status` in state `Z` with its parent and name, empty `cmdline`, `maps` and `fd`, `task`
+/// holding itself, no `exe` or `cwd`; gone once it is waited for.
+#[test]
+fn a_zombie_keeps_its_directory_until_it_is_waited_for() {
+    run(|g| {
+        let me = g.syscall(Sysno::getpid, &[]);
+        let pid = g.fork(|c| {
+            c.exit(9);
+        });
+        assert!(pid > 0);
+        assert!(g.nanosleep(1_000_000) >= 0);
+        let z = format!("/proc/{pid}");
+        assert_eq!(g.stat(&z).0, 0);
+        assert!(names(g, "/proc").unwrap().contains(&pid.to_string()));
+        let stat = text(g, &format!("{z}/stat")).unwrap();
+        assert_eq!(stat_field(&stat, 3), "Z");
+        assert_eq!(stat_field(&stat, 4), me.to_string());
+        let comm = text(g, &format!("{z}/comm")).unwrap();
+        assert!(stat.contains(&format!("({})", comm.trim())), "{stat}");
+        let status = text(g, &format!("{z}/status")).unwrap();
+        assert_eq!(field(&status, "State:"), "Z (zombie)");
+        assert_eq!(field(&status, "PPid:"), me.to_string());
+        assert_eq!(field(&status, "Threads:"), "1");
+        assert!(!status.contains("VmRSS"));
+        assert_eq!(text(g, &format!("{z}/cmdline")).unwrap(), "");
+        assert_eq!(text(g, &format!("{z}/maps")).unwrap(), "");
+        assert_eq!(names(g, &format!("{z}/fd")).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            names(g, &format!("{z}/task")).unwrap(),
+            vec![pid.to_string()]
+        );
+        let tstat = text(g, &format!("{z}/task/{pid}/stat")).unwrap();
+        assert_eq!(stat_field(&tstat, 3), "Z");
+        assert!(g.readlink(&format!("{z}/exe")).0 < 0);
+        assert!(g.readlink(&format!("{z}/cwd")).0 < 0);
+        let (r, status) = g.wait4(pid, 0);
+        assert_eq!((r, (status >> 8) & 0xff), (pid, 9));
+        assert!(g.stat(&z).0 < 0);
+    });
+}

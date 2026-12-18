@@ -656,6 +656,13 @@ made at the open as well, which finds whether it is one; a description opened an
 it twice. A process that has gone (reaped) reads `ESRCH` from every file of its directory but
 `mounts` and `mountinfo` (the table its last read made: Linux holds the namespace from the open
 and shows it as it is), `auxv` (its bytes) and `environ` (nothing), as Linux 6.12 was seen to.
+A process that exited and was not waited for (a zombie) keeps its directory and its place in the
+listing until it is: `stat` and `status` in state `Z` with its parent, session, ids and name, `comm`,
+an empty `cmdline`, `environ`, `auxv`, `maps` and `fd`, and `task` holding itself; its links are
+`ENOENT` ([known-issues.md](../known-issues.md) for what is left out). A thread's own id that is
+not its process's first is not listed but resolves, as on Linux: `/proc/<tid>` is
+`/proc/<pid>/task/<tid>`, its `task` the process's (a crash reporter reads a crashing thread's
+process by the thread's id). Both as a reference arm64 machine (Linux 6.12) answered a probe.
 A process's directory, `task`, `task/<tid>` and its other directories of mode 0555 belong to its
 effective user and group; every other entry of it belongs to them while the process is dumpable
 (`PR_GET_DUMPABLE`) and to root while it is not, as `stat` shows at once after a change (`ps`

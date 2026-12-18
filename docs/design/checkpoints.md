@@ -175,6 +175,7 @@ machine has entered (the clock the memory tick and the code caches' trim go by) 
 uevents' sequence number; each address space's frames and page-table leaves (above); and after
 a pressure file's trigger the window it last reported, so a restored trigger does not report
 it again.
+Version 30 saves a zombie's session, ids and name, which its `/proc/<pid>` shows.
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 

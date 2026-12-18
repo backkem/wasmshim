@@ -349,6 +349,7 @@ impl Kernel {
         );
         let leader = p.sid == pid;
         let mnt_ns = p.mnt_ns;
+        let (sid, comm, creds) = (p.sid, p.comm.clone(), p.creds.clone());
         drop(p);
         self.sem_exit(pid, semundo);
         if let Some(id) = gone_table.filter(|&id| id != 0) {
@@ -410,7 +411,9 @@ impl Kernel {
                 Zombie {
                     ppid,
                     pgid,
-                    uid,
+                    sid,
+                    creds,
+                    comm,
                     status,
                 },
             );
@@ -606,10 +609,10 @@ impl Kernel {
             }
             return Ok(Some(0));
         };
-        let z = self.zombies[&c];
-        let (code, status) = z.status.child_code();
+        let (zstatus, zuid) = (self.zombies[&c].status, self.zombies[&c].creds.ruid);
+        let (code, status) = zstatus.child_code();
         if infop != 0 {
-            let info = crate::siginfo::SigInfo::child(c, z.uid, code, status);
+            let info = crate::siginfo::SigInfo::child(c, zuid, code, status);
             write_bytes(mm.borrow_mut().mem.as_mut(), infop, &info.raw)?;
         }
         if rusage != 0 {

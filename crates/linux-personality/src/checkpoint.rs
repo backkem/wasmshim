@@ -92,8 +92,9 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// file's bytes, not zeros (its pages that equal them are not stored). 28: a page cache made
 /// from a file of a mounted disk keeps only its pages that differ from the file, as one made
 /// from the image does; its origin names the disk by its loop device. 29: input typed at virtual
-/// times (what is to come, and what is typed and not read). One version for every build.
-pub const SNAPSHOT_VERSION: u64 = 29;
+/// times (what is to come, and what is typed and not read). 30: a zombie's session, ids and name
+/// (what `/proc/<pid>` shows of it). One version for every build.
+pub const SNAPSHOT_VERSION: u64 = 30;
 
 /// The features this build of the personality has, in a fixed order: what a checkpoint's
 /// embedder binds it to, beside [`SNAPSHOT_VERSION`] (a body names only the features it holds).
@@ -281,14 +282,18 @@ impl Ckpt for Zombie {
     fn save(&self, w: &mut Writer) {
         self.ppid.save(w);
         self.pgid.save(w);
-        self.uid.save(w);
+        self.sid.save(w);
+        self.creds.save(w);
+        self.comm.save(w);
         self.status.save(w);
     }
     fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
         Ok(Self {
             ppid: Ckpt::load(r)?,
             pgid: Ckpt::load(r)?,
-            uid: Ckpt::load(r)?,
+            sid: Ckpt::load(r)?,
+            creds: Ckpt::load(r)?,
+            comm: Ckpt::load(r)?,
             status: Ckpt::load(r)?,
         })
     }

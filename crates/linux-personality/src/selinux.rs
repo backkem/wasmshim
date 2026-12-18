@@ -395,6 +395,7 @@ impl Kernel {
                     .and_then(|s| s.parse::<Pid>().ok()),
                 None => None,
             };
+            let pid = pid.map(|p| self.thread_dir(p).unwrap_or(p));
             if let Some(pid) = pid.filter(|p| self.procs.contains_key(p)) {
                 return self.sel_task(pid).sid;
             }

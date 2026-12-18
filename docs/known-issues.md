@@ -86,9 +86,10 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   owner and mode: here every process reads every other's. The owners and modes are Linux's and
   reported ([personality.md](design/personality.md#proc-and-sys)); like every file's they are not
   enforced, but for a write to `oom_score_adj` and `comm`. So is proc's `hidepid`: recorded and shown in `mountinfo`, it hides nothing.
-- **A zombie has no `/proc/<pid>`:** a process that exited and was not waited for is `ENOENT`
-  there and not listed, where Linux keeps its directory (its effective user's, the entries in it
-  root's) until it is reaped.
+- **A zombie's `/proc/<pid>` is a reduced one:** `stat`, `status`, `comm`, empty `cmdline`,
+  `environ`, `auxv`, `maps` and `fd`, and `task`, as Linux shows them; Linux's other entries of a
+  zombie's directory are missing, and the directory and its entries are root's rather than its
+  effective user's.
 - **Credentials are per process, not per thread:** a thread's `setresuid` through the raw system
   call (C libraries change every thread anyway) changes the whole process here, and
   `/proc/<pid>/task/<tid>` is the process's user's; on Linux it is that thread's alone, its

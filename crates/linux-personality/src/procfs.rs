@@ -477,6 +477,7 @@ impl Kernel {
     /// `ESRCH`. Linux sets the same value on every process sharing the address space (a child
     /// of `vfork` before its `execve`); here only the process the file names takes it.
     fn oom_score_adj_write(&mut self, tid: Tid, pid: Pid, data: &[u8]) -> Result<(), Errno> {
+        let pid = self.thread_dir(pid).unwrap_or(pid);
         let n = i32::try_from(written_int(data)?).map_err(|_| Errno::EINVAL)?;
         if !OOM_SCORE_ADJ.contains(&n) {
             return Err(Errno::EINVAL);
@@ -507,6 +508,42 @@ impl Kernel {
         }
         self.set_thread_name(of, &data[..data.len().min(15)]);
         Ok(())
+    }
+
+    /// The process whose thread `n` is, when `n` names a live thread that is not its process's
+    /// first: `/proc/<n>` is then that thread's view of its process (`/proc/<pid>/task/<n>`,
+    /// but its `task` the process's), as Linux resolves any thread's id there though its listing
+    /// shows processes only (Linux 6.12 seen).
+    pub(crate) fn thread_dir(&self, n: Tid) -> Option<Pid> {
+        if self.procs.contains_key(&n) {
+            return None;
+        }
+        let pid = self.core.tasks.get(&n)?.pid;
+        self.procs.get(&pid)?.threads.contains(&n).then_some(pid)
+    }
+
+    /// `key` with `/proc/<n>/` of a thread that is not its process's first
+    /// ([`Kernel::thread_dir`]) written as `/proc/<pid>/task/<n>/`, and its `task` as the
+    /// process's.
+    fn thread_key(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let parts: Vec<&[u8]> = components(key).collect();
+        let [proc, n, rest @ ..] = parts.as_slice() else {
+            return None;
+        };
+        if *proc != b"proc" {
+            return None;
+        }
+        let n: Tid = decimal(n)?;
+        let pid = self.thread_dir(n)?;
+        let mut out = format!("/proc/{pid}").into_bytes();
+        if rest.first() != Some(&&b"task"[..]) {
+            out.extend_from_slice(format!("/task/{n}").as_bytes());
+        }
+        for r in rest {
+            out.push(b'/');
+            out.extend_from_slice(r);
+        }
+        Some(out)
     }
 
     /// The owner of process `pid`'s files under `/proc/<pid>` (but its directories of mode
@@ -638,6 +675,9 @@ impl Kernel {
     /// dumpable, to root while it is not. A descriptor's link has its file's access: 0500 read,
     /// 0300 write, 0700 both, none for `O_PATH`. Measured on Linux 6.18.
     pub(crate) fn pid_stat(&self, key: &[u8], st: Stat) -> Stat {
+        if let Some(k) = self.thread_key(key) {
+            return self.pid_stat(&k, st);
+        }
         let parts: Vec<&[u8]> = components(key).collect();
         let [proc, pid, rest @ ..] = parts.as_slice() else {
             return st;
@@ -977,6 +1017,9 @@ impl Kernel {
     /// one reached. `Some(Err(ENOENT))` when its process or descriptor does not exist, `ENOTDIR`
     /// when it is not a directory.
     pub(crate) fn magic_link(&self, key: &[u8]) -> Option<Result<MagicLink, Errno>> {
+        if let Some(k) = self.thread_key(key) {
+            return self.magic_link(&k);
+        }
         let parts: Vec<&[u8]> = components(key).collect();
         let [proc, pid, rest @ ..] = parts.as_slice() else {
             return None;
@@ -1117,7 +1160,14 @@ impl Kernel {
                 if cfg!(feature = "evdev") {
                     entries.push((b"bus".to_vec(), dtype::DT_DIR));
                 }
-                for pid in self.procs.keys() {
+                // Processes and zombies (a zombie keeps its directory until it is waited for).
+                let pids: std::collections::BTreeSet<Pid> = self
+                    .procs
+                    .keys()
+                    .chain(self.zombies.keys())
+                    .copied()
+                    .collect();
+                for pid in pids {
                     entries.push((pid.to_string().into_bytes(), dtype::DT_DIR));
                 }
                 Ok(ProcNode::Dir(entries))
@@ -1276,7 +1326,15 @@ impl Kernel {
             ["sys", "vm", "max_map_count"] => file("65530\n".to_owned()),
             ["sys", "vm", "mmap_rnd_bits"] => file(format!("{}\n", self.sysctl.mmap_rnd_bits)),
             [pid, rest @ ..] => {
-                let pid: Pid = pid.parse().map_err(|_| Errno::ENOENT)?;
+                let n: Pid = pid.parse().map_err(|_| Errno::ENOENT)?;
+                if !self.procs.contains_key(&n) && self.zombies.contains_key(&n) {
+                    return self.proc_zombie(n, rest);
+                }
+                // A thread's own id: its view of its process ([`Kernel::thread_dir`]).
+                let (pid, as_thread) = match self.thread_dir(n) {
+                    Some(pid) => (pid, Some(n)),
+                    None => (n, None),
+                };
                 if !self.procs.contains_key(&pid) {
                     return Err(Errno::ENOENT);
                 }
@@ -1297,7 +1355,7 @@ impl Kernel {
                         }
                         self.proc_pid(pid, Some(tid), more, now_ns)
                     }
-                    _ => self.proc_pid(pid, None, rest, now_ns),
+                    _ => self.proc_pid(pid, as_thread, rest, now_ns),
                 }
             }
         }
@@ -1541,9 +1599,67 @@ impl Kernel {
             _ => Err(Errno::ENOENT),
         }
     }
+
+    /// `/proc/<pid>/...` of a zombie (and `task/<pid>/...`), as Linux 6.12 was seen to show one
+    /// until it is waited for: `stat` and `status` in state `Z`, `comm`, an empty `cmdline`,
+    /// `environ`, `auxv` and `maps`, an empty `fd`, `task` holding itself; its links (`exe`,
+    /// `cwd`, `root`) and the rest of a live process's files are `ENOENT`.
+    pub(crate) fn proc_zombie(&self, pid: Pid, rest: &[&str]) -> Result<ProcNode, Errno> {
+        let z = self.zombies.get(&pid).ok_or(Errno::ENOENT)?;
+        let file = |s: String| Ok(ProcNode::File(s.into_bytes()));
+        let comm = String::from_utf8_lossy(&z.comm).into_owned();
+        match rest {
+            [] => {
+                let mut e: Vec<(Vec<u8>, u8)> = [
+                    "auxv", "cmdline", "comm", "environ", "maps", "stat", "status",
+                ]
+                .iter()
+                .map(|n| (n.as_bytes().to_vec(), dtype::DT_REG))
+                .collect();
+                for n in ["fd", "task"] {
+                    e.push((n.as_bytes().to_vec(), dtype::DT_DIR));
+                }
+                Ok(ProcNode::Dir(e))
+            }
+            ["task"] => Ok(ProcNode::Dir(vec![(
+                pid.to_string().into_bytes(),
+                dtype::DT_DIR,
+            )])),
+            ["task", t, more @ ..] if t.parse::<Pid>() == Ok(pid) => self.proc_zombie(pid, more),
+            ["fd"] => Ok(ProcNode::Dir(Vec::new())),
+            ["cmdline" | "environ" | "auxv" | "maps"] => Ok(ProcNode::File(Vec::new())),
+            ["comm"] => file(format!("{comm}\n")),
+            ["stat"] => {
+                let mut s = format!(
+                    "{pid} ({comm}) Z {} {} {} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 18446744073709551615",
+                    z.ppid, z.pgid, z.sid
+                );
+                // Fields 26 to 52: 0, but the exit code (52) as `waitpid` reports it.
+                for field in 26..=52 {
+                    let value = if field == 52 {
+                        z.status.wait_status()
+                    } else {
+                        0
+                    };
+                    let _ = write!(s, " {value}");
+                }
+                s.push('\n');
+                file(s)
+            }
+            ["status"] => {
+                let c = &z.creds;
+                let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
+                file(format!(
+                    "Name:\t{comm}\nState:\tZ (zombie)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t0\nGroups:\t{groups}\nThreads:\t1\nSigQ:\t0/15000\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\n",
+                    z.ppid, c.ruid, c.euid, c.suid, c.fsuid, c.rgid, c.egid, c.sgid, c.fsgid,
+                ))
+            }
+            _ => Err(Errno::ENOENT),
+        }
+    }
 }
 
-/// `/proc/bootconfig`: each key and its values, `key = "v1", "v2"` (a value with a double quote
+/// `/proc/bootconfig`): each key and its values, `key = "v1", "v2"` (a value with a double quote
 /// in it between single quotes), in the order given.
 fn bootconfig_text(keys: &[(String, Vec<String>)]) -> String {
     let mut out = String::new();

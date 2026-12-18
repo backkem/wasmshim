@@ -373,13 +373,17 @@ pub(crate) struct Process {
     pub dumpable: bool,
 }
 
-/// A process that exited and has not been waited for.
-#[derive(Clone, Copy, Debug)]
+/// A process that exited and has not been waited for: what `wait` reports, and what `/proc/<pid>`
+/// shows of it until then (its name, session and ids, as Linux keeps them).
+#[derive(Clone, Debug)]
 pub(crate) struct Zombie {
     pub ppid: Pid,
     pub pgid: Pid,
-    /// Real uid (`si_uid` of `waitid`).
-    pub uid: u32,
+    pub sid: Pid,
+    /// Its ids; the real uid is `waitid`'s `si_uid`.
+    pub creds: crate::syscall::Creds,
+    /// Its name (`comm`).
+    pub comm: Vec<u8>,
     pub status: ExitStatus,
 }
 
