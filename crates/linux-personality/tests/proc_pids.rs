@@ -231,3 +231,36 @@ fn a_zombie_keeps_its_sets_its_filter_count_and_its_start() {
         assert_eq!(g.wait4(pid, 0).0, pid);
     });
 }
+
+/// A write through `/proc/<tid>` of a thread that is not its process's first reaches that
+/// thread's files: its `comm`, read back under `/proc/<pid>/task/<tid>`, and its process's
+/// `oom_score_adj`, read back under `/proc/<pid>`.
+#[test]
+fn a_write_through_a_threads_own_directory_reaches_it() {
+    run(|g| {
+        let tgid = g.syscall(Sysno::getpid, &[]);
+        let tid = g.spawn_thread(|t| {
+            t.nanosleep(10_000_000_000);
+        });
+        assert!(g.nanosleep(1_000_000) >= 0);
+        let write = |g: &mut Guest, path: &str, data: &[u8]| {
+            let fd = g.open(path, O_WRONLY);
+            assert!(fd >= 0, "{path}: {fd}");
+            let b = g.put(data);
+            let r = g.write(fd, b, data.len() as u64);
+            g.close(fd);
+            r
+        };
+        assert_eq!(write(g, &format!("/proc/{tid}/comm"), b"worker"), 6);
+        assert_eq!(
+            text(g, &format!("/proc/{tgid}/task/{tid}/comm")).unwrap(),
+            "worker\n"
+        );
+        assert_ne!(text(g, &format!("/proc/{tgid}/comm")).unwrap(), "worker\n");
+        assert_eq!(write(g, &format!("/proc/{tid}/oom_score_adj"), b"300\n"), 4);
+        assert_eq!(
+            text(g, &format!("/proc/{tgid}/oom_score_adj")).unwrap(),
+            "300\n"
+        );
+    });
+}
