@@ -587,15 +587,20 @@ impl PagedMemory {
     }
 
     /// Makes page `vpn`'s bytes present: reads a lazy page from its source, allocates a shared
-    /// page in its object. `false` if that failed.
-    fn ensure_filled(&self, vpn: u64) -> bool {
+    /// page in its object (to be written with `write`, else to be read: see
+    /// [`crate::shared_pages`]). `false` if that failed.
+    fn ensure_filled(&self, vpn: u64, write: bool) -> bool {
         match self.slot(vpn) {
             Some(slot) if slot.data.get().is_none() => match slot.backing {
                 Backing::Anon => true,
                 Backing::Source => self.fill(vpn, slot).is_ok(),
-                Backing::Shared => self
-                    .shared_page(vpn)
-                    .is_some_and(|(o, i)| o.materialize(i).is_ok()),
+                Backing::Shared => self.shared_page(vpn).is_some_and(|(o, i)| {
+                    if write {
+                        o.materialize(i).is_ok()
+                    } else {
+                        o.materialize_to_read(i).is_ok()
+                    }
+                }),
             },
             _ => true,
         }
@@ -642,7 +647,7 @@ impl PagedMemory {
             if !self.own_mapped(vpn) {
                 self.materialize(vpn);
             }
-            if !self.ensure_filled(vpn) {
+            if !self.ensure_filled(vpn, access == Access::Write) {
                 break Err(fault(MemFaultKind::Unmapped));
             }
             // Disjoint borrows: the page table and the shared ranges.
@@ -815,7 +820,7 @@ impl PagedMemory {
         if !self.own_mapped(vpn) {
             self.materialize(vpn);
         }
-        if !self.ensure_filled(vpn) {
+        if !self.ensure_filled(vpn, true) {
             return None;
         }
         if self.slot(vpn)?.backing == Backing::Shared {
@@ -1972,6 +1977,27 @@ mod tests {
 
     fn object() -> Rc<SharedPages> {
         Rc::new(SharedPages::new(None))
+    }
+
+    /// Reads of a shared page, an engine's direct read and a fetch among them, count no page of its
+    /// object (the guest's `Shmem` and `Cached`): an interpreter reads through the object, a
+    /// translated load straight from the host, and the guest sees the same figures. A store counts it.
+    #[test]
+    fn reads_of_a_shared_page_count_no_page_of_it() {
+        let obj = object();
+        let mut m = PagedMemory::new();
+        m.map_shared(BASE, 2 * PAGE_SIZE, Perms::RWX, obj.clone(), 0)
+            .unwrap();
+        assert!(m.host_read_page(BASE).is_some());
+        assert_eq!(
+            m.fetch(BASE + PAGE_SIZE - 2).unwrap(),
+            0,
+            "a fetch across both pages"
+        );
+        assert_eq!(m.read_u64(BASE + 8).unwrap(), 0);
+        assert_eq!((obj.resident_pages(), obj.counted_pages()), (2, 0));
+        m.write_u64(BASE + 8, 1).unwrap();
+        assert_eq!((obj.resident_pages(), obj.counted_pages()), (2, 1));
     }
 
     #[test]

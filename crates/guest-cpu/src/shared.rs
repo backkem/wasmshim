@@ -33,11 +33,15 @@ pub(crate) fn shared_code_epoch() -> u64 {
 /// for shared pages, so the next store to such a page asks again (and is recorded).
 static SHARED_WRITES: AtomicU64 = AtomicU64::new(0);
 
-/// Pages held by every memory object together (memory accounting).
+/// Pages held by every memory object together, but those allocated for reading only (memory
+/// accounting).
 static SHARED_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// How many pages every [`SharedPages`] object holds together: page caches of files mapped
-/// shared, shared anonymous memory, memory files and segments.
+/// shared, shared anonymous memory, memory files and segments. A page counts once it is written
+/// (or allocated to be): a page allocated only to be read (an engine's direct reads, a fetch) is
+/// held but not counted, so the count is the same whichever engine ran the guest, and however
+/// it read its memory.
 pub fn shared_pages() -> u64 {
     SHARED_FRAMES.load(Ordering::Relaxed)
 }
@@ -48,6 +52,9 @@ pub fn shared_pages() -> u64 {
 /// [`PageSource`] (a file's page cache starts as the file's bytes and fills page by page).
 pub struct SharedPages {
     frames: RefCell<BTreeMap<u64, Frame>>,
+    /// The frames allocated for reading only ([`SharedPages::host_page`], a fetch): not in
+    /// [`shared_pages`] until they are written.
+    read_only: RefCell<BTreeSet<u64>>,
     source: Option<Rc<dyn PageSource>>,
     /// Source pages at or above this index read as zeros (truncated away).
     source_limit: Cell<u64>,
@@ -72,7 +79,8 @@ impl Default for SharedPages {
 
 impl Drop for SharedPages {
     fn drop(&mut self) {
-        SHARED_FRAMES.fetch_sub(self.frames.get_mut().len() as u64, Ordering::Relaxed);
+        let counted = self.frames.get_mut().len() - self.read_only.get_mut().len();
+        SHARED_FRAMES.fetch_sub(counted as u64, Ordering::Relaxed);
     }
 }
 
@@ -82,6 +90,7 @@ impl SharedPages {
     pub fn new(source: Option<Rc<dyn PageSource>>) -> Self {
         Self {
             frames: RefCell::new(BTreeMap::new()),
+            read_only: RefCell::new(BTreeSet::new()),
             source,
             source_limit: Cell::new(u64::MAX),
             exec: Cell::new(false),
@@ -127,17 +136,40 @@ impl SharedPages {
         }
     }
 
-    /// Allocates page `index` if it is not yet.
+    /// Allocates page `index` if it is not yet, to be written: it counts in [`shared_pages`].
     pub(crate) fn materialize(&self, index: u64) -> Result<(), PageSourceError> {
+        self.allocate(index, true)
+    }
+
+    /// Allocates page `index` if it is not yet, to be read only: it counts in [`shared_pages`]
+    /// once it is written.
+    pub(crate) fn materialize_to_read(&self, index: u64) -> Result<(), PageSourceError> {
+        self.allocate(index, false)
+    }
+
+    fn allocate(&self, index: u64, counted: bool) -> Result<(), PageSourceError> {
         if self.frames.borrow().contains_key(&index) {
+            if counted && self.read_only.borrow_mut().remove(&index) {
+                SHARED_FRAMES.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(());
         }
         let page = self.initial(index)?;
         self.frames
             .borrow_mut()
             .insert(index, Box::new(RefCell::new(page)));
-        SHARED_FRAMES.fetch_add(1, Ordering::Relaxed);
+        if counted {
+            SHARED_FRAMES.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.read_only.borrow_mut().insert(index);
+        }
         Ok(())
+    }
+
+    /// The pages this object counts in [`shared_pages`].
+    #[cfg(test)]
+    pub(crate) fn counted_pages(&self) -> usize {
+        self.frames.borrow().len() - self.read_only.borrow().len()
     }
 
     /// Runs `f` on the contents of page `index` (without allocating it).
@@ -167,9 +199,13 @@ impl SharedPages {
         Ok(f(&mut frame.borrow_mut()))
     }
 
-    /// The host address of page `index` (allocating it), for engines' direct reads.
+    /// The host address of page `index` (allocating it to be read), for engines' direct reads.
     pub(crate) fn host_page(&self, index: u64) -> Result<usize, PageSourceError> {
-        self.materialize(index)?;
+        self.materialize_to_read(index)?;
+        self.frame_address(index)
+    }
+
+    fn frame_address(&self, index: u64) -> Result<usize, PageSourceError> {
         let frames = self.frames.borrow();
         let frame = frames.get(&index).ok_or(PageSourceError)?;
         Ok(frame.as_ptr() as usize)
@@ -178,7 +214,8 @@ impl SharedPages {
     /// The host address of page `index` for an engine's direct writes: while the object tracks
     /// its stores, the page counts as stored to (the engine writes it without telling us).
     pub(crate) fn host_write_page(&self, index: u64) -> Result<usize, PageSourceError> {
-        let host = self.host_page(index)?;
+        self.materialize(index)?;
+        let host = self.frame_address(index)?;
         if self.dirty.borrow().is_some() {
             self.mark(index);
             self.handed.set(true);
@@ -372,6 +409,35 @@ mod tests {
         fn page(&self, _index: u64) -> Result<PageRef, PageSourceError> {
             Ok(Rc::new([1; PAGE]))
         }
+    }
+
+    #[test]
+    fn a_page_allocated_to_be_read_counts_once_written() {
+        let o = SharedPages::new(Some(Rc::new(Ones)));
+        o.host_page(0).unwrap();
+        o.host_page(0).unwrap();
+        assert_eq!(
+            (o.resident_pages(), o.counted_pages()),
+            (1, 0),
+            "held, not counted"
+        );
+        let mut b = [0u8; 2];
+        o.read(0, &mut b).unwrap();
+        assert_eq!(b, [1, 1]);
+        o.write(1, &[5]).unwrap();
+        assert_eq!((o.resident_pages(), o.counted_pages()), (1, 1));
+        o.write(1, &[6]).unwrap();
+        assert_eq!(o.counted_pages(), 1, "counted once");
+        o.host_page(1).unwrap();
+        o.host_write_page(1).unwrap();
+        assert_eq!((o.resident_pages(), o.counted_pages()), (2, 2));
+        o.host_page(2).unwrap();
+        o.write(2 * PAGE as u64, &[1; PAGE]).unwrap();
+        assert_eq!(
+            (o.resident_pages(), o.counted_pages()),
+            (3, 3),
+            "a whole page written"
+        );
     }
 
     #[test]
