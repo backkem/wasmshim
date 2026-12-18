@@ -175,6 +175,12 @@ impl Observer {
         self.syscalls
     }
 
+    /// Sets the `sys` clock to `n` syscall entries: a restored machine's goes on from its
+    /// checkpoint's count, so what counts syscalls ticks at the same ones.
+    pub fn resume_syscalls(&mut self, n: u64) {
+        self.syscalls = n;
+    }
+
     /// Whether anything can stop or write.
     pub fn armed(&self) -> bool {
         !self.probes.is_empty() || self.step_to.is_some() || self.step_insn.is_some()

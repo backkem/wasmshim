@@ -1677,6 +1677,7 @@ dependencies = [
  "wasmshim-aarch64",
  "wasmshim-aarch64-engine",
  "wasmshim-aarch64-translate",
+ "wasmshim-cbor",
  "wasmshim-cpu",
  "wasmshim-cpu-remote",
  "wasmshim-kernel",

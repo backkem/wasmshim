@@ -217,8 +217,12 @@ pub enum PageView<'a> {
     /// Pages that read as zeros: anonymous and never written.
     Zero,
     /// A page with bytes of its own: written, or already read from its source (compare with
-    /// the source to tell which).
-    Data(&'a [u8; PAGE_SIZE as usize]),
+    /// the source to tell which), and its frame: equal for two pages exactly when they are one
+    /// page of memory, shared copy-on-write (after a `fork`, or a clean page of a file that
+    /// several mappings read), across every address space of one frontend for as long as
+    /// nothing runs. Only these pages have a frame: a memory object's page is named by its
+    /// index, a page not read yet by its source's.
+    Data(&'a [u8; PAGE_SIZE as usize], u64),
     /// A page not read from its source yet: page `index` of `source`.
     Source(&'a Rc<dyn PageSource>, u64),
     /// Page `index` of a shared memory object (the bytes are the object's).
@@ -243,6 +247,15 @@ pub trait SharedMemory {
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<(), PageSourceError>;
     /// Writes `data` at byte `offset` of the object (every mapping sees it at once).
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), PageSourceError>;
+    /// [`SharedMemory::write`] for each of `pages` (offset, bytes), in order: what a restore writes
+    /// into an object in one call (an object reached over a link sends them together). The
+    /// default calls `write` for each.
+    fn write_pages(&self, pages: &[(u64, &[u8])]) -> Result<(), PageSourceError> {
+        for &(offset, data) in pages {
+            self.write(offset, data)?;
+        }
+        Ok(())
+    }
     /// Every byte at or after `offset` reads as zero from now on (a file truncated there).
     /// Pages stay allocated while the object lives: mappings may still point at them.
     fn zero_from(&self, offset: u64) -> Result<(), PageSourceError>;
@@ -434,6 +447,51 @@ pub trait GuestMemory {
         None
     }
 
+    /// Makes the mapped private page at `addr` (anonymous or from a source; not a memory
+    /// object's) hold `frame`, one made by [`crate::new_frame`] or by the frontend that made this
+    /// address space, for a restore. Its permissions stay. Every page given the same frame, in
+    /// any address space of the frontend, is one page shared copy-on-write, as a `fork` leaves
+    /// it: a write through one copies it, and the others keep the original. The default writes
+    /// a [`crate::new_frame`]'s bytes as [`GuestMemory::poke`] does (a private copy, no sharing), and
+    /// refuses other frames.
+    fn set_frame(&mut self, addr: u64, frame: &dyn Any) -> Result<(), MapError> {
+        let frame = frame
+            .downcast_ref::<crate::paged::PagedFrame>()
+            .ok_or(MapError::Unsupported)?;
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Unaligned);
+        }
+        self.poke(addr, &frame.page[..])
+            .map_err(|_| MapError::NotMapped)
+    }
+
+    /// [`GuestMemory::set_frame`] for each of `at` (address, frame), in order: what a restore gives
+    /// an address space in one call (a memory reached over a link sends them together). On a
+    /// failure, the index of the pair that failed and why; the pairs before it are done. The
+    /// default calls `set_frame` for each.
+    fn set_frames(&mut self, at: &[(u64, &dyn Any)]) -> Result<(), (usize, MapError)> {
+        for (i, &(addr, frame)) in at.iter().enumerate() {
+            self.set_frame(addr, frame).map_err(|e| (i, e))?;
+        }
+        Ok(())
+    }
+
+    /// The page-table leaves this address space holds, each by the first address it maps,
+    /// rising, for checkpoints: a leaf stays once made (until the memory is dropped), whatever
+    /// is unmapped, and counts in [`crate::page_table_leaves`]. The default is empty: a memory
+    /// that keeps no such table.
+    fn table_leaves(&self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    /// Makes the page-table leaves that map each of `at` (addresses as
+    /// [`GuestMemory::table_leaves`] gives them), where there is none, for a restore. Maps
+    /// nothing. The default does nothing.
+    fn make_table_leaves(&mut self, at: &[u64]) -> Result<(), MapError> {
+        let _ = at;
+        Ok(())
+    }
+
     /// Calls `f(addr, pages, perms, view)` for every mapped page in address order, for
     /// checkpoints. Listing changes nothing the guest can observe. The default
     /// is `Err(MapError::Unsupported)`: this address space cannot list its pages.
@@ -470,7 +528,7 @@ pub trait GuestMemory {
     fn census(&self, data: &mut dyn FnMut(u64)) -> Result<u64, MapError> {
         let mut shared = 0;
         self.for_each_mapped(&mut |_, n, _, view| match view {
-            PageView::Data(d) => data(d.as_ptr() as u64),
+            PageView::Data(_, frame) => data(frame),
             PageView::Shared(_) => shared += n,
             PageView::Zero | PageView::Source(..) => {}
         })?;

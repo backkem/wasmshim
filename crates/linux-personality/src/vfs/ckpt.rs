@@ -101,6 +101,12 @@ thread_local! {
     /// ([`crate::kernel::Kernel::restore`] reads them first; files and shared mappings name them).
     pub(crate) static RESTORED_PAGES: std::cell::RefCell<std::collections::BTreeMap<u64, crate::shm::MemRef>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The disks a restore made for the files of mounted file systems, by loop device, from the
+    /// list [`Vfs::save`] wrote first: each one's reader is given once the loop devices are back
+    /// ([`crate::vfs::disk::Pending`]).
+    pub(crate) static RESTORED_DISKS: std::cell::RefCell<
+        BTreeMap<u32, (super::disk::Disk, Rc<super::disk::Pending>)>,
+    > = const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
 /// A file's data. A page-cache object (`FileData::Pages`: a file mapped shared, a memfd) is
@@ -120,8 +126,14 @@ fn save_data(d: &FileData, w: &mut Writer) -> Result<(), CkptError> {
             2u8.save(w);
             (mem.id, *len).save(w);
         }
-        // A checkpoint is refused while a disk is mounted (its loop device is in use).
-        FileData::Disk { .. } => return Err(CkptError::new("a file of a mounted disk")),
+        // A file of a mounted file system: its loop device names its disk, whose reader a
+        // restore makes again over the restored device.
+        FileData::Disk { disk, file, len } => {
+            3u8.save(w);
+            disk.origin().device.save(w);
+            file.save(w);
+            len.save(w);
+        }
     }
     Ok(())
 }
@@ -139,6 +151,17 @@ fn load_data(r: &mut Reader<'_>) -> Result<FileData, CkptError> {
                 .with(|m| m.borrow().get(&id).cloned())
                 .ok_or_else(|| CkptError::new("a file in a page-cache object not saved"))?;
             FileData::Pages { mem, len }
+        }
+        3 => {
+            let device: u32 = Ckpt::load(r)?;
+            let disk = RESTORED_DISKS
+                .with(|m| m.borrow().get(&device).map(|(d, _)| d.clone()))
+                .ok_or_else(|| CkptError::new("a file of a disk not saved"))?;
+            FileData::Disk {
+                disk,
+                file: Ckpt::load(r)?,
+                len: Ckpt::load(r)?,
+            }
         }
         _ => return Err(CkptError::new("bad file data")),
     })
@@ -348,11 +371,67 @@ fn check_superblocks(
     Ok(())
 }
 
+impl Ckpt for super::disk::Origin {
+    fn save(&self, w: &mut Writer) {
+        use super::disk::Format;
+        let format = match self.format {
+            Format::Erofs => 0u8,
+            Format::Ext4 => 1,
+        };
+        (self.device, self.depth, format).save(w);
+    }
+
+    fn load(r: &mut Reader<'_>) -> Result<Self, CkptError> {
+        use super::disk::Format;
+        let (device, depth, format): (u32, u32, u8) = Ckpt::load(r)?;
+        let format = match format {
+            0 => Format::Erofs,
+            1 => Format::Ext4,
+            _ => return Err(CkptError::new("a disk of an unknown format")),
+        };
+        if depth == 0 || depth > super::disk::MAX_DEPTH {
+            return Err(CkptError::new("a disk nested too deep"));
+        }
+        Ok(Self {
+            device,
+            depth,
+            format,
+        })
+    }
+}
+
 impl Vfs {
-    /// Saves every inode and the counters. Fails on what is not checkpointed yet (files with
-    /// shared mappings, memfds).
+    /// The disks its files are read from (file systems mounted from loop devices, and gone
+    /// ones whose files are still held), by loop device. Fails if one device has had two (a
+    /// checkpoint names a disk by its device).
+    pub(crate) fn disks(&self) -> Result<BTreeMap<u32, super::disk::Disk>, CkptError> {
+        let mut seen: BTreeMap<u32, super::disk::Disk> = BTreeMap::new();
+        for i in self.inodes.values() {
+            if let Node::File(FileData::Disk { disk, .. }) = &i.node {
+                let d = seen
+                    .entry(disk.origin().device)
+                    .or_insert_with(|| disk.clone());
+                if d != disk {
+                    return Err(CkptError::new(
+                        "files of two file systems mounted from one loop device",
+                    ));
+                }
+            }
+        }
+        Ok(seen)
+    }
+
+    /// Saves every inode and the counters, after the disks files are read from (a restore
+    /// makes each one's reader again once its loop device is back). Fails on what is not
+    /// checkpointed yet.
     pub fn save(&self, w: &mut Writer) -> Result<(), CkptError> {
         self.blob.is_some().save(w);
+        let disks: Vec<super::disk::Origin> = self
+            .disks()?
+            .values()
+            .map(super::disk::Disk::origin)
+            .collect();
+        disks.save(w);
         (self.inodes.len() as u64).save(w);
         for i in self.inodes.values() {
             save_inode(i, w)?;
@@ -373,6 +452,18 @@ impl Vfs {
         if had_image && self.blob.is_none() {
             return Err(CkptError::new("the checkpoint needs its image mounted"));
         }
+        // The disks, each a reader to come; the files below name them by device.
+        let disks: Vec<super::disk::Origin> = Ckpt::load(r)?;
+        let mut pending = BTreeMap::new();
+        for o in disks {
+            if pending
+                .insert(o.device, super::disk::Disk::pending(o))
+                .is_some()
+            {
+                return Err(CkptError::new("one loop device's disk saved twice"));
+            }
+        }
+        RESTORED_DISKS.with(|m| *m.borrow_mut() = pending);
         let n = u64::load(r)?;
         let mut inodes = BTreeMap::new();
         for _ in 0..n {

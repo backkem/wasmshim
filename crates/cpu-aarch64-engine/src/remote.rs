@@ -811,7 +811,7 @@ impl Engine {
                 }
                 let (kind, x, y, bytes) = match view {
                     PageView::Zero => (0, 0, 0, None),
-                    PageView::Data(d) => (1, 0, 0, Some(d)),
+                    PageView::Data(d, frame) => (1, frame, 0, Some(d)),
                     PageView::Source(s, index) => {
                         let id = ids.get(&(Rc::as_ptr(s).cast::<u8>() as usize)).copied();
                         (2, id.unwrap_or(u64::MAX), index, None)

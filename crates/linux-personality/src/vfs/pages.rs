@@ -92,6 +92,14 @@ impl FileContents {
         }
     }
 
+    /// Whether `other` is these very bytes: both frozen, of one holder, at one place, as long.
+    #[cfg(any(feature = "ext4", feature = "erofs"))]
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.frozen_id().is_some()
+            && self.frozen_id() == other.frozen_id()
+            && self.len() == other.len()
+    }
+
     /// `true` for an empty file.
     pub fn is_empty(&self) -> bool {
         self.len() == 0

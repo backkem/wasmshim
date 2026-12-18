@@ -1,0 +1,355 @@
+//! `cargo xtask checkpoint [--no-build]`: a machine saved and restored goes on as the run that
+//! saved it does, on the node and `wasmshim-run` as an embedder uses them.
+//!
+//! A shell on the toybox image forks for every line it prints (command substitutions, a pipe)
+//! and reads `/dev/urandom` and the clock. One run saves the machine at a time on the node's
+//! clock (`--checkpoint-at`, `--checkpoint-out`) and goes on to its end; fresh processes start
+//! from the saved file (`--restore`). Each must hold:
+//!
+//! * the restored run prints what the saving run printed after the save, byte for byte, and
+//!   retires the same instructions in all;
+//! * a second restored run is the first, byte for byte (standard output and the node's lines);
+//! * a restore on the translated node (the image's code translated ahead of time) of the file the
+//!   interpreter saved prints the same and retires the same, and runs translated code;
+//! * a restore with another `--memory`, and one over another image, is refused in words naming
+//!   it, with the node's status 125;
+//! * a machine whose processes hold 960 MiB of private pages (thirty `dd`s, each with a buffer
+//!   of 32 MiB read from `/dev/urandom`) saved and restored goes on as the run that saved it,
+//!   its guest's memory as the restore finds it the saved one's, and the node's own memory within its bounds: a save adds at most the file's size
+//!   and [`SLACK_MIB`], a restore reaches at most the saving run's memory before the save, twice
+//!   the file's size and [`SLACK_MIB`].
+//!
+//! Without `--no-build` it builds what it runs: the toybox image, the node with the
+//! `checkpoint` feature (`target/checkpoint/`), the translated node with it
+//! (`target/aot/toybox-checkpoint/`) and `wasmshim-run`. Its files go to
+//! `target/checkpoint-check/`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context as _, Result, bail};
+
+const USAGE: &str = "usage: cargo xtask checkpoint [--no-build]";
+
+/// The guest's work: thirty lines, each from three forks, with time and randomness in them.
+const SCRIPT: &str = "i=0; while [ $i -lt 30 ]; do i=$((i+1)); \
+    echo $i $(toybox cat /proc/uptime) $(toybox head -c 4 /dev/urandom | toybox od -An -tx1); \
+    toybox sleep 0.05; done";
+
+/// When the saving run saves, in milliseconds of the node's clock: about a third of the way.
+const SAVE_AT_MS: &str = "600";
+
+/// Where the node sees the runner's `--checkpoint-dir`, and the file's name in it.
+const SAVED: &str = "/checkpoint/saved";
+
+/// A machine holding memory: thirty pipelines, each a `dd` holding a buffer of 32 MiB of random
+/// bytes (it blocks writing them to a `sleep` that reads nothing), then what the guest's
+/// `/proc/meminfo` says while they hold it, then their end (the `dd`s killed, the `sleep`s
+/// waited out by a sleep: toybox's `wait` after these pipelines spins).
+const HOLD: &str = "i=0; while [ $i -lt 30 ]; do i=$((i+1)); \
+    toybox dd if=/dev/urandom bs=32M count=1 2>/dev/null | toybox sleep 10 & done; \
+    toybox sleep 6; toybox grep -E '^(MemFree|AnonPages):' /proc/meminfo; \
+    toybox killall dd; toybox sleep 6; echo done";
+
+/// When the holding run saves: every buffer full, the `grep` not run yet.
+const HOLD_SAVE_AT_MS: &str = "5000";
+
+/// The holding run's file.
+const HELD: &str = "/checkpoint/held";
+
+/// The bounds on the node's own memory (its linear memory, which only grows): a save adds at
+/// most the file's size and this; a restore reaches at most the saving run's memory before the
+/// save, twice the file's size (the file read, and the snapshot decoded from it) and this.
+const SLACK_MIB: u64 = 64;
+
+/// One run: its standard output, the node's lines (the runner's own left out), its status.
+struct Outcome {
+    stdout: Vec<u8>,
+    lines: String,
+    status: Option<i32>,
+}
+
+impl Outcome {
+    /// The instructions the machine retired in all (`--stats`).
+    fn retired(&self) -> Result<u64> {
+        let line = self
+            .lines
+            .lines()
+            .find_map(|l| l.strip_prefix("[linux] stats: retired="))
+            .context("no stats line")?;
+        let n = line.split_whitespace().next().unwrap_or_default();
+        n.parse().with_context(|| format!("retired={n}"))
+    }
+
+    /// Instructions run as translated code (the engine's line), zero if it has none.
+    fn translated(&self) -> u64 {
+        self.lines
+            .lines()
+            .find_map(|l| l.strip_prefix("[linux] engine: translated="))
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+/// The runner, the nodes and where the runs keep their files.
+struct Setup {
+    runner: PathBuf,
+    image: PathBuf,
+    interpreted: PathBuf,
+    translated: PathBuf,
+    dir: PathBuf,
+}
+
+impl Setup {
+    /// `node` on `image` with `node_args`, `--stats` first.
+    fn run(&self, node: &Path, image: &Path, node_args: &[&str]) -> Result<Outcome> {
+        let out = Command::new(&self.runner)
+            .arg("--image")
+            .arg(image)
+            .arg("--checkpoint-dir")
+            .arg(self.dir.join("saved"))
+            .arg(node)
+            .arg("--stats")
+            .args(node_args)
+            .output()
+            .with_context(|| self.runner.display().to_string())?;
+        let lines = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|l| !l.starts_with("wasmshim-run:"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        Ok(Outcome {
+            stdout: out.stdout,
+            lines,
+            status: out.status.code(),
+        })
+    }
+}
+
+pub fn check(args: &[String]) -> Result<()> {
+    let build = match args {
+        [] => true,
+        [a] if a == "--no-build" => false,
+        _ => bail!(USAGE),
+    };
+    let root = crate::root();
+    let target =
+        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    let aot_dir = root.join("target/aot/toybox-checkpoint");
+    if build {
+        crate::image(&["toybox".to_owned()])?;
+        let request = crate::aot::Request::parse(&[
+            "toybox".to_owned(),
+            "--checkpoint".to_owned(),
+            "--out".to_owned(),
+            aot_dir.display().to_string(),
+        ])?;
+        crate::aot::build(&root, &request)?;
+        crate::build(&["--checkpoint".to_owned()])?;
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        crate::run(Command::new(cargo).current_dir(&root).args([
+            "build",
+            "--release",
+            "-p",
+            "wasmshim-run",
+        ]))?;
+    }
+    let s = Setup {
+        runner: target
+            .join("release")
+            .join(format!("wasmshim-run{}", std::env::consts::EXE_SUFFIX)),
+        image: crate::aot::image_path(&root, "toybox"),
+        interpreted: root.join("target/checkpoint/wasmshim_linux_node.wasm"),
+        translated: aot_dir.join("wasmshim_linux_node.wasm"),
+        dir: root.join("target/checkpoint-check"),
+    };
+    for p in [&s.runner, &s.image, &s.interpreted, &s.translated] {
+        if !p.is_file() {
+            bail!("{} is missing: run without --no-build", p.display());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&s.dir);
+    std::fs::create_dir_all(&s.dir)?;
+    let program = ["/bin/toybox", "sh", "-c", SCRIPT];
+    let mut failures = Vec::new();
+    let mut expect = |ok: bool, what: String| {
+        if !ok {
+            failures.push(what);
+        }
+    };
+
+    let mut save = vec!["--checkpoint-at", SAVE_AT_MS, "--checkpoint-out", SAVED];
+    save.extend(program);
+    let saving = s.run(&s.interpreted, &s.image, &save)?;
+    if saving.status != Some(0) || !saving.lines.contains(&format!("saved to {SAVED}")) {
+        bail!(
+            "the saving run failed ({:?}):\n{}",
+            saving.status,
+            saving.lines
+        );
+    }
+    let restored = s.run(&s.interpreted, &s.image, &["--restore", SAVED])?;
+    let again = s.run(&s.interpreted, &s.image, &["--restore", SAVED])?;
+    let translated = s.run(&s.translated, &s.image, &["--restore", SAVED])?;
+    let lines = |o: &Outcome| String::from_utf8_lossy(&o.stdout).lines().count();
+    println!(
+        "xtask checkpoint: the saving run printed {} lines, the restored runs {}, {} and {} \
+         (translated)",
+        lines(&saving),
+        lines(&restored),
+        lines(&again),
+        lines(&translated)
+    );
+
+    expect(
+        restored.status == Some(0),
+        format!(
+            "restored: status {:?}:\n{}",
+            restored.status, restored.lines
+        ),
+    );
+    expect(
+        !restored.stdout.is_empty()
+            && restored.stdout.len() < saving.stdout.len()
+            && saving.stdout.ends_with(&restored.stdout),
+        "restored: its output is not what the saving run printed after the save".into(),
+    );
+    expect(
+        restored.retired()? == saving.retired()?,
+        format!(
+            "restored: retired {} instructions, the saving run {}",
+            restored.retired()?,
+            saving.retired()?
+        ),
+    );
+    expect(
+        again.stdout == restored.stdout && again.lines == restored.lines,
+        "restored twice: the two runs differ".into(),
+    );
+    expect(
+        translated.stdout == restored.stdout && translated.retired()? == restored.retired()?,
+        "translated: its output or retired count is not the interpreter's".into(),
+    );
+    expect(
+        translated.translated() > 0,
+        "translated: no instruction ran as translated code".into(),
+    );
+
+    // Refusals: another machine, another image.
+    let memory = s.run(
+        &s.interpreted,
+        &s.image,
+        &["--memory", "5G", "--restore", SAVED],
+    )?;
+    expect(
+        memory.status == Some(125) && memory.lines.contains("memory (the snapshot's"),
+        format!("another --memory: not refused naming it:\n{}", memory.lines),
+    );
+    let other = s.dir.join("other.tar");
+    let mut bytes = std::fs::read(&s.image)?;
+    bytes.extend_from_slice(&[0; 512]);
+    std::fs::write(&other, bytes)?;
+    let image = s.run(&s.interpreted, &other, &["--restore", SAVED])?;
+    expect(
+        image.status == Some(125) && image.lines.contains("image (the snapshot's"),
+        format!("another image: not refused naming it:\n{}", image.lines),
+    );
+
+    // A machine holding about 1 GiB of private pages: what a save and a restore add to the
+    // node's own memory.
+    let mut hold = vec![
+        "--checkpoint-at",
+        HOLD_SAVE_AT_MS,
+        "--checkpoint-out",
+        HELD,
+        "/bin/toybox",
+        "sh",
+        "-c",
+    ];
+    hold.push(HOLD);
+    let held = s.run(&s.interpreted, &s.image, &hold)?;
+    if held.status != Some(0) || !held.lines.contains(&format!("saved to {HELD}")) {
+        bail!(
+            "the holding run failed ({:?}):\n{}",
+            held.status,
+            held.lines
+        );
+    }
+    let back = s.run(&s.interpreted, &s.image, &["--restore", HELD])?;
+    let file = std::fs::metadata(s.dir.join("saved").join("held"))?.len() >> 20;
+    let mib = |o: &Outcome, after: &str| -> Result<u64> {
+        let l = o
+            .lines
+            .lines()
+            .find(|l| l.contains(after))
+            .context(after.to_owned())?;
+        let n = l.rsplit("node memory ").next().unwrap_or_default();
+        let n = n.split_whitespace().next().unwrap_or_default();
+        n.parse().with_context(|| format!("{after}: {l}"))
+    };
+    let (before, after) = (
+        mib(&held, "MiB before")?,
+        mib(&held, "deflated; node memory")?,
+    );
+    let restored = mib(&back, "the machine is back")?;
+    // The guest's memory as the save and the restore see it: up to the CPUs' decoded code, which
+    // a restored machine decodes again as it runs.
+    let guest = |o: &Outcome, step: &str| {
+        o.lines
+            .lines()
+            .find(|l| l.starts_with(step) && l.contains(" memory: "))
+            .and_then(|l| l.split(" memory: ").nth(1))
+            .map(|l| l.split(" code=").next().unwrap_or(l).to_owned())
+    };
+    println!(
+        "xtask checkpoint: a machine holding {}: node memory {before} MiB before the save, \
+         {after} MiB after, the file {file} MiB; {restored} MiB once restored",
+        held.stdout
+            .split(|&b| b == b'\n')
+            .find(|l| l.starts_with(b"AnonPages:"))
+            .map_or("?".into(), |l| String::from_utf8_lossy(l).trim().to_owned()),
+    );
+    expect(
+        back.status == Some(0)
+            && !back.stdout.is_empty()
+            && held.stdout.ends_with(&back.stdout)
+            && back.retired()? == held.retired()?,
+        format!(
+            "holding: the restored run does not go on as the saving run:\n{}",
+            back.lines
+        ),
+    );
+    expect(
+        guest(&held, "[linux] checkpoint:").is_some()
+            && guest(&back, "[linux] restore:") == guest(&held, "[linux] checkpoint:"),
+        format!(
+            "holding: the restored guest's memory differs: {:?} restored, {:?} saved",
+            guest(&back, "[linux] restore:"),
+            guest(&held, "[linux] checkpoint:")
+        ),
+    );
+    expect(
+        after <= before + file + SLACK_MIB,
+        format!("holding: a save took the node from {before} to {after} MiB, file {file} MiB"),
+    );
+    expect(
+        restored <= before + 2 * file + SLACK_MIB,
+        format!(
+            "holding: a restore took the node to {restored} MiB, saved at {before}, file {file} MiB"
+        ),
+    );
+
+    if failures.is_empty() {
+        println!(
+            "xtask checkpoint: ok (saved at {SAVE_AT_MS} ms; {} instructions retired)",
+            saving.retired()?
+        );
+        Ok(())
+    } else {
+        for f in &failures {
+            eprintln!("xtask checkpoint: {f}");
+        }
+        bail!("{} check(s) failed", failures.len())
+    }
+}

@@ -234,8 +234,9 @@ pub mod service {
     /// three words); 2: only the key, `taken` 1 if the engine holds a page under it and took that.
     pub const SOURCE_PUT: u32 = 37;
     /// `(mem, start, end) -> [next, unlisted]`, output: records of `addr, pages, perms, kind,
-    /// a, b` (`u64`s; kind 0: zeros, 1: bytes of its own, the page's bytes after the record,
-    /// 2: page `b` of source `a`, 3: page `a` of its memory object), up to about a MiB; `next`
+    /// a, b` (`u64`s; kind 0: zeros, 1: bytes of its own, `a` its frame
+    /// ([`wasmshim_cpu::PageView::Data`]), the page's bytes after the record, 2: page `b` of
+    /// source `a`, 3: page `a` of its memory object), up to about a MiB; `next`
     /// is where to go on from (`end`: done), `unlisted` 1 if the space cannot list its pages:
     /// [`wasmshim_cpu::GuestMemory::for_each_mapped_in`].
     pub const LIST: u32 = 38;
@@ -1240,7 +1241,7 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
                             .split_first_chunk::<{ PAGE_SIZE as usize }>()
                             .expect("a listed page has its bytes");
                         rest = tail;
-                        f(addr, n, perms, PageView::Data(page));
+                        f(addr, n, perms, PageView::Data(page, w(4)));
                     }
                     2 => {
                         let source = sources

@@ -45,6 +45,36 @@ back by replaying the mappings: the personality says what each mapping holds aft
 object). `Objects` keeps sharing: each shared object (`Rc`) is saved once and referenced by
 index, so `dup`ed descriptors, fork-shared tables and epoll interests stay shared.
 
+Memory keeps its sharing too. A page that `fork` left held by several address spaces (copy on
+write) is one frame: the save numbers frames in the order it meets them, across all spaces, and
+each space lists its pages that hold bytes of their own with their frame's number. A frame's
+bytes are stored once, with its first holder, and only where they differ from that holder's
+baseline; a restore makes one frame per number, from the stored bytes or from the baseline's
+page (a zero page, or the source's clean page, which is again the one the page cache holds), and
+gives it to every holder, so a write through one copies as it did before the save. Each space
+also lists its page-table leaves (16 MiB of addresses each), which a restore makes again: a
+restored machine's memory is what the saved one's was, not what its first writes would make.
+
+Parked: leaves shared at `fork`. Each address space holds page-table leaves of its own, a fork
+copying its parent's; a booted system of some seventy processes, most forked from one parent,
+held 273 MiB of leaves beside 844 MiB of private pages. Sharing a leaf until one side changes it
+(as the frames are shared) would save most of that in the machine and nothing in the checkpoint,
+which stores none of their bytes; a checkpoint keeps the leaves as they are.
+
+**What a save and a restore hold.** The machine can be as large as the memory of the node that
+saves it, so neither makes a second copy of its pages. The save puts each page into the
+container as the walk meets it, keyed by its space and address in any order (`put_page`), and the
+container holds each distinct page deflated (`Snapshot::compact`, the bytes the compact
+encoding writes): beside the machine, a save holds the checkpoint's compressed size. The
+encoding is handed out in pieces (`write_deflated`, the same bytes as `encode_deflated`), which
+the node writes to its file as they come. A restore keeps the chunks deflated
+(`decode_compact`) and inflates a space's pages when it loads that space. Measured by
+`cargo xtask checkpoint` on a machine whose processes hold 960 MiB of private pages (thirty
+buffers read from `/dev/urandom`, a 492 MiB checkpoint, which does not compress): a save adds at
+most the file's size and 64 MiB to the node's memory (it added the file and 52 MiB), and a
+restore reaches at most the saved machine's memory, twice the file's size (the file read, and the
+container decoded from it, both held for a moment) and 64 MiB.
+
 **The Linux part** ([`linux-personality/src/checkpoint.rs`](../../crates/linux-personality/src/checkpoint.rs)):
 page-cache objects, then the VFS (image files as references into the image, created or
 modified files with their bytes), the substrate, processes with their address spaces,
@@ -126,6 +156,11 @@ that made it, its `SO_PASSCRED` after its labels, the credentials its queued str
 message carries after its sender; queued messages are saved whatever
 they carry, as long as no description is in flight with one.
 Version 23 keeps whether each process is dumpable, after its `oom_score_adj` floor.
+Version 26 saves the loop devices whole and a disk held in memory (see below); the syscalls the
+machine has entered (the clock the memory tick and the code caches' trim go by) after the
+uevents' sequence number; each address space's frames and page-table leaves (above); and after
+a pressure file's trigger the window it last reported, so a restored trigger does not report
+it again.
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 
@@ -146,6 +181,26 @@ bytes and datagrams (with the credentials they carry) and unaccepted connections
 sockets that are idle or listening with nothing queued, together with the provider's own record
 (`Network::checkpoint`, `checkpoint_provider`).
 
+### Loop devices and the disks on them
+
+Every loop device is saved whole, before the processes: its number, users, read-only policy,
+read-ahead and `nr_requests`, and a bound one's file (its open description, through the object
+table, so a process holding the same description holds it after a restore too), window, flags,
+block size and names. A file of a file system mounted from a loop device (EROFS, ext4) is saved
+as the device, its number there and its size: the file system's bytes are not saved. The
+filesystem's record opens with the disks its files are read from (device, depth, format); a
+restore makes a disk for each whose reader is given once the loop devices are back, made again
+over the device's file, shallowest first (a disk on another disk's file reads through it). The
+checkpoint holds only a disk whose device is still the bytes it was at the mount: the same
+frozen bytes (an image file, a file of another disk, or a file in memory not written since), or
+bytes equal to them, compared whole (a file that became a page cache when a process mapped it
+shared, as a reader of an archive does). The refusal names the device, its file and why.
+
+A disk held in memory (`--disk`) saves its partitions, read-only settings and read-ahead, and
+its written pages in the last object space's keys (by their first byte on the disk; a disk
+written past 2^48 bytes is refused). The restored machine must be given the same partitions:
+another set, or none, is refused naming `--disk`.
+
 ## What blocks a checkpoint
 
 `Kernel::checkpoint` fails with a `CkptError` naming the first obstacle, and
@@ -153,13 +208,15 @@ sockets that are idle or listening with nothing queued, together with the provid
 
 - pseudo-terminals or an attached console;
 - SysV semaphores or message queues, POSIX message queues;
-- loop devices other than the eight of boot, or one bound, open or set read-only (`BLKROSET`);
-- a disk held in memory (`--disk`);
+- a file system mounted from a loop device whose bytes changed since the mount (its file written;
+  named),
+  whose device was let go while its files are held, or a second one mounted from the same device
+  while the first's files are held;
 - a thread with a descriptor table of its own (made without `CLONE_FILES`);
 - a provider socket that is connecting, connected, closing, failed or has data queued;
 - a local socket with descriptors in flight (`SCM_RIGHTS` not yet received);
 - a network provider that cannot checkpoint its sockets;
-- a shared mapping of a file outside the filesystem, or more than 2^15 memory objects.
+- a shared mapping of a file outside the filesystem, or more than 2^15 - 1 memory objects;
 - guest memory held by an engine in the host (a node built with `engine-link`;
   [node.md](node.md#the-engine-in-the-host)).
 
@@ -174,7 +231,7 @@ success); the socket itself looks idle to the kernel, as its datagram has left i
 ## Restoring
 
 ```rust
-let snap = Snapshot::decode(&bytes)?;          // or decode_in(format, ...) for another name
+let snap = Snapshot::decode_compact(&bytes)?;  // chunks kept deflated; decode_compact_in for another name
 let mut vfs = Vfs::new();
 vfs.mount_image(image_blob)?;                  // the image the checkpoint was taken over
 let mut k = Kernel::restore(cfg, Arch::Aarch64, frontend, vfs, &snap)?;
@@ -187,7 +244,8 @@ times (deadlines, busy-until, slice start) are instants on the saved machine's m
 clock: the embedder must make `Host::monotonic_ns` continue from the saved instant (in
 `wasmshim-linux-node`, the `SHIFT` offset, see [node.md](node.md)). Entropy is not part of the
 checkpoint; an embedder that wants the guest's random stream to continue must restore its own
-generator. Profile counters start from zero.
+generator (`wasmshim-linux-node` does, [node.md](node.md#saved-machines)). Profile counters start
+from zero.
 
 ## Trust model
 

@@ -1251,6 +1251,20 @@ impl GuestMemory for EngineMem {
         r
     }
 
+    fn set_frame(&mut self, addr: u64, frame: &dyn core::any::Any) -> Result<(), MapError> {
+        let r = self.mem.set_frame(addr, frame);
+        self.invalidate(addr, PAGE_SIZE, false);
+        r
+    }
+
+    fn table_leaves(&self) -> Vec<u64> {
+        self.mem.table_leaves()
+    }
+
+    fn make_table_leaves(&mut self, at: &[u64]) -> Result<(), MapError> {
+        self.mem.make_table_leaves(at)
+    }
+
     fn map(&mut self, addr: u64, len: u64, perms: Perms) -> Result<(), MapError> {
         let r = self.mem.map(addr, len, perms);
         self.invalidate(addr, len, true);

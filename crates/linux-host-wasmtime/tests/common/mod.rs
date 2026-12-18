@@ -556,7 +556,7 @@ impl Pair {
             m.for_each_mapped(&mut |a, n, p, v| {
                 let v = match v {
                     wasmshim_cpu::PageView::Zero => "zero".to_owned(),
-                    wasmshim_cpu::PageView::Data(d) => format!("{:x?}", &d[..16]),
+                    wasmshim_cpu::PageView::Data(d, _) => format!("{:x?}", &d[..16]),
                     wasmshim_cpu::PageView::Source(_, i) => format!("source {i}"),
                     wasmshim_cpu::PageView::Shared(i) => format!("shared {i}"),
                 };

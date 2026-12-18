@@ -95,6 +95,11 @@ bpf = ["wasmshim-linux/bpf"]
 # nfnetlink_log's configuration in the personality (`wasmshim-linux`'s `netfilter`).
 # `cargo xtask build --netfilter`, with the others in any combination.
 netfilter = ["wasmshim-linux/netfilter"]
+# Saved machines: `--checkpoint-out PATH` saves the machine to a file and `--restore PATH` starts
+# from one (`checkpoint.rs`). Imports `wasi:filesystem@0.2.9`, as `profile-out` does: the host
+# preopens where the files are (`wasmshim-run --checkpoint-dir`). `cargo xtask build
+# --checkpoint`, with the others in any combination.
+checkpoint = ["dep:wasip2"]
 
 [dependencies]
 wasmshim-cpu.workspace = true
@@ -107,6 +112,8 @@ wasmshim-aarch64-engine.workspace = true
 wasmshim-cpu-remote = { workspace = true, optional = true }
 wasmshim-linux-abi.workspace = true
 wasmshim-linux.workspace = true
+# A checkpoint's `meta` (`--checkpoint-out`, `--restore`).
+wasmshim-cbor.workspace = true
 wasip3.workspace = true
 # async-spawn/inter-task-wakeup are always on, so switching the `net` feature rebuilds only
 # this crate.

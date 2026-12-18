@@ -9,7 +9,9 @@ use crate::shm::MemRef;
 use std::ops::{Deref, DerefMut};
 
 use wasmshim_cpu::{GuestMemory, MapError, PAGE_SIZE, Perms};
-use wasmshim_kernel::checkpoint::{Baseline, Ckpt, CkptError, Reader, Replay, Writer};
+use wasmshim_kernel::checkpoint::{
+    Baseline, Ckpt, CkptError, FrameNumbers, Frames, Reader, Replay, Writer,
+};
 use wasmshim_linux_abi::Errno;
 
 // The layout keeps every address below 3.5 GiB, so the whole guest address space fits a
@@ -181,8 +183,9 @@ impl AddressSpace {
         w: &mut Writer,
         baseline: &mut dyn FnMut(&Vma) -> Baseline,
         pages: &mut dyn FnMut(u64, &[u8]),
+        frames: &mut FrameNumbers,
     ) -> Result<(), CkptError> {
-        self.space.save(w, baseline, pages)?;
+        self.space.save(w, baseline, pages, frames)?;
         self.brk_start.save(w);
         self.brk.save(w);
         Ok(())
@@ -193,10 +196,14 @@ impl AddressSpace {
         r: &mut Reader<'_>,
         mem: Box<dyn GuestMemory>,
         replay: Replay<'_, VmaKind>,
+        baseline: &mut dyn FnMut(&Vma) -> Baseline,
         pages: &[(u64, &[u8])],
+        frames: &mut Frames<'_>,
     ) -> Result<Self, CkptError> {
         Ok(Self {
-            space: wasmshim_kernel::space::AddressSpace::load(r, mem, replay, pages)?,
+            space: wasmshim_kernel::space::AddressSpace::load(
+                r, mem, replay, baseline, pages, frames,
+            )?,
             brk_start: Ckpt::load(r)?,
             brk: Ckpt::load(r)?,
         })

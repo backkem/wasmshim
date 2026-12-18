@@ -39,9 +39,9 @@ use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entri
 
 /// The usage of `cargo xtask aot`.
 pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] [--selinux] \
-     [--ext4] [--drm] [--bpf] [--netfilter] [--erofs] [--ashmem] [--evdev] [--profiler] | cargo xtask aot <recipe> \
-     --profile FILE... [--max-pages N] [--out DIR] [--binder] [--selinux] [--ext4] [--drm] [--bpf] \
-     [--netfilter] [--erofs] [--ashmem] [--evdev] [--profiler]";
+     [--ext4] [--drm] [--bpf] [--netfilter] [--erofs] [--ashmem] [--evdev] [--checkpoint] [--profiler] | \
+     cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] [--binder] [--selinux] \
+     [--ext4] [--drm] [--bpf] [--netfilter] [--erofs] [--ashmem] [--evdev] [--checkpoint] [--profiler]";
 
 /// Where the pages to translate come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +92,7 @@ impl Request {
                 "--erofs" => features.push("erofs".to_owned()),
                 "--ashmem" => features.push("ashmem".to_owned()),
                 "--evdev" => features.push("evdev".to_owned()),
+                "--checkpoint" => features.push("checkpoint".to_owned()),
                 // A node that also records what it still interprets (`--profile-out PATH` on the
                 // two-tier engine), as `cargo xtask build --profiler`'s.
                 "--profiler" => features.push("profile-out".to_owned()),

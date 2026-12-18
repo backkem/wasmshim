@@ -8,7 +8,9 @@ use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
-use wasmshim_cpu::{GuestCpu, GuestMemory, PageSource, PageSourceError, SharedMemory, SharedPages};
+use wasmshim_cpu::{
+    GuestCpu, GuestMemory, PageRef, PageSource, PageSourceError, SharedMemory, SharedPages,
+};
 
 /// Services the embedder provides (in `wasmshim-linux-node`: WASI clocks/random/stdio).
 pub trait Host {
@@ -108,6 +110,7 @@ pub trait Frontend {
     ) -> Result<Rc<dyn SharedMemory>, PageSourceError> {
         Ok(Rc::new(SharedPages::new(source.map(|(s, _)| s))))
     }
+
     /// Whether a checkpoint can save and restore what this frontend holds (`true`, the default):
     /// a frontend whose address spaces live elsewhere says `false`, and a checkpoint is refused.
     fn checkpoints(&self) -> bool {
@@ -126,5 +129,12 @@ pub trait Frontend {
             page_table_leaves,
             leaf_bytes: leaf_bytes as u64,
         }
+    }
+
+    /// A frame of `page` for a restore, to give every address space that held that one page
+    /// ([`GuestMemory::set_frame`]). The default is [`wasmshim_cpu::new_frame`], which
+    /// `wasmshim_cpu::PagedMemory` (and the engines built on it) shares.
+    fn new_frame(&self, page: PageRef) -> Rc<dyn core::any::Any> {
+        wasmshim_cpu::new_frame(page)
     }
 }

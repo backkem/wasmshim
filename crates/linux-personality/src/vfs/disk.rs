@@ -12,30 +12,78 @@ use wasmshim_linux_abi::structs::Timespec;
 
 use super::{FileData, Ino, Node, Vfs};
 
+/// How many file systems may be mounted one within another's file (an image on an image):
+/// past it, `ELOOP`. Ours; Linux stacks loop devices without a bound of this kind.
+pub(crate) const MAX_DEPTH: u32 = 8;
+
 /// Reads a mounted file system's regular files by their number on the device.
 pub trait DiskFiles {
     /// Reads file `file`'s bytes at `offset` into `buf`: how many (0 at or past its end).
     /// Allocates by `buf`'s length, never by the file's size.
     fn read(&self, file: u32, offset: u64, buf: &mut [u8]) -> Result<usize, Errno>;
+
+    /// Whether the device bytes it reads are still `now`'s from `base`, `size` of them, as when
+    /// it was made (a checkpoint makes the reader again from them). `false` if it cannot say.
+    fn reads(&self, now: &super::FileContents, base: u64, size: u64) -> bool {
+        let _ = (now, base, size);
+        false
+    }
 }
 
 /// The reader of one mounted file system, shared by its files.
 #[derive(Clone)]
 pub struct Disk {
     files: Rc<dyn DiskFiles>,
+    origin: Origin,
+}
+
+/// Where a disk's bytes are: what a checkpoint names a disk by, and what a restore makes its
+/// reader again from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    /// The loop device it was mounted from.
+    pub(crate) device: u32,
     /// How many disks its reads pass through, its own included: one more than the disk its
     /// device's file is on, if it is on one.
-    depth: u32,
+    pub(crate) depth: u32,
+    /// The file system's format.
+    pub(crate) format: Format,
+}
+
+/// A disk's file system format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Format {
+    /// EROFS.
+    Erofs,
+    /// ext4 (and the ext2 and ext3 it reads).
+    Ext4,
 }
 
 impl Disk {
-    pub(crate) fn new(files: Rc<dyn DiskFiles>, depth: u32) -> Self {
-        Self { files, depth }
+    pub(crate) fn new(files: Rc<dyn DiskFiles>, origin: Origin) -> Self {
+        Self { files, origin }
+    }
+
+    /// A disk whose reader is given later ([`Pending::give`]): what a restore makes for the
+    /// files of a file system before the loop device under it is back.
+    pub(crate) fn pending(origin: Origin) -> (Self, Rc<Pending>) {
+        let p = Rc::new(Pending(std::cell::OnceCell::new()));
+        (Self::new(p.clone(), origin), p)
+    }
+
+    /// Where its bytes are.
+    pub(crate) fn origin(&self) -> Origin {
+        self.origin
     }
 
     /// Reads file `file` of the disk at `offset`.
     pub fn read(&self, file: u32, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         self.files.read(file, offset, buf)
+    }
+
+    /// Whether the device bytes it reads are still `now`'s from `base`, `size` of them.
+    pub(crate) fn reads(&self, now: &super::FileContents, base: u64, size: u64) -> bool {
+        self.files.reads(now, base, size)
     }
 
     /// The address of its reader, which tells disks apart while they live.
@@ -45,7 +93,7 @@ impl Disk {
 
     /// How many disks its reads pass through, its own included.
     pub fn depth(&self) -> u32 {
-        self.depth
+        self.origin.depth
     }
 }
 
@@ -62,6 +110,26 @@ impl PartialEq for Disk {
 }
 
 impl Eq for Disk {}
+
+/// A disk's reader to come: reads fail (`EIO`) until it is given.
+pub(crate) struct Pending(std::cell::OnceCell<Rc<dyn DiskFiles>>);
+
+impl Pending {
+    /// Gives the reader; `false` if one was given already.
+    pub(crate) fn give(&self, files: Rc<dyn DiskFiles>) -> bool {
+        self.0.set(files).is_ok()
+    }
+}
+
+impl DiskFiles for Pending {
+    fn read(&self, file: u32, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.0.get().ok_or(Errno::EIO)?.read(file, offset, buf)
+    }
+
+    fn reads(&self, now: &super::FileContents, base: u64, size: u64) -> bool {
+        self.0.get().is_some_and(|f| f.reads(now, base, size))
+    }
+}
 
 /// What an inode of a disk is.
 pub(crate) enum DiskNode {
