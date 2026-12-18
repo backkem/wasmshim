@@ -23,6 +23,10 @@
 //!   [`SLACK_MIB`];
 //!   restored on the node whose engine runs in its host, it goes on likewise, its guest's memory
 //!   the saved one's;
+//! * a machine holding 144 MiB of a file and a buffer of its bytes, which compress to almost
+//!   nothing, restored goes on as the run that saved it, and the restore reaches at most the
+//!   saving run's memory before the save, twice the file's size and [`SLACK_MIB`]: it inflates
+//!   the pages one at a time, never a space's worth beside the machine;
 //! * a machine saved with a disk's partition `inbox` it has not read yet reads zeros there;
 //!   restored with the runner's `--disk-load inbox=FILE`, it reads `FILE`'s bytes.
 //! * a shell given its lines at virtual times (`--type`) reads each at its instant, and prints
@@ -32,6 +36,10 @@
 //!   (`--checkpoint-on`), is the same file from the interpreter and the translated node; the
 //!   text's save restored, on the interpreter and on the node whose engine runs in its host (its
 //!   run-time tier on), types the third line as the saving run did, retiring the same.
+//! * a guest asleep for 100 s is saved at the time (`--checkpoint-at`) and at the file
+//!   (`--checkpoint-when`), not when it wakes, and the run stops there (`--checkpoint-stop`);
+//!   each restored prints the rest; a guest that exits in the run slice that wrote the text
+//!   (`--checkpoint-on`) is not saved, and the run says so and fails with status 125.
 //!
 //! Without `--no-build` it builds what it runs: the toybox image, the node with the
 //! `checkpoint` feature (`target/checkpoint/`), the translated node with it
@@ -82,6 +90,19 @@ const INBOX_BYTES: &str = "handed-over-1234";
 /// The holding run's file.
 const HELD: &str = "/checkpoint/held";
 
+/// A machine holding pages that compress to almost nothing: a file of 144 MiB of one short line
+/// over and over (doubled 24 times), and a `dd` holding a buffer of it (it blocks writing to a
+/// `sleep` that reads nothing); what the guest's `/proc/meminfo` says, `squeezed` (the save),
+/// then their end.
+const SQUEEZE: &str = "echo abcdefgh > /tmp/f; i=0; while [ $i -lt 24 ]; do i=$((i+1)); \
+    toybox cat /tmp/f /tmp/f > /tmp/g; toybox mv /tmp/g /tmp/f; done; \
+    toybox dd if=/tmp/f bs=144M count=1 2>/dev/null | toybox sleep 10 & \
+    toybox sleep 4; toybox grep -E '^(MemFree|AnonPages|Shmem):' /proc/meminfo; echo squeezed; \
+    toybox sleep 1; toybox killall dd; toybox sleep 6; echo done";
+
+/// The compressible run's file.
+const SQUEEZED: &str = "/checkpoint/squeezed";
+
 /// Lines typed at a shell at virtual times (`--type`): the time each is read, and randomness.
 const TYPED: [&str; 3] = [
     "200=echo one $(toybox cat /proc/uptime)",
@@ -108,6 +129,15 @@ fn back_ms(o: &Outcome) -> String {
         .and_then(|l| l.split_whitespace().next())
         .unwrap_or("?")
         .to_owned()
+}
+
+/// The node's instant of a run's save, by its `checkpoint: t=` line, in nanoseconds.
+fn saved_at_ns(o: &Outcome) -> Option<u64> {
+    o.lines
+        .lines()
+        .find_map(|l| l.split("checkpoint: t=").nth(1))
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
 }
 
 /// One run: its standard output, the node's lines (the runner's own left out), its status.
@@ -464,6 +494,50 @@ pub fn check(args: &[String]) -> Result<()> {
             "holding: a restore took the node to {restored} MiB, saved at {before}, file {file} MiB"
         ),
     );
+    // A machine whose pages compress to almost nothing: the restore inflates them a page at a
+    // time, so it holds no second copy of them beside the machine.
+    let mut squeeze = vec!["--checkpoint-on", "squeezed", "--checkpoint-out", SQUEEZED];
+    squeeze.extend(["/bin/toybox", "sh", "-c", SQUEEZE]);
+    let squeezed = s.run(&s.interpreted, &s.image, &squeeze)?;
+    if squeezed.status != Some(0) || !squeezed.lines.contains(&format!("saved to {SQUEEZED}")) {
+        bail!(
+            "the compressible run failed ({:?}):\n{}",
+            squeezed.status,
+            squeezed.lines
+        );
+    }
+    let unsqueezed = s.run(&s.interpreted, &s.image, &["--restore", SQUEEZED])?;
+    let small = std::fs::metadata(s.dir.join("saved").join("squeezed"))?.len() >> 20;
+    let (s_before, s_back) = (
+        mib(&squeezed, "MiB before")?,
+        mib(&unsqueezed, "the machine is back")?,
+    );
+    println!(
+        "xtask checkpoint: a machine holding {}: node memory {s_before} MiB before the save, the \
+         file {small} MiB; {s_back} MiB once restored",
+        squeezed
+            .stdout
+            .split(|&b| b == b'\n')
+            .find(|l| l.starts_with(b"AnonPages:"))
+            .map_or("?".into(), |l| String::from_utf8_lossy(l).trim().to_owned()),
+    );
+    expect(
+        unsqueezed.status == Some(0)
+            && squeezed.stdout.ends_with(&unsqueezed.stdout)
+            && unsqueezed.stdout.ends_with(b"done\n")
+            && unsqueezed.retired()? == squeezed.retired()?,
+        format!(
+            "compressible: the restored run does not go on as the saving run:\n{}",
+            unsqueezed.lines
+        ),
+    );
+    expect(
+        s_back <= s_before + 2 * small + SLACK_MIB,
+        format!(
+            "compressible: a restore took the node to {s_back} MiB, saved at {s_before}, file \
+             {small} MiB"
+        ),
+    );
     // The same machine restored on the node whose engine runs in its host: the pages go there.
     let linked_back = s.run(
         &s.linked,
@@ -550,9 +624,17 @@ pub fn check(args: &[String]) -> Result<()> {
             typed.retired()?
         ),
     );
+    // The shell waits for its second line with no timer of its own: the save comes at its
+    // instant all the same, not at the next thing the guest does.
+    let saved_at = saved_at_ns(&typed);
+    let due: u64 = TYPED_SAVE_AT_MS.parse::<u64>()? * 1_000_000;
+    expect(
+        saved_at.is_some_and(|t| (due..due + 50_000_000).contains(&t)),
+        format!("typed: saved at {saved_at:?} ns, not at {TYPED_SAVE_AT_MS} ms"),
+    );
     expect(
         typed_back.status == Some(0)
-            && !typed_back.stdout.is_empty()
+            && typed_back.stdout.starts_with(b"two ")
             && typed_back.stdout.len() < typed.stdout.len()
             && typed.stdout.ends_with(&typed_back.stdout)
             && typed_back.retired()? == typed.retired()?,
@@ -640,6 +722,84 @@ pub fn check(args: &[String]) -> Result<()> {
             "typed, restored from the text's save over the link: {:?}\n{}",
             String::from_utf8_lossy(&on_linked.stdout),
             on_linked.lines
+        ),
+    );
+
+    // The triggers on a guest that sleeps, and the run that stops at its save: at a time
+    // (`--checkpoint-at`) in a sleep of 100 s, at the file the embedder made
+    // (`--checkpoint-when`), each restored to finish what the guest began; and a guest that
+    // exits in the run slice that wrote the text (`--checkpoint-on`), which nothing saves.
+    std::fs::write(s.dir.join("saved").join("go"), b"")?;
+    let sleeper = [
+        "/bin/toybox",
+        "sh",
+        "-c",
+        "echo up; toybox sleep 100; echo late",
+    ];
+    for (name, trigger) in [
+        ("stop-at", ["--checkpoint-at", "2000"]),
+        ("stop-when", ["--checkpoint-when", "/checkpoint/go"]),
+    ] {
+        let out = format!("/checkpoint/{name}");
+        let mut args = trigger.to_vec();
+        args.extend(["--checkpoint-stop", "--checkpoint-out", &out]);
+        args.extend(sleeper);
+        let stopped = s.run(&s.interpreted, &s.image, &args)?;
+        let at = saved_at_ns(&stopped);
+        let instant = if name == "stop-at" {
+            at.is_some_and(|t| (2_000_000_000..2_050_000_000).contains(&t))
+        } else {
+            at.is_some_and(|t| t < 1_000_000_000)
+        };
+        expect(
+            stopped.status == Some(0)
+                && instant
+                && stopped.lines.contains("the run stops (--checkpoint-stop)")
+                && !stopped.stdout.ends_with(b"late\n"),
+            format!(
+                "{name}: saved at {at:?} ns, status {:?}, {:?}\n{}",
+                stopped.status,
+                String::from_utf8_lossy(&stopped.stdout),
+                stopped.lines
+            ),
+        );
+        let resumed = s.run(&s.interpreted, &s.image, &["--restore", &out])?;
+        let mut whole = stopped.stdout.clone();
+        whole.extend(&resumed.stdout);
+        expect(
+            resumed.status == Some(0) && whole == b"up\nlate\n",
+            format!(
+                "{name}, restored: status {:?}, {:?}\n{}",
+                resumed.status,
+                String::from_utf8_lossy(&whole),
+                resumed.lines
+            ),
+        );
+    }
+    let exited = s.run(
+        &s.interpreted,
+        &s.image,
+        &[
+            "--checkpoint-on",
+            "READY",
+            "--checkpoint-stop",
+            "--checkpoint-out",
+            "/checkpoint/exited",
+            "/bin/toybox",
+            "sh",
+            "-c",
+            "echo READY; exit 3",
+        ],
+    )?;
+    expect(
+        exited.status == Some(125)
+            && exited
+                .lines
+                .contains("checkpoint: the run ended with nothing saved")
+            && !s.dir.join("saved").join("exited").exists(),
+        format!(
+            "exited: status {:?}, the run's lines:\n{}",
+            exited.status, exited.lines
         ),
     );
 
