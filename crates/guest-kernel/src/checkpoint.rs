@@ -19,7 +19,8 @@ use alloc::vec::Vec;
 use alloc::rc::Rc;
 use core::any::Any;
 use wasmshim_cpu::{
-    A64Context, CpuContext, GuestCpu, GuestMemory, PAGE_SIZE, PageRef, PageSource, PageView, Perms,
+    A64Context, CpuContext, GuestCpu, GuestMemory, PAGE_SIZE, PageRef, PageSource, PageSourceError,
+    PageView, Perms,
 };
 
 use crate::sched::{Isa, SchedConfig};
@@ -673,11 +674,24 @@ impl FrameNumbers {
 /// A space's stored pages for [`AddressSpace::load`], each its address and its bytes, in order of
 /// address and taken one at a time: a container that holds pages deflated inflates each as it
 /// is taken, so a restore holds no space's pages twice.
+/// A page a restore maps as a source of its own ([`AddressSpace::load`]): the bytes a saved page
+/// read before it was read, which its mapping's source no longer gives.
+struct KeptPage(PageRef);
+
+impl PageSource for KeptPage {
+    fn page(&self, index: u64) -> Result<PageRef, PageSourceError> {
+        if index == 0 {
+            Ok(self.0.clone())
+        } else {
+            Err(PageSourceError)
+        }
+    }
+}
+
 /// A stored page: its address and its bytes.
 pub type StoredPage<'p> = (u64, Cow<'p, [u8]>);
 
-pub type PageFeed<'f, 'p> =
-    &'f mut dyn ExactSizeIterator<Item = Result<StoredPage<'p>, CkptError>>;
+pub type PageFeed<'f, 'p> = &'f mut dyn ExactSizeIterator<Item = Result<StoredPage<'p>, CkptError>>;
 
 /// The frames of a restore ([`AddressSpace::load`]), by the numbers the checkpoint gave them:
 /// the first address space that holds one makes it (`new_frame`, the frontend's, given the page
@@ -986,12 +1000,25 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
                 .poke(addr, bytes)
                 .map_err(|_| CkptError::new("a saved page outside the restored mappings"))
         };
+        // A stored page that held no bytes of its own (not read from its source yet, or zeros the
+        // source does not give) stays so: mapped as its stored bytes, read on first touch, neither
+        // resident nor private until then.
+        let keep = |space: &mut Self, addr: u64, bytes: Cow<'p, [u8]>| {
+            let outside = || CkptError::new("a saved page outside the restored mappings");
+            let perms = space.mem.perms(addr).ok_or_else(outside)?;
+            let mut page = [0u8; PAGE];
+            page.copy_from_slice(&bytes);
+            space
+                .mem
+                .map_source(addr, PAGE_SIZE, perms, Rc::new(KeptPage(Rc::new(page))), 0)
+                .map_err(|_| outside())
+        };
         // Each mapping's baseline, made when a frame first needs one.
         let mut bases: BTreeMap<u64, Baseline> = BTreeMap::new();
         for &(addr, number) in &held {
             // The stored pages before this one hold no frame: written back as they come.
             while let Some((at, bytes)) = stored.take_if(|(at, _)| *at < addr) {
-                poke(&mut space, at, &bytes)?;
+                keep(&mut space, at, bytes)?;
                 stored = next_stored()?;
             }
             let own = match stored.take_if(|(at, _)| *at == addr) {
@@ -1038,7 +1065,7 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
         }
         // The stored pages after the last held one.
         while let Some((at, bytes)) = stored.take() {
-            poke(&mut space, at, &bytes)?;
+            keep(&mut space, at, bytes)?;
             stored = next_stored()?;
         }
         // Every held page given its frame in one call (a memory reached over a link sends them
