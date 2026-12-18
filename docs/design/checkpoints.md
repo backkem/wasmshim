@@ -22,9 +22,9 @@ snapshot::Snapshot            container: kind, version, meta, body, content-addr
 
 **The container** ([`wasmshim-snapshot`](../../crates/snapshot/src/lib.rs)) is one deterministic CBOR map
 ([`wasmshim-cbor`](../../crates/det-cbor/src/lib.rs)): `format`, `kind` (`"linux"`), `version` (the
-body's version, 24 for Linux, with or without a feature), `meta` (text keys, scalar values: what
-the state is valid for), `body`, `pages` (`[key, digest]` pairs in increasing key order) and
-`chunks` (digest to bytes).
+body's version, `SNAPSHOT_VERSION`: 31 for Linux, with or without a feature), `meta` (text
+keys, scalar values: what the state is valid for), `body`, `pages` (`[key, digest]` pairs in
+increasing key order) and `chunks` (digest to bytes).
 A chunk is named by the SHA-256 of its bytes, so equal pages are stored once.
 `Snapshot::id` is the SHA-256 of the manifest (everything but the chunks): the same whether the
 chunks travel inline (`encode`), are deflated (`encode_deflated`, same identity) or live in a
@@ -180,6 +180,15 @@ uevents' sequence number; each address space's frames and page-table leaves (abo
 a pressure file's trigger the window it last reported, so a restored trigger does not report
 it again.
 Version 30 saves a zombie's session, ids and name, which its `/proc/<pid>` shows.
+Version 31 saves, for each memory object, the indices of its stored pages that it did not count
+(read and not written: bytes its file no longer gives, or zeros past a truncation), which a
+restore writes as pages held to be read, so the restored objects count what the saved ones did;
+and, after the kernel log's reading positions, the console's level and the level console-off
+keeps to put back. A zombie keeps its capability sets, no_new_privs, seccomp mode and filter
+count, exit signal and start time; a process keeps its start time. (A stored page of an address
+space that held no bytes of its own, not read from its source yet, is mapped on restore as a
+source of its own giving the stored bytes, so it stays unread; that needs no change to the
+record.)
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 

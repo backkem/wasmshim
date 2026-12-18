@@ -93,8 +93,11 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// from a file of a mounted disk keeps only its pages that differ from the file, as one made
 /// from the image does; its origin names the disk by its loop device. 29: input typed at virtual
 /// times (what is to come, and what is typed and not read). 30: a zombie's session, ids and name
-/// (what `/proc/<pid>` shows of it). One version for every build.
-pub const SNAPSHOT_VERSION: u64 = 30;
+/// (what `/proc/<pid>` shows of it). 31: each memory object's stored pages it did not count; the
+/// console's level after the kernel log's reading positions; a zombie's capability sets,
+/// no_new_privs, seccomp mode and filter count, exit signal and start time, and a process's start
+/// time. One version for every build.
+pub const SNAPSHOT_VERSION: u64 = 31;
 
 /// The features this build of the personality has, in a fixed order: what a checkpoint's
 /// embedder binds it to, beside [`SNAPSHOT_VERSION`] (a body names only the features it holds).
