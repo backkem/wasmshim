@@ -115,6 +115,29 @@ impl Kernel {
         self.procs[&pid].fds.clone()
     }
 
+    /// The descriptor table `/proc/<pid>/fd` shows (with `thread`, `/proc/<pid>/task/<tid>/fd`):
+    /// the one that thread uses, the process's first thread for `<pid>` alone; the process's
+    /// once that thread is gone. `None` for no such process.
+    pub(crate) fn proc_table(&self, pid: Pid, thread: Option<Tid>) -> Option<Rc<RefCell<FdTable>>> {
+        let p = self.procs.get(&pid)?;
+        match self.core.tasks.get(&thread.unwrap_or(pid)) {
+            Some(t) if t.pid == pid => Some(t.fds.clone().unwrap_or_else(|| p.fds.clone())),
+            _ => Some(p.fds.clone()),
+        }
+    }
+
+    /// Every descriptor table, once each: the processes', then the threads' own.
+    pub(crate) fn all_tables(&self) -> Vec<Rc<RefCell<FdTable>>> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.procs
+            .values()
+            .map(|p| &p.fds)
+            .chain(self.core.tasks.values().filter_map(|t| t.fds.as_ref()))
+            .filter(|t| seen.insert(Rc::as_ptr(t) as usize))
+            .cloned()
+            .collect()
+    }
+
     /// Gives thread `tid` a descriptor table no other task uses (`unshare(CLONE_FILES)`,
     /// `CLOSE_RANGE_UNSHARE`): a copy of the one it uses, if another uses that too. A thread
     /// alone in its process takes the copy as the process's.

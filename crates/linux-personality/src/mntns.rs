@@ -252,14 +252,12 @@ impl Kernel {
     /// description of its file (once, however many descriptors and tables share it).
     pub(crate) fn count_ns_holders(&self) -> std::collections::BTreeMap<NsId, u64> {
         let mut out = std::collections::BTreeMap::new();
-        let mut tables = std::collections::BTreeSet::new();
         let mut seen = std::collections::BTreeSet::new();
         for p in self.procs.values() {
             *out.entry(p.mnt_ns).or_default() += 1;
-            if !tables.insert(std::rc::Rc::as_ptr(&p.fds) as usize) {
-                continue;
-            }
-            for (_, file) in p.fds.borrow().iter() {
+        }
+        for table in self.all_tables() {
+            for (_, file) in table.borrow().iter() {
                 if let crate::fd::FileKind::MntNs { ns } = file.file.borrow().kind
                     && seen.insert(std::rc::Rc::as_ptr(&file.file) as usize)
                 {

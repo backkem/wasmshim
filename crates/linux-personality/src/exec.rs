@@ -10,6 +10,7 @@ use wasmshim_linux_abi::structs::KernelSigaction;
 
 use crate::host::Host;
 use crate::kernel::{Kernel, Pid, Spawn, Tid};
+use crate::locks::Owner;
 use crate::mm::{INTERP_BASE, PIE_BASE, SIGTRAMP, STACK_SIZE, STACK_TOP, VmaKind, page_up};
 use crate::vfs::{Node, ROOT_LOC};
 
@@ -341,6 +342,10 @@ impl Kernel {
         let mut others = Vec::new();
         // The table the caller uses becomes the process's (a thread with one of its own).
         let table = caller.map(|t| self.fds(t));
+        let own = caller
+            .and_then(|t| self.core.tasks.get(&t))
+            .and_then(|t| t.fds.clone());
+        let mut old_table = None;
         if let Some(t) = caller.and_then(|t| self.core.tasks.get_mut(&t)) {
             t.fds = None;
         }
@@ -370,17 +375,32 @@ impl Kernel {
             p.sigactions = Rc::new(RefCell::new(actions));
             // A private descriptor table (unshared from a CLONE_FILES parent), minus cloexec.
             let table = table.map_or_else(|| p.fds.borrow().clone(), |t| t.borrow().clone());
-            p.fds = Rc::new(RefCell::new(table));
+            old_table = Some(std::mem::replace(&mut p.fds, Rc::new(RefCell::new(table))));
             closed = p.fds.borrow_mut().take_cloexec();
             vfork_parent = p.vfork_parent.take();
             others = p.threads.iter().copied().collect();
         }
+        // A thread with a table of its own: the process's old one goes, if no one else uses it
+        // (closing what only it held), and the locks of the caller's are the process's now.
+        if let Some(own) = &own {
+            if let Some(old) = old_table.take()
+                && Rc::strong_count(&old) == 1
+            {
+                self.release_table(&old, Owner::Posix(pid));
+            }
+            let from = Owner::Table {
+                pid,
+                table: Rc::as_ptr(own) as usize,
+            };
+            self.locks.hand_over(from, Owner::Posix(pid));
+        }
+        drop(old_table);
         #[cfg(feature = "selinux")]
         self.sel_exec_commit(pid, &sel);
         #[cfg(feature = "bpf")]
         self.bpf_closing(pid);
         for fd in closed {
-            self.locks_fd_closed(pid, &fd.file);
+            self.locks_fd_closed(Owner::Posix(pid), &fd.file);
             self.release_file(&fd.file);
         }
         #[cfg(feature = "bpf")]

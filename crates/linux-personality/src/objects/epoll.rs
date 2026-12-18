@@ -202,11 +202,11 @@ impl Kernel {
     /// How deep epoll instance `id` sits below the instances that watch it (0: none does), as
     /// far as descriptor tables show; up to [`EP_MAX_NESTS`] + 1.
     fn epoll_nesting_above(&self, id: u64) -> u32 {
-        // Every epoll instance a process holds, and the instances each one watches.
+        // Every epoll instance a descriptor table holds, and the instances each one watches.
         let mut parents: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         let mut seen = std::collections::BTreeSet::new();
-        for p in self.procs.values() {
-            for (_, slot) in p.fds.borrow().iter() {
+        for table in self.all_tables() {
+            for (_, slot) in table.borrow().iter() {
                 let f = slot.file.borrow();
                 let FileKind::Epoll(e) = &f.kind else {
                     continue;

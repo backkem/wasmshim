@@ -1,8 +1,10 @@
 //! File locks: POSIX record locks (`fcntl` `F_SETLK`/`F_SETLKW`/`F_GETLK`), open-file-description
 //! locks (`F_OFD_*`) and `flock(2)`.
 //!
-//! One table for the whole kernel, keyed by inode. POSIX locks belong to a process and vanish
-//! when it closes *any* descriptor for the file or exits. OFD locks and `flock` locks belong to
+//! One table for the whole kernel, keyed by inode. POSIX locks belong to a descriptor table (a
+//! process's, or a thread's own: another owner, which conflicts with the process's; a reference
+//! arm64 machine, Linux 6.12) and vanish when a descriptor for the file in that table closes or
+//! the table goes. OFD locks and `flock` locks belong to
 //! an open file description and vanish when the description closes. `flock` locks never
 //! conflict with `fcntl` locks (as on Linux). A blocked `F_SETLKW` waits on [`LOCK_WAKE`] and
 //! retries after every release, so the order in which waiters win is the scheduler's, which is
@@ -20,8 +22,11 @@ pub(crate) const F_UNLCK: u16 = 2;
 /// Who holds a lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Owner {
-    /// A process (`fcntl` POSIX locks), by pid.
+    /// A process's descriptor table (`fcntl` POSIX locks), by pid.
     Posix(u32),
+    /// A thread's own descriptor table (`fcntl` POSIX locks), by its process and the table's
+    /// identity.
+    Table { pid: u32, table: usize },
     /// An open file description (`F_OFD_*`), by identity.
     Ofd(usize),
     /// An open file description's `flock`.
@@ -29,6 +34,14 @@ pub(crate) enum Owner {
 }
 
 impl Owner {
+    /// The process a POSIX lock's holder is in (`F_GETLK`'s `l_pid`).
+    pub(crate) fn pid(self) -> Option<u32> {
+        match self {
+            Self::Posix(pid) | Self::Table { pid, .. } => Some(pid),
+            _ => None,
+        }
+    }
+
     fn is_flock(self) -> bool {
         matches!(self, Self::Flock(_))
     }
@@ -127,15 +140,23 @@ impl LockTable {
         self.carve(ino, owner, start, end);
     }
 
-    /// Drops every POSIX lock process `pid` holds on `ino` (it closed a descriptor for it).
-    pub fn drop_posix_on(&mut self, pid: u32, ino: Ino) {
-        self.locks
-            .retain(|l| !(l.ino == ino && l.owner == Owner::Posix(pid)));
+    /// Drops every POSIX lock `owner` (a table) holds on `ino` (a descriptor for it closed there).
+    pub fn drop_posix_on(&mut self, owner: Owner, ino: Ino) {
+        self.locks.retain(|l| !(l.ino == ino && l.owner == owner));
     }
 
-    /// Drops every POSIX lock of a process that exited.
+    /// Drops every POSIX lock of a process that exited, its threads' own tables' too.
     pub fn drop_posix(&mut self, pid: u32) {
-        self.locks.retain(|l| l.owner != Owner::Posix(pid));
+        self.locks.retain(|l| l.owner.pid() != Some(pid));
+    }
+
+    /// The POSIX locks `from` holds are `to`'s from now on (a table that became the process's).
+    pub fn hand_over(&mut self, from: Owner, to: Owner) {
+        for l in &mut self.locks {
+            if l.owner == from {
+                l.owner = to;
+            }
+        }
     }
 
     /// Drops the OFD and `flock` locks of a closed open file description.
@@ -186,7 +207,7 @@ mod tests {
         t.set(7, A, 0, u64::MAX, true);
         assert!(t.conflict(7, Owner::Flock(9), 0, u64::MAX, true).is_none());
         assert!(t.conflict(7, Owner::Ofd(9), 0, 1, false).is_some());
-        t.drop_posix_on(1, 7);
+        t.drop_posix_on(A, 7);
         assert!(t.is_empty());
         t.set(7, Owner::Ofd(9), 0, 1, true);
         t.drop_description(9);

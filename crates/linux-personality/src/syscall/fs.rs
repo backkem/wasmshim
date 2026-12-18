@@ -1454,8 +1454,7 @@ impl Kernel {
 
     pub(super) fn sys_close(&mut self, tid: Tid, fd: u64) -> SysResult {
         let slot = self.fds(tid).borrow_mut().remove(fd as i32)?;
-        let pid = self.pid_of(tid);
-        self.locks_fd_closed(pid, &slot.file);
+        self.locks_fd_closed(self.posix_owner(tid), &slot.file);
         #[cfg(feature = "bpf")]
         self.bpf_closing(tid);
         self.release_file(&slot.file);
@@ -1495,8 +1494,7 @@ impl Kernel {
             } else {
                 let slot = fds.borrow_mut().remove(fd);
                 if let Ok(slot) = slot {
-                    let pid = self.pid_of(tid);
-                    self.locks_fd_closed(pid, &slot.file);
+                    self.locks_fd_closed(self.posix_owner(tid), &slot.file);
                     #[cfg(feature = "bpf")]
                     self.bpf_closing(tid);
                     self.release_file(&slot.file);
@@ -1524,8 +1522,7 @@ impl Kernel {
             fds.borrow_mut()
                 .insert_at(new as i32, file, flags & open::O_CLOEXEC != 0)?;
         if let Some(r) = replaced {
-            let pid = self.pid_of(tid);
-            self.locks_fd_closed(pid, &r.file);
+            self.locks_fd_closed(self.posix_owner(tid), &r.file);
             #[cfg(feature = "bpf")]
             self.bpf_closing(tid);
             self.release_file(&r.file);
@@ -3088,7 +3085,7 @@ impl Kernel {
         };
         let pid: crate::kernel::Pid = pid.parse().ok()?;
         let fd: i32 = n.parse().ok()?;
-        self.procs.get(&pid)?.fds.borrow().get(fd).ok()
+        self.proc_table(pid, None)?.borrow().get(fd).ok()
     }
 
     /// A fresh description of the same object (Linux "reopen" through /proc/<pid>/fd).

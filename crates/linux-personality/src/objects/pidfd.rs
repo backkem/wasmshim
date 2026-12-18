@@ -147,10 +147,11 @@ impl Kernel {
         }
         let (pid, _) = self.pidfd_target(tid, fd)?;
         let leader = self.core.tasks.get(&pid).map_or(pid, |t| t.pid);
-        let Some(p) = self.procs.get(&leader) else {
+        // The table the task uses: a thread's own, if it has one.
+        let Some(table) = self.proc_table(leader, Some(pid)) else {
             return Err(Errno::ESRCH);
         };
-        let file = p.fds.borrow().get(target as i32)?;
+        let file = table.borrow().get(target as i32)?;
         Ok(self.fds(tid).borrow_mut().insert(file, true, 0)? as u64)
     }
 }

@@ -7,11 +7,13 @@ use std::rc::Rc;
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::{clone, open, signal, wait};
 
+use crate::fd::FdTable;
 use crate::host::Host;
 use crate::kernel::{
     Blocker, ExitStatus, Kernel, LinuxKey, LinuxThread, Park, Pid, Process, Thread, ThreadState,
     Tid, WaitKey, Zombie,
 };
+use crate::locks::Owner;
 use crate::syscall::Flow;
 use crate::uaccess::{write_bytes, write_u32};
 
@@ -245,13 +247,25 @@ impl Kernel {
         if let Some(table) = t.fds.clone()
             && Rc::strong_count(&table) == 2
         {
-            let fds: Vec<i32> = table.borrow().iter().map(|(fd, _)| fd).collect();
-            for fd in fds {
-                let slot = table.borrow_mut().remove(fd);
-                if let Ok(slot) = slot {
-                    self.locks_fd_closed(t.pid, &slot.file);
-                    self.release_file(&slot.file);
-                }
+            let owner = Owner::Table {
+                pid: t.pid,
+                table: Rc::as_ptr(&table) as usize,
+            };
+            self.release_table(&table, owner);
+        }
+        // So does the process's, once no thread left uses it: the others have tables of their own
+        // (a reference arm64 machine, Linux 6.12: a main thread that exits closes them).
+        let unused = t.fds.is_none()
+            && self.procs.get(&t.pid).is_some_and(|p| {
+                !p.threads.is_empty()
+                    && p.threads
+                        .iter()
+                        .all(|x| self.core.tasks.get(x).is_some_and(|x| x.fds.is_some()))
+            });
+        if unused && let Some(p) = self.procs.get_mut(&t.pid) {
+            let old = std::mem::replace(&mut p.fds, Rc::new(RefCell::new(FdTable::new())));
+            if Rc::strong_count(&old) == 1 {
+                self.release_table(&old, Owner::Posix(t.pid));
             }
         }
         if t.clear_child_tid != 0
@@ -261,6 +275,19 @@ impl Kernel {
             let id = mm.borrow().id;
             if write_u32(mm.borrow_mut().mem.as_mut(), t.clear_child_tid, 0).is_ok() {
                 self.wake(WaitKey::Futex(id, t.clear_child_tid), 1, u32::MAX);
+            }
+        }
+    }
+
+    /// Closes every descriptor of `table`, which no one else uses now: `owner`'s POSIX locks go
+    /// with them, and each description its table held the last reference to.
+    pub(crate) fn release_table(&mut self, table: &Rc<RefCell<FdTable>>, owner: Owner) {
+        let fds: Vec<i32> = table.borrow().iter().map(|(fd, _)| fd).collect();
+        for fd in fds {
+            let slot = table.borrow_mut().remove(fd);
+            if let Ok(slot) = slot {
+                self.locks_fd_closed(owner, &slot.file);
+                self.release_file(&slot.file);
             }
         }
     }

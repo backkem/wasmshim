@@ -649,9 +649,9 @@ impl Kernel {
         else {
             return st;
         };
-        let rest = match rest {
-            [task, _, more @ ..] if *task == b"task" => more,
-            _ => rest,
+        let (thread, rest) = match rest {
+            [task, t, more @ ..] if *task == b"task" => (decimal::<Tid>(t), more),
+            _ => (None, rest),
         };
         let kind = st.mode & mode::S_IFMT;
         let bits = if kind == mode::S_IFDIR {
@@ -664,8 +664,9 @@ impl Kernel {
             match rest {
                 [fd, n] if *fd == b"fd" => {
                     use wasmshim_linux_abi::consts::open::{O_ACCMODE, O_PATH, O_RDWR, O_WRONLY};
+                    let table = self.proc_table(pid, thread);
                     let flags = decimal::<i32>(n)
-                        .and_then(|n| p.fds.borrow().get(n).ok())
+                        .and_then(|n| table?.borrow().get(n).ok())
                         .map_or(0, |f| f.borrow().flags);
                     if flags & O_PATH != 0 {
                         0
@@ -1012,11 +1013,10 @@ impl Kernel {
             LinkName::Exe => Err(Errno::ENOTDIR),
             LinkName::NsMnt => Ok(MagicLink::Ns(p.mnt_ns)),
             LinkName::Fd => {
-                let Some(file) = rest
-                    .get(1)
-                    .and_then(|n| decimal::<i32>(n))
-                    .and_then(|fd| p.fds.borrow().get(fd).ok())
-                else {
+                let Some(file) = rest.get(1).and_then(|n| decimal::<i32>(n)).and_then(|fd| {
+                    let thread = thread.and_then(|t| decimal::<Tid>(t));
+                    self.proc_table(pid, thread)?.borrow().get(fd).ok()
+                }) else {
                     return Some(Err(Errno::ENOENT));
                 };
                 let f = file.borrow();
@@ -1366,7 +1366,8 @@ impl Kernel {
                 crate::fd::MAX_FDS
             )),
             ["fd"] => {
-                let fds = p.fds.borrow();
+                let table = self.proc_table(pid, tid).ok_or(Errno::ENOENT)?;
+                let fds = table.borrow();
                 Ok(ProcNode::Dir(
                     fds.iter()
                         .map(|(fd, _)| (fd.to_string().into_bytes(), dtype::DT_LNK))
@@ -1375,7 +1376,8 @@ impl Kernel {
             }
             ["fd", n] => {
                 let fd: i32 = n.parse().map_err(|_| Errno::ENOENT)?;
-                let file = p.fds.borrow().get(fd).map_err(|_| Errno::ENOENT)?;
+                let table = self.proc_table(pid, tid).ok_or(Errno::ENOENT)?;
+                let file = table.borrow().get(fd).map_err(|_| Errno::ENOENT)?;
                 let f = file.borrow();
                 Ok(ProcNode::Link(match &f.kind {
                     FileKind::Pipe { fifo: Some(_), .. } => f.path.clone(),

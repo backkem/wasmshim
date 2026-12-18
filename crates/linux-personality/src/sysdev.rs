@@ -775,8 +775,8 @@ impl Kernel {
         let m = message_of(path, subsystem, env, action, synth, self.uevent_seqnum);
         let mut seen = std::collections::BTreeSet::new();
         let mut ids = Vec::new();
-        for p in self.procs.values() {
-            for (_, slot) in p.fds.borrow().iter() {
+        for table in self.all_tables() {
+            for (_, slot) in table.borrow().iter() {
                 let file = slot.file.borrow();
                 let crate::fd::FileKind::Netlink(n) = &file.kind else {
                     continue;

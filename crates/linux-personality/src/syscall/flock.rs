@@ -82,11 +82,10 @@ impl Kernel {
         let Some(ino) = Self::lockable_ino(file) else {
             return Err(Errno::EBADF);
         };
-        let pid = self.pid_of(tid);
         let owner = if ofd {
             Owner::Ofd(description_id(file))
         } else {
-            Owner::Posix(pid)
+            self.posix_owner(tid)
         };
         let base: i64 = match whence as u64 {
             seek::SEEK_SET => 0,
@@ -132,10 +131,7 @@ impl Kernel {
                             (l.end - l.start) as i64
                         };
                         out[16..24].copy_from_slice(&len.to_le_bytes());
-                        let holder = match l.owner {
-                            Owner::Posix(p) => p as i32,
-                            _ => -1,
-                        };
+                        let holder = l.owner.pid().map_or(-1, |p| p as i32);
                         out[24..28].copy_from_slice(&holder.to_le_bytes());
                     }
                 }
@@ -202,13 +198,27 @@ impl Kernel {
         }
     }
 
-    /// A descriptor for `file` was closed by `pid`: POSIX locks of that process on the file go.
-    pub(crate) fn locks_fd_closed(&mut self, pid: u32, file: &FileRef) {
+    /// The owner of the POSIX locks thread `tid` takes: the descriptor table it uses (Linux keys
+    /// them by table: a thread with one of its own is another owner; a reference arm64
+    /// machine, Linux 6.12).
+    pub(crate) fn posix_owner(&self, tid: Tid) -> Owner {
+        let pid = self.pid_of(tid);
+        match self.core.tasks.get(&tid).and_then(|t| t.fds.as_ref()) {
+            Some(own) => Owner::Table {
+                pid,
+                table: Rc::as_ptr(own) as usize,
+            },
+            None => Owner::Posix(pid),
+        }
+    }
+
+    /// A descriptor for `file` was closed in `owner`'s table: its POSIX locks on the file go.
+    pub(crate) fn locks_fd_closed(&mut self, owner: Owner, file: &FileRef) {
         if self.locks.is_empty() {
             return;
         }
         if let Some(ino) = Self::lockable_ino(file) {
-            self.locks.drop_posix_on(pid, ino);
+            self.locks.drop_posix_on(owner, ino);
             self.lock_released();
         }
     }

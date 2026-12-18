@@ -115,8 +115,11 @@ compares the two can tell ([cpu.md](design/cpu.md)).
 - **`CLONE_SYSVSEM`** is not looked at: a new process always gets an undo list of its own and a
   thread always shares its process's, where Linux shares with the flag and starts a fresh list
   without it.
-- **`/proc/<pid>/task/<tid>/fd`** lists the process's descriptor table, also for a thread that
-  has one of its own (made without `CLONE_FILES`).
+- **A thread's own descriptor table** (made without `CLONE_FILES`) is seen by `/proc`, pidfds,
+  epoll's nesting check and uevent sockets, and owns its POSIX record locks, as Linux's; a
+  debugger's view of a process (`wasmshim_linux::debug`) lists the process's table only. Two
+  processes that share one table (`CLONE_FILES` without `CLONE_THREAD`) hold their record locks
+  each as its own.
 - **A UDP `connect` on the loopback address to a port nothing is bound to** fails with
   `ECONNREFUSED` at once, where Linux connects and reports the refusal on a later send or
   receive.

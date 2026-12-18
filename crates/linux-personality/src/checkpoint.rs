@@ -2056,6 +2056,10 @@ impl Kernel {
                 Owner::Posix(pid) => (0u8, u64::from(pid)),
                 Owner::Ofd(id) => (1, desc(id)?),
                 Owner::Flock(id) => (2, desc(id)?),
+                // Refused before this: a thread with a table of its own blocks a checkpoint.
+                Owner::Table { .. } => {
+                    return Err(unsupported("a lock of a thread's own descriptor table"));
+                }
             };
             (l.ino, (tag, who), (l.start, l.end, l.write)).save(&mut w);
         }
