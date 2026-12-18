@@ -14,8 +14,7 @@
 //! (`blkdevparts=`): the disk holds no partition table, and reads as zeros where nothing was
 //! written. Each partition starts on a MiB boundary, the first at 1 MiB. Its bytes are held in
 //! memory a page at a time as they are written (a page never written holds nothing), for the
-//! life of the node: nothing is kept after it, and a checkpoint is refused while the disk is
-//! attached.
+//! life of the node, or of a machine restored from a checkpoint, which keeps the pages written.
 //!
 //! Numbers: virtio-blk's block major is allocated at boot on Linux; 254 is a fixed stand-in.
 //! A disk has 16 minors (itself and 15 partitions); partitions past the fifteenth are numbered
