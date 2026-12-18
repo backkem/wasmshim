@@ -3308,6 +3308,7 @@ impl Kernel {
                 status,
                 binder,
                 pending: Vec::new(),
+                fs_sids: BTreeMap::new(),
             };
         }
         // The DRM display: its device, its buffers' objects (every buffer the device holds has

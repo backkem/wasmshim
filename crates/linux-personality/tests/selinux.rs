@@ -112,6 +112,8 @@ fn spec() -> wasmshim_linux_selinux::testing::Spec {
     // The kernel's new files under file_t are sm_exec, its new directories other.
     s.rules.push((1, 6, 3, 0x10, 5));
     s.rules.push((1, 6, 5, 0x10, 8));
+    // The root file system's files without a label of their own, as a policy labels them.
+    s.genfs.push(("rootfs", "/", 0, 1, 1, 6));
     s.genfs.push(("selinuxfs", "/", 0, 1, 1, 8));
     let bit = |n: &str| 1u32 << PROCESS.iter().position(|p| *p == n).unwrap();
     s.rules.push((1, 1, 1, 1, (1 << 13) - 1));
@@ -1239,4 +1241,45 @@ fn a_threads_id_opens_its_processs_attributes() {
         let mine = read_all(g, "/proc/self/attr/current");
         assert_eq!(read_all(g, &format!("/proc/{tid}/attr/current")), mine);
     });
+}
+
+/// A file on the root file system without a label of its own (made before the policy, or
+/// never given one) has the label `genfscon rootfs` gives `/`, whatever its path: a line for a
+/// path below `/` plays no part. With no line for `rootfs`, `unlabeled`. A file made after the
+/// policy is labelled as it is made. As Linux 6.12 labels a file system the policy labels by
+/// `genfscon` alone.
+#[test]
+fn the_root_file_systems_files_take_genfscons_label_for_its_root() {
+    let mut with = spec();
+    // Beside the file system's other line: a policy gives each file system once.
+    let at = with.genfs.iter().position(|g| g.0 == "rootfs").unwrap();
+    with.genfs.insert(at + 1, ("rootfs", "/e", 0, 1, 1, 8));
+    let with = write(&with);
+    let mut without = spec();
+    without.genfs.retain(|g| g.0 != "rootfs");
+    let without = write(&without);
+    for (policy, root, etc) in [
+        (with, "file_t", "file_t"),
+        (without, "unlabeled", "unlabeled"),
+    ] {
+        run(move |g| {
+            let ctx = |t: &str| Ok(format!("u:object_r:{t}:s0\0").into_bytes());
+            assert_eq!(g.mkdir("/e", 0o755), 0);
+            let fd = g.open("/e/early", O_WRONLY | O_CREAT);
+            assert!(fd >= 0, "{fd}");
+            g.close(fd);
+            assert_eq!(mount_selinuxfs(g, "/sys/fs/selinux"), 0);
+            load_policy(g, &policy);
+            assert_eq!(
+                transaction(g, "/sys/fs/selinux/enforce", b"0"),
+                Ok(b"0".to_vec())
+            );
+            assert_eq!(get_label(g, "/"), ctx(root));
+            assert_eq!(get_label(g, "/e"), ctx(etc));
+            assert_eq!(get_label(g, "/e/early"), ctx(etc));
+            // Made after: the kernel's transition under the directory's label, or none.
+            assert_eq!(g.mkdir("/late", 0o755), 0);
+            assert!(get_label(g, "/late").is_ok());
+        });
+    }
 }

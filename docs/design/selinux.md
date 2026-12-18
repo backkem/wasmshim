@@ -161,8 +161,16 @@ Once a policy is loaded:
   `security.selinux` there is `EOPNOTSUPP`, as every other name is to set, get and remove. A bpf
   file system mounted before the policy is labelled by each file's path when the policy first
   loads; until then its label reads `EOPNOTSUPP`. All as Linux 6.12 answers.
+- A file with no label of its own takes its file system's, set up as Linux sets up a file
+  system when the policy loads or at a mount after: the `file` initial SID's on one the policy
+  labels by attributes or by transition; otherwise the label `genfscon` gives the file system's
+  `/`, for every file whatever its path (a line for a path below `/` plays no part), or
+  `unlabeled` when no line covers it. The root file system (`rootfs`) is such a one. As Linux
+  6.12 was seen to label a ramfs, a hugetlbfs and devtmpfs made before the policy and after it.
+  A file made on the root file system once the policy is loaded is labelled as it is made
+  (gk: Linux lets `rootfs` keep labels).
 - `getxattr` of `security.selinux` answers the label's canonical context with its NUL: the
-  `unlabeled` initial SID's for a label the policy does not know, the `file` one's for none.
+  `unlabeled` initial SID's for a label the policy does not know, the file system's for none.
 - `setxattr` asks the file's class `relabelfrom` and `relabelto`, refuses a context the policy
   does not know (`EINVAL`), and stores the canonical form.
 - `removexattr` of `security.selinux` is `EACCES`.
