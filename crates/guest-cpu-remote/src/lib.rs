@@ -284,6 +284,11 @@ pub mod service {
     /// `(mem) -> status`, input: addresses (`u64`s): the leaves that map each are made
     /// ([`wasmshim_cpu::GuestMemory::make_table_leaves`]); status a [`super::map_error_code`].
     pub const MAKE_TABLE_LEAVES: u32 = 48;
+    /// `(start) -> [mem, page, instructions]*`: the instructions interpreted so far by address space
+    /// and page number (`wasmshim_aarch64_engine::dispatch::interpreted_pages`), each space by its
+    /// handle (`u64::MAX`: one freed since). `start` 1 starts the count afresh; until then it is off
+    /// and the list empty.
+    pub const INTERPRETED_PAGES: u32 = 49;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
@@ -1022,6 +1027,25 @@ impl<L: Link + 'static> Remote<L> {
     /// The run-time tier's counters ([`service::TIER_STATS`]; empty from an engine without it).
     pub fn tier_stats(&self) -> Vec<u64> {
         self.call(service::TIER_STATS, &[], &[], |r| r.values.clone())
+    }
+
+    /// Instructions interpreted so far by (address space's [`RemoteMemory::id`], page number),
+    /// once [`Remote::count_interpreted_pages`] started the count ([`service::INTERPRETED_PAGES`];
+    /// `u64::MAX` for a space freed since).
+    pub fn interpreted_pages(&self) -> Vec<((u64, u64), u64)> {
+        self.call(service::INTERPRETED_PAGES, &[0], &[], |r| {
+            r.values
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[space, page, n]| ((space, page), n))
+                .collect()
+        })
+    }
+
+    /// Starts the engine's count of interpreted instructions by code page, afresh.
+    pub fn count_interpreted_pages(&self) {
+        self.call(service::INTERPRETED_PAGES, &[1], &[], |_| ());
     }
 
     /// The dispatcher's counters by cause ([`service::CAUSES`]; empty from an engine without it).

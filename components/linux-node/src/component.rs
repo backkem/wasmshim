@@ -1133,6 +1133,10 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     if opts.stats_every.is_some() && tier.is_some() {
         wasmshim_aarch64_engine::dispatch::count_interpreted_pages();
     }
+    #[cfg(feature = "engine-link")]
+    if opts.stats_every.is_some() && crate::is_link(opts.engine) {
+        crate::link::remote()?.count_interpreted_pages();
+    }
     // Waits by why: a yield between quanta, until a deadline (a guest timer or the quantum's
     // charge), for input only. Each: how many, and nanoseconds of the host's clock.
     let mut waited = [(0u64, 0u64); 3];
@@ -1257,7 +1261,30 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
                         .collect();
                     host.diag(&format!("syscalls: t={now} {}", calls.join(" ")));
                     if tier.is_some() {
-                        interpreted_by_mapping(&k, &mut interp_seen, now, &mut host);
+                        use wasmshim_aarch64_engine::dispatch::{interpreted_pages, space_of};
+                        let pages = interpreted_pages();
+                        interpreted_by_mapping(
+                            &k,
+                            pages,
+                            space_of,
+                            &mut interp_seen,
+                            now,
+                            &mut host,
+                        );
+                    }
+                    #[cfg(feature = "engine-link")]
+                    if crate::is_link(opts.engine)
+                        && let Ok(r) = crate::link::remote()
+                    {
+                        let pages = r.interpreted_pages();
+                        interpreted_by_mapping(
+                            &k,
+                            pages,
+                            crate::link::space_of,
+                            &mut interp_seen,
+                            now,
+                            &mut host,
+                        );
                     }
                 }
             }
@@ -1467,19 +1494,20 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
 /// `--stats-every`, each second: the instructions interpreted since the last second by where they
 /// ran, code mapped from a file or other code (anonymous memory, shared memory of memfd or ashmem:
 /// code made at run time), what ran where no process maps it now, and the five mappings that
-/// ran the most.
+/// ran the most. `pages` are the engine's counts so far by (address space as `tag` names it,
+/// page number).
 fn interpreted_by_mapping(
     k: &Kernel,
+    pages: Vec<((u64, u64), u64)>,
+    tag: impl Fn(&dyn wasmshim_cpu::GuestMemory) -> Option<u64>,
     seen: &mut std::collections::BTreeMap<(u64, u64), u64>,
     now: u64,
     host: &mut dyn Host,
 ) {
-    use wasmshim_aarch64_engine::dispatch::{interpreted_pages, space_of};
-    let spaces: std::collections::BTreeMap<u64, u32> =
-        k.memory_tags(space_of).into_iter().collect();
+    let spaces: std::collections::BTreeMap<u64, u32> = k.memory_tags(tag).into_iter().collect();
     let (mut file, mut anon, mut unmapped) = (0u64, 0u64, 0u64);
     let mut by: std::collections::BTreeMap<String, u64> = Default::default();
-    for (page, n) in interpreted_pages() {
+    for (page, n) in pages {
         let ran = n - seen.insert(page, n).unwrap_or(0);
         if ran == 0 {
             continue;

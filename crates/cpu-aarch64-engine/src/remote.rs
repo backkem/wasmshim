@@ -581,6 +581,21 @@ impl Engine {
                 self.values.extend_from_slice(&classes[..2]);
                 self.values.push(crate::dispatch::fills());
             }
+            service::INTERPRETED_PAGES => {
+                if at(0) == 1 {
+                    crate::dispatch::count_interpreted_pages();
+                }
+                let ids: alloc::collections::BTreeMap<u64, u64> = self
+                    .mems
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| Some((m.as_ref()?.space(), i as u64)))
+                    .collect();
+                for ((space, page), n) in crate::dispatch::interpreted_pages() {
+                    let id = ids.get(&space).copied().unwrap_or(u64::MAX);
+                    self.values.extend_from_slice(&[id, page, n]);
+                }
+            }
             service::CAUSES => {
                 let killed = self.stats.killed
                     + self

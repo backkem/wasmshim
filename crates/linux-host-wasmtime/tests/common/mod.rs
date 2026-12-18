@@ -535,6 +535,15 @@ impl Pair {
 
     /// The engine's memory counts.
     /// The engine's client, for address spaces and frames of its own.
+    /// The engine's handle of the current address space.
+    pub fn engine_space(&self) -> u64 {
+        self.emem
+            .as_any()
+            .and_then(|m| m.downcast_ref::<wasmshim_cpu_remote::RemoteMemory<EngineInstance>>())
+            .map(wasmshim_cpu_remote::RemoteMemory::id)
+            .expect("a remote memory")
+    }
+
     pub fn remote(&self) -> &Remote<EngineInstance> {
         &self.remote
     }

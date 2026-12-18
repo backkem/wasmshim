@@ -66,6 +66,13 @@ pub fn remote() -> Result<Remote<WitLink>, String> {
     })
 }
 
+/// The tag [`Remote::interpreted_pages`] gives the address space `mem`, if it is this engine's.
+pub fn space_of(mem: &dyn wasmshim_cpu::GuestMemory) -> Option<u64> {
+    mem.as_any()?
+        .downcast_ref::<wasmshim_cpu_remote::RemoteMemory<WitLink>>()
+        .map(wasmshim_cpu_remote::RemoteMemory::id)
+}
+
 /// Sets the engine's run-time tier as the in-node engine's would be (`--jit-threshold`,
 /// `--jit-max-records`, `--jit-max-funcs`, `--jit-policy`): `Some(0)` or a policy with no
 /// trigger turns it off.
