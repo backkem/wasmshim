@@ -95,7 +95,6 @@ fn draw_random(buf: &mut [u8]) {
 
 /// Draws and drops the host's randomness, 1 MiB a call, until `bytes` were drawn in all: where a
 /// saved run's stream stood ([`draw_random`]).
-#[cfg(feature = "checkpoint")]
 fn resume_random(bytes: u64) {
     const CALL: u64 = 1 << 20;
     let mut left = bytes.saturating_sub(RANDOM_BYTES.with(std::cell::Cell::get));
