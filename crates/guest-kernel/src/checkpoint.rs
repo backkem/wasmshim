@@ -711,14 +711,16 @@ fn source_page(s: &Rc<dyn PageSource>, index: u64) -> Result<PageRef, CkptError>
 /// Collects what [`AddressSpace::save`] stores: permission runs that differ from the
 /// mappings', pages that differ from their baselines, and the pages with bytes of their own
 /// with their frames' numbers.
-struct PageDiff<'v, K> {
+struct PageDiff<'v, 'o, K> {
     vmas: Vec<(&'v Vma<K>, Baseline)>,
     perms: Vec<(u64, u64, Perms)>,
-    pages: Vec<(u64, PageRef)>,
+    /// Where a page to store goes, as it is met (no copy of it is kept), and how many went.
+    pages: &'o mut dyn FnMut(u64, &[u8]),
+    stored: u64,
     held: Vec<(u64, u64)>,
 }
 
-impl<K> PageDiff<'_, K> {
+impl<K> PageDiff<'_, '_, K> {
     fn vma_at(&self, addr: u64) -> Result<usize, CkptError> {
         let i = self.vmas.partition_point(|(v, _)| v.end <= addr);
         match self.vmas.get(i) {
@@ -735,7 +737,7 @@ impl<K> PageDiff<'_, K> {
         addr: u64,
         n: u64,
         perms: Perms,
-        (content, store): (Option<&PageRef>, bool),
+        (content, store): (Option<&[u8]>, bool),
         shared: bool,
     ) -> Result<(), CkptError> {
         let end = addr + n * PAGE_SIZE;
@@ -764,7 +766,8 @@ impl<K> PageDiff<'_, K> {
                     if let Some(c) = content
                         && c.iter().any(|&b| b != 0)
                     {
-                        self.pages.push((at, c.clone()));
+                        (self.pages)(at, c);
+                        self.stored += 1;
                     }
                 }
                 (Baseline::Source(s, first), false) => {
@@ -772,9 +775,13 @@ impl<K> PageDiff<'_, K> {
                     while p < chunk_end {
                         let b = source_page(s, first + (p - vma.start) / PAGE_SIZE)?;
                         match content {
-                            Some(c) if c[..] != b[..] => self.pages.push((p, c.clone())),
+                            Some(c) if c != &b[..] => {
+                                (self.pages)(p, c);
+                                self.stored += 1;
+                            }
                             None if b.iter().any(|&x| x != 0) => {
-                                self.pages.push((p, Rc::new([0; PAGE])));
+                                (self.pages)(p, &[0; PAGE]);
+                                self.stored += 1;
                             }
                             _ => {}
                         }
@@ -808,7 +815,8 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
         let mut diff = PageDiff {
             vmas: vmas.iter().map(|&v| (v, baseline(v))).collect(),
             perms: Vec::new(),
-            pages: Vec::new(),
+            pages,
+            stored: 0,
             held: Vec::new(),
         };
         let mut err = None;
@@ -822,13 +830,13 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
                     let (number, first) = frames.number(frame);
                     diff.held.push((addr, number));
                     if first {
-                        diff.pages(addr, 1, perms, (Some(&Rc::new(*d)), true), false)
+                        diff.pages(addr, 1, perms, (Some(&d[..]), true), false)
                     } else {
                         diff.pages(addr, 1, perms, (None, false), false)
                     }
                 }
                 PageView::Source(s, i) => match source_page(s, i) {
-                    Ok(c) => diff.pages(addr, 1, perms, (Some(&c), true), false),
+                    Ok(c) => diff.pages(addr, 1, perms, (Some(&c[..]), true), false),
                     Err(e) => Err(e),
                 },
                 PageView::Shared(_) => diff.pages(addr, 1, perms, (None, true), true),
@@ -865,10 +873,7 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
         holes.save(w);
         diff.held.save(w);
         self.mem.table_leaves().save(w);
-        (diff.pages.len() as u64).save(w);
-        for (addr, page) in &diff.pages {
-            pages(*addr, &page[..]);
-        }
+        diff.stored.save(w);
         Ok(())
     }
 

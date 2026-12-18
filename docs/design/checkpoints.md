@@ -55,6 +55,26 @@ gives it to every holder, so a write through one copies as it did before the sav
 also lists its page-table leaves (16 MiB of addresses each), which a restore makes again: a
 restored machine's memory is what the saved one's was, not what its first writes would make.
 
+Parked: leaves shared at `fork`. Each address space holds page-table leaves of its own, a fork
+copying its parent's; a booted system of some seventy processes, most forked from one parent,
+held 273 MiB of leaves beside 844 MiB of private pages. Sharing a leaf until one side changes it
+(as the frames are shared) would save most of that in the machine and nothing in the checkpoint,
+which stores none of their bytes; a checkpoint keeps the leaves as they are.
+
+**What a save and a restore hold.** The machine can be as large as the memory of the node that
+saves it, so neither makes a second copy of its pages. The save puts each page into the
+container as the walk meets it, keyed by its space and address in any order (`put_page`), and the
+container holds each distinct page deflated (`Snapshot::compact`, the bytes the compact
+encoding writes): beside the machine, a save holds the checkpoint's compressed size. The
+encoding is handed out in pieces (`write_deflated`, the same bytes as `encode_deflated`), which
+the node writes to its file as they come. A restore keeps the chunks deflated
+(`decode_compact`) and inflates a space's pages when it loads that space. Measured by
+`cargo xtask checkpoint` on a machine whose processes hold 960 MiB of private pages (thirty
+buffers read from `/dev/urandom`, a 492 MiB checkpoint, which does not compress): a save adds at
+most the file's size and 64 MiB to the node's memory (it added the file and 52 MiB), and a
+restore reaches at most the saved machine's memory, twice the file's size (the file read, and the
+container decoded from it, both held for a moment) and 64 MiB.
+
 **The Linux part** ([`linux-personality/src/checkpoint.rs`](../../crates/linux-personality/src/checkpoint.rs)):
 page-cache objects, then the VFS (image files as references into the image, created or
 modified files with their bytes), the substrate, processes with their address spaces,
@@ -209,7 +229,7 @@ success); the socket itself looks idle to the kernel, as its datagram has left i
 ## Restoring
 
 ```rust
-let snap = Snapshot::decode(&bytes)?;          // or decode_in(format, ...) for another name
+let snap = Snapshot::decode_compact(&bytes)?;  // chunks kept deflated; decode_compact_in for another name
 let mut vfs = Vfs::new();
 vfs.mount_image(image_blob)?;                  // the image the checkpoint was taken over
 let mut k = Kernel::restore(cfg, Arch::Aarch64, frontend, vfs, &snap)?;

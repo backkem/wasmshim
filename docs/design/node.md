@@ -139,10 +139,13 @@ embedder's: a time on the node's clock (`--checkpoint-at`), or a file the embedd
 judges the machine ready (`--checkpoint-when`; the instant is then the embedder's, so a run is
 replayed up to it and not past it). After each kernel run the node checks the trigger, takes
 the checkpoint (`Kernel::checkpoint`), puts in its `meta` the machine it was made for and the
-run's own state, deflates it and writes it to `PATH.partial`, then renames it over `PATH`, so an
-embedder that waits for `PATH` never reads half of it. Each step has its `checkpoint:` line:
-under a virtual clock the node's own times read 0, and the host's are between the lines. The run
-goes on, or with `--checkpoint-stop` ends.
+run's own state, and writes it deflated to `PATH.partial` as it is encoded, 16 MiB at a time,
+then renames it over `PATH`, so an embedder that waits for `PATH` never reads half of it; a
+restore keeps the pages deflated until it loads them ([checkpoints.md](checkpoints.md), "What a
+save and a restore hold"). Each step has its `checkpoint:` line, with the node's own memory (its
+linear memory, the most it has held) before the save, after it and once a restored machine is
+back: under a virtual clock the node's own times read 0, and the host's are between the lines.
+The run goes on, or with `--checkpoint-stop` ends.
 
 The machine a checkpoint is made for ([`checkpoint.rs`](../../components/linux-node/src/checkpoint.rs))
 is the personality's features, the image (`--image-id` and its size) and every option that
@@ -331,7 +334,9 @@ preopens it as `/checkpoint` and gives the node `--image-id sha256:<hex>`, the S
 and `--restore` name files in `/checkpoint`. `cargo xtask checkpoint` checks the two together
 on the toybox image: a restored run prints what the saving run printed after the save and
 retires the same instructions, twice the same, and the same on the translated node; another
-`--memory` and another image are refused.
+`--memory` and another image are refused; and a machine holding 960 MiB of private pages is saved
+and restored within the node's memory bounds ([checkpoints.md](checkpoints.md), "What a save and
+a restore hold").
 
 The guest's stdout and stderr are written through to the process's as they are produced. Its
 stdin is the process's, for a console (`--console`) and for a plain program alike, delivered one

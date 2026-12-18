@@ -473,8 +473,10 @@ struct Saver<'k> {
     frames: wasmshim_kernel::checkpoint::FrameNumbers,
     /// Memory objects saved so far (their pages are keyed by `OBJECT_SPACES` + their number).
     obj_spaces: u64,
-    /// The pages for the container, keyed `space << 48 | address` (increasing).
-    pages: Vec<(u64, Vec<u8>)>,
+    /// The container, its pages put as they are met (keyed `space << 48 | address`), each
+    /// distinct one held deflated: what a save holds beside the machine is about the
+    /// checkpoint's compressed size.
+    snap: Snapshot,
     /// The network provider, for its records of provider sockets.
     net: Option<&'k dyn crate::net::Network>,
     /// A provider socket was saved (the provider's own record is then required).
@@ -524,7 +526,7 @@ const QUEUED: u8 = 0x80;
 /// Where a memory object's pages go: the container's pages, under the next object space.
 struct ObjectPages<'a> {
     next: &'a mut u64,
-    pages: &'a mut Vec<(u64, Vec<u8>)>,
+    pages: &'a mut Snapshot,
 }
 
 /// Saves a memory object's first `len` bytes (writing its object space's number): the pages
@@ -562,7 +564,8 @@ fn save_object_pages(
         };
         if differs {
             out.pages
-                .push((space | (i * wasmshim_cpu::PAGE_SIZE), page.clone()));
+                .put_page(space | (i * wasmshim_cpu::PAGE_SIZE), &page)
+                .map_err(|e| CkptError(format!("snapshot pages: {e:?}")))?;
         }
     }
     Ok(())
@@ -625,13 +628,58 @@ fn disk_reader(
     )))
 }
 
+/// The container's pages by space (an address space, a memory object, the disk), each a page's
+/// place in its space and its chunk: a restore takes a space's bytes when it loads the space,
+/// so a container that holds its chunks deflated is inflated a space at a time, never whole.
+/// A space's pages: each one's place in the space and its bytes.
+type SpacePages<'s> = Vec<(u64, std::borrow::Cow<'s, [u8]>)>;
+
+struct SavedPages<'s> {
+    snap: &'s Snapshot,
+    by_space: BTreeMap<u64, Vec<(u64, &'s wasmshim_snapshot::Digest)>>,
+}
+
+impl<'s> SavedPages<'s> {
+    fn of(snap: &'s Snapshot) -> Self {
+        let mut by_space: BTreeMap<u64, Vec<_>> = BTreeMap::new();
+        for (key, d) in snap.page_chunks() {
+            by_space
+                .entry(key >> SPACE_SHIFT)
+                .or_default()
+                .push((key & ((1 << SPACE_SHIFT) - 1), d));
+        }
+        Self { snap, by_space }
+    }
+
+    /// Space `space`'s pages, (place, bytes), in order of place; none if it has none.
+    fn take(&mut self, space: u64) -> Result<SpacePages<'s>, CkptError> {
+        self.by_space
+            .remove(&space)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(at, d)| {
+                let bytes = self
+                    .snap
+                    .chunk(d)
+                    .ok_or_else(|| CkptError::new("the snapshot lacks a page's chunk"))?;
+                Ok((at, bytes))
+            })
+            .collect()
+    }
+
+    /// Every space was taken.
+    fn is_empty(&self) -> bool {
+        self.by_space.is_empty()
+    }
+}
+
 /// A new memory object (this frontend's kind) as [`save_object_pages`] saved it: `baseline`'s
 /// pages (read as they are touched) with the saved ones over them.
 fn load_object_pages(
     frontend: &dyn wasmshim_kernel::Frontend,
     len: u64,
     baseline: Option<(Rc<dyn wasmshim_cpu::PageSource>, u64)>,
-    pages: &mut BTreeMap<u64, Vec<(u64, &[u8])>>,
+    pages: &mut SavedPages<'_>,
     r: &mut Reader<'_>,
 ) -> Result<Rc<dyn wasmshim_cpu::SharedMemory>, CkptError> {
     let n = u64::load(r)?;
@@ -641,11 +689,11 @@ fn load_object_pages(
     let mem = frontend
         .new_shared_memory(baseline)
         .map_err(|_| CkptError::new("a shared object could not be made"))?;
-    for (offset, bytes) in pages.remove(&(OBJECT_SPACES + n)).unwrap_or_default() {
+    for (offset, bytes) in pages.take(OBJECT_SPACES + n)? {
         if bytes.len() as u64 != wasmshim_cpu::PAGE_SIZE || offset >= crate::mm::page_up(len) {
             return Err(CkptError::new("a bad page of a shared object"));
         }
-        mem.write(offset, bytes)
+        mem.write(offset, &bytes)
             .map_err(|_| CkptError::new("a shared object's page could not be written"))?;
     }
     Ok(mem)
@@ -1176,7 +1224,7 @@ impl Saver<'_> {
                 origin.filter(|_| base.is_some()).save(w);
                 let out = ObjectPages {
                     next: &mut s.obj_spaces,
-                    pages: &mut s.pages,
+                    pages: &mut s.snap,
                 };
                 save_object_pages(obj, extent, base.as_ref(), out, w)
             }
@@ -1189,7 +1237,7 @@ impl Saver<'_> {
                 size.save(w);
                 let out = ObjectPages {
                     next: &mut s.obj_spaces,
-                    pages: &mut s.pages,
+                    pages: &mut s.snap,
                 };
                 save_object_pages(obj, size, None, out, w)
             }
@@ -1215,13 +1263,18 @@ impl Saver<'_> {
             let vfs = &mut *s.vfs;
             let space = s.spaces << SPACE_SHIFT;
             s.spaces += 1;
-            let pages = &mut s.pages;
+            let snap = &mut s.snap;
+            let mut twice = false;
             mm.save(
                 w,
                 &mut |v| baseline(vfs, v),
-                &mut |addr, page| pages.push((space | addr, page.to_vec())),
+                &mut |addr, page| twice |= snap.put_page(space | addr, page).is_err(),
                 &mut s.frames,
-            )
+            )?;
+            if twice {
+                return Err(CkptError::new("snapshot pages: a page met twice"));
+            }
+            Ok(())
         })?;
         self.rc(w, &p.fds, |s, w| {
             let fds = p.fds.borrow();
@@ -1279,8 +1332,8 @@ struct Loader<'k> {
     spaces: u64,
     /// The frames of the address spaces loaded so far, by the numbers the checkpoint gave them.
     frames: wasmshim_kernel::checkpoint::Frames<'k>,
-    /// The container's pages by address space number: (address, bytes).
-    pages: BTreeMap<u64, Vec<(u64, &'k [u8])>>,
+    /// The container's pages by address space number.
+    pages: SavedPages<'k>,
     /// Provider sockets loaded so far, with their provider records.
     inet: Vec<(crate::net::NetRef, Vec<u8>)>,
     /// Named FIFOs' pipes, by the descriptions that hold them.
@@ -1868,7 +1921,8 @@ impl Loader<'_> {
                 let obj = s.mem_object(r)?;
                 LOADING_OBJS.with(|m| m.borrow_mut().insert(obj.id, obj));
             }
-            let pages = s.pages.remove(&s.spaces).unwrap_or_default();
+            let held = s.pages.take(s.spaces)?;
+            let pages: Vec<(u64, &[u8])> = held.iter().map(|(a, b)| (*a, &b[..])).collect();
             s.spaces += 1;
             let vfs = RefCell::new(&mut *s.vfs);
             let mm = AddressSpace::load(
@@ -2023,7 +2077,9 @@ impl Kernel {
         files.dedup_by_key(|(m, _)| m.id);
         // A page cache made from a file still in the image keeps only the pages that differ
         // from the image (a restore reads the rest from it again).
-        let (mut obj_spaces, mut obj_pages) = (0, Vec::new());
+        let mut obj_spaces = 0;
+        let mut obj_pages =
+            Snapshot::new_in(&self.cfg.snapshot_format, SNAPSHOT_KIND, SNAPSHOT_VERSION).compact();
         (files.len() as u64).save(&mut w);
         for (mem, len) in &files {
             let origin = self.vfs.page_origin(mem.id);
@@ -2084,7 +2140,7 @@ impl Kernel {
             vfs: &mut self.vfs,
             spaces: 0,
             frames: Default::default(),
-            pages: obj_pages,
+            snap: obj_pages,
             obj_spaces,
             files: files.iter().map(|(m, _)| m.id).collect(),
             orphans,
@@ -2097,12 +2153,17 @@ impl Kernel {
         self.loops.save(&mut w, &mut |w, f| s.file(w, f))?;
         self.disk.is_some().save(&mut w);
         if let Some(d) = &self.disk {
-            let mut far = false;
+            let (mut far, mut twice) = (false, false);
             d.save(&mut w, &mut |at, bytes| {
                 far |= at >> SPACE_SHIFT != 0;
-                s.pages
-                    .push(((DISK_SPACE << SPACE_SHIFT) | at, bytes.to_vec()));
+                twice |= s
+                    .snap
+                    .put_page((DISK_SPACE << SPACE_SHIFT) | at, bytes)
+                    .is_err();
             });
+            if twice {
+                return Err(CkptError::new("snapshot pages: a disk page met twice"));
+            }
             if far {
                 return Err(unsupported(
                     "a disk held in memory written past the bytes a checkpoint holds",
@@ -2357,13 +2418,8 @@ impl Kernel {
             _ => None,
         };
         provider.save(&mut w);
-        let mut snap = Snapshot::new_in(&self.cfg.snapshot_format, SNAPSHOT_KIND, SNAPSHOT_VERSION);
+        let mut snap = s.snap;
         snap.body = w.into_bytes();
-        s.pages.sort_by_key(|(k, _)| *k);
-        for (key, page) in &s.pages {
-            snap.add_page(*key, page)
-                .map_err(|e| CkptError(format!("snapshot pages: {e:?}")))?;
-        }
         Ok(snap)
     }
 
@@ -2536,14 +2592,7 @@ impl Kernel {
     ) -> Result<Self, CkptError> {
         snap.expect(SNAPSHOT_KIND, SNAPSHOT_VERSION)
             .map_err(|e| CkptError(format!("not this kind of snapshot: {e:?}")))?;
-        let mut pages: BTreeMap<u64, Vec<(u64, &[u8])>> = BTreeMap::new();
-        for (key, bytes) in snap.pages() {
-            let bytes = bytes.ok_or_else(|| CkptError::new("the snapshot lacks a page's chunk"))?;
-            pages
-                .entry(key >> SPACE_SHIFT)
-                .or_default()
-                .push((key & ((1 << SPACE_SHIFT) - 1), bytes));
-        }
+        let mut pages = SavedPages::of(snap);
         let mut k = Kernel::new(cfg, arch, frontend, vfs);
         let r = &mut Reader::new(&snap.body);
         read_header(r)?;
@@ -2659,7 +2708,7 @@ impl Kernel {
     fn restore_body(
         k: &mut Kernel,
         r: &mut Reader<'_>,
-        pages: BTreeMap<u64, Vec<(u64, &[u8])>>,
+        pages: SavedPages<'_>,
         held: u64,
     ) -> Result<(), CkptError> {
         k.vfs.load_saved(r)?;
@@ -2720,7 +2769,8 @@ impl Kernel {
             ));
         }
         if let Some(d) = &mut k.disk {
-            let pages = l.pages.remove(&DISK_SPACE).unwrap_or_default();
+            let held = l.pages.take(DISK_SPACE)?;
+            let pages: Vec<(u64, &[u8])> = held.iter().map(|(a, b)| (*a, &b[..])).collect();
             d.load(r, &pages)?;
         }
         let n = u64::load(r)?;
@@ -3760,13 +3810,14 @@ pub(crate) mod tests {
         }
         let bytes = w.into_bytes();
         let mut vfs = vfs();
+        let empty = Snapshot::default();
         let mut l = Loader {
             objs: Vec::new(),
             vfs: &mut vfs,
             frontend: &Front,
             spaces: 0,
             frames: wasmshim_kernel::checkpoint::Frames::new(&wasmshim_cpu::new_frame),
-            pages: BTreeMap::new(),
+            pages: SavedPages::of(&empty),
             inet: Vec::new(),
             fifos: Vec::new(),
             names: Vec::new(),
@@ -3806,13 +3857,14 @@ pub(crate) mod tests {
             mnt.save(&mut w);
             key.to_vec().save(&mut w);
             let bytes = w.into_bytes();
+            let empty = Snapshot::default();
             let mut l = Loader {
                 objs: Vec::new(),
                 vfs: &mut k.vfs,
                 frontend: &Front,
                 spaces: 0,
                 frames: wasmshim_kernel::checkpoint::Frames::new(&wasmshim_cpu::new_frame),
-                pages: BTreeMap::new(),
+                pages: SavedPages::of(&empty),
                 inet: Vec::new(),
                 fifos: Vec::new(),
                 names: Vec::new(),

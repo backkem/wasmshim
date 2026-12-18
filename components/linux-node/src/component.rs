@@ -449,10 +449,7 @@ fn write_profile(path: &str) -> Result<(), String> {
 
 /// Writes `bytes` as the whole of file `path`, in a directory the host preopened: through
 /// `wasi:filesystem@0.2` positional writes, for the reason [`write_profile`] gives.
-#[cfg(all(
-    any(feature = "profile-out", feature = "drm", feature = "checkpoint"),
-    target_family = "wasm"
-))]
+#[cfg(all(any(feature = "profile-out", feature = "drm"), target_family = "wasm"))]
 fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
     let (dir, file) = preopened(path)?;
@@ -491,15 +488,63 @@ fn preopened(path: &str) -> Result<(wasip2::filesystem::types::Descriptor, Strin
         .ok_or_else(|| "no preopened directory holds it".to_owned())
 }
 
-/// Writes `bytes` as file `path` whole or not at all: to `path.partial`, then renamed over
-/// `path`, so an embedder that waits for `path` never reads half of it.
+/// What hands a file's bytes to a sink, in pieces, in order.
+#[cfg(feature = "checkpoint")]
+type Pieces<'a> = dyn FnMut(&mut dyn FnMut(&[u8])) + 'a;
+
+/// The pieces `produce` hands its sink, written as file `path` whole or not at all: to
+/// `path.partial` as they come (16 MiB at a time, positional writes), then renamed over `path`,
+/// so an embedder that waits for `path` never reads half of it. The bytes written.
 #[cfg(all(feature = "checkpoint", target_family = "wasm"))]
-fn write_file_whole(path: &str, bytes: &[u8]) -> Result<(), String> {
+fn write_file_whole(path: &str, produce: &mut Pieces<'_>) -> Result<u64, String> {
+    use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
+    const BUFFER: usize = 1 << 24;
     let partial = format!("{path}.partial");
-    write_file(&partial, bytes)?;
     let (dir, from) = preopened(&partial)?;
     let (_, to) = preopened(path)?;
-    dir.rename_at(&from, &dir, &to).map_err(|e| e.to_string())
+    let file = dir
+        .open_at(
+            PathFlags::empty(),
+            &from,
+            OpenFlags::CREATE | OpenFlags::TRUNCATE,
+            DescriptorFlags::WRITE,
+        )
+        .map_err(|e| e.to_string())?;
+    let mut at = 0u64;
+    let mut failed = None;
+    let mut buf = Vec::with_capacity(BUFFER);
+    let flush = |buf: &mut Vec<u8>, at: &mut u64| -> Result<(), String> {
+        let mut done = 0;
+        while done < buf.len() {
+            match file.write(&buf[done..], *at) {
+                Ok(0) => return Err("the host wrote nothing".into()),
+                Ok(n) => {
+                    let n = usize::try_from(n).map_err(|e| e.to_string())?;
+                    done += n;
+                    *at += n as u64;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        buf.clear();
+        Ok(())
+    };
+    produce(&mut |piece| {
+        if failed.is_some() {
+            return;
+        }
+        buf.extend_from_slice(piece);
+        if buf.len() >= BUFFER {
+            failed = flush(&mut buf, &mut at).err();
+        }
+    });
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    flush(&mut buf, &mut at)?;
+    drop(file);
+    dir.rename_at(&from, &dir, &to).map_err(|e| e.to_string())?;
+    Ok(at)
 }
 
 /// The whole of file `path`, in a directory the host preopened: positional reads, for the reason
@@ -541,10 +586,25 @@ fn file_exists(path: &str) -> bool {
 /// [`write_file_whole`], [`read_file`] and [`file_exists`] off wasm (the node's native tests):
 /// the host's file system.
 #[cfg(all(feature = "checkpoint", not(target_family = "wasm")))]
-fn write_file_whole(path: &str, bytes: &[u8]) -> Result<(), String> {
+fn write_file_whole(path: &str, produce: &mut Pieces<'_>) -> Result<u64, String> {
+    use std::io::Write as _;
     let partial = format!("{path}.partial");
-    std::fs::write(&partial, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&partial, path).map_err(|e| e.to_string())
+    let mut file =
+        std::io::BufWriter::new(std::fs::File::create(&partial).map_err(|e| e.to_string())?);
+    let (mut at, mut failed) = (0u64, None);
+    produce(&mut |piece| {
+        if failed.is_none() {
+            failed = file.write_all(piece).err();
+            at += piece.len() as u64;
+        }
+    });
+    if let Some(e) = failed {
+        return Err(e.to_string());
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    drop(file);
+    std::fs::rename(&partial, path).map_err(|e| e.to_string())?;
+    Ok(at)
 }
 
 #[cfg(all(feature = "checkpoint", not(target_family = "wasm")))]
@@ -703,6 +763,11 @@ fn check_checkpoint(
     )>,
 ) -> Result<bool, String> {
     let at = device_now();
+    host.diag(&format!(
+        "checkpoint: t={at} node memory {} MiB before",
+        node_memory() >> 20
+    ));
+    host.diag(&format!("checkpoint: t={at} {}", k.memory_report()));
     let blockers = k.checkpoint_blockers();
     if blockers.is_empty() {
         host.diag(&format!("checkpoint: t={at} nothing named blocks it"));
@@ -732,9 +797,10 @@ fn check_checkpoint(
     ));
     let Some((path, machine)) = out else {
         let t = monotonic_clock::now();
-        let bytes = snap.encode().len();
+        let mut bytes = 0;
+        snap.write_deflated(&mut |piece| bytes += piece.len());
         host.diag(&format!(
-            "checkpoint: t={at} encoded {bytes} bytes in {} ms",
+            "checkpoint: t={at} deflated to {bytes} bytes in {} ms",
             took(t)
         ));
         return Ok(false);
@@ -753,18 +819,13 @@ fn check_checkpoint(
                 .insert(RANDOM_LEFT.into(), Value::Bytes(e.block[e.used..].to_vec()));
         });
         let t = monotonic_clock::now();
-        let bytes = snap.encode_deflated();
+        let bytes = write_file_whole(path, &mut |sink| snap.write_deflated(sink))
+            .map_err(|e| format!("--checkpoint-out {path}: {e}"))?;
         drop(snap);
         host.diag(&format!(
-            "checkpoint: t={at} deflated to {} bytes in {} ms",
-            bytes.len(),
-            took(t)
-        ));
-        let t = monotonic_clock::now();
-        write_file_whole(path, &bytes).map_err(|e| format!("--checkpoint-out {path}: {e}"))?;
-        host.diag(&format!(
-            "checkpoint: t={at} saved to {path} in {} ms",
-            took(t)
+            "checkpoint: t={at} saved to {path} in {} ms: {bytes} bytes, deflated; node memory {} MiB",
+            took(t),
+            node_memory() >> 20
         ));
         Ok(true)
     }
@@ -795,7 +856,8 @@ fn read_checkpoint(
         took(t)
     ));
     let t = monotonic_clock::now();
-    let snap = wasmshim_linux::Snapshot::decode(&bytes).map_err(|e| bad(format!("{e:?}")))?;
+    let snap =
+        wasmshim_linux::Snapshot::decode_compact(&bytes).map_err(|e| bad(format!("{e:?}")))?;
     drop(bytes);
     if snap.kind != wasmshim_linux::SNAPSHOT_KIND
         || snap.version != wasmshim_linux::SNAPSHOT_VERSION
@@ -945,9 +1007,11 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
                     .resume(state.random_blocks, state.random_left)
             });
             host.diag(&format!(
-                "restore: t={at} the machine is back in {} ms",
-                monotonic_clock::now().saturating_sub(t) / 1_000_000
+                "restore: t={at} the machine is back in {} ms; node memory {} MiB",
+                monotonic_clock::now().saturating_sub(t) / 1_000_000,
+                node_memory() >> 20
             ));
+            host.diag(&format!("restore: t={at} {}", k.memory_report()));
             k
         }
         None => Kernel::new(cfg, Arch::Aarch64, frontend, vfs),
@@ -1477,5 +1541,18 @@ fn reboot_line(how: wasmshim_linux::Reboot, command: Option<&[u8]>) -> String {
         (Reboot::Halt, _) => "reboot: halt".to_owned(),
         (Reboot::PowerOff, _) => "reboot: power off".to_owned(),
         _ => "reboot".to_owned(),
+    }
+}
+
+/// The node's own memory, in bytes: its linear memory, which only grows, so the most it has
+/// held so far (0 off wasm).
+fn node_memory() -> u64 {
+    #[cfg(target_family = "wasm")]
+    {
+        core::arch::wasm32::memory_size(0) as u64 * 65536
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        0
     }
 }

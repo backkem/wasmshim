@@ -12,7 +12,12 @@
 //! * a restore on the translated node (the image's code translated ahead of time) of the file the
 //!   interpreter saved prints the same and retires the same, and runs translated code;
 //! * a restore with another `--memory`, and one over another image, is refused in words naming
-//!   it, with the node's status 125.
+//!   it, with the node's status 125;
+//! * a machine whose processes hold 960 MiB of private pages (thirty `dd`s, each with a buffer
+//!   of 32 MiB read from `/dev/urandom`) saved and restored goes on as the run that saved it,
+//!   its guest's memory as the restore finds it the saved one's, and the node's own memory within its bounds: a save adds at most the file's size
+//!   and [`SLACK_MIB`], a restore reaches at most the saving run's memory before the save, twice
+//!   the file's size and [`SLACK_MIB`].
 //!
 //! Without `--no-build` it builds what it runs: the toybox image, the node with the
 //! `checkpoint` feature (`target/checkpoint/`), the translated node with it
@@ -36,6 +41,26 @@ const SAVE_AT_MS: &str = "600";
 
 /// Where the node sees the runner's `--checkpoint-dir`, and the file's name in it.
 const SAVED: &str = "/checkpoint/saved";
+
+/// A machine holding memory: thirty pipelines, each a `dd` holding a buffer of 32 MiB of random
+/// bytes (it blocks writing them to a `sleep` that reads nothing), then what the guest's
+/// `/proc/meminfo` says while they hold it, then their end (the `dd`s killed, the `sleep`s
+/// waited out by a sleep: toybox's `wait` after these pipelines spins).
+const HOLD: &str = "i=0; while [ $i -lt 30 ]; do i=$((i+1)); \
+    toybox dd if=/dev/urandom bs=32M count=1 2>/dev/null | toybox sleep 10 & done; \
+    toybox sleep 6; toybox grep -E '^(MemFree|AnonPages):' /proc/meminfo; \
+    toybox killall dd; toybox sleep 6; echo done";
+
+/// When the holding run saves: every buffer full, the `grep` not run yet.
+const HOLD_SAVE_AT_MS: &str = "5000";
+
+/// The holding run's file.
+const HELD: &str = "/checkpoint/held";
+
+/// The bounds on the node's own memory (its linear memory, which only grows): a save adds at
+/// most the file's size and this; a restore reaches at most the saving run's memory before the
+/// save, twice the file's size (the file read, and the snapshot decoded from it) and this.
+const SLACK_MIB: u64 = 64;
 
 /// One run: its standard output, the node's lines (the runner's own left out), its status.
 struct Outcome {
@@ -229,6 +254,90 @@ pub fn check(args: &[String]) -> Result<()> {
     expect(
         image.status == Some(125) && image.lines.contains("image (the snapshot's"),
         format!("another image: not refused naming it:\n{}", image.lines),
+    );
+
+    // A machine holding about 1 GiB of private pages: what a save and a restore add to the
+    // node's own memory.
+    let mut hold = vec![
+        "--checkpoint-at",
+        HOLD_SAVE_AT_MS,
+        "--checkpoint-out",
+        HELD,
+        "/bin/toybox",
+        "sh",
+        "-c",
+    ];
+    hold.push(HOLD);
+    let held = s.run(&s.interpreted, &s.image, &hold)?;
+    if held.status != Some(0) || !held.lines.contains(&format!("saved to {HELD}")) {
+        bail!(
+            "the holding run failed ({:?}):\n{}",
+            held.status,
+            held.lines
+        );
+    }
+    let back = s.run(&s.interpreted, &s.image, &["--restore", HELD])?;
+    let file = std::fs::metadata(s.dir.join("saved").join("held"))?.len() >> 20;
+    let mib = |o: &Outcome, after: &str| -> Result<u64> {
+        let l = o
+            .lines
+            .lines()
+            .find(|l| l.contains(after))
+            .context(after.to_owned())?;
+        let n = l.rsplit("node memory ").next().unwrap_or_default();
+        let n = n.split_whitespace().next().unwrap_or_default();
+        n.parse().with_context(|| format!("{after}: {l}"))
+    };
+    let (before, after) = (
+        mib(&held, "MiB before")?,
+        mib(&held, "deflated; node memory")?,
+    );
+    let restored = mib(&back, "the machine is back")?;
+    // The guest's memory as the save and the restore see it: up to the CPUs' decoded code, which
+    // a restored machine decodes again as it runs.
+    let guest = |o: &Outcome, step: &str| {
+        o.lines
+            .lines()
+            .find(|l| l.starts_with(step) && l.contains(" memory: "))
+            .and_then(|l| l.split(" memory: ").nth(1))
+            .map(|l| l.split(" code=").next().unwrap_or(l).to_owned())
+    };
+    println!(
+        "xtask checkpoint: a machine holding {}: node memory {before} MiB before the save, \
+         {after} MiB after, the file {file} MiB; {restored} MiB once restored",
+        held.stdout
+            .split(|&b| b == b'\n')
+            .find(|l| l.starts_with(b"AnonPages:"))
+            .map_or("?".into(), |l| String::from_utf8_lossy(l).trim().to_owned()),
+    );
+    expect(
+        back.status == Some(0)
+            && !back.stdout.is_empty()
+            && held.stdout.ends_with(&back.stdout)
+            && back.retired()? == held.retired()?,
+        format!(
+            "holding: the restored run does not go on as the saving run:\n{}",
+            back.lines
+        ),
+    );
+    expect(
+        guest(&held, "[linux] checkpoint:").is_some()
+            && guest(&back, "[linux] restore:") == guest(&held, "[linux] checkpoint:"),
+        format!(
+            "holding: the restored guest's memory differs: {:?} restored, {:?} saved",
+            guest(&back, "[linux] restore:"),
+            guest(&held, "[linux] checkpoint:")
+        ),
+    );
+    expect(
+        after <= before + file + SLACK_MIB,
+        format!("holding: a save took the node from {before} to {after} MiB, file {file} MiB"),
+    );
+    expect(
+        restored <= before + 2 * file + SLACK_MIB,
+        format!(
+            "holding: a restore took the node to {restored} MiB, saved at {before}, file {file} MiB"
+        ),
     );
 
     if failures.is_empty() {
