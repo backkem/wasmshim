@@ -18,6 +18,7 @@ const BLKROSET: u64 = 0x125d;
 const BLKGETSIZE64: u64 = 0x8008_1272;
 const BLKDISCARD: u64 = 0x1277;
 const BLKRRPART: u64 = 0x125f;
+const BLKBSZGET: u64 = 0x8008_1270;
 const VDA2: &str = "/devices/pci0000:00/0000:00:05.0/virtio1/block/vda/vda2";
 
 fn e(err: Errno) -> i64 {
@@ -186,5 +187,45 @@ fn no_disk_no_bus() {
         assert!(!devices.contains(&"pci0000:00".to_string()), "{devices:?}");
         assert_eq!(g.stat("/sys/block/vda").0, -2);
         assert_eq!(g.stat("/dev/vda").0, -2);
+    });
+}
+
+/// A discard of a whole partition of 64 TiB lets go of the pages written and touches no other:
+/// its work is the pages held, not the range. `BLKBSZGET` answers an `int`, though its number
+/// says `size_t` (a reference arm64 machine, Linux 6.12).
+#[test]
+fn a_discard_of_a_large_partition_lets_go_of_what_it_holds() {
+    let mut m = Machine::default();
+    m.config.disk = DiskPartition::parse_list("big=64T").unwrap();
+    m.run(|g| {
+        let big = g.open("/dev/vda1", O_RDWR);
+        assert!(big >= 0, "{big}");
+        let data = g.put(b"written");
+        let far = (64u64 << 40) - 4096;
+        for at in [0, 5000, far] {
+            assert_eq!(g.syscall(Sysno::pwrite64, &[big as u64, data, 7, at]), 7);
+        }
+        let range = g.put(&[0u64.to_le_bytes(), (64u64 << 40).to_le_bytes()].concat());
+        assert_eq!(g.syscall(Sysno::ioctl, &[big as u64, BLKDISCARD, range]), 0);
+        let buf = g.alloc(7);
+        for at in [0, 5000, far] {
+            assert_eq!(g.syscall(Sysno::pread64, &[big as u64, buf, 7, at]), 7);
+            assert_eq!(g.bytes(buf, 7usize), [0; 7], "at {at}");
+        }
+        // A range that starts and ends inside pages keeps the rest of them.
+        assert_eq!(g.syscall(Sysno::pwrite64, &[big as u64, data, 7, 3580]), 7);
+        assert_eq!(g.syscall(Sysno::pwrite64, &[big as u64, data, 7, 4605]), 7);
+        let part = g.put(&[3584u64.to_le_bytes(), 1024u64.to_le_bytes()].concat());
+        assert_eq!(g.syscall(Sysno::ioctl, &[big as u64, BLKDISCARD, part]), 0);
+        assert_eq!(g.syscall(Sysno::pread64, &[big as u64, buf, 7, 3580]), 7);
+        assert_eq!(g.bytes(buf, 7usize), b"writ\0\0\0");
+        assert_eq!(g.syscall(Sysno::pread64, &[big as u64, buf, 7, 4605]), 7);
+        assert_eq!(g.bytes(buf, 7usize), b"\0\0\0tten");
+        let wide = g.put(&[0xaa; 8]);
+        assert_eq!(g.syscall(Sysno::ioctl, &[big as u64, BLKBSZGET, wide]), 0);
+        assert_eq!(
+            g.bytes(wide, 8usize),
+            [0, 0x10, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa]
+        );
     });
 }

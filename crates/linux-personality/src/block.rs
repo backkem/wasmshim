@@ -525,7 +525,8 @@ impl Kernel {
             nr::BLKGETSIZE64 => crate::uaccess::write_u64(mem, arg, size).map(|()| 0),
             nr::BLKGETSIZE => crate::uaccess::write_u64(mem, arg, size >> 9).map(|()| 0),
             nr::BLKSSZGET | nr::BLKPBSZGET | nr::BLKIOMIN => int(mem, logical),
-            nr::BLKBSZGET => crate::uaccess::write_u64(mem, arg, u64::from(soft)).map(|()| 0),
+            // An `int`, though the number says `size_t` (a reference arm64 machine, Linux 6.12).
+            nr::BLKBSZGET => int(mem, soft),
             nr::BLKIOOPT | nr::BLKALIGNOFF | nr::BLKDISCARDZEROES => int(mem, 0),
             nr::BLKROGET => int(mem, u32::from(ro)),
             nr::BLKROSET => {

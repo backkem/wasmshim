@@ -117,6 +117,13 @@ fn a_configured_device_is_a_window_of_its_file() {
         assert_eq!(ioctl_out(g, dev, BLKGETSIZE), (0, 8));
         assert_eq!(ioctl_out(g, dev, BLKSSZGET), (0, 512));
         assert_eq!(ioctl_out(g, dev, BLKBSZGET), (0, 4096));
+        // An `int`, though the number says `size_t` (a reference arm64 machine, Linux 6.12).
+        let wide = g.put(&[0xaa; 8]);
+        assert_eq!(ioctl(g, dev, BLKBSZGET, wide), 0);
+        assert_eq!(
+            g.bytes(wide, 8usize),
+            [0, 0x10, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa]
+        );
         assert_eq!(ioctl_out(g, dev, BLKROGET), (0, 0));
         // Read-ahead: 128 KiB in sectors at first, set by its value.
         assert_eq!(ioctl_out(g, dev, BLKRAGET), (0, 256));

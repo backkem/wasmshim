@@ -290,24 +290,45 @@ impl MemDisk {
         Ok(n)
     }
 
-    /// Zeros `len` bytes of device `p` from `pos`: whole pages are let go.
+    /// Zeros `len` bytes of device `p` from `pos`: whole pages are let go. The work is the pages
+    /// held in the range and its two edges, whatever its length.
     fn zero(&mut self, p: u32, pos: u64, len: u64) -> Result<(), Errno> {
         let (start, size) = self.window(p).ok_or(Errno::ENXIO)?;
         let end = pos
             .checked_add(len)
             .filter(|&e| e <= size)
             .ok_or(Errno::EINVAL)?;
-        let (mut at, end) = (start + pos, start + end);
-        while at < end {
-            let (page, off) = (at / PAGE, at % PAGE);
-            let len = (end - at).min(PAGE - off);
-            if len == PAGE {
-                self.pages.remove(&page);
-            } else if let Some(b) = self.pages.get_mut(&page) {
-                b[off as usize..(off + len) as usize].fill(0);
-            }
-            at += len;
+        let (from, to) = (start + pos, start + end);
+        if from >= to {
+            return Ok(());
         }
+        // The edges' pages, in part.
+        let mut edge = |at: u64, end: u64| {
+            let (page, off) = (at / PAGE, at % PAGE);
+            if let Some(b) = self.pages.get_mut(&page) {
+                b[off as usize..(off + (end - at)) as usize].fill(0);
+            }
+        };
+        let (first_whole, last_whole) = (from.next_multiple_of(PAGE), to / PAGE * PAGE);
+        if first_whole >= last_whole {
+            // Within one page, or across one boundary.
+            let mid = first_whole.min(to);
+            edge(from, mid);
+            if mid < to {
+                edge(mid, to);
+            }
+            return Ok(());
+        }
+        if from < first_whole {
+            edge(from, first_whole);
+        }
+        if last_whole < to {
+            edge(last_whole, to);
+        }
+        // The whole pages held between them.
+        let mut rest = self.pages.split_off(&(first_whole / PAGE));
+        let mut after = rest.split_off(&(last_whole / PAGE));
+        self.pages.append(&mut after);
         Ok(())
     }
 }
@@ -375,7 +396,8 @@ impl Kernel {
             BLKGETSIZE64 => write_u64(mem, arg, size).map(|()| 0),
             BLKGETSIZE => write_u64(mem, arg, size >> 9).map(|()| 0),
             BLKSSZGET | BLKPBSZGET | BLKIOMIN => int(mem, 512),
-            BLKBSZGET => write_u64(mem, arg, PAGE).map(|()| 0),
+            // An `int`, though the number says `size_t` (a reference arm64 machine, Linux 6.12).
+            BLKBSZGET => int(mem, PAGE as u32),
             BLKIOOPT | BLKALIGNOFF | BLKDISCARDZEROES => int(mem, 0),
             BLKROGET => int(mem, u32::from(ro)),
             BLKRAGET | BLKFRAGET => {
