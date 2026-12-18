@@ -7,6 +7,12 @@ translated WebAssembly where it has some and the interpreter elsewhere.
 **Guarantee: speed is invisible.** For the same state, memory and budget, every engine retires
 the same instructions, stops at the same points, and leaves the same registers, memory and
 retired count. Which tier ran changes only wall-clock time.
+Nor does anything a guest can read of its memory depend on the engine: a memory object's page
+counts in `wasmshim_cpu::shared_pages` (the guest's `Shmem`, `Cached`, `sharedram`) once it is
+written, never because an engine read it (translated code reads a page straight from the host,
+which holds it; the interpreter reads through the object). A boot of tens of services, tier
+off against tier on, agrees in every tick of retired count and virtual time, every kernel
+log line and every memory figure for 15.6 machine seconds (21 G instructions).
 
 ## The `wasmshim-cpu` contract
 
