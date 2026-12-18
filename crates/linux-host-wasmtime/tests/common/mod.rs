@@ -466,6 +466,30 @@ impl Pair {
         i
     }
 
+    /// A read both refuse, with the same fault.
+    pub fn read_fails(&self, addr: u64, len: usize) {
+        let (mut i, mut e) = (vec![0; len], vec![0; len]);
+        let want = self.imem.read(addr, &mut i);
+        assert!(want.is_err(), "the interpreter read {addr:#x}");
+        assert_eq!(self.emem.read(addr, &mut e), want);
+    }
+
+    /// Reads a C string of at most `max` bytes at `addr` from both; they must agree.
+    pub fn read_cstr(&self, addr: u64, max: usize) -> Option<Vec<u8>> {
+        let want = self.imem.read_cstr(addr, max).unwrap();
+        assert_eq!(
+            self.emem.read_cstr(addr, max).unwrap(),
+            want,
+            "a string at {addr:#x}"
+        );
+        want
+    }
+
+    /// Reads the engine's client answered from the bytes a run carried back so far.
+    pub fn carried_reads(&self) -> u64 {
+        self.remote.carried_reads()
+    }
+
     /// Writes the engine's client has held back to send with a later call so far.
     pub fn held_writes(&self) -> u64 {
         self.remote.held_writes()

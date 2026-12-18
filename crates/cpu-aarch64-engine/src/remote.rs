@@ -13,9 +13,11 @@ use alloc::vec::Vec;
 use alloc::rc::Rc;
 use wasmshim_aarch64::Cpu;
 
-use wasmshim_cpu::{Event, GuestCpu, GuestMemory, PagedMemory, SharedMemory, SharedPages};
+use wasmshim_cpu::{
+    Event, GuestCpu, GuestMemory, PAGE_SIZE, PagedMemory, SharedMemory, SharedPages,
+};
 use wasmshim_cpu_remote::{
-    abi, config, decode_context, encode_context, encode_event, encode_fault, map_error_code,
+    CARRY, abi, config, decode_context, encode_context, encode_event, encode_fault, map_error_code,
     perms_code, perms_of, service,
 };
 
@@ -635,8 +637,23 @@ impl Engine {
         }
     }
 
+    /// A run's output at a system call: guest memory at `addr` ([`service::RUN`]).
+    fn carry(&mut self, mem: u64, addr: u64) {
+        let len = (PAGE_SIZE - addr % PAGE_SIZE).min(CARRY);
+        let mut out = core::mem::take(&mut self.output);
+        out.clear();
+        out.resize(len as usize, 0);
+        if self.mem(mem).mem.read(addr, &mut out).is_err() {
+            out.clear();
+        }
+        self.output = out;
+    }
+
     fn finish(&mut self, cpu: *mut Cpu, event: Event) {
-        self.run = None;
+        let mem = self.run.take().map(|r| r.mem);
+        if let (Event::Syscall(f), Some(mem)) = (&event, mem) {
+            self.carry(u64::from(mem), f.args[1]);
+        }
         // SAFETY: as in `dispatch`; no translated call is in progress any more.
         let cpu = unsafe { &mut *cpu };
         cpu.clear_monitor();

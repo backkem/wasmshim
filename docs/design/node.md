@@ -319,15 +319,19 @@ included (registers and memory are read through the client).
 
 What each call costs is the link's tax: about 1 µs on a desktop host (the component boundary
 with its lists, and the call into the engine's store), and a system call that reads guest memory
-takes one call more per buffer. Writes are held back where they cannot fail: a write to a page
+takes one call more per buffer, unless the run carried it: a run that stops at a system call
+brings back up to 512 bytes at its second argument (a buffer, an `iovec` array, a path), within
+its page, and reads that lie in them are answered in the node until a call or a write may have
+changed them. Writes are held back where they cannot fail: a write to a page
 that a write reached since the address space's mappings or permissions last changed (an engine
 refuses a write only for those) waits in the client, up to 64 KiB, and goes with the next call,
 as the input of the next run (`service::RUN`) or before any other call (`service::WRITES`); the
 engine applies them in order before it does anything else, so every call sees memory as the
 guest would: a write after the first to a page costs no call of its own. `dd bs=1` (200,000
-system calls) takes 2.5 calls each and runs 3.2 times as long as in the node's own interpreter
-with the tier off, 2.4 times with it on; md5sum of 1 MiB, 15 % longer with it
-off and 5 times faster with it on. `--stats` counts the writes held back (`link-held-writes`).
+system calls) takes 1.5 calls each and runs 2.9 times as long as in the node's own interpreter
+with the tier off, 2 times with it on; md5sum of 1 MiB, 15 % longer with it off and 5 times
+faster with it on. `--stats` counts the writes held back (`link-held-writes`) and the reads the
+runs carried (`link-carried-reads`).
 
 Not yet over the link: the debugger's instruction, pc and watch stops (`RemoteCpu` has no
 `DebugCpu`; a debugging run uses `--engine interp`), the `interpreted:` line, `userfaultfd`

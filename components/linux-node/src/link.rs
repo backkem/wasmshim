@@ -147,8 +147,7 @@ impl Frontend for LinkFrontend {
             ("tier-insns", tier(14)),
             ("link-calls", calls()),
             ("link-held-writes", self.remote.held_writes()),
-            ("link-reads", self.remote.near_reads().0),
-            ("link-reads-near-sp-x1", self.remote.near_reads().1),
+            ("link-carried-reads", self.remote.carried_reads()),
         ]
     }
 }

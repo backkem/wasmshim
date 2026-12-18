@@ -173,6 +173,9 @@ pub mod service {
     pub const FETCH: u32 = 19;
     /// `(cpu, mem, budget, virtual time, PENDING...) -> [kind, retired, pc, sp, tp, payload...]`
     /// (see [`super::run_kind`]); input: deferred writes ([`WRITES`]), applied before it runs.
+    /// Output, when it stopped at a system call: guest memory at its second argument, as many bytes
+    /// as a read there could take, up to [`super::CARRY`] and the end of its page (none if a read
+    /// there faults).
     pub const RUN: u32 = 20;
     /// `(cpu, PENDING...)`, output: the context ([`super::encode_context`]).
     pub const GET_CONTEXT: u32 = 21;
@@ -217,6 +220,10 @@ pub mod service {
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
     pub const PENDING_WORDS: usize = 5;
 }
+
+/// Most bytes of guest memory a run carries back with a system call ([`service::RUN`]): a
+/// system call's second argument is often what it reads (a buffer, an `iovec` array, a path).
+pub const CARRY: u64 = 512;
 
 /// Guest-memory writes a client holds back to send with the next call ([`service::WRITES`],
 /// [`service::RUN`]'s input): records of `mem, addr, len` (`u64` little-endian) and then `len`
@@ -511,7 +518,7 @@ pub struct Conn<L> {
     link: L,
     reply: Reply,
     held: Held,
-    near: Near,
+    carried: Carried,
 }
 
 /// Most bytes of writes held back at once; a write past them is sent by itself.
@@ -531,25 +538,48 @@ struct Held {
     count: u64,
 }
 
-/// A measure for a cache not built yet: how many reads of guest memory between two runs fall
-/// in the pages around the stack pointer and `x1` (a system call's second argument, often its
-/// buffer) as the last run left them, in the address space it ran on. Statistics only.
+/// Guest memory the last run carried back with a system call ([`service::RUN`]'s output): up
+/// to [`CARRY`] bytes at its second argument, read when the run stopped. They stand until a call
+/// that may change guest memory or a write through any address space; until then a read that
+/// lies within them is answered here, as the engine would answer it.
 #[derive(Default)]
-struct Near {
-    /// The address space and pages: `sp`'s, the one after it, `x1`'s (if a system call).
-    at: Option<(u64, [u64; 3])>,
-    reads: u64,
-    hits: u64,
+struct Carried {
+    mem: u64,
+    addr: u64,
+    bytes: Vec<u8>,
+    /// Reads answered from them so far (statistics).
+    answered: u64,
 }
 
-impl Near {
-    fn count(&mut self, mem: u64, addr: u64, len: usize) {
-        self.reads += 1;
-        let hit = self.at.is_some_and(|(m, pages)| {
-            m == mem
-                && Held::pages(addr, len.max(1)).is_some_and(|mut r| r.all(|p| pages.contains(&p)))
-        });
-        self.hits += u64::from(hit);
+impl Carried {
+    /// The carried bytes from `addr` on, if `addr` lies within them in `mem`.
+    fn from(&self, mem: u64, addr: u64) -> Option<&[u8]> {
+        let off = usize::try_from(addr.checked_sub(self.addr)?).ok()?;
+        (mem == self.mem && off < self.bytes.len()).then(|| &self.bytes[off..])
+    }
+
+    /// Fills `buf` from the carried bytes if they hold all of it.
+    fn read(&mut self, mem: u64, addr: u64, buf: &mut [u8]) -> bool {
+        let Some(have) = self.from(mem, addr).and_then(|b| b.get(..buf.len())) else {
+            return false;
+        };
+        buf.copy_from_slice(have);
+        self.answered += 1;
+        true
+    }
+
+    /// [`GuestMemory::read_cstr`] from the carried bytes, if they settle it: the NUL among
+    /// the first `max` bytes, or `max` bytes without one.
+    fn cstr(&mut self, mem: u64, addr: u64, max: usize) -> Option<Option<Vec<u8>>> {
+        let have = self.from(mem, addr)?;
+        let have = &have[..have.len().min(max)];
+        let s = match have.iter().position(|&b| b == 0) {
+            Some(end) => Some(have[..end].to_vec()),
+            None if have.len() == max => None,
+            None => return None,
+        };
+        self.answered += 1;
+        Some(s)
     }
 }
 
@@ -585,6 +615,21 @@ impl Held {
     }
 }
 
+/// Services that change nothing in guest memory, after which the carried bytes still stand.
+fn reads_only(svc: u32) -> bool {
+    matches!(
+        svc,
+        service::READ
+            | service::READ_CSTR
+            | service::CHECK
+            | service::PERMS
+            | service::GET_CONTEXT
+            | service::STATS
+            | service::TIER_STATS
+            | service::SHARED_READ
+    )
+}
+
 /// Services after which the pages known writable stay so: none changes a mapping or its
 /// permissions, or reuses an address space's handle.
 fn keeps_writable(svc: u32) -> bool {
@@ -603,6 +648,9 @@ fn keeps_writable(svc: u32) -> bool {
 impl<L: Link> Conn<L> {
     /// Performs a call: the held writes go first (with `RUN`, as its input).
     fn call(&mut self, svc: u32, args: &[u64], input: &[u8]) {
+        if !reads_only(svc) {
+            self.carried.bytes.clear();
+        }
         if svc == service::RUN {
             debug_assert!(input.is_empty(), "RUN's input is the held writes");
             self.link
@@ -614,13 +662,13 @@ impl<L: Link> Conn<L> {
         }
         if !keeps_writable(svc) {
             self.held.writable.clear();
-            self.near.at = None;
         }
     }
 
     /// Sends the held writes.
     fn flush(&mut self) {
         if !self.held.records.is_empty() {
+            self.carried.bytes.clear();
             self.link
                 .call(service::WRITES, &[], &self.held.records, &mut self.reply);
             self.held.records.clear();
@@ -649,7 +697,7 @@ impl<L: Link + 'static> Remote<L> {
                 link,
                 reply: Reply::default(),
                 held: Held::default(),
-                near: Near::default(),
+                carried: Carried::default(),
             })),
         }
     }
@@ -718,11 +766,9 @@ impl<L: Link + 'static> Remote<L> {
         self.conn.borrow().held.count
     }
 
-    /// Reads of guest memory so far, and those in the pages around the stack pointer and `x1`
-    /// the last run left (statistics: what a cache of those pages would answer).
-    pub fn near_reads(&self) -> (u64, u64) {
-        let c = self.conn.borrow();
-        (c.near.reads, c.near.hits)
+    /// Reads of guest memory answered from the bytes the last run carried back (statistics).
+    pub fn carried_reads(&self) -> u64 {
+        self.conn.borrow().carried.answered
     }
 
     /// Runs `f` on the link (e.g. to read host-side statistics).
@@ -781,11 +827,15 @@ impl<L: Link + 'static> RemoteMemory<L> {
 
 impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
-        self.remote
+        if self
+            .remote
             .conn
             .borrow_mut()
-            .near
-            .count(self.id, addr, buf.len());
+            .carried
+            .read(self.id, addr, buf)
+        {
+            return Ok(());
+        }
         self.remote.call(
             service::READ,
             &[self.id, addr, buf.len() as u64],
@@ -802,7 +852,12 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     }
 
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
-        if self.remote.conn.borrow_mut().held.hold(self.id, addr, data) {
+        let mut c = self.remote.conn.borrow_mut();
+        // Any address space may share the carried bytes' pages.
+        c.carried.bytes.clear();
+        let held = c.held.hold(self.id, addr, data);
+        drop(c);
+        if held {
             return Ok(());
         }
         let r = self.fault_call(service::WRITE, &[self.id, addr], data);
@@ -926,7 +981,15 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     }
 
     fn read_cstr(&self, addr: u64, max: usize) -> Result<Option<Vec<u8>>, MemFault> {
-        self.remote.conn.borrow_mut().near.count(self.id, addr, 1);
+        if let Some(s) = self
+            .remote
+            .conn
+            .borrow_mut()
+            .carried
+            .cstr(self.id, addr, max)
+        {
+            return Ok(s);
+        }
         self.remote
             .call(service::READ_CSTR, &[self.id, addr, max as u64], &[], |r| {
                 let (res, n) = decode_fault(&r.values);
@@ -1030,12 +1093,14 @@ impl<L: Link + 'static> GuestCpu for RemoteCpu<L> {
             )
         });
         self.cached = cached;
-        let sp = cached.sp / PAGE_SIZE;
-        let x1 = match event {
-            Event::Syscall(f) => f.args[1] / PAGE_SIZE,
-            _ => sp,
-        };
-        self.remote.conn.borrow_mut().near.at = Some((mem_id, [sp, sp + 1, x1]));
+        let mut c = self.remote.conn.borrow_mut();
+        let c = &mut *c;
+        c.carried.bytes.clear();
+        if let Event::Syscall(f) = event {
+            c.carried.mem = mem_id;
+            c.carried.addr = f.args[1];
+            c.carried.bytes.extend_from_slice(&c.reply.output);
+        }
         event
     }
 
