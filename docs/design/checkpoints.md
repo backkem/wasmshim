@@ -7,6 +7,10 @@ saved one stopped. That holds while all of the machine's state is in the machine
 device or an extension keeps beside it (in the host, or in a thread-local) is not saved, and a
 restored machine that reads it goes another way. `cargo xtask checkpoint` checks it on small
 machines: their output and retired instructions after a restore are the saving run's.
+A restored machine runs what the saved one would have run, but its memory census is not yet
+exact: the restore counts again the page tables and pages it rebuilds from the file, and those
+counts can differ from the saving machine's by a page-table leaf and a page ([known
+issues](../known-issues.md#checkpoints)), which a guest reads in `/proc/meminfo`.
 
 **Guarantees.** A checkpoint is deterministic: the same state always gives the same bytes,
 whatever engine ran the guest up to it (only register state is saved, never interpreter caches

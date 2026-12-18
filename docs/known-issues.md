@@ -153,6 +153,17 @@ code a run makes hot, and nothing gives it back during a run
   without `FUTEX_OWNER_DIED` and with no waiter woken. A priority-inheriting lock is handed to
   its first waiter all the same (that is not the robust list's doing).
 
+## Checkpoints
+
+- **A restored machine's memory census can differ from the saving machine's.** A restored
+  machine runs what the saved one would have run, but the page tables, private pages and clean
+  shared pages are counted again from what the restore rebuilds, and the counts can differ. Seen
+  once, on a machine of some 240,000 pages: one page-table leaf and one private page more, and 76
+  clean shared pages fewer, at the instant of the restore, before any guest instruction ran.
+  `/proc/meminfo` read later in the restored run showed `PageTables` 48 kB higher, `AnonPages` 4
+  kB higher and `MemFree` 52 kB lower than in the saving run, at the same retired count. A guest
+  that acts on those numbers could go another way. The cause has not been read yet.
+
 ## Limits that can be got around
 
 `Config::limits` bounds the bytes written to files. Extended attributes (`setxattr`) and
