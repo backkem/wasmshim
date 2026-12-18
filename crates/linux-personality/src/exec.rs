@@ -158,6 +158,7 @@ impl Kernel {
             if inode.mode & 0o111 == 0 {
                 return Err(Errno::EACCES);
             }
+            self.report_exec(caller, at);
             file = self.vfs.file_contents(ino)?;
             bytes = self.read_head(ino)?;
             if !bytes.starts_with(b"#!") {
@@ -220,6 +221,7 @@ impl Kernel {
                 if !matches!(self.vfs.inode(ino).node, Node::File(_)) {
                     return Err(Errno::EACCES);
                 }
+                self.report_exec(caller, at);
                 let head = self.read_head(ino)?;
                 Some((ipath.to_vec(), head, self.vfs.file_contents(ino)?))
             }

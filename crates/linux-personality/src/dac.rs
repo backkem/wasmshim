@@ -4,7 +4,8 @@
 //!
 //! `access(2)` and its walk ask it (search permission on each directory the walk looks a name
 //! up in). Nothing else does yet: `open(2)`, `execve(2)`, the calls that change a directory and
-//! the rest check no permission bits (`docs/design/personality.md`, "Permissions").
+//! the rest check no permission bits (`docs/design/personality.md`, "Permissions");
+//! with reporting on they ask it and report what it would refuse (`refusals.rs`).
 
 use wasmshim_linux_abi::consts::capability::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH};
 

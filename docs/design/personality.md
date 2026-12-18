@@ -404,6 +404,21 @@ let in. What each call checks:
 | `getdents64`, `stat` | read on the directory; search on the path | nothing |
 | `kill`, `tgkill`, `rt_sigqueueinfo` | the sender's real or effective id is the target's real or saved id, or `CAP_KILL` | anyone signals anyone |
 
+Report-only checks (`refusals.rs`, `Kernel::report_refusals`, the node's `--report-refusals`)
+ask what the rest would be refused without refusing it: search on each directory of a path walked,
+`open` by its access (a file the call made is not checked by its bits), write and search on the
+directory of a name made, removed or renamed, the sticky bit over a name removed or replaced, and
+execute of the program, a script's interpreter and the dynamic linker `execve` opens. With the
+`selinux` feature and a policy loaded the policy is asked the file classes' permissions of the same:
+`dir:search` on each directory walked, `open` with `read`, `write` or `append`, `add_name` and
+`remove_name` on the directory, `create` of what was made, `unlink`, `rmdir` and `rename` of an
+entry removed, replaced or moved, and `execute`, `open` and `read` of the files `execve` opens. Each
+refusal is a line (the first time its kind, call, reason, user, program and object are met) and a
+count (`Kernel::refusal_report`), split by a user id the embedder may give. The policy is asked
+without its cache, so a permissive refusal asked does not quiet the check that follows, and nothing
+reaches the kernel's log: what a program sees is what it sees without reporting. The ownership
+checks of `chmod` and `chown`, `kill`'s and a generated file system's bits are not reported yet.
+
 The search permission `access` checks covers the directories of the VFS; a generated file
 system's directories are not checked, and nor are its files' bits. A capability that overrides the
 bits is asked of the thread's sets alone, never of the security module's `capability` class. An

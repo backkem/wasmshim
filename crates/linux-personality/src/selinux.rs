@@ -405,7 +405,7 @@ impl Kernel {
     /// The fields an audit line gives a file reached by a path or a description (`exec`, a
     /// descriptor used or passed): `path=`, then its file system's `dev=` and `ino=`, as Linux's
     /// lines for a path give them (gk).
-    fn sel_file_fields(&self, ino: Ino) -> String {
+    pub(crate) fn sel_file_fields(&self, ino: Ino) -> String {
         let path = self.vfs.path_of(crate::vfs::Loc::root_fs(ino));
         format!(
             " path={} dev=\"{}\" ino={ino}",

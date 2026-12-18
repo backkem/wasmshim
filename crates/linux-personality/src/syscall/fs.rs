@@ -9,6 +9,7 @@ use crate::fd::{FileKind, FileRef, OpenFile, Stdio, open_file};
 use crate::host::Host;
 use crate::kernel::{Kernel, Tid};
 use crate::objects::ObjectWait;
+use crate::refusals::DirChange;
 use crate::uaccess::{MAX_IO, io_len, read_array, read_bytes, read_path, write_bytes, write_u64};
 use crate::vfs::{Device, Ino, Loc, Node, ROOT_LOC};
 use crate::walk::{Change, Found, GenLoc, MagicLink, OpenWalk, Place, Rules};
@@ -1320,6 +1321,7 @@ impl Kernel {
                 }
                 let parent = self.may_change(&dir, &name, Change::Create)?;
                 let (Loc { mnt, ino: parent }, name) = self.vfs.creation_target(parent, name)?;
+                self.report_dir_change(tid, Loc { mnt, ino: parent }, &name, DirChange::Add);
                 #[cfg(feature = "binder")]
                 self.binderfs_may_create(parent, &name, true)?;
                 #[cfg(feature = "bpf")]
@@ -1332,6 +1334,7 @@ impl Kernel {
                 self.own_new(tid, parent, ino);
                 #[cfg(feature = "selinux")]
                 self.sel_set_label(ino, label, now);
+                self.report_made(tid, ino);
                 let mut p = self.vfs.path_of(Loc { mnt, ino: parent });
                 if p != b"/" {
                     p.push(b'/');
@@ -1392,6 +1395,14 @@ impl Kernel {
             {
                 return Err(Errno::EROFS);
             }
+        }
+        // Report-only (`refusals.rs`): what Linux's checks of the open would refuse; a file
+        // this call made is not checked by its bits (gk: Linux skips them for a file the open
+        // created), only by the policy.
+        if flags & open::O_PATH == 0 {
+            let trunc = flags & open::O_TRUNC != 0;
+            let append = flags & open::O_APPEND != 0;
+            self.report_open(tid, at, acc, (trunc, append), !created);
         }
         // A device is its driver's by number (ENXIO for a number none has).
         let mut fifo = false;
@@ -2222,6 +2233,7 @@ impl Kernel {
         }
         let parent = self.may_change(&place, &name, Change::Mkdir)?;
         let dir = parent.ino;
+        self.report_dir_change(tid, parent, &name, DirChange::Add);
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
         let perm = (perm as u32) & !self.umask_of(tid) & 0o7777;
@@ -2232,6 +2244,7 @@ impl Kernel {
         self.own_new(tid, dir, _ino);
         #[cfg(feature = "selinux")]
         self.sel_set_label(_ino, label, now);
+        self.report_made(tid, _ino);
         Ok(0)
     }
 
@@ -2254,6 +2267,7 @@ impl Kernel {
             _ => return Err(Errno::EINVAL),
         }
         let (parent, name) = self.parent_at(tid, dirfd, path, Change::Mknod)?;
+        self.report_dir_change(tid, parent, &name, DirChange::Add);
         let device = ty == mode::S_IFCHR || ty == mode::S_IFBLK;
         if device && !self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_MKNOD) {
             return Err(Errno::EPERM);
@@ -2284,6 +2298,7 @@ impl Kernel {
         self.own_new(tid, dir, _ino);
         #[cfg(feature = "selinux")]
         self.sel_set_label(_ino, label, now);
+        self.report_made(tid, _ino);
         Ok(0)
     }
 
@@ -2307,6 +2322,7 @@ impl Kernel {
         }
         let parent = self.may_change(&place, &name, Change::Remove)?;
         let dir = parent.ino;
+        self.report_dir_change(tid, parent, &name, DirChange::Remove);
         // The name's type is checked before whether a mount is on it.
         if let Ok(ino) = self.vfs.lookup(dir, &name) {
             match (self.vfs.inode(ino).is_dir(), flags & at::AT_REMOVEDIR != 0) {
@@ -2361,6 +2377,8 @@ impl Kernel {
             }
         }
         let (oparent, nparent) = (old?, new?);
+        self.report_dir_change(tid, oparent, &oname, DirChange::RenameFrom);
+        self.report_dir_change(tid, nparent, &nname, DirChange::RenameTo);
         self.not_a_mountpoint(tid, oparent, &oname)?;
         self.not_a_mountpoint(tid, nparent, &nname)?;
         let (odir, ndir) = (oparent.ino, nparent.ino);
@@ -2390,6 +2408,7 @@ impl Kernel {
             return Err(Errno::ENOENT);
         }
         let (parent, name) = self.parent_at(tid, dirfd, path, Change::Symlink)?;
+        self.report_dir_change(tid, parent, &name, DirChange::Add);
         let dir = parent.ino;
         #[cfg(feature = "binder")]
         self.binderfs_may_create(dir, &name, false)?;
@@ -2400,6 +2419,7 @@ impl Kernel {
         self.own_new(tid, dir, _ino);
         #[cfg(feature = "selinux")]
         self.sel_set_label(_ino, label, now);
+        self.report_made(tid, _ino);
         Ok(0)
     }
 
@@ -2423,6 +2443,7 @@ impl Kernel {
             .lookup_at(tid, odirfd, opath, follow | (flags & at::AT_EMPTY_PATH))?
             .ok_or(Errno::EPERM)?;
         let (parent, name) = self.parent_at(tid, ndirfd, npath, Change::Link)?;
+        self.report_dir_change(tid, parent, &name, DirChange::Add);
         // link(2): EXDEV "oldpath and newpath are not on the same mounted filesystem".
         if parent.mnt != old.mnt {
             return Err(Errno::EXDEV);

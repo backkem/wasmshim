@@ -63,6 +63,7 @@ mod objects;
 mod pipe;
 mod procfs;
 mod procmem;
+mod refusals;
 mod seccomp;
 #[cfg(feature = "selinux")]
 mod selinux;

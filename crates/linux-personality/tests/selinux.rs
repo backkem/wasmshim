@@ -1182,6 +1182,51 @@ fn a_bpf_file_system_is_labelled_by_path_when_each_file_is_made() {
     });
 }
 
+/// Report-only checks (`Kernel::report_refusals`): an open the policy would refuse is let
+/// through, said with the line Linux would log, and nothing reaches the kernel's log.
+#[test]
+fn a_refusal_reported_only_is_said_and_not_logged() {
+    let m = Machine {
+        setup: Some(Box::new(|k| k.report_refusals(None))),
+        ..Machine::default()
+    };
+    let out = m.run(|g| {
+        loaded(g);
+        // The kernel's domain reads `file_t` and does not write or open it.
+        for _ in 0..2 {
+            let fd = g.open("/bin/prog", O_WRONLY);
+            assert!(fd >= 0, "{fd}");
+            g.close(fd);
+        }
+        let log = kernel_log(g);
+        assert!(
+            log.iter().all(|l| !l.contains("avc:  denied  { write }")),
+            "{log:?}"
+        );
+    });
+    assert_eq!(out.status, wasmshim_linux::ExitStatus::Code(0));
+    let said: Vec<&String> = out
+        .diag
+        .iter()
+        .filter(|l| l.starts_with("selinux: would refuse openat file:write,open "))
+        .collect();
+    assert_eq!(said.len(), 1, "{:#?}", out.diag);
+    assert!(
+        said[0].contains("avc:  denied  { write open } for  pid=1 comm=")
+            && said[0].contains("path=\"/bin/prog\"")
+            && said[0].ends_with(
+                "scontext=u:r:kernel:s0 tcontext=u:object_r:file_t:s0 tclass=file permissive=0"
+            ),
+        "{}",
+        said[0]
+    );
+    let report = out.kernel.refusal_report();
+    assert!(
+        report.contains(&"refusals: selinux openat file:write,open 2".to_string()),
+        "{report:#?}"
+    );
+}
+
 /// A thread's own id names its process's attributes, as its directory does.
 #[test]
 fn a_threads_id_opens_its_processs_attributes() {

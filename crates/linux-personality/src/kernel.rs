@@ -426,6 +426,8 @@ pub struct Kernel {
     pub(crate) core: wasmshim_kernel::Core<Linux>,
     pub(crate) procs: BTreeMap<Pid, Process>,
     pub(crate) zombies: BTreeMap<Pid, Zombie>,
+    /// Report-only permission checks, when on (`refusals.rs`).
+    pub(crate) refusals: Option<RefCell<crate::refusals::Refusals>>,
     pub(crate) next_pid: Pid,
     pub(crate) init_exit: Option<ExitStatus>,
     /// How `reboot(2)` ended the machine, and the command `LINUX_REBOOT_CMD_RESTART2` gave.
@@ -594,6 +596,7 @@ impl Kernel {
             core: wasmshim_kernel::Core::new(sched),
             procs: BTreeMap::new(),
             zombies: BTreeMap::new(),
+            refusals: None,
             next_pid: 1,
             init_exit: None,
             reboot: None,
@@ -1116,7 +1119,15 @@ impl wasmshim_kernel::Personality for Machine<'_> {
             {
                 return flow;
             }
-            k.dispatch(tid, frame, host)
+            if k.refusals.is_none() {
+                return k.dispatch(tid, frame, host);
+            }
+            k.refusals_enter(k.arch.sysno(frame.number).map_or("syscall", |s| s.name()));
+            let flow = k.dispatch(tid, frame, host);
+            for line in k.refusals_leave() {
+                host.diag(&line);
+            }
+            flow
         })
     }
 

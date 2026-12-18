@@ -904,6 +904,7 @@ impl Kernel {
                 if self.vfs.lookup(dir, &base).is_ok() {
                     return Err(Errno::EADDRINUSE);
                 }
+                self.report_dir_change(tid, at, &base, crate::refusals::DirChange::Add);
                 let now = Timespec::from_nanos(host.realtime_ns());
                 let umask = self.procs[&self.pid_of(tid)].umask;
                 #[cfg(feature = "selinux")]
@@ -913,6 +914,7 @@ impl Kernel {
                 self.own_new(tid, dir, ino);
                 #[cfg(feature = "selinux")]
                 self.sel_set_label(ino, label, now);
+                self.report_made(tid, ino);
                 (SockName::Unix(p), UnixName::Ino(ino))
             }
             SockName::Inet(a) => {

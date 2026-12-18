@@ -1039,6 +1039,9 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         None => Kernel::new(cfg, Arch::Aarch64, frontend, vfs),
     };
     let kernel = std::rc::Rc::new(std::cell::RefCell::new(kernel));
+    if let Some(split) = opts.report_refusals {
+        kernel.borrow_mut().report_refusals(split);
+    }
     ext.attach(&kernel, &opts);
     if opts.trace_fds.is_some() {
         crate::fdtrace::FdTrace::arm(&mut kernel.borrow_mut());
@@ -1447,6 +1450,9 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             }
         }
     };
+    for line in kernel.borrow().refusal_report() {
+        host.diag(&line);
+    }
     // A run told to save that ended without saving says so; told to stop at the save, it fails.
     if let Some((path, _)) = checkpoint_out
         && !checkpoint_saved

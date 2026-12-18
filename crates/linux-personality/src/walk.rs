@@ -394,6 +394,12 @@ impl Kernel {
             {
                 return Err(Errno::EACCES);
             }
+            // Report-only (`refusals.rs`): what a walk with no search rule would be refused.
+            if searcher.is_none()
+                && let Place::Vfs(l) = &cur
+            {
+                self.report_search(tid, *l);
+            }
             // After the search permission, as a reference machine (Linux 6.12) answered.
             if name.len() > NAME_MAX {
                 return Err(Errno::ENAMETOOLONG);

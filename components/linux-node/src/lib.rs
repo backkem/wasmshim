@@ -52,6 +52,11 @@ pub struct Options {
     /// `--trace-fds COMM`: the descriptor calls of the processes whose `comm` (or pid) is
     /// `COMM`, one line each on stderr (`fdtrace.rs`).
     pub trace_fds: Option<String>,
+    /// `--report-refusals`: report-only permission checks (the personality's `refusals.rs`):
+    /// a `dac:` or `selinux:` line on stderr for each distinct check Linux would refuse that
+    /// the node lets through, and their counts at exit. `--report-refusals-split UID` (which
+    /// turns it on too) counts those of user ids from `UID` apart.
+    pub report_refusals: Option<Option<u32>>,
     /// `--stats-every MS` (measuring): also a `tick` line on stderr at most every `MS`
     /// milliseconds of the host's monotonic clock while the guest runs: the clock, the retired
     /// instructions and the engine's split so far. Idle stretches print nothing. Each second also
@@ -402,6 +407,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         image: "rootfs".into(),
         stats: false,
         trace_fds: None,
+        report_refusals: None,
         stats_every: None,
         engine: EngineChoice::Auto,
         jit_threshold: None,
@@ -439,6 +445,15 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--trace" => o.config.trace = true,
             "--stats" => o.stats = true,
             "--trace-fds" => o.trace_fds = Some(value("--trace-fds")?),
+            "--report-refusals" => {
+                o.report_refusals.get_or_insert(None);
+            }
+            "--report-refusals-split" => {
+                let uid = value("--report-refusals-split")?
+                    .parse()
+                    .map_err(|e| format!("--report-refusals-split: {e}"))?;
+                o.report_refusals = Some(Some(uid));
+            }
             "--stats-every" => {
                 o.stats_every = Some(
                     value("--stats-every")?
@@ -1665,6 +1680,12 @@ mod tests {
         assert_eq!(o.argv, ["/bin/sh", "-c", "--trace"]);
         let o = parse_args(&s(&["--", "--weird"])).unwrap();
         assert_eq!(o.argv, ["--weird"]);
+        assert_eq!(o.report_refusals, None);
+        let o = parse_args(&s(&["--report-refusals", "/bin/true"])).unwrap();
+        assert_eq!(o.report_refusals, Some(None));
+        let o = parse_args(&s(&["--report-refusals-split", "10000", "/bin/true"])).unwrap();
+        assert_eq!(o.report_refusals, Some(Some(10000)));
+        assert!(parse_args(&s(&["--report-refusals-split", "x", "/bin/true"])).is_err());
         assert!(o.env.iter().any(|e| e.starts_with("PATH=")));
         assert!(parse_args(&s(&["--bogus", "x"])).is_err());
         assert_eq!(parse_mode("720x1280"), Ok((720, 1280, 60)));
