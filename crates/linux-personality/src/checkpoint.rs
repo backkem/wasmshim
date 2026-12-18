@@ -2752,7 +2752,8 @@ impl Kernel {
                 },
             );
         }
-        let new_frame = |page: wasmshim_cpu::PageRef| frontend.new_frame(page);
+        let new_frame =
+            |page: wasmshim_cpu::PageRef, key: Option<[u64; 3]>| frontend.new_frame(page, key);
         let mut l = Loader {
             objs: Vec::new(),
             vfs: &mut k.vfs,
@@ -3826,7 +3827,7 @@ pub(crate) mod tests {
             vfs: &mut vfs,
             frontend: &Front,
             spaces: 0,
-            frames: wasmshim_kernel::checkpoint::Frames::new(&wasmshim_cpu::new_frame),
+            frames: wasmshim_kernel::checkpoint::Frames::new(&|p, _| wasmshim_cpu::new_frame(p)),
             pages: SavedPages::of(&empty),
             inet: Vec::new(),
             fifos: Vec::new(),
@@ -3873,7 +3874,9 @@ pub(crate) mod tests {
                 vfs: &mut k.vfs,
                 frontend: &Front,
                 spaces: 0,
-                frames: wasmshim_kernel::checkpoint::Frames::new(&wasmshim_cpu::new_frame),
+                frames: wasmshim_kernel::checkpoint::Frames::new(&|p, _| {
+                    wasmshim_cpu::new_frame(p)
+                }),
                 pages: SavedPages::of(&empty),
                 inet: Vec::new(),
                 fifos: Vec::new(),

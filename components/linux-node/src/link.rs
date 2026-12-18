@@ -191,8 +191,12 @@ impl Frontend for LinkFrontend {
     }
 
     /// A frame the engine holds once an address space is given it ([`Remote::new_frame`]).
-    fn new_frame(&self, page: wasmshim_cpu::PageRef) -> Rc<dyn std::any::Any> {
-        self.remote.new_frame(page)
+    fn new_frame(
+        &self,
+        page: wasmshim_cpu::PageRef,
+        key: Option<[u64; 3]>,
+    ) -> Rc<dyn std::any::Any> {
+        self.remote.new_frame(page, key)
     }
 
     /// The engine's counts ([`wasmshim_cpu_remote::service::COUNTS`]): the guest's pages are there.
@@ -204,6 +208,7 @@ impl Frontend for LinkFrontend {
             object_pages,
             page_table_leaves,
             leaf_bytes,
+            clean_pages: Some(self.remote.clean_pages()),
         }
     }
 }

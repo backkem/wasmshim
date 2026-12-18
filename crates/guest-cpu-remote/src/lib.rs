@@ -243,8 +243,9 @@ pub mod service {
     /// `(mem) -> [pages mapped shared]`, output: an id per page with bytes of its own:
     /// [`wasmshim_cpu::GuestMemory::census`].
     pub const CENSUS: u32 = 39;
-    /// `() -> [private pages, object pages, page-table leaves, bytes per leaf]`: the engine's
-    /// memory counts ([`wasmshim_cpu::private_pages`] and the others).
+    /// `() -> [private pages, object pages, page-table leaves, bytes per leaf, clean pages]`: the
+    /// engine's memory counts ([`wasmshim_cpu::private_pages`] and the others; clean pages: those
+    /// held under their names, [`SOURCE_PUT`], that an address space holds).
     pub const COUNTS: u32 = 40;
     /// `(id, offset, len) -> status`: zeroes `len` bytes of the object from `offset`, making no
     /// page it does not hold.
@@ -265,7 +266,9 @@ pub mod service {
     /// every page given since, however often it reads one.
     pub const SOURCE_SETTLE: u32 = 44;
     /// `(mem) -> [failed, error]`, input: records of `addr, frame, given` (`u64`s) and, where
-    /// `given` is 1, the frame's page after the record: each page at `addr` holds frame `frame`
+    /// `given` is 1, the frame's page after the record (2: its name, three `u64`s as
+    /// [`SOURCE_PUT`]'s, then its page; the engine takes the page it holds under that name, if any,
+    /// else keeps this one under it): each page at `addr` holds frame `frame`
     /// ([`wasmshim_cpu::GuestMemory::set_frames`]), a frame's page sent with the first record that
     /// names it. Every address space given one frame holds one page, shared copy-on-write.
     /// `failed`: the index of the record that failed (`u64::MAX`: none) and its
@@ -978,6 +981,14 @@ impl<L: Link + 'static> Remote<L> {
         })
     }
 
+    /// The clean pages of files the engine holds under their names ([`PageSource::key`]) that an
+    /// address space holds ([`service::COUNTS`]' fifth value).
+    pub fn clean_pages(&self) -> u64 {
+        self.call(service::COUNTS, &[], &[], |r| {
+            r.values.get(4).copied().unwrap_or(0)
+        })
+    }
+
     /// Reads of guest memory answered from the bytes the last run carried back (statistics).
     pub fn carried_reads(&self) -> u64 {
         self.conn.borrow().carried.answered
@@ -1008,8 +1019,10 @@ impl<L: Link + 'static> Remote<L> {
         self.call(service::CAUSES, &[], &[], |r| r.values.clone())
     }
 
-    /// A frame of `page` for a restore into this engine's address spaces ([`RemoteFrame`]).
-    pub fn new_frame(&self, page: PageRef) -> Rc<dyn Any> {
+    /// A frame of `page` for a restore into this engine's address spaces ([`RemoteFrame`]);
+    /// `key` names it where it is a file's clean page ([`PageSource::key`]): the engine shares
+    /// it under that name, as it shares the pages a source gives.
+    pub fn new_frame(&self, page: PageRef, key: Option<[u64; 3]>) -> Rc<dyn Any> {
         let number = {
             let mut c = self.conn.borrow_mut();
             c.live_frames += 1;
@@ -1019,6 +1032,7 @@ impl<L: Link + 'static> Remote<L> {
         Rc::new(RemoteFrame {
             remote: self.clone(),
             page,
+            key,
             number,
             sent: Cell::new(false),
         })
@@ -1032,6 +1046,7 @@ impl<L: Link + 'static> Remote<L> {
 pub struct RemoteFrame<L: Link> {
     remote: Remote<L>,
     page: PageRef,
+    key: Option<[u64; 3]>,
     number: u64,
     sent: Cell<bool>,
 }
@@ -1364,8 +1379,18 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
                 return Err((i, MapError::Unsupported));
             };
             let given = !frame.sent.replace(true);
-            for w in [addr, frame.number, u64::from(given)] {
+            let how = match (given, frame.key) {
+                (false, _) => 0,
+                (true, None) => 1,
+                (true, Some(_)) => 2,
+            };
+            for w in [addr, frame.number, how] {
                 input.extend_from_slice(&w.to_le_bytes());
+            }
+            if let (true, Some(key)) = (given, frame.key) {
+                for w in key {
+                    input.extend_from_slice(&w.to_le_bytes());
+                }
             }
             if given {
                 input.extend_from_slice(&frame.page[..]);

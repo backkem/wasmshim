@@ -670,16 +670,16 @@ impl FrameNumbers {
 }
 
 /// The frames of a restore ([`AddressSpace::load`]), by the numbers the checkpoint gave them:
-/// the first address space that holds one makes it (`new_frame`, the frontend's), and every
-/// other is given the same. Hold it until every address space is restored.
+/// the first address space that holds one makes it (`new_frame`, the frontend's, given the page
+/// and its name where it is a file's clean page), and every other is given the same. Hold it until every address space is restored.
 pub struct Frames<'f> {
     made: Vec<Rc<dyn Any>>,
-    new_frame: &'f dyn Fn(PageRef) -> Rc<dyn Any>,
+    new_frame: &'f dyn Fn(PageRef, Option<[u64; 3]>) -> Rc<dyn Any>,
 }
 
 impl<'f> Frames<'f> {
-    /// No frames yet; `new_frame` makes one of a page.
-    pub fn new(new_frame: &'f dyn Fn(PageRef) -> Rc<dyn Any>) -> Self {
+    /// No frames yet; `new_frame` makes one of a page (and its name, [`PageSource::key`]).
+    pub fn new(new_frame: &'f dyn Fn(PageRef, Option<[u64; 3]>) -> Rc<dyn Any>) -> Self {
         Self {
             made: Vec::new(),
             new_frame,
@@ -964,11 +964,11 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
                 return Err(CkptError::new("a frame numbered before it is met"));
             }
             if number == made {
-                let page: PageRef = match stored.remove(&addr) {
+                let (page, key): (PageRef, Option<[u64; 3]>) = match stored.remove(&addr) {
                     Some(bytes) => {
                         let mut p = [0u8; PAGE];
                         p.copy_from_slice(bytes);
-                        Rc::new(p)
+                        (Rc::new(p), None)
                     }
                     None => {
                         let v = space
@@ -976,9 +976,10 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
                             .ok_or_else(|| CkptError::new("a held page outside the mappings"))?;
                         let base = bases.entry(v.start).or_insert_with(|| baseline(v));
                         match base {
-                            Baseline::Zero => Rc::new([0; PAGE]),
+                            Baseline::Zero => (Rc::new([0; PAGE]), None),
                             Baseline::Source(s, first) => {
-                                source_page(s, *first + (addr - v.start) / PAGE_SIZE)?
+                                let index = *first + (addr - v.start) / PAGE_SIZE;
+                                (source_page(s, index)?, s.key(index))
                             }
                             Baseline::Shared => {
                                 return Err(CkptError::new("a held page of a shared mapping"));
@@ -986,7 +987,7 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
                         }
                     }
                 };
-                frames.made.push((frames.new_frame)(page));
+                frames.made.push((frames.new_frame)(page, key));
             }
         }
         // Every held page given its frame in one call (a memory reached over a link sends them

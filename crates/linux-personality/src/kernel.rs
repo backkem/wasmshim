@@ -695,8 +695,10 @@ impl Kernel {
                 .unwrap_or(0);
         }
         let pages = distinct.len() as u64;
-        let (clean, _) = crate::vfs::clean_pages();
         let m = self.frontend.memory_counts();
+        let clean = m
+            .clean_pages
+            .unwrap_or_else(|| crate::vfs::clean_pages().0 as u64);
         let (objects, leaves, leaf_bytes) = (m.object_pages, m.page_table_leaves, m.leaf_bytes);
         let (code, code_bytes) = self
             .core

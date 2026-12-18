@@ -86,6 +86,9 @@ pub struct MemoryCounts {
     pub page_table_leaves: u64,
     /// Bytes of one page-table leaf.
     pub leaf_bytes: u64,
+    /// Clean pages of files that several mappings share, where the frontend keeps them (an
+    /// engine in its host); `None`: the personality's own count (the node's `memory:` line).
+    pub clean_pages: Option<u64>,
 }
 
 /// An execution frontend: how guest code runs. A personality never names an ISA backend;
@@ -128,13 +131,17 @@ pub trait Frontend {
             object_pages: wasmshim_cpu::shared_pages(),
             page_table_leaves,
             leaf_bytes: leaf_bytes as u64,
+            clean_pages: None,
         }
     }
 
     /// A frame of `page` for a restore, to give every address space that held that one page
-    /// ([`GuestMemory::set_frame`]). The default is [`wasmshim_cpu::new_frame`], which
-    /// `wasmshim_cpu::PagedMemory` (and the engines built on it) shares.
-    fn new_frame(&self, page: PageRef) -> Rc<dyn core::any::Any> {
+    /// ([`GuestMemory::set_frame`]); `key` names it where it is a file's clean page
+    /// ([`PageSource::key`]), for a frontend that keeps such pages elsewhere under their names.
+    /// The default is [`wasmshim_cpu::new_frame`], which `wasmshim_cpu::PagedMemory` (and the
+    /// engines built on it) shares; the page itself is the file's.
+    fn new_frame(&self, page: PageRef, key: Option<[u64; 3]>) -> Rc<dyn core::any::Any> {
+        let _ = key;
         wasmshim_cpu::new_frame(page)
     }
 }

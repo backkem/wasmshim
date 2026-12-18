@@ -424,7 +424,9 @@ Not yet over the link: the debugger's instruction, pc and watch stops (`RemoteCp
 checkpoint (refused in words). A checkpoint another node saved is restored into the engine
 (`--restore` with `--engine link`): each page a restore makes one frame of (pages a `fork` left
 shared, a file's clean pages) goes over once and every address space given it holds that one page
-(`service::SET_FRAMES`, a MiB of records a call), a memory object's pages go in bulk
+(`service::SET_FRAMES`, a MiB of records a call; a file's page by its name too, so the engine
+shares it with the page it holds under that name, as a restore in the node shares it with the
+file's), a memory object's pages go in bulk
 (`service::SHARED_WRITE_PAGES`) and the page-table leaves are listed and made there
 (`service::TABLE_LEAVES`, `service::MAKE_TABLE_LEAVES`), so the restored guest's memory counts
 are the saved ones (`cargo xtask checkpoint`).

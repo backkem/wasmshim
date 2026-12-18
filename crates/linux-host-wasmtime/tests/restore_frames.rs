@@ -2,6 +2,7 @@
 //! spaces ([`GuestMemory::set_frames`]) go to the engine in bulk, each page once, and every
 //! address space given one frame holds one page, shared copy-on-write as a `fork` leaves it (one
 //! page in the engine's counts, one frame in its listing, a write through one space copying it);
+//! a frame named as a file's clean page is the page the engine holds under that name;
 //! a frame of another frontend is refused; the page-table leaves a space holds are listed and
 //! made again in another.
 
@@ -17,6 +18,19 @@ use wasmshim_cpu::{GuestMemory, MapError, PageView, Perms};
 
 const A: u64 = 0x40_0000;
 const P: u64 = 4096;
+
+/// A file's page under its name, `[7, 7, index]`, as a page cache's pages are named.
+struct Named([u8; 4096]);
+
+impl wasmshim_cpu::PageSource for Named {
+    fn page(&self, _: u64) -> Result<wasmshim_cpu::PageRef, wasmshim_cpu::PageSourceError> {
+        Ok(Rc::new(self.0))
+    }
+
+    fn key(&self, index: u64) -> Option<[u64; 3]> {
+        Some([7, 7, index])
+    }
+}
 
 /// The frames of each listed data page of `m`, by address.
 fn frames(m: &dyn GuestMemory) -> Vec<(u64, u64)> {
@@ -39,8 +53,8 @@ fn frames_given_to_two_spaces_are_one_page() {
         m.map(A, 4 * P, Perms::RW).unwrap();
     }
     let before = t.engine_counts().0;
-    let shared = r.new_frame(Rc::new([0x11; 4096]));
-    let own = r.new_frame(Rc::new([0x22; 4096]));
+    let shared = r.new_frame(Rc::new([0x11; 4096]), None);
+    let own = r.new_frame(Rc::new([0x22; 4096]), None);
     one.set_frames(&[(A, &*shared), (A + P, &*own)]).unwrap();
     two.set_frames(&[(A, &*shared)]).unwrap();
     drop((shared, own));
@@ -71,7 +85,7 @@ fn many_frames_in_one_call_and_a_stranger_refused() {
     let n = 600u64;
     m.map(A, n * P, Perms::RW).unwrap();
     let made: Vec<Rc<dyn Any>> = (0..n)
-        .map(|i| r.new_frame(Rc::new([(i % 251) as u8; 4096])))
+        .map(|i| r.new_frame(Rc::new([(i % 251) as u8; 4096]), None))
         .collect();
     let at: Vec<(u64, &dyn Any)> = made
         .iter()
@@ -112,4 +126,36 @@ fn table_leaves_are_listed_and_made_again() {
     assert_eq!(fresh.table_leaves(), leaves);
     assert_eq!(t.engine_counts().2 - before, 2);
     assert_eq!(fresh.make_table_leaves(&[A + 1]), Err(MapError::Unaligned));
+}
+
+#[test]
+fn a_named_frame_is_the_page_the_engine_holds_under_its_name() {
+    let t = Pair::new(Tier::Aot);
+    let r = t.remote();
+    let (mut file, mut restored) = (r.new_memory(), r.new_memory());
+    file.map_source(A, P, Perms::R, Rc::new(Named([0x44; 4096])), 0)
+        .unwrap();
+    let mut b = [0; 1];
+    file.read(A, &mut b).unwrap();
+    assert_eq!(r.clean_pages(), 1);
+    restored.map(A, 2 * P, Perms::RW).unwrap();
+    let before = t.engine_counts().0;
+    let named = r.new_frame(Rc::new([0x44; 4096]), Some([7, 7, 0]));
+    let unnamed = r.new_frame(Rc::new([0x44; 4096]), None);
+    restored
+        .set_frames(&[(A, &*named), (A + P, &*unnamed)])
+        .unwrap();
+    drop((named, unnamed));
+    assert_eq!(
+        frames(&restored)[0].1,
+        frames(&file)[0].1,
+        "the named frame is the file's page"
+    );
+    assert_ne!(frames(&restored)[1].1, frames(&file)[0].1);
+    assert_eq!(
+        t.engine_counts().0 - before,
+        1,
+        "only the unnamed page is a page more"
+    );
+    assert_eq!(r.clean_pages(), 1);
 }

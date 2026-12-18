@@ -290,6 +290,12 @@ impl Engine {
                     wasmshim_cpu::shared_pages(),
                     leaves,
                     leaf_bytes as u64,
+                    self.links
+                        .clean
+                        .borrow()
+                        .values()
+                        .filter(|w| w.strong_count() > 0)
+                        .count() as u64,
                 ]);
             }
             service::MAP => {
@@ -336,14 +342,26 @@ impl Engine {
                         u64::from_le_bytes(head[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]))
                     };
                     rest = tail;
-                    if w(2) == 1 {
+                    let key = if w(2) == 2 {
+                        let Some((k, tail)) = rest.split_first_chunk::<24>() else {
+                            break;
+                        };
+                        rest = tail;
+                        let k = |i: usize| {
+                            u64::from_le_bytes(k[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]))
+                        };
+                        Some([k(0), k(1), k(2)])
+                    } else {
+                        None
+                    };
+                    if w(2) != 0 {
                         let Some((page, tail)) = rest.split_first_chunk::<{ PAGE_SIZE as usize }>()
                         else {
                             break;
                         };
                         rest = tail;
-                        self.frames
-                            .insert(w(1), wasmshim_cpu::new_frame(Rc::new(*page)));
+                        let page = self.links.keep_clean(key, page);
+                        self.frames.insert(w(1), wasmshim_cpu::new_frame(page));
                     }
                     pairs.push((w(0), w(1)));
                 }
@@ -981,6 +999,25 @@ struct LinkSource {
     links: Rc<SourceLinks>,
 }
 
+impl SourceLinks {
+    /// The page held under `key` if an address space holds one, else `page`, kept under `key`
+    /// from now on (with no key: `page`).
+    fn keep_clean(&self, key: Option<[u64; 3]>, page: &[u8; PAGE_SIZE as usize]) -> PageRef {
+        let mut clean = self.clean.borrow_mut();
+        if let Some(p) = key.and_then(|k| clean.get(&k)?.upgrade()) {
+            return p;
+        }
+        let p: PageRef = Rc::new(*page);
+        if let Some(k) = key {
+            clean.insert(k, Rc::downgrade(&p));
+            if clean.len() % 4096 == 0 {
+                clean.retain(|_, w| w.strong_count() > 0);
+            }
+        }
+        p
+    }
+}
+
 impl LinkSource {
     /// The client's answer for page `index`: with `probe`, only its key, to take the page held
     /// under it (`false`: none is, send the bytes); else its bytes (kept under its key if it has
@@ -1005,13 +1042,8 @@ impl LinkSource {
             self.failed.borrow_mut().insert(index);
             return true;
         };
-        let p: PageRef = Rc::new(p);
-        if let Some(k) = key {
-            clean.insert(k, Rc::downgrade(&p));
-            if clean.len() % 4096 == 0 {
-                clean.retain(|_, w| w.strong_count() > 0);
-            }
-        }
+        drop(clean);
+        let p = self.links.keep_clean(key, &p);
         self.given.borrow_mut().insert(index, Given::new(p));
         true
     }

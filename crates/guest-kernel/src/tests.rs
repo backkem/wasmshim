@@ -1076,7 +1076,7 @@ mod checkpoints {
             bytes: &[u8],
             src: &Rc<dyn PageSource>,
         ) -> Result<Vec<AddressSpace<Kind>>, CkptError> {
-            let new_frame = |p: PageRef| wasmshim_cpu::new_frame(p);
+            let new_frame = |p: PageRef, _| wasmshim_cpu::new_frame(p);
             let mut frames = Frames::new(&new_frame);
             let mut outer = Reader::new(bytes);
             let mut out = Vec::new();
