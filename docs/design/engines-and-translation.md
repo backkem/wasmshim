@@ -338,14 +338,18 @@ interpreter, which raises the fault. The dispatcher's fast path checks nothing: 
 happens when a translation is installed (for the directory's, when an entry is resolved, see
 below). A lookup miss in such a page is not cached and a block that reaches
 the run-time threshold there counts again from zero, so the page is translated once it becomes
-executable. Shared pages get no translations at all (their bytes can change
-through another address space, so `PagedMemory::page_bytes` gives no key for them).
+executable. A shared page is translated by its code version: its bytes can change through
+another mapping or address space, so `PagedMemory::page_bytes` gives no content key for it and
+the profiles never record it, but the run-time tier reads it (`PagedMemory::code_bytes`, a copy
+of the object's page) and keys its translation by the page's version, which a store to that
+page of the object moves (`SharedPages`, per page; a truncation of the object's source moves
+every page's).
 
 **What a code-epoch move drops.** The epoch moves for a change listed per page (a store into
 code, a `protect`) and with every store to a shared object that some mapping made executable
 (`SharedPages::code_epoch`, which every address space's epoch includes). The dispatcher drops
 the chain entries and stale regions of the listed pages and, for a shared store, of its own
-shared pages that hold regions (none while shared pages get no translations); every other
+shared pages that hold regions; every other
 page's entries stay. A program that writes its executable shared memory often (a JIT's code
 cache) therefore costs other address spaces one check per move, not a walk of their pages. A
 change too large to list (more than `CODE_LOG_MAX` pages at once) drops every chain entry;
@@ -674,14 +678,21 @@ process (6.16 billion instructions, translated from a profile of its own run) st
 329 million of them, and 21.5 million exits of its translated code found no translation at
 their target. Two kinds of page are left. The hottest interpreted page moved its code version
 19 times and so never matched the ahead-of-time directory, whose pages are keyed by bytes that
-do not change. A runtime's JIT code cache is executable memory shared between two mappings, and
-shared pages get no translations at all (above). Covering them is the run-time tier's work, on
-nodes without it as well: translate a page once it is hot and its bytes are those of its
-current code version, key the translation by that version, and drop it when the version
-moves. A store to a shared object already drops exactly the pages it backs (**What a
-code-epoch move drops**), so that half is in place. What is left is work of its own: a hot
-page whose bytes keep changing must not be translated again on every change, and a shared page
-needs bytes that stay put while it is translated.
+do not change. A runtime's JIT code cache is executable memory shared between two mappings: the
+run-time tier now translates such a page by its code version (above), and a store to the
+object moves the version of the page stored to and no other, so code appended to one page
+leaves the translations of the cache's other pages in place
+(`crates/linux-host-wasmtime/tests/shared_code.rs`). What is left is a hot page whose bytes keep
+changing: code appended to the page it runs in. Measured by
+`crates/linux-host-wasmtime/tests/appended_code.rs` (24 routines appended one at a time and each
+run after every append, so the page runs its new code while it is still being written), with
+the default policy at 20 runs per append 7.4 % of the instructions ran translated where the
+routines share one page, and none where each has a page of its own (too few runs to be hot);
+at 400 runs per append, 81.5 % and 83.6 %. A trigger of one block (`--jit-threshold 0`) ran
+59.6 % translated in one page, with 187 compiles and 1,325 translations dropped, against 100 %
+with a page each (74 compiles): each append moves its page's version and drops every
+translation in it, the unchanged routines' too. Keeping a translation whose bytes did not
+change across a version move needs the extents of its blocks; that is not built.
 
 ## Limits
 

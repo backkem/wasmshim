@@ -690,9 +690,10 @@ impl Engine {
                     // SAFETY: as below.
                     let m = unsafe { &mut *mem };
                     crate::jit::apply_gone(&mut self.jit);
-                    if let Some((id, bytes)) = m.tier_page(pc)
-                        && let Some(installed) = self.jit.probe(id, bytes)
-                    {
+                    let found = m
+                        .tier_page(pc)
+                        .and_then(|(id, bytes)| Some((id, self.jit.probe(id, &bytes)?)));
+                    if let Some((id, installed)) = found {
                         crate::jit::install(&mut self.jit, m, id, &installed);
                     }
                 }

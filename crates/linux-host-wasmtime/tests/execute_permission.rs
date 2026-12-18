@@ -209,17 +209,13 @@ fn shared_mappings(tier: Tier) {
     // One object, two views: executable and writable.
     t.map_shared(SHARED_X, Perms::RX, o);
     t.map_shared(SHARED_W, Perms::RW, o);
-    let ran = t.translated_insns(|t| {
-        for _ in 0..2 {
-            for e in P_ENTRIES {
-                t.syscall(SHARED_X + e);
-            }
+    // Shared code is translated by its code version (`PagedMemory::code_bytes`;
+    // `shared_code.rs`): what follows must hold whether it runs translated or not.
+    for _ in 0..2 {
+        for e in P_ENTRIES {
+            t.syscall(SHARED_X + e);
         }
-    });
-    // A shared page's bytes can change through other address spaces at any time, so they are
-    // never a translation key (`PagedMemory::page_bytes`): shared code runs interpreted. Should
-    // that change, the rest of this test is what must keep holding.
-    assert_eq!(ran, 0, "shared pages are not translated");
+    }
     // The writable view holds the same bytes as the executable one, and may not run.
     for _ in 0..3 {
         for e in P_ENTRIES {

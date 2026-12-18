@@ -815,7 +815,7 @@ impl EngineMem {
                     } else {
                         st.done = true;
                         // A fast hash finds candidates; a whole-page compare confirms them.
-                        let page = self.mem.page_bytes(pc).and_then(|b| dir.find_page(b));
+                        let page = self.mem.code_bytes(pc).and_then(|b| dir.find_page(&b));
                         page.map(|page| (page as u32, self.record_page(vpn, version)))
                     }
                 };
@@ -1096,11 +1096,11 @@ impl EngineMem {
 
     /// The run-time tier's identity of `pc`'s page (as [`EngineMem::hot_page`]) and its bytes;
     /// `None` if it is not executable or not readable.
-    pub fn tier_page(&self, pc: u64) -> Option<(PageId, &[u8])> {
+    pub fn tier_page(&self, pc: u64) -> Option<(PageId, alloc::borrow::Cow<'_, [u8]>)> {
         if !self.executable(pc) {
             return None;
         }
-        let bytes = self.mem.page_bytes(pc)?;
+        let bytes = self.mem.code_bytes(pc)?;
         self.tier_seen.set(true);
         Some((
             (self.space(), pc & !PAGE_MASK, self.mem.code_version(pc)),
@@ -1124,7 +1124,7 @@ impl EngineMem {
             return None;
         }
         let page = pc & !PAGE_MASK;
-        let bytes = self.mem.page_bytes(pc)?.to_vec();
+        let bytes = self.mem.code_bytes(pc)?.into_owned();
         let version = self.mem.code_version(pc);
         // A page in its counting window has its counts apart (`crate::window`); a block
         // trigger counts here.

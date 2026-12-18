@@ -60,8 +60,12 @@ pub struct SharedPages {
     source_limit: Cell<u64>,
     /// Some mapping of this object has been executable: stores must keep code caches exact.
     exec: Cell<bool>,
-    /// Bumped on every store while `exec` (part of the mapped pages' code versions).
+    /// Bumped while `exec` when every page's bytes may have changed (a truncation of the
+    /// source); part of every mapped page's code version.
     code_gen: Cell<u32>,
+    /// Per page, bumped on every store to it while `exec` (part of its code version): a store
+    /// changes the code of the page it is in, and no other.
+    page_gens: RefCell<BTreeMap<u64, u32>>,
     /// Store tracking ([`SharedMemory::take_dirty`]): the pages stored to, or handed out for
     /// direct writes, since the last take; `None` until the first take.
     dirty: RefCell<Option<BTreeSet<u64>>>,
@@ -95,6 +99,7 @@ impl SharedPages {
             source_limit: Cell::new(u64::MAX),
             exec: Cell::new(false),
             code_gen: Cell::new(0),
+            page_gens: RefCell::new(BTreeMap::new()),
             dirty: RefCell::new(None),
             handed: Cell::new(false),
             all: Cell::new(false),
@@ -192,7 +197,7 @@ impl SharedPages {
         f: impl FnOnce(&mut [u8; PAGE]) -> R,
     ) -> Result<R, PageSourceError> {
         self.materialize(index)?;
-        self.stored();
+        self.stored(index);
         self.mark(index);
         let frames = self.frames.borrow();
         let frame = frames.get(&index).ok_or(PageSourceError)?;
@@ -223,8 +228,19 @@ impl SharedPages {
         Ok(host)
     }
 
-    /// Records a store: code in any executable mapping of this object may have changed.
-    fn stored(&self) {
+    /// Records a store to page `index`: its code in any executable mapping of this object may
+    /// have changed.
+    fn stored(&self, index: u64) {
+        if self.exec.get() {
+            let mut gens = self.page_gens.borrow_mut();
+            let g = gens.entry(index).or_insert(0);
+            *g = g.wrapping_add(1);
+            SHARED_CODE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records a change to every page's bytes (pages a source gave read as zeros now).
+    fn stored_all(&self) {
         if self.exec.get() {
             self.code_gen.set(self.code_gen.get().wrapping_add(1));
             SHARED_CODE.fetch_add(1, Ordering::Relaxed);
@@ -245,9 +261,11 @@ impl SharedPages {
         self.exec.get()
     }
 
-    /// The object's code generation (see [`crate::GuestMemory::code_version`]).
-    pub(crate) fn code_gen(&self) -> u32 {
-        self.code_gen.get()
+    /// Page `index`'s code generation (see [`crate::GuestMemory::code_version`]): the object's and
+    /// the page's own, which only grow, so their sum moves whenever either does.
+    pub(crate) fn code_gen(&self, index: u64) -> u32 {
+        let own = self.page_gens.borrow().get(&index).copied().unwrap_or(0);
+        self.code_gen.get().wrapping_add(own)
     }
 }
 
@@ -309,20 +327,17 @@ impl SharedMemory for SharedPages {
             if self.source.is_some() {
                 // Unallocated source pages from here on read as zeros now: not listable.
                 self.all.set(true);
+                self.stored_all();
             }
             self.source_limit.set(first_whole);
         }
-        let mut stored = false;
         for (&index, frame) in self.frames.borrow().range(first_whole..) {
             let mut page = frame.borrow_mut();
             if page.iter().any(|&b| b != 0) {
                 page.fill(0);
-                stored = true;
+                self.stored(index);
                 self.mark(index);
             }
-        }
-        if stored {
-            self.stored();
         }
         Ok(())
     }
@@ -357,17 +372,13 @@ impl SharedMemory for SharedPages {
             whole.end -= 1;
         }
         // Whole pages: those held, and those a source still gives bytes to.
-        let mut stored = false;
         for (&index, frame) in self.frames.borrow().range(whole.clone()) {
             let mut page = frame.borrow_mut();
             if page.iter().any(|&b| b != 0) {
                 page.fill(0);
-                stored = true;
+                self.stored(index);
                 self.mark(index);
             }
-        }
-        if stored {
-            self.stored();
         }
         if self.source.is_some() {
             for index in whole.start..whole.end.min(self.source_limit.get()) {

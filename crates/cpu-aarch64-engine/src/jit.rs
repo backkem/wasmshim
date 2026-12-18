@@ -166,7 +166,9 @@ pub(crate) fn probe(mem: &mut EngineMem, pc: u64) {
     let Some((id, bytes)) = mem.tier_page(pc) else {
         return;
     };
-    if let Some(installed) = j.tier.probe(id, bytes) {
+    let installed = j.tier.probe(id, &bytes);
+    drop(bytes);
+    if let Some(installed) = installed {
         install(&mut j.tier, mem, id, &installed);
     }
 }

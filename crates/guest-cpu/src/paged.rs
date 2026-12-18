@@ -774,6 +774,28 @@ impl PagedMemory {
         })
     }
 
+    /// The code in the mapped page holding `addr` at its current code version, for translating
+    /// it: as [`PagedMemory::page_bytes`], and a shared page's bytes too, copied (they may change
+    /// through another mapping, and its code version moves when they do: a translation keyed by
+    /// the version is dropped then). `None` if unmapped or its source failed.
+    pub fn code_bytes(&self, addr: u64) -> Option<alloc::borrow::Cow<'_, [u8]>> {
+        if let Some(bytes) = self.page_bytes(addr) {
+            return Some(alloc::borrow::Cow::Borrowed(bytes));
+        }
+        if addr >= ADDRESS_LIMIT {
+            return None;
+        }
+        let vpn = addr >> PAGE_SHIFT;
+        let slot = self.slot(vpn)?;
+        slot.perms?;
+        if slot.backing != Backing::Shared || slot.data.get().is_some() {
+            return None;
+        }
+        let (obj, index) = self.shared_page(vpn)?;
+        let page = obj.with_page(index, |p| p.to_vec()).ok()?;
+        Some(alloc::borrow::Cow::Owned(page))
+    }
+
     /// The host address of the page holding `addr` for reading, for engines whose generated
     /// code reads guest pages directly through a software TLB (the DBT inside its own Wasm
     /// instance). The page must be readable. A page never written yet is backed by a shared
@@ -1283,10 +1305,11 @@ impl GuestMemory for PagedMemory {
             Some(slot) if addr < ADDRESS_LIMIT => {
                 let mut generation = slot.code_gen;
                 if slot.backing == Backing::Shared
-                    && let Some((obj, _)) = self.shared_page(vpn)
+                    && let Some((obj, index)) = self.shared_page(vpn)
                 {
-                    // Both counters only grow, so their sum changes whenever either does.
-                    generation = generation.wrapping_add(obj.code_gen());
+                    // Both counters only grow, so their sum changes whenever either does: a store
+                    // to the object moves the version of the page it is in, and no other.
+                    generation = generation.wrapping_add(obj.code_gen(index));
                 }
                 (self.instance << 32) | u64::from(generation)
             }
@@ -1581,6 +1604,30 @@ mod tests {
         assert_eq!(m.epoch, own);
         m.write_u8(BASE, 1).unwrap();
         assert!(m.code_epoch() > e0);
+    }
+
+    #[test]
+    fn a_store_to_a_shared_object_moves_the_code_version_of_its_page_only() {
+        let object = Rc::new(SharedPages::new(None));
+        let mut m = PagedMemory::new();
+        let (x, w) = (BASE, BASE + 4 * PAGE_SIZE);
+        m.map_shared(x, 2 * PAGE_SIZE, Perms::RX, object.clone(), 0)
+            .unwrap();
+        m.map_shared(w, 2 * PAGE_SIZE, Perms::RW, object.clone(), 0)
+            .unwrap();
+        let versions = |m: &PagedMemory| (m.code_version(x), m.code_version(x + PAGE_SIZE));
+        let (v0, v1) = versions(&m);
+        m.write_u8(w + PAGE_SIZE, 1).unwrap();
+        assert_eq!(versions(&m), (v0, m.code_version(x + PAGE_SIZE)));
+        assert_ne!(m.code_version(x + PAGE_SIZE), v1, "the page stored to");
+        let v1 = m.code_version(x + PAGE_SIZE);
+        object.write(5, b"x").unwrap();
+        assert_ne!(m.code_version(x), v0, "a store through the object");
+        assert_eq!(m.code_version(x + PAGE_SIZE), v1);
+        // The code is the object's bytes, through either view.
+        assert_eq!(m.code_bytes(x).unwrap()[5], b'x');
+        assert_eq!(m.code_bytes(x + PAGE_SIZE).unwrap()[0], 1);
+        assert!(m.page_bytes(x).is_none(), "never a content key");
     }
 
     #[test]
