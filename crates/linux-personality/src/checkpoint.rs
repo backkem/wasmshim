@@ -3393,7 +3393,7 @@ pub(crate) mod tests {
         assert_eq!(restored(&plain).unwrap().boot_id, None);
         k.boot_id = Some([7; 16]);
         assert_eq!(restored(&saved(&mut k)).unwrap().boot_id, Some([7; 16]));
-        let e = restored(&with_held(&plain, 32)).err().unwrap();
+        let e = restored(&with_held(&plain, 64)).err().unwrap();
         assert!(
             e.to_string().contains("features this build does not know"),
             "{e}"
@@ -3417,6 +3417,10 @@ pub(crate) mod tests {
         if !cfg!(feature = "netfilter") {
             let e = restored(&with_held(&plain, BODY_NETFILTER)).err().unwrap();
             assert!(e.to_string().contains("nfnetlink_log's groups"), "{e}");
+        }
+        if !cfg!(feature = "evdev") {
+            let e = restored(&with_held(&plain, BODY_INPUT)).err().unwrap();
+            assert!(e.to_string().contains("holding input devices"), "{e}");
         }
     }
 
