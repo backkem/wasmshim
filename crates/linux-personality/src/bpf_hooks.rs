@@ -85,6 +85,7 @@ pub(crate) fn net_facts(b: &crate::net::NetSocket) -> Sock {
         ty,
         protocol,
         rx_queue_mapping: -1,
+        state: net_state(b),
         ..Sock::default()
     };
     if let Some(a) = b.local {
@@ -96,6 +97,27 @@ pub(crate) fn net_facts(b: &crate::net::NetSocket) -> Sock {
     s
 }
 
+// A socket's state as Linux numbers it for programs (`BPF_TCP_*`): a socket that is no TCP
+// one, and a local one, is `ESTABLISHED` when connected and `CLOSE` otherwise, as Linux keeps
+// a UDP or local socket's `sk_state`.
+const TCP_ESTABLISHED: u32 = 1;
+const TCP_SYN_SENT: u32 = 2;
+const TCP_CLOSE: u32 = 7;
+const TCP_LISTEN: u32 = 10;
+
+/// A provider's socket's state as a program sees it.
+fn net_state(b: &crate::net::NetSocket) -> u32 {
+    use crate::net::NetState;
+    match b.state {
+        // A datagram socket given a default peer.
+        NetState::Idle if b.proto != Proto::Tcp && b.remote.is_some() => TCP_ESTABLISHED,
+        NetState::Idle | NetState::Failed => TCP_CLOSE,
+        NetState::Connecting => TCP_SYN_SENT,
+        NetState::Connected => TCP_ESTABLISHED,
+        NetState::Listening => TCP_LISTEN,
+    }
+}
+
 /// An in-kernel socket as a program sees it.
 pub(crate) fn unix_facts(b: &UnixSocket) -> Sock {
     let mut s = Sock {
@@ -104,6 +126,15 @@ pub(crate) fn unix_facts(b: &UnixSocket) -> Sock {
         ty: b.ty.raw(),
         protocol: crate::syscall::sock_protocol(b),
         rx_queue_mapping: -1,
+        state: match b.state {
+            // A datagram socket given a peer is connected for Linux.
+            crate::objects::unix::UnixState::Unconnected if b.peer.strong_count() > 0 => {
+                TCP_ESTABLISHED
+            }
+            crate::objects::unix::UnixState::Unconnected => TCP_CLOSE,
+            crate::objects::unix::UnixState::Listening { .. } => TCP_LISTEN,
+            crate::objects::unix::UnixState::Connected => TCP_ESTABLISHED,
+        },
         ..Sock::default()
     };
     if let Some(SockName::Inet(a)) = &b.name {
@@ -926,6 +957,49 @@ mod tests {
             RET1[0],
             RET1[1],
         ]
+    }
+
+    /// Answers option `OWN` with the socket's state as programs see it.
+    fn answer_state() -> Vec<u64> {
+        vec![
+            ins(0x61, 2, 1, 28, 0),          // r2 = optname
+            ins(0x55, 2, 0, 10, OWN as i32), // if r2 != OWN goto out
+            ins(0x79, 6, 1, 0, 0),           // r6 = sk
+            ins(0x61, 6, 6, 72, 0),          // r6 = sk->state
+            ins(0x79, 3, 1, 8, 0),           // r3 = optval
+            ins(0x79, 4, 1, 16, 0),          // r4 = optval_end
+            ins(0xbf, 5, 3, 0, 0),           // r5 = r3
+            ins(0x07, 5, 0, 0, 4),           // r5 += 4
+            ins(0x2d, 5, 4, 3, 0),           // if r5 > r4 goto out
+            ins(0x63, 3, 6, 0, 0),           // *(u32 *)r3 = r6
+            ins(0x62, 1, 0, 32, 4),          // optlen = 4
+            ins(0x62, 1, 0, 36, 0),          // retval = 0
+            RET1[0],
+            RET1[1],
+        ]
+    }
+
+    /// A program reads a socket's state as Linux numbers it: `CLOSE` (7) made, `LISTEN` (10)
+    /// listening, `ESTABLISHED` (1) for a connected datagram socket. A service tells a
+    /// listening socket from a connected one by it.
+    #[test]
+    fn a_program_sees_the_sockets_state() {
+        const LISTEN: u64 = 201;
+        let (mut k, cg) = with_cgroups();
+        let get = load(&mut k, 25, 21, &answer_state());
+        assert_eq!(attach(&mut k, cg, get, 21, 0), 0);
+        let state = |k: &mut Kernel, s: i64| getopt(k, s, IPPROTO_TCP, OWN, 4).2;
+        let s = tcp(&mut k);
+        assert_eq!(state(&mut k, s), [7, 0, 0, 0]);
+        assert_eq!(bind(&mut k, s, 6000), 0);
+        assert_eq!(state(&mut k, s), [7, 0, 0, 0]);
+        assert_eq!(call(&mut k, LISTEN, [s as u64, 1, 0, 0, 0, 0]), 0);
+        assert_eq!(state(&mut k, s), [10, 0, 0, 0]);
+        let (u, peer) = (udp(&mut k), udp(&mut k));
+        assert_eq!(bind(&mut k, peer, 6001), 0);
+        assert_eq!(state(&mut k, u), [7, 0, 0, 0]);
+        assert_eq!(connect(&mut k, u, 6001), 0);
+        assert_eq!(state(&mut k, u), [1, 0, 0, 0]);
     }
 
     #[test]
