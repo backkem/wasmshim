@@ -35,6 +35,9 @@ code a run makes hot, and nothing gives it back during a run
 - **No peak of memory is kept**: `status`'s `VmPeak` is `VmSize` and `VmHWM` is `VmRSS`, the
   figures as they are now. A peak must be saved in a checkpoint, so it comes with the next change
   of the checkpoint's format.
+- **I/O priorities are not kept**: `ioprio_get` and `ioprio_set` are not implemented
+  (`ENOSYS`). A thread's priority must be saved in a checkpoint, so they come with the next
+  change of the checkpoint's format.
 - **An ext4 image's access lists are not read**: its files are judged by their mode bits
   alone.
 - **Standard input without `--console`** is a synchronous host call: a read blocks every guest
