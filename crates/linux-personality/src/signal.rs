@@ -263,6 +263,13 @@ impl Kernel {
                     }
                 }
             }
+            // A priority-inheriting lock runs again after the handler, whatever `SA_RESTART`
+            // says (Linux's `ERESTARTNOINTR`): its arguments are still in their registers.
+            Blocker::Futex { key, .. } if crate::syscall::futex::is_pi_key(key) => {
+                let back = self.core.cfg.isa.syscall_insn_len();
+                let pc = t.cpu.pc();
+                t.cpu.set_pc(pc - back);
+            }
             Blocker::Futex { .. } | Blocker::Personal(Park::SigSuspend) => {
                 t.cpu.set_syscall_result(Errno::EINTR.ret());
             }

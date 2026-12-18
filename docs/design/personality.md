@@ -805,7 +805,8 @@ Namespaces but the mount namespace, `ptrace`, io_uring, permission checks on fil
 guest-set resource limits (`setrlimit` succeeds without effect; see Limits), more than one CPU
 ([substrate.md](substrate.md), "One CPU"),
 real memory pressure (`sysinfo` and `meminfo` report fixed sizes), job control, `SIGIO`,
-core dumps, robust futex lists, priority-inheritance futexes, `ITIMER_VIRTUAL`/`ITIMER_PROF`
+core dumps, robust futex lists, priority inheritance (the priority-inheriting futexes are locks
+handed over in arrival order; every thread has one priority), `ITIMER_VIRTUAL`/`ITIMER_PROF`
 expiry, and lock deadlock detection. Unimplemented calls return `ENOSYS`;
 [syscalls.md](../syscalls.md) lists what is implemented.
 

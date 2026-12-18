@@ -7,7 +7,7 @@ mod fileops;
 mod flock;
 pub(crate) use flock::description_id;
 mod fs;
-mod futex;
+pub(crate) mod futex;
 mod ifioctl;
 mod itimer;
 mod mem;

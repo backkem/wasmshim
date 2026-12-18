@@ -216,6 +216,8 @@ impl Kernel {
         let Some(t) = self.core.tasks.remove(&tid) else {
             return;
         };
+        // The priority-inheriting futexes it held go to their waiters.
+        self.futex_pi_owner_gone(tid);
         self.core.retired_dead += t.own_retired();
         self.cgroup_exit(tid);
         if let ThreadState::Blocked(Blocker::Restart { key, .. }) = t.state {
