@@ -121,6 +121,11 @@ pub struct Options {
     /// `--image-id TEXT`: what the embedder names the image by (`sha256:<hex>`, say): a
     /// checkpoint is bound to it.
     pub image_id: Option<String>,
+    /// `--disk-load NAME=PATH` (repeatable): partition `NAME` of the disk holds the bytes of
+    /// file `PATH` (a WASI path, in a directory the host preopened) from the start, booted or
+    /// restored, zeros after them (`Kernel::load_partition`). Only a build with the
+    /// `checkpoint` feature accepts it.
+    pub disk_load: Vec<(String, String)>,
     /// `--console`: stdio is a terminal of this size (columns, rows).
     pub console: Option<(u16, u16)>,
     /// `--console-hints`: the console signals a waiting reader in band.
@@ -352,6 +357,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         checkpoint_stop: false,
         restore: None,
         image_id: None,
+        disk_load: Vec::new(),
         console: None,
         console_hints: false,
         console_loglevel: 0,
@@ -480,6 +486,18 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--checkpoint-stop" => o.checkpoint_stop = true,
             "--image-id" => o.image_id = Some(value("--image-id")?),
+            "--disk-load" => {
+                if !cfg!(feature = "checkpoint") {
+                    return Err(
+                        "--disk-load: this node is built without the `checkpoint` feature".into(),
+                    );
+                }
+                let v = value("--disk-load")?;
+                let (name, path) = v
+                    .split_once('=')
+                    .ok_or_else(|| format!("--disk-load {v}: NAME=PATH"))?;
+                o.disk_load.push((name.to_owned(), path.to_owned()));
+            }
             "--dns-stub" => {
                 if !cfg!(feature = "net") {
                     return Err("--dns-stub: this node is built without the `net` feature".into());

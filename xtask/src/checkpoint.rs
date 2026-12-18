@@ -15,9 +15,12 @@
 //!   it, with the node's status 125;
 //! * a machine whose processes hold 960 MiB of private pages (thirty `dd`s, each with a buffer
 //!   of 32 MiB read from `/dev/urandom`) saved and restored goes on as the run that saved it,
-//!   its guest's memory as the restore finds it the saved one's, and the node's own memory within its bounds: a save adds at most the file's size
-//!   and [`SLACK_MIB`], a restore reaches at most the saving run's memory before the save, twice
-//!   the file's size and [`SLACK_MIB`].
+//!   its guest's memory as the restore finds it the saved one's, and the node's own memory
+//!   within its bounds: a save adds at most the file's size and [`SLACK_MIB`], a restore
+//!   reaches at most the saving run's memory before the save, twice the file's size and
+//!   [`SLACK_MIB`];
+//! * a machine saved with a disk's partition `inbox` it has not read yet reads zeros there;
+//!   restored with the runner's `--disk-load inbox=FILE`, it reads `FILE`'s bytes.
 //!
 //! Without `--no-build` it builds what it runs: the toybox image, the node with the
 //! `checkpoint` feature (`target/checkpoint/`), the translated node with it
@@ -53,6 +56,16 @@ const HOLD: &str = "i=0; while [ $i -lt 30 ]; do i=$((i+1)); \
 
 /// When the holding run saves: every buffer full, the `grep` not run yet.
 const HOLD_SAVE_AT_MS: &str = "5000";
+
+/// A machine that reads its disk's partition `inbox` after the save: its first 16 bytes, in hex.
+const INBOX: &str = "toybox sleep 1; toybox head -c 16 /dev/vda1 | toybox od -An -tx1";
+
+/// When the inbox run saves: before its read.
+const INBOX_SAVE_AT_MS: &str = "300";
+
+/// The inbox run's file, and the bytes the restored run is handed.
+const INBOXED: &str = "/checkpoint/inboxed";
+const INBOX_BYTES: &str = "handed-over-1234";
 
 /// The holding run's file.
 const HELD: &str = "/checkpoint/held";
@@ -104,11 +117,23 @@ struct Setup {
 impl Setup {
     /// `node` on `image` with `node_args`, `--stats` first.
     fn run(&self, node: &Path, image: &Path, node_args: &[&str]) -> Result<Outcome> {
+        self.run_with(&[], node, image, node_args)
+    }
+
+    /// [`Setup::run`] with arguments for the runner itself.
+    fn run_with(
+        &self,
+        runner_args: &[&str],
+        node: &Path,
+        image: &Path,
+        node_args: &[&str],
+    ) -> Result<Outcome> {
         let out = Command::new(&self.runner)
             .arg("--image")
             .arg(image)
             .arg("--checkpoint-dir")
             .arg(self.dir.join("saved"))
+            .args(runner_args)
             .arg(node)
             .arg("--stats")
             .args(node_args)
@@ -256,6 +281,48 @@ pub fn check(args: &[String]) -> Result<()> {
         format!("another image: not refused naming it:\n{}", image.lines),
     );
 
+    // A file handed to a restored machine on its disk: the saving run reads zeros where the
+    // restored one reads the file.
+    let inbox = [
+        "--disk",
+        "inbox=1M",
+        "--checkpoint-at",
+        INBOX_SAVE_AT_MS,
+        "--checkpoint-out",
+        INBOXED,
+    ];
+    let mut saving_inbox = inbox.to_vec();
+    saving_inbox.extend(["/bin/toybox", "sh", "-c", INBOX]);
+    let empty = s.run(&s.interpreted, &s.image, &saving_inbox)?;
+    let file = s.dir.join("inbox.bin");
+    std::fs::write(&file, INBOX_BYTES)?;
+    let load = format!("inbox={}", file.display());
+    let loaded = s.run_with(
+        &["--disk-load", &load],
+        &s.interpreted,
+        &s.image,
+        &["--disk", "inbox=1M", "--restore", INBOXED],
+    )?;
+    let said = |o: &Outcome| String::from_utf8_lossy(&o.stdout).into_owned();
+    expect(
+        empty.status == Some(0) && said(&empty).contains(" 00 00 00 00"),
+        format!(
+            "inbox: the saving run did not read zeros:\n{}{}",
+            said(&empty),
+            empty.lines
+        ),
+    );
+    expect(
+        loaded.status == Some(0)
+            && said(&loaded).contains(&hex(INBOX_BYTES))
+            && loaded.lines.contains("disk-load: partition inbox"),
+        format!(
+            "inbox: the restored run did not read the file:\n{}{}",
+            said(&loaded),
+            loaded.lines
+        ),
+    );
+
     // A machine holding about 1 GiB of private pages: what a save and a restore add to the
     // node's own memory.
     let mut hold = vec![
@@ -352,4 +419,10 @@ pub fn check(args: &[String]) -> Result<()> {
         }
         bail!("{} check(s) failed", failures.len())
     }
+}
+
+/// `text`'s bytes as `od -An -tx1` prints them on one line: two hex digits each, a space
+/// before each.
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!(" {b:02x}")).collect()
 }
