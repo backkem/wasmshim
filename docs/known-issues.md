@@ -20,6 +20,14 @@ compares the two can tell ([cpu.md](design/cpu.md)).
 
 ## Linux semantics
 
+- **Most calls do not check file permissions.** `access(2)` answers by the permission bits,
+  ACLs and capabilities as Linux does; `open`, directory changes, `chmod` and `chown` by a
+  non-owner, the sticky bit and signals between users are not refused ([the
+  table](design/personality.md#permissions)). A program refused on Linux may succeed here.
+- **A new file's owner is its maker's file system ids**, the directory's group in a
+  set-group-ID directory, but a `/dev/pts` entry is root's rather than its opener's, and a
+  file made set-group-ID in such a directory by a process outside the group keeps the bit,
+  which Linux clears.
 - **Standard input without `--console`** is a synchronous host call: a read blocks every guest
   thread, `O_NONBLOCK` is ignored, and `poll` always reports it readable. A program that
   multiplexes stdin with sockets or timers stalls. Use `--console`.
