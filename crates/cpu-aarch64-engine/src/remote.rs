@@ -425,6 +425,7 @@ impl Engine {
                 let ok = self.shared(at(0)).is_some_and(|o| {
                     records.chunks(8 + PAGE_SIZE as usize).all(|r| {
                         match r.split_first_chunk::<8>() {
+                            Some((_, page)) if page.len() != PAGE_SIZE as usize => false,
                             Some((offset, page)) if counted => {
                                 o.write(u64::from_le_bytes(*offset), page).is_ok()
                             }

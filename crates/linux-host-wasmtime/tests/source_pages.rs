@@ -22,6 +22,7 @@ const MRS_X8_CNTVCT: u32 = 0xd53b_e048; // mrs x8, cntvct_el0
 const LDXR_X9_X4: u32 = 0xc85f_7c89; // ldxr x9, [x4]
 const STXR_W10_X9_X4: u32 = 0xc80a_7c89; // stxr w10, x9, [x4]
 const SVC: u32 = 0xd400_0001; // svc #0
+const STR_X5_X3: u32 = 0xf900_0065; // str x5, [x3]
 
 fn ready(tier: Tier, code: &[u32]) -> Pair {
     let mut t = Pair::new(tier);
@@ -124,6 +125,7 @@ both_tiers!(
     a_source_over_an_engine_object,
     zeroing_a_range_makes_no_pages,
     pages_written_in_bulk,
+    pages_written_uncounted,
     truncating_inside_a_page_never_held,
     a_load_across_two_pages_whose_sources_read_the_engine,
     loads_from_a_shared_page_a_source_holds,
@@ -180,6 +182,22 @@ fn pages_written_in_bulk(tier: Tier) {
     assert_eq!(b, [(299 % 251) as u8 + 1; 4]);
     o.read(0, &mut b).unwrap();
     assert_eq!(&b, b"firs");
+}
+
+/// A page written to an object as one held to be read (a restore's page that did not count) counts
+/// on neither side when read through a mapping, and on both once a store writes it.
+fn pages_written_uncounted(tier: Tier) {
+    let mut t = ready(tier, &[LDR_X7_X3, SVC, STR_X5_X3, SVC]);
+    let object = t.object(b"");
+    let page = vec![0x3c; PAGE];
+    t.write_uncounted(object, &[(0, &page[..])]);
+    t.map_shared_page(SRC_CODE, Perms::RW, object, 0);
+    t.set_x(3, SRC_CODE);
+    t.syscall(ANON_CODE);
+    assert_eq!(t.engine_counts().1, 0, "read: counted on neither side");
+    t.syscall(ANON_CODE + 8);
+    assert_eq!(t.engine_counts().1, 1, "written: counted on both");
+    assert_eq!(t.read(SRC_CODE + 8, 4), [0x3c; 4]);
 }
 
 /// An object over a source truncated inside a page it never held, as a file is truncated
