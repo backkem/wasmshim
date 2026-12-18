@@ -402,13 +402,48 @@ impl Kernel {
         isid::FILE
     }
 
-    /// The fields an audit line gives a file: its path and inode.
+    /// The fields an audit line gives a file reached by a path or a description (`exec`, a
+    /// descriptor used or passed): `path=`, then its file system's `dev=` and `ino=`, as Linux's
+    /// lines for a path give them (gk).
     fn sel_file_fields(&self, ino: Ino) -> String {
         let path = self.vfs.path_of(crate::vfs::Loc::root_fs(ino));
         format!(
-            " path={} dev=\"rootfs\" ino={ino}",
-            wasmshim_linux_selinux::untrusted(&path)
+            " path={} dev=\"{}\" ino={ino}",
+            wasmshim_linux_selinux::untrusted(&path),
+            self.sel_audit_dev(ino)
         )
+    }
+
+    /// The fields an audit line gives an inode checked by itself (`access(2)`, a relabel): its
+    /// last name as `name=`, then `dev=` and `ino=`, as Linux's lines for an inode give them (gk).
+    fn sel_inode_fields(&self, ino: Ino) -> String {
+        let path = self.vfs.path_of(crate::vfs::Loc::root_fs(ino));
+        let name = match path.iter().rposition(|&b| b == b'/') {
+            Some(i) if path.len() > 1 => &path[i + 1..],
+            _ => &path[..],
+        };
+        format!(
+            " name={} dev=\"{}\" ino={ino}",
+            wasmshim_linux_selinux::untrusted(name),
+            self.sel_audit_dev(ino)
+        )
+    }
+
+    /// The name an audit line gives inode `ino`'s file system (`dev=`): a loop device's name for
+    /// one on a loop device, else its type's (gk).
+    fn sel_audit_dev(&self, ino: Ino) -> String {
+        use crate::vfs::mounts::FsKind;
+        let sb = self.vfs.inode(ino).sb;
+        match self.vfs.mounts.sbs.get(&sb) {
+            Some(s) if matches!(s.kind, FsKind::Ext4 | FsKind::Erofs) => {
+                match crate::vfs::decode_dev(s.dev as u32) {
+                    (7, minor) => format!("loop{minor}"),
+                    _ => s.kind.name().to_owned(),
+                }
+            }
+            Some(s) => s.kind.name().to_owned(),
+            None => "rootfs".to_owned(),
+        }
     }
 
     /// The check of `access(2)` once the permission bits allowed it: the inode's class
@@ -456,7 +491,7 @@ impl Kernel {
             bit(class, "audit_access"),
         );
         if let Some(a) = &d.audit {
-            let fields = self.sel_file_fields(ino);
+            let fields = self.sel_inode_fields(ino);
             self.sel_log(Some(tid), a, &fields, host);
         }
         if d.allowed {
@@ -1113,7 +1148,7 @@ impl Kernel {
         }
         let me = self.sel_task(self.pid_of(tid)).sid;
         let old = self.sel_inode_sid(ino);
-        let fields = self.sel_file_fields(ino);
+        let fields = self.sel_inode_fields(ino);
         let class = self.sel_inode_class(ino);
         let from = bit(class, "relabelfrom");
         self.sel_check(Some(tid), (me, old), class, from, &fields, host)?;

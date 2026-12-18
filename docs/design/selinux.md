@@ -224,8 +224,12 @@ A decision the policy audits is written to the kernel's log (`/dev/kmsg`, `dmesg
 `avc` records are:
 
 ```text
-audit: type=1400 audit(<seconds>.<ms>:<serial>): avc:  denied  { <perms> } for  pid=<pid> comm="<comm>" [path=... dev="rootfs" ino=<n>] scontext=<s> tcontext=<t> tclass=<class> permissive=<0|1>
+audit: type=1400 audit(<seconds>.<ms>:<serial>): avc:  denied  { <perms> } for  pid=<pid> comm="<comm>" [path=... | name=...] [dev="<fs>" ino=<n>] scontext=<s> tcontext=<t> tclass=<class> permissive=<0|1>
 ```
+
+A file reached by a path or a description (`exec`, a descriptor used or passed) is named by its
+path; an inode checked by itself (`access(2)`, a relabel) by its last name. `dev=` is its file
+system: a loop device's name for one on a loop device, else its type (`rootfs`, `tmpfs`).
 
 The time is the host's real time. A process's own name or a path that is not plain text is
 written in hex, as Linux's `audit_log_untrustedstring` writes it. A denial let through while
@@ -366,7 +370,8 @@ document or a running kernel:
 - the permission a passed descriptor is asked for, by how it was opened;
 - `ENOMEM` for a full SID table, and `unlabeled` for a file whose label cannot be added;
 - the audit line's fields beyond what `dmesg` was seen to show: their order, the hex form of
-  untrusted names, `dev="rootfs"`;
+  untrusted names, `path=` or `name=` by the kind of check, `dev=` as a file system's type or
+  its loop device;
 - a permissive denial logged once until the cache is emptied;
 - which checks Linux makes without auditing, and that `noatsecure`, `siginh` and `rlimitinh`
   are audited (from a policy's own `dontaudit` lines for them);

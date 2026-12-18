@@ -508,7 +508,7 @@ fn access_asks_the_files_class_after_the_bits() {
         assert!(
             log.iter()
                 .any(|l| l.contains("avc:  denied  { write } for  pid=1")
-                    && l.contains("path=\"/bin/prog\"")
+                    && l.contains("name=\"prog\" dev=\"rootfs\" ino=")
                     && l.ends_with(
                         "scontext=u:r:kernel:s0 tcontext=u:object_r:file_t:s0 tclass=file \
                      permissive=0\n"
@@ -561,7 +561,7 @@ fn a_files_label_is_its_sids_context_once_a_policy_is_loaded() {
         let log = kernel_log(g);
         assert!(
             log.iter().any(|l| l.contains(
-                "avc:  denied  { relabelto } for  pid=1 comm=\"prog\" path=\"/bin/prog\""
+                "avc:  denied  { relabelto } for  pid=1 comm=\"prog\" name=\"prog\" dev=\"rootfs\""
             )),
             "{log:?}"
         );
