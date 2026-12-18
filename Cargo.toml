@@ -27,6 +27,7 @@ wasmshim-linux-elf = { path = "crates/linux-elf" }
 wasmshim-linux = { path = "crates/linux-personality" }
 wasmshim-linux-binder = { path = "crates/linux-binder" }
 wasmshim-linux-ext4 = { path = "crates/linux-ext4" }
+wasmshim-linux-erofs = { path = "crates/linux-erofs" }
 wasmshim-linux-selinux = { path = "crates/linux-selinux" }
 wasmshim-linux-capability = { path = "crates/linux-capability" }
 wasmshim-linux-seccomp = { path = "crates/linux-seccomp" }
@@ -58,12 +59,14 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 3
 
-# Three crates whose tests are long loops over whole policies, images and trees: light
+# Four crates whose tests are long loops over whole policies, images and trees: light
 # optimisation takes them from about 50 s to 12 s. Overflow
 # checks and debug assertions stay on.
 [profile.dev.package.wasmshim-linux-selinux]
 opt-level = 1
 [profile.dev.package.wasmshim-linux-ext4]
+opt-level = 1
+[profile.dev.package.wasmshim-linux-erofs]
 opt-level = 1
 [profile.dev.package.wasmshim-linux-cgroup]
 opt-level = 1

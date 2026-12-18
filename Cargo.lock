@@ -1576,6 +1576,7 @@ dependencies = [
  "wasmshim-linux-cgroup",
  "wasmshim-linux-drm",
  "wasmshim-linux-elf",
+ "wasmshim-linux-erofs",
  "wasmshim-linux-ext4",
  "wasmshim-linux-propagation",
  "wasmshim-linux-seccomp",
@@ -1628,6 +1629,13 @@ version = "0.0.0"
 dependencies = [
  "wasmshim-cpu",
  "wasmshim-linux-abi",
+]
+
+[[package]]
+name = "wasmshim-linux-erofs"
+version = "0.0.0"
+dependencies = [
+ "sha2",
 ]
 
 [[package]]
