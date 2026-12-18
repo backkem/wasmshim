@@ -144,8 +144,8 @@ With `checkpoint`, a run saves its machine and a later run starts from it
 embedder's: a time on the node's clock (`--checkpoint-at`), or a file the embedder makes when it
 judges the machine ready (`--checkpoint-when`; the instant is then the embedder's, so a run is
 replayed up to it and not past it), or a text the guest writes (`--checkpoint-on`: the guest's
-instant, so with input at virtual times the save is the same at any host speed). After each kernel run the node checks the trigger, takes
-the checkpoint (`Kernel::checkpoint`), puts in its `meta` the machine it was made for and the
+instant, so with input at virtual times the save is the same at any host speed). After each
+kernel run the node checks the trigger, takes the checkpoint (`Kernel::checkpoint`), puts in its `meta` the machine it was made for and the
 run's own state, and writes it deflated to `PATH.partial` as it is encoded, 16 MiB at a time,
 then renames it over `PATH`, so an embedder that waits for `PATH` never reads half of it; a
 restore keeps the pages deflated until it loads them ([checkpoints.md](checkpoints.md), "What a
@@ -179,9 +179,8 @@ Not chosen: the node's own seeded generator in place of the host's (the host's r
 the guest's under a real wasmtime); blocks of 4096 bytes drawn ahead and handed out in order,
 which made the count independent of how a host turns its generator into bytes but gave the guest
 other bytes than a run without checkpoints for the same seed (recorded runs no longer replay, and
-a boot met other values); counting the words the guest asked for (wasmtime's stream moves by
-bytes); and a trigger on the guest's output (a text that the guest could print, and a meaning the
-node would have to know).
+a boot met other values); and counting the words the guest asked for (wasmtime's stream moves by
+bytes).
 
 ### Pacing under a real clock
 
@@ -387,8 +386,8 @@ the link's calls, and the dispatcher's counters by cause, `service::CAUSES`: ret
 translated code to continue elsewhere by what the target was (`exit-jumps-*`; an absent target
 with no translation is a branch target no translation covers), misses in translated code's
 software TLB (`tlb-fills`), translations dropped, most for a moved code version
-(`regions-dropped`), and with `step-stats` the steps by class (`steps-*`)); `--stats-every` a `link:` line per tick (translated, interpreted, calls so far
-and since the last tick); `wasmshim-run` prints the calls it served, by service, the time inside
+(`regions-dropped`), and with `step-stats` the steps by class (`steps-*`)); `--stats-every` a
+`link:` line per tick (translated, interpreted, calls so far and since the last tick); `wasmshim-run` prints the calls it served, by service, the time inside
 them and the module's compile. `--trace-fds` works as in the other engines, its stack walks
 included (registers and memory are read through the client).
 
@@ -412,8 +411,8 @@ kept by the client and sent only before an access that depends on it: two calls 
 before, at most one now, and none for a call that touches no memory (an init boot's first
 110 ms: 154,858 calls, then 84,708). `--stats` also gives the engine's and the node's memory
 (`engine-memory-mib`, `node-memory-mib`: each linear memory's size, the most it has held; the
-engine's is at most 4 GiB), and `--stats-every` every counter on each `link:` line, and its `interpreted:` line from the
-engine's own count by code page (`INTERPRETED_PAGES`, each address space by its handle).
+engine's is at most 4 GiB), and `--stats-every` every counter on each `link:` line, and its
+`interpreted:` line from the engine's own count by code page (`INTERPRETED_PAGES`, each address space by its handle).
 
 A mapping of a file is filled as in the node: the engine maps a source of its own
 (`service::MAP_SOURCE`, a memory object's first pages likewise) and, when an access first wants
@@ -437,8 +436,7 @@ counts of `/proc/meminfo`, `sysinfo` and memory pressure are the engine's (`serv
 engine held already (`link-pages-shared`).
 
 Not yet over the link: the debugger's instruction, pc and watch stops (`RemoteCpu` has no
-`DebugCpu`; a debugging run uses `--engine interp`), the `interpreted:` line, and saving a
-checkpoint (refused in words). A checkpoint another node saved is restored into the engine
+`DebugCpu`; a debugging run uses `--engine interp`), and saving a checkpoint (refused in words). A checkpoint another node saved is restored into the engine
 (`--restore` with `--engine link`): each page a restore makes one frame of (pages a `fork` left
 shared, a file's clean pages) goes over once and every address space given it holds that one page
 (`service::SET_FRAMES`, a MiB of records a call; a file's page by its name too, so the engine

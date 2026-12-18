@@ -375,8 +375,8 @@ capabilities change ids and capabilities at `execve`. Permission bits and owners
 reported (`stat`, `getuid`, `/proc/<pid>/status`), a new file owned by its maker's file system
 ids (its directory's group in a set-group-ID directory, open(2) and mkdir(2)); `access(2)`
 decides by them, by POSIX ACLs (kept as their extended attributes) and by the capabilities that
-override them as Linux does, but most other calls do not ([Permissions](#permissions)): a process without `CAP_DAC_OVERRIDE`
-opens, reads and writes what any other does.
+override them as Linux does, but most other calls do not ([Permissions](#permissions)): a process
+without `CAP_DAC_OVERRIDE` opens, reads and writes what any other does.
 File locks (POSIX, open-file-description and `flock`), inotify (synthesised from VFS events, exact
 and delivered before the writing syscall returns), extended attributes in the `user.`, `trusted.`
 and `security.` namespaces, and `MAP_SHARED` file mappings with a page cache shared with

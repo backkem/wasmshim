@@ -56,8 +56,8 @@ from, in the image or on a mounted disk (version 28 adds the disk; its origin na
 its loop device): a restore makes the object over those bytes again and writes the saved pages
 over them: a page the guest only read comes back not yet held, and counts as it did, nothing;
 a page it wrote is stored, even with the bytes it already had, and counts (the memory the guest
-is told of, `/proc/meminfo`'s `Shmem` and `Cached` and `sysinfo`'s, follows these counts). A page cache of a disk's file gets its saved pages
-once the disk's reader is back.
+is told of, `/proc/meminfo`'s `Shmem` and `Cached` and `sysinfo`'s, follows these counts). A
+page cache of a disk's file gets its saved pages once the disk's reader is back.
 
 Memory keeps its sharing too. A page that `fork` left held by several address spaces (copy on
 write) is one frame: the save numbers frames in the order it meets them, across all spaces, and
@@ -66,8 +66,8 @@ bytes are stored once, with its first holder, and only where they differ from th
 baseline; a restore makes one frame per number, from the stored bytes or from the baseline's
 page (a zero page, or the source's clean page, which is again the one the page cache holds), and
 gives it to every holder, so a write through one copies as it did before the save. Each space
-also lists its page-table leaves (16 MiB of addresses each), which a restore makes again: a
-restored machine's memory is what the saved one's was, not what its first writes would make.
+also lists its page-table leaves (16 MiB of addresses each), which a restore makes again, and no
+others (what is left of a large mapping kept without a page table stays so): a restored machine's memory is what the saved one's was, not what its first writes would make.
 
 Parked: leaves shared at `fork`. Each address space holds page-table leaves of its own, a fork
 copying its parent's; a booted system of some seventy processes, most forked from one parent,
