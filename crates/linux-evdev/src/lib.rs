@@ -25,6 +25,7 @@
 //!
 //! What a process sends is untrusted: every length and code is checked, and no input panics.
 
+pub mod script;
 pub mod uapi;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

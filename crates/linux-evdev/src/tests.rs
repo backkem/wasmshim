@@ -442,3 +442,91 @@ fn sysfs_says_the_bitmaps_and_the_modalias() {
         ]
     );
 }
+
+/// A script's taps, swipes and keys are the frames a device sends for them, at their times or
+/// after the first open; a command it cannot take is refused in words.
+#[test]
+fn a_script_is_frames_at_their_times() {
+    use crate::script::{Target, When, parse};
+    let ms = |n: u64| n * 1_000_000;
+    let steps = parse(
+        "tap 2000 10 20 # a tap\n key 3000 power; after-open 5 key volumeup",
+        Some((720, 1280)),
+    )
+    .unwrap();
+    let when: Vec<(When, Target)> = steps.iter().map(|s| (s.when, s.target)).collect();
+    assert_eq!(
+        when,
+        [
+            (When::At(ms(2000)), Target::Touch),
+            (When::At(ms(2100)), Target::Touch),
+            (When::At(ms(3000)), Target::Keys),
+            (When::At(ms(3100)), Target::Keys),
+            (When::AfterOpen(ms(5)), Target::Keys),
+            (When::AfterOpen(ms(105)), Target::Keys),
+        ]
+    );
+    assert!(
+        steps[0]
+            .events
+            .contains(&Event::new(EV_ABS, ABS_MT_TRACKING_ID, 1))
+    );
+    assert!(
+        steps[0]
+            .events
+            .contains(&Event::new(EV_ABS, ABS_MT_POSITION_Y, 20))
+    );
+    assert!(
+        steps[1]
+            .events
+            .contains(&Event::new(EV_ABS, ABS_MT_TRACKING_ID, -1))
+    );
+    assert_eq!(
+        steps[2].events,
+        [Event::new(EV_KEY, KEY_POWER, 1), Event::report()]
+    );
+    assert_eq!(steps[5].events[0], Event::new(EV_KEY, KEY_VOLUMEUP, 0));
+    // A swipe of 25 ms: down, moves at 10, 20 and 25 ms (the last at its end), up; each a frame.
+    let swipe = parse("swipe 0 0 0 100 50 25", Some((720, 1280))).unwrap();
+    let at: Vec<When> = swipe.iter().map(|s| s.when).collect();
+    assert_eq!(at, [0, 10, 20, 25, 25].map(|t| When::At(ms(t))));
+    assert!(
+        swipe[1]
+            .events
+            .contains(&Event::new(EV_ABS, ABS_MT_POSITION_X, 40))
+    );
+    assert!(
+        swipe[3]
+            .events
+            .contains(&Event::new(EV_ABS, ABS_MT_POSITION_Y, 50))
+    );
+    assert!(
+        swipe
+            .iter()
+            .all(|s| s.events.last() == Some(&Event::report()))
+    );
+    // A second contact has the next id.
+    let two = parse("tap 0 1 1; tap 500 2 2", Some((720, 1280))).unwrap();
+    assert!(
+        two[2]
+            .events
+            .contains(&Event::new(EV_ABS, ABS_MT_TRACKING_ID, 2))
+    );
+    for (bad, why) in [
+        ("tap 0 720 0", "off the screen"),
+        ("tap x 1 1", "whole milliseconds"),
+        ("key 0 home", "a key is"),
+        ("swipe 0 1 1 2 2 0", "a duration"),
+        ("press 0 1", "not a command"),
+        ("tap", "needs a time"),
+    ] {
+        let e = parse(bad, Some((720, 1280))).unwrap_err();
+        assert!(e.contains(why), "{bad}: {e}");
+    }
+    assert!(
+        parse("tap 0 1 1", None)
+            .unwrap_err()
+            .contains("no touch screen")
+    );
+    assert_eq!(parse(" ; # nothing\n\n", None), Ok(Vec::new()));
+}
