@@ -28,6 +28,10 @@
 //! * a shell given its lines at virtual times (`--type`) reads each at its instant, and prints
 //!   and retires the same on the interpreter and the translated node (several times faster on
 //!   the host); restored between two lines, it types the rest and goes on as the saving run.
+//! * that run saved at a time (`--checkpoint-at`), and at a text the guest writes
+//!   (`--checkpoint-on`), is the same file from the interpreter and the translated node; the
+//!   text's save restored, on the interpreter and on the node whose engine runs in its host (its
+//!   run-time tier on), types the third line as the saving run did, retiring the same.
 //!
 //! Without `--no-build` it builds what it runs: the toybox image, the node with the
 //! `checkpoint` feature (`target/checkpoint/`), the translated node with it
@@ -556,6 +560,86 @@ pub fn check(args: &[String]) -> Result<()> {
             "typed, restored: {:?}, the saving run {text:?}\n{}",
             String::from_utf8_lossy(&typed_back.stdout),
             typed_back.lines
+        ),
+    );
+
+    // The same run saved at a text the guest writes (`--checkpoint-on`, the second line's
+    // output): the end of the run slice it was written in, on the interpreter and the translated
+    // node, the same bytes, as is the save at a time (`--checkpoint-at`) above. The interpreter's
+    // file restored, on it and on the node whose engine runs in its host (its run-time tier on;
+    // that engine does not save yet), types the third line as the saving run did.
+    let saved_file = |name: &str| std::fs::read(s.dir.join("saved").join(name));
+    let mut on_files = Vec::new();
+    for (node, name) in [
+        (&s.interpreted, "typed-on"),
+        (&s.translated, "typed-on-fast"),
+    ] {
+        let out = format!("/checkpoint/{name}");
+        let mut args: Vec<&str> = typed_args.clone();
+        args.extend(["--checkpoint-on", "two ", "--checkpoint-out", &out]);
+        args.extend(["/bin/toybox", "sh"]);
+        let run = s.run(node, &s.image, &args)?;
+        expect(
+            run.status == Some(0) && run.stdout == typed.stdout,
+            format!(
+                "typed, saved at a text ({name}): {:?}\n{}",
+                String::from_utf8_lossy(&run.stdout),
+                run.lines
+            ),
+        );
+        on_files.push((name, saved_file(name).unwrap_or_default()));
+    }
+    let on_back = s.run(
+        &s.interpreted,
+        &s.image,
+        &["--restore", "/checkpoint/typed-on"],
+    )?;
+    let on_linked = s.run(
+        &s.linked,
+        &s.image,
+        &["--engine", "link", "--restore", "/checkpoint/typed-on"],
+    )?;
+    let sizes: Vec<String> = on_files
+        .iter()
+        .map(|(n, b)| format!("{n} {} bytes", b.len()))
+        .collect();
+    println!(
+        "xtask checkpoint: typed, saved at a text: {}",
+        sizes.join(", ")
+    );
+    expect(
+        !on_files[0].1.is_empty() && on_files.iter().all(|(_, b)| *b == on_files[0].1),
+        format!(
+            "typed, saved at a text: not the same bytes on each engine ({})",
+            sizes.join(", ")
+        ),
+    );
+    let at_fast = saved_file("typed-fast").unwrap_or_default();
+    expect(
+        !at_fast.is_empty() && saved_file("typed").unwrap_or_default() == at_fast,
+        "typed, saved at a time: not the same bytes on the interpreter and the translated node"
+            .to_owned(),
+    );
+    let back_text = String::from_utf8_lossy(&on_back.stdout).into_owned();
+    expect(
+        on_back.status == Some(0)
+            && back_text.starts_with("three ")
+            && back_text.lines().count() == 1
+            && typed.stdout.ends_with(&on_back.stdout)
+            && on_back.retired()? == typed.retired()?,
+        format!(
+            "typed, restored from the text's save: {back_text:?}\n{}",
+            on_back.lines
+        ),
+    );
+    expect(
+        on_linked.status == Some(0)
+            && on_linked.stdout == on_back.stdout
+            && on_linked.retired()? == on_back.retired()?,
+        format!(
+            "typed, restored from the text's save over the link: {:?}\n{}",
+            String::from_utf8_lossy(&on_linked.stdout),
+            on_linked.lines
         ),
     );
 

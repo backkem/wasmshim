@@ -64,6 +64,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--keys` | off | buttons attached at boot, after the touch screen: power, volume up and volume down (`evdev` builds only) |
 | `--checkpoint-at MS` | off | once the node's clock reads `MS` milliseconds, `checkpoint:` lines on stderr: what keeps the machine from a checkpoint, then the checkpoint's pages and body; saved with `--checkpoint-out` ([below](#saved-machines)) |
 | `--checkpoint-when PATH` | off | the same at the first look (every 100 ms of the node's clock) after the embedder made file `PATH` (a WASI path in a directory the host preopened); needs `--checkpoint-out` |
+| `--checkpoint-on TEXT` | off | the same at the end of the run slice in which the guest first wrote `TEXT` to its standard output: an instant of the guest's own, so a run whose input comes at virtual times (`--type`) saves the same machine at any host speed; needs `--checkpoint-out` |
 | `--checkpoint-out PATH` | off | the checkpoint saved to `PATH`, deflated, with what it was made for; a checkpoint it cannot save is a node failure (`checkpoint` builds only) |
 | `--checkpoint-stop` | off | the run ends, status 0, once the checkpoint is saved |
 | `--restore PATH` | off | the machine saved in `PATH` in place of a boot: no program is started (one given is ignored), and the run goes on from the instant of the save; refused, naming each difference, if it was made for another machine (not with `--console`; `checkpoint` builds only) |
@@ -127,7 +128,7 @@ NodeExt::start_devices
 paused? NodeExt::park(Restorer), wait until NodeExt::restored()   restored? nothing   else Kernel::spawn
 loop: console input -> NodeExt::before_run -> Kernel::run -> NodeExt::after_run
       -> --console-rate: drain what the line carried (a writer it frees runs at once)
-      -> --checkpoint-at, --checkpoint-when: the checkpoint, saved with --checkpoint-out
+      -> --checkpoint-at, -when, -on: the checkpoint, saved with --checkpoint-out
       Exited(status) -> stop;  Wait { until } -> wait for the deadline (or the line's), a socket, input
 --stats; exit with the guest's status (run_program: answer it)
 ```
@@ -142,7 +143,8 @@ With `checkpoint`, a run saves its machine and a later run starts from it
 ([checkpoints.md](checkpoints.md) for what the machine's part holds). The trigger is the
 embedder's: a time on the node's clock (`--checkpoint-at`), or a file the embedder makes when it
 judges the machine ready (`--checkpoint-when`; the instant is then the embedder's, so a run is
-replayed up to it and not past it). After each kernel run the node checks the trigger, takes
+replayed up to it and not past it), or a text the guest writes (`--checkpoint-on`: the guest's
+instant, so with input at virtual times the save is the same at any host speed). After each kernel run the node checks the trigger, takes
 the checkpoint (`Kernel::checkpoint`), puts in its `meta` the machine it was made for and the
 run's own state, and writes it deflated to `PATH.partial` as it is encoded, 16 MiB at a time,
 then renames it over `PATH`, so an embedder that waits for `PATH` never reads half of it; a
