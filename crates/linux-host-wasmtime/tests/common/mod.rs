@@ -450,6 +450,27 @@ impl Pair {
         self.emem.write(addr, bytes).unwrap();
     }
 
+    /// A permission-checked write both refuse, with the same fault.
+    pub fn write_fails(&mut self, addr: u64, bytes: &[u8]) {
+        let want = self.imem.write(addr, bytes);
+        assert!(want.is_err(), "the interpreter took a write at {addr:#x}");
+        assert_eq!(self.emem.write(addr, bytes), want);
+    }
+
+    /// Reads `len` bytes at `addr` from both; they must agree.
+    pub fn read(&self, addr: u64, len: usize) -> Vec<u8> {
+        let (mut i, mut e) = (vec![0; len], vec![0; len]);
+        self.imem.read(addr, &mut i).unwrap();
+        self.emem.read(addr, &mut e).unwrap();
+        assert_eq!(e, i, "{len} bytes at {addr:#x}");
+        i
+    }
+
+    /// Writes the engine's client has held back to send with a later call so far.
+    pub fn held_writes(&self) -> u64 {
+        self.remote.held_writes()
+    }
+
     pub fn unmap(&mut self, addr: u64) {
         self.imem.unmap(addr, PAGE_SIZE).unwrap();
         self.emem.unmap(addr, PAGE_SIZE).unwrap();

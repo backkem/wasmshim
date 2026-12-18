@@ -20,6 +20,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -171,7 +172,7 @@ pub mod service {
     /// `(mem, addr) -> fault ++ [word]`
     pub const FETCH: u32 = 19;
     /// `(cpu, mem, budget, virtual time, PENDING...) -> [kind, retired, pc, sp, tp, payload...]`
-    /// (see [`super::run_kind`]).
+    /// (see [`super::run_kind`]); input: deferred writes ([`WRITES`]), applied before it runs.
     pub const RUN: u32 = 20;
     /// `(cpu, PENDING...)`, output: the context ([`super::encode_context`]).
     pub const GET_CONTEXT: u32 = 21;
@@ -207,10 +208,50 @@ pub mod service {
     /// `(mem, on) -> [was on]`: [`wasmshim_cpu::GuestMemory::set_top_byte_ignore`] (an engine
     /// without it answers nothing: off).
     pub const SET_TOP_BYTE_IGNORE: u32 = 34;
+    /// `()`, input: deferred writes ([`super::deferred`]), applied in order. Each was made to
+    /// pages a write had reached since the last change of mappings, so none faults; one that
+    /// does is a broken client, and the engine traps.
+    pub const WRITES: u32 = 35;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
     pub const PENDING_WORDS: usize = 5;
+}
+
+/// Guest-memory writes a client holds back to send with the next call ([`service::WRITES`],
+/// [`service::RUN`]'s input): records of `mem, addr, len` (`u64` little-endian) and then `len`
+/// bytes, one after another.
+pub mod deferred {
+    use alloc::vec::Vec;
+
+    /// Bytes of a record's head.
+    pub const HEAD: usize = 24;
+
+    /// Appends one record.
+    pub fn push(out: &mut Vec<u8>, mem: u64, addr: u64, data: &[u8]) {
+        out.extend_from_slice(&mem.to_le_bytes());
+        out.extend_from_slice(&addr.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+
+    /// The records of `b`, in order: `(mem, addr, bytes)`. `None` for bytes that are no
+    /// sequence of whole records.
+    pub fn records(b: &[u8]) -> Option<Vec<(u64, u64, &[u8])>> {
+        let mut out = Vec::new();
+        let mut rest = b;
+        while !rest.is_empty() {
+            let word = |i: usize| -> Option<u64> {
+                Some(u64::from_le_bytes(rest.get(i..i + 8)?.try_into().ok()?))
+            };
+            let (mem, addr, len) = (word(0)?, word(8)?, word(16)?);
+            let len = usize::try_from(len).ok()?;
+            let end = HEAD.checked_add(len)?;
+            out.push((mem, addr, rest.get(HEAD..end)?));
+            rest = &rest[end..];
+        }
+        Some(out)
+    }
 }
 
 /// [`service::CONFIG`] keys.
@@ -465,10 +506,126 @@ pub trait Link {
     fn call(&mut self, service: u32, args: &[u64], input: &[u8], reply: &mut Reply);
 }
 
-/// The shared connection: link plus a reusable reply.
+/// The shared connection: link plus a reusable reply, and the writes held back.
 pub struct Conn<L> {
     link: L,
     reply: Reply,
+    held: Held,
+    near: Near,
+}
+
+/// Most bytes of writes held back at once; a write past them is sent by itself.
+const HELD_BYTES: usize = 64 * 1024;
+
+/// Guest-memory writes held back until the next call ([`deferred`]), and the pages they may
+/// go to: those a write reached since mappings last changed, which a write cannot fault on
+/// (a fault is `Unmapped` or `Protection`, and only a change of mappings or permissions makes
+/// either). Every call but `RUN` sends the held writes first, so whatever the engine does or
+/// answers sees them, in their order; `RUN` carries them.
+#[derive(Default)]
+struct Held {
+    records: Vec<u8>,
+    /// `(mem, page number)` pages a write has reached.
+    writable: BTreeSet<(u64, u64)>,
+    /// Writes held back so far (statistics).
+    count: u64,
+}
+
+/// A measure for a cache not built yet: how many reads of guest memory between two runs fall
+/// in the pages around the stack pointer and `x1` (a system call's second argument, often its
+/// buffer) as the last run left them, in the address space it ran on. Statistics only.
+#[derive(Default)]
+struct Near {
+    /// The address space and pages: `sp`'s, the one after it, `x1`'s (if a system call).
+    at: Option<(u64, [u64; 3])>,
+    reads: u64,
+    hits: u64,
+}
+
+impl Near {
+    fn count(&mut self, mem: u64, addr: u64, len: usize) {
+        self.reads += 1;
+        let hit = self.at.is_some_and(|(m, pages)| {
+            m == mem
+                && Held::pages(addr, len.max(1)).is_some_and(|mut r| r.all(|p| pages.contains(&p)))
+        });
+        self.hits += u64::from(hit);
+    }
+}
+
+impl Held {
+    /// The page numbers `[addr, addr + len)` covers (`len` > 0, no overflow).
+    fn pages(addr: u64, len: usize) -> Option<core::ops::RangeInclusive<u64>> {
+        let last = addr.checked_add(len.checked_sub(1)? as u64)?;
+        Some(addr / PAGE_SIZE..=last / PAGE_SIZE)
+    }
+
+    /// Holds a write back if every page it covers is known writable and there is room.
+    fn hold(&mut self, mem: u64, addr: u64, data: &[u8]) -> bool {
+        let Some(mut pages) = Self::pages(addr, data.len()) else {
+            return false;
+        };
+        if self.records.len() + deferred::HEAD + data.len() > HELD_BYTES
+            || !pages.all(|p| self.writable.contains(&(mem, p)))
+        {
+            return false;
+        }
+        deferred::push(&mut self.records, mem, addr, data);
+        self.count += 1;
+        true
+    }
+
+    /// A write (or a check for one) of `[addr, addr + len)` succeeded.
+    fn reached(&mut self, mem: u64, addr: u64, len: usize) {
+        if let Some(pages) = Self::pages(addr, len) {
+            for p in pages {
+                self.writable.insert((mem, p));
+            }
+        }
+    }
+}
+
+/// Services after which the pages known writable stay so: none changes a mapping or its
+/// permissions, or reuses an address space's handle.
+fn keeps_writable(svc: u32) -> bool {
+    !matches!(
+        svc,
+        service::FREE_MEM
+            | service::MAP
+            | service::UNMAP
+            | service::PROTECT
+            | service::MAP_SHARED
+            | service::SET_WATCH
+            | service::SET_TOP_BYTE_IGNORE
+    )
+}
+
+impl<L: Link> Conn<L> {
+    /// Performs a call: the held writes go first (with `RUN`, as its input).
+    fn call(&mut self, svc: u32, args: &[u64], input: &[u8]) {
+        if svc == service::RUN {
+            debug_assert!(input.is_empty(), "RUN's input is the held writes");
+            self.link
+                .call(svc, args, &self.held.records, &mut self.reply);
+            self.held.records.clear();
+        } else {
+            self.flush();
+            self.link.call(svc, args, input, &mut self.reply);
+        }
+        if !keeps_writable(svc) {
+            self.held.writable.clear();
+            self.near.at = None;
+        }
+    }
+
+    /// Sends the held writes.
+    fn flush(&mut self) {
+        if !self.held.records.is_empty() {
+            self.link
+                .call(service::WRITES, &[], &self.held.records, &mut self.reply);
+            self.held.records.clear();
+        }
+    }
 }
 
 /// A handle to an engine, shared by every CPU and address space it hosts.
@@ -491,6 +648,8 @@ impl<L: Link + 'static> Remote<L> {
             conn: Rc::new(RefCell::new(Conn {
                 link,
                 reply: Reply::default(),
+                held: Held::default(),
+                near: Near::default(),
             })),
         }
     }
@@ -504,9 +663,8 @@ impl<L: Link + 'static> Remote<L> {
         f: impl FnOnce(&Reply) -> R,
     ) -> R {
         let mut c = self.conn.borrow_mut();
-        let Conn { link, reply } = &mut *c;
-        link.call(service, args, input, reply);
-        f(reply)
+        c.call(service, args, input);
+        f(&c.reply)
     }
 
     fn value(&self, service: u32, args: &[u64]) -> u64 {
@@ -555,6 +713,18 @@ impl<L: Link + 'static> Remote<L> {
         }
     }
 
+    /// Guest-memory writes held back to go with a later call so far (statistics).
+    pub fn held_writes(&self) -> u64 {
+        self.conn.borrow().held.count
+    }
+
+    /// Reads of guest memory so far, and those in the pages around the stack pointer and `x1`
+    /// the last run left (statistics: what a cache of those pages would answer).
+    pub fn near_reads(&self) -> (u64, u64) {
+        let c = self.conn.borrow();
+        (c.near.reads, c.near.hits)
+    }
+
     /// Runs `f` on the link (e.g. to read host-side statistics).
     pub fn with_link<R>(&self, f: impl FnOnce(&mut L) -> R) -> R {
         f(&mut self.conn.borrow_mut().link)
@@ -591,9 +761,10 @@ impl<L: Link> RemoteMemory<L> {
 
 impl<L: Link> Drop for RemoteMemory<L> {
     fn drop(&mut self) {
-        let mut c = self.remote.conn.borrow_mut();
-        let Conn { link, reply } = &mut *c;
-        link.call(service::FREE_MEM, &[self.id], &[], reply);
+        self.remote
+            .conn
+            .borrow_mut()
+            .call(service::FREE_MEM, &[self.id], &[]);
     }
 }
 
@@ -610,6 +781,11 @@ impl<L: Link + 'static> RemoteMemory<L> {
 
 impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
+        self.remote
+            .conn
+            .borrow_mut()
+            .near
+            .count(self.id, addr, buf.len());
         self.remote.call(
             service::READ,
             &[self.id, addr, buf.len() as u64],
@@ -626,7 +802,18 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     }
 
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
-        self.fault_call(service::WRITE, &[self.id, addr], data)
+        if self.remote.conn.borrow_mut().held.hold(self.id, addr, data) {
+            return Ok(());
+        }
+        let r = self.fault_call(service::WRITE, &[self.id, addr], data);
+        if r.is_ok() {
+            self.remote
+                .conn
+                .borrow_mut()
+                .held
+                .reached(self.id, addr, data.len());
+        }
+        r
     }
 
     fn fetch(&mut self, addr: u64) -> Result<u32, MemFault> {
@@ -638,11 +825,22 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     }
 
     fn check(&self, addr: u64, len: u64, access: Access) -> Result<(), MemFault> {
-        self.fault_call(
+        let r = self.fault_call(
             service::CHECK,
             &[self.id, addr, len, access_code(access)],
             &[],
-        )
+        );
+        if r.is_ok()
+            && access == Access::Write
+            && let Ok(len) = usize::try_from(len)
+        {
+            self.remote
+                .conn
+                .borrow_mut()
+                .held
+                .reached(self.id, addr, len);
+        }
+        r
     }
 
     fn poke(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
@@ -728,6 +926,7 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
     }
 
     fn read_cstr(&self, addr: u64, max: usize) -> Result<Option<Vec<u8>>, MemFault> {
+        self.remote.conn.borrow_mut().near.count(self.id, addr, 1);
         self.remote
             .call(service::READ_CSTR, &[self.id, addr, max as u64], &[], |r| {
                 let (res, n) = decode_fault(&r.values);
@@ -776,9 +975,10 @@ pub struct RemoteCpu<L: Link> {
 
 impl<L: Link> Drop for RemoteCpu<L> {
     fn drop(&mut self) {
-        let mut c = self.remote.conn.borrow_mut();
-        let Conn { link, reply } = &mut *c;
-        link.call(service::FREE_CPU, &[self.id], &[], reply);
+        self.remote
+            .conn
+            .borrow_mut()
+            .call(service::FREE_CPU, &[self.id], &[]);
     }
 }
 
@@ -830,6 +1030,12 @@ impl<L: Link + 'static> GuestCpu for RemoteCpu<L> {
             )
         });
         self.cached = cached;
+        let sp = cached.sp / PAGE_SIZE;
+        let x1 = match event {
+            Event::Syscall(f) => f.args[1] / PAGE_SIZE,
+            _ => sp,
+        };
+        self.remote.conn.borrow_mut().near.at = Some((mem_id, [sp, sp + 1, x1]));
         event
     }
 
@@ -937,9 +1143,10 @@ pub struct RemoteShared<L: Link> {
 
 impl<L: Link> Drop for RemoteShared<L> {
     fn drop(&mut self) {
-        let mut c = self.remote.conn.borrow_mut();
-        let Conn { link, reply } = &mut *c;
-        link.call(service::SHARED_FREE, &[self.id], &[], reply);
+        self.remote
+            .conn
+            .borrow_mut()
+            .call(service::SHARED_FREE, &[self.id], &[]);
     }
 }
 

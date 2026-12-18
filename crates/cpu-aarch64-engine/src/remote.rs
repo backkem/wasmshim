@@ -159,6 +159,24 @@ impl Engine {
         }
     }
 
+    /// Applies the writes a client held back (`input`: [`wasmshim_cpu_remote::deferred`]
+    /// records). Each goes to pages a write reached since mappings last changed, so none
+    /// faults: one that does, or bytes that are no records, is a broken client, and traps.
+    fn apply_writes(&mut self, input_len: usize) {
+        if input_len == 0 {
+            return;
+        }
+        let input = core::mem::take(&mut self.input);
+        let records = wasmshim_cpu_remote::deferred::records(&input[..input_len])
+            .expect("held writes are whole records");
+        for (mem, addr, data) in records {
+            if let Err(f) = self.mem(mem).write(addr, data) {
+                panic!("a held write faulted: {f}");
+            }
+        }
+        self.input = input;
+    }
+
     /// Starts a call.
     pub fn begin(&mut self, svc: u32, args: &[u64], input_len: usize) -> Outcome {
         self.stats.calls += 1;
@@ -446,7 +464,9 @@ impl Engine {
                     s.retranslated,
                 ]);
             }
+            service::WRITES => self.apply_writes(input_len),
             service::RUN => {
+                self.apply_writes(input_len);
                 let cpu = self.cpu(at(0));
                 Self::apply_pending(cpu, args.get(4..).unwrap_or_default());
                 cpu.set_virtual_time(at(3));
