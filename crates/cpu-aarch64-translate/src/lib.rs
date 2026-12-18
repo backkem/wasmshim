@@ -77,11 +77,15 @@ impl wasmshim_translate::Isa for A64 {
         4
     }
 
+    /// An undefined word (padding: compilers align functions and handler tables with zeros)
+    /// decodes to nothing, so the static sweep makes the instruction after it an entry: code
+    /// after padding is reached by indirect branches, never by falling through.
     fn decode(bytes: &[u8], offset: usize) -> Option<Inst> {
         let w = bytes.get(offset..offset + 4)?;
-        Some(wasmshim_aarch64::decode(u32::from_le_bytes([
-            w[0], w[1], w[2], w[3],
-        ])))
+        match wasmshim_aarch64::decode(u32::from_le_bytes([w[0], w[1], w[2], w[3]])) {
+            Inst::Undefined => None,
+            inst => Some(inst),
+        }
     }
 
     fn block_end(pc: u64, insts: &[Inst]) -> u64 {
