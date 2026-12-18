@@ -7,12 +7,9 @@ use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::{at, mode};
 
 use crate::kernel::{Kernel, Tid};
+use crate::vfs::disk::MAX_DEPTH;
 use crate::vfs::mounts::{SbOpts, flags};
 use crate::vfs::{Device, FileContents};
-
-/// How many file systems may be mounted one within another's file (an image on an image):
-/// past it, `ELOOP`. Ours; Linux stacks loop devices without a bound of this kind.
-const MAX_DEPTH: u32 = 8;
 
 /// A loop device's bytes as they were when it was mounted.
 pub(crate) struct Window {
@@ -23,6 +20,11 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    /// Whether it is `now`'s bytes from `base`, `size` of them: the same frozen bytes.
+    pub(crate) fn is(&self, now: &FileContents, base: u64, size: u64) -> bool {
+        self.data.same(now) && self.base == base && self.size == size
+    }
+
     /// Fills `buf` from `offset` within the device: `false` past its end or on a failed read.
     pub(crate) fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
         let Some(end) = offset.checked_add(buf.len() as u64) else {
@@ -41,6 +43,28 @@ impl Budget {
         self.0 = self.0.checked_sub(n).ok_or(Errno::EINVAL)?;
         Ok(())
     }
+}
+
+/// `loop<n>`'s bytes now, its file in `vfs`, and how deep in images on images they are
+/// (`ELOOP` too deep).
+pub(crate) fn loop_bytes(
+    loops: &crate::block::Loops,
+    vfs: &mut crate::vfs::Vfs,
+    n: u32,
+) -> Result<(Window, u32), Errno> {
+    // An unbound device has no bytes: no file system is found on it.
+    let (file, base, size) = loops.window(vfs, n).ok_or(Errno::EINVAL)?;
+    let data = vfs.file_contents(file)?;
+    // Each disk the device's file is on is one more call deep on every read (and on the
+    // last drop): a bound of ours, not Linux's.
+    let depth = match &data {
+        FileContents::Disk { disk, .. } => disk.depth().saturating_add(1),
+        _ => 1,
+    };
+    if depth > MAX_DEPTH {
+        return Err(Errno::ELOOP);
+    }
+    Ok((Window { data, base, size }, depth))
 }
 
 impl Kernel {
@@ -68,19 +92,7 @@ impl Kernel {
 
     /// `loop<n>`'s bytes now, and how deep in images on images they are (`ELOOP` too deep).
     pub(crate) fn loop_bytes(&mut self, n: u32) -> Result<(Window, u32), Errno> {
-        // An unbound device has no bytes: no file system is found on it.
-        let (file, base, size) = self.loop_window(n).ok_or(Errno::EINVAL)?;
-        let data = self.vfs.file_contents(file)?;
-        // Each disk the device's file is on is one more call deep on every read (and on the
-        // last drop): a bound of ours, not Linux's.
-        let depth = match &data {
-            FileContents::Disk { disk, .. } => disk.depth().saturating_add(1),
-            _ => 1,
-        };
-        if depth > MAX_DEPTH {
-            return Err(Errno::ELOOP);
-        }
-        Ok((Window { data, base, size }, depth))
+        loop_bytes(&self.loops, &mut self.vfs, n)
     }
 
     /// The device of superblock `sb`, if it was mounted from one, is no longer open by it.

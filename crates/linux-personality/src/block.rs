@@ -23,6 +23,7 @@
 
 use std::collections::BTreeMap;
 
+use wasmshim_kernel::checkpoint::{Ckpt, CkptError, Reader, Writer};
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::capability::CAP_SYS_ADMIN;
 use wasmshim_linux_abi::consts::open;
@@ -144,17 +145,107 @@ impl Default for Loops {
 }
 
 impl Loops {
-    /// Whether the devices are as they were at boot: none bound, open, added or removed, no
-    /// policy set (a checkpoint holds no more than that).
-    pub(crate) fn at_rest(&self) -> bool {
-        self.0.len() == MIN_COUNT as usize
-            && self.0.iter().enumerate().all(|(i, (&n, l))| {
-                n == i as u32
-                    && l.bound.is_none()
-                    && l.users == 0
-                    && !l.ro_policy
-                    && l.read_ahead == READ_AHEAD
-            })
+    /// `loop<n>`'s size in bytes (0 unbound), its file's size in `vfs`.
+    pub(crate) fn size(&self, vfs: &crate::vfs::Vfs, n: u32) -> u64 {
+        let Some(b) = self.0.get(&n).and_then(|l| l.bound.as_ref()) else {
+            return 0;
+        };
+        let mut size = vfs.size(b.ino).saturating_sub(b.offset);
+        if b.sizelimit != 0 {
+            size = size.min(b.sizelimit);
+        }
+        size & !511
+    }
+
+    /// The file `loop<n>` is bound to, the offset in it of the device's first byte, and the
+    /// device's size.
+    pub(crate) fn window(&self, vfs: &crate::vfs::Vfs, n: u32) -> Option<(Ino, u64, u64)> {
+        let b = self.0.get(&n)?.bound.as_ref()?;
+        Some((b.ino, b.offset, self.size(vfs, n)))
+    }
+
+    /// Saves every device (a checkpoint): its number, settings and users, and a bound one's
+    /// file (its description through `file`, shared with whatever else holds it) and window.
+    pub(crate) fn save(
+        &self,
+        w: &mut Writer,
+        file: &mut dyn FnMut(&mut Writer, &FileRef) -> Result<(), CkptError>,
+    ) -> Result<(), CkptError> {
+        (self.0.len() as u64).save(w);
+        for (&n, l) in &self.0 {
+            (n, l.users, l.ro_policy).save(w);
+            (l.read_ahead, l.nr_requests).save(w);
+            l.bound.is_some().save(w);
+            if let Some(b) = &l.bound {
+                file(w, &b.file)?;
+                (b.ino, b.file_dev).save(w);
+                (b.offset, b.sizelimit).save(w);
+                (b.flags, b.block_size).save(w);
+                w.bytes(&b.file_name);
+                w.bytes(&b.crypt_name);
+            }
+        }
+        Ok(())
+    }
+
+    /// The devices [`Loops::save`] saved, their files loaded through `file`.
+    pub(crate) fn load(
+        r: &mut Reader<'_>,
+        file: &mut dyn FnMut(&mut Reader<'_>) -> Result<FileRef, CkptError>,
+    ) -> Result<Self, CkptError> {
+        let bad = || CkptError::new("a bad loop device");
+        let mut out = BTreeMap::new();
+        for _ in 0..u64::load(r)? {
+            let (n, users, ro_policy): (u32, u32, bool) = Ckpt::load(r)?;
+            let (read_ahead, nr_requests): (u64, u32) = Ckpt::load(r)?;
+            if n >= MINORS
+                || out.keys().next_back().is_some_and(|&last| last >= n)
+                || !(4..=crate::sysdev::NR_REQUESTS).contains(&nr_requests)
+            {
+                return Err(bad());
+            }
+            let bound = if bool::load(r)? {
+                let file = file(r)?;
+                let (ino, file_dev) = Ckpt::load(r)?;
+                let (offset, sizelimit): (u64, u64) = Ckpt::load(r)?;
+                let (flags, block_size): (u32, u32) = Ckpt::load(r)?;
+                let name = |r: &mut Reader<'_>| -> Result<[u8; 64], CkptError> {
+                    r.bytes()?.try_into().map_err(|_| bad())
+                };
+                let (file_name, crypt_name) = (name(r)?, name(r)?);
+                if offset > i64::MAX as u64
+                    || sizelimit > i64::MAX as u64
+                    || flags & !(lo::CONFIGURE) != 0
+                    || !valid_block_size(u64::from(block_size))
+                {
+                    return Err(bad());
+                }
+                Some(Bound {
+                    file,
+                    ino,
+                    file_dev,
+                    offset,
+                    sizelimit,
+                    flags,
+                    block_size,
+                    file_name,
+                    crypt_name,
+                })
+            } else {
+                None
+            };
+            out.insert(
+                n,
+                Loop {
+                    bound,
+                    users,
+                    ro_policy,
+                    read_ahead,
+                    nr_requests,
+                },
+            );
+        }
+        Ok(Self(out))
     }
 }
 
@@ -245,21 +336,13 @@ impl Kernel {
 
     /// `loop<n>`'s size in bytes (0 unbound).
     pub(crate) fn loop_size(&self, n: u32) -> u64 {
-        let Some(b) = self.loops.0.get(&n).and_then(|l| l.bound.as_ref()) else {
-            return 0;
-        };
-        let mut size = self.vfs.size(b.ino).saturating_sub(b.offset);
-        if b.sizelimit != 0 {
-            size = size.min(b.sizelimit);
-        }
-        size & !511
+        self.loops.size(&self.vfs, n)
     }
 
     /// The file `loop<n>` is bound to, the offset in it of the device's first byte, and the
     /// device's size.
     pub(crate) fn loop_window(&self, n: u32) -> Option<(Ino, u64, u64)> {
-        let b = self.loops.0.get(&n)?.bound.as_ref()?;
-        Some((b.ino, b.offset, self.loop_size(n)))
+        self.loops.window(&self.vfs, n)
     }
 
     /// Whether `loop<n>` is read-only (`BLKROGET`).

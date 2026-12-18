@@ -981,10 +981,31 @@ impl SbOpts {
                 8u8.save(w);
                 flags.save(w);
             }
-            // Never saved: a checkpoint is refused while its loop device is in use.
-            Self::Ext4 { .. } => 5u8.save(w),
-            // Never saved either, for the same reason.
-            Self::Erofs { .. } => 7u8.save(w),
+            // A file system on a loop device: its device and what its superblock says (its
+            // files' bytes are read from the device again).
+            Self::Ext4 {
+                device,
+                block_size,
+                blocks,
+                free_blocks,
+                inodes,
+                free_inodes,
+            } => {
+                5u8.save(w);
+                (device, block_size).save(w);
+                (blocks, free_blocks).save(w);
+                (inodes, free_inodes).save(w);
+            }
+            Self::Erofs {
+                device,
+                block_size,
+                blocks,
+                inodes,
+            } => {
+                7u8.save(w);
+                (device, block_size).save(w);
+                (blocks, inodes).save(w);
+            }
         }
     }
 
@@ -1017,8 +1038,29 @@ impl SbOpts {
             8 => Self::Cgroup2 {
                 flags: Ckpt::load(r)?,
             },
-            5 => return Err(CkptError::new("an ext4 superblock")),
-            7 => return Err(CkptError::new("an erofs superblock")),
+            5 => {
+                let (device, block_size) = Ckpt::load(r)?;
+                let (blocks, free_blocks) = Ckpt::load(r)?;
+                let (inodes, free_inodes) = Ckpt::load(r)?;
+                Self::Ext4 {
+                    device,
+                    block_size,
+                    blocks,
+                    free_blocks,
+                    inodes,
+                    free_inodes,
+                }
+            }
+            7 => {
+                let (device, block_size) = Ckpt::load(r)?;
+                let (blocks, inodes) = Ckpt::load(r)?;
+                Self::Erofs {
+                    device,
+                    block_size,
+                    blocks,
+                    inodes,
+                }
+            }
             _ => return Err(CkptError::new("bad superblock options")),
         })
     }

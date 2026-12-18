@@ -126,6 +126,7 @@ that made it, its `SO_PASSCRED` after its labels, the credentials its queued str
 message carries after its sender; queued messages are saved whatever
 they carry, as long as no description is in flight with one.
 Version 23 keeps whether each process is dumpable, after its `oom_score_adj` floor.
+Version 26 saves the loop devices whole and a disk held in memory; see below.
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 
@@ -146,6 +147,24 @@ bytes and datagrams (with the credentials they carry) and unaccepted connections
 sockets that are idle or listening with nothing queued, together with the provider's own record
 (`Network::checkpoint`, `checkpoint_provider`).
 
+### Loop devices and the disks on them
+
+Every loop device is saved whole, before the processes: its number, users, read-only policy,
+read-ahead and `nr_requests`, and a bound one's file (its open description, through the object
+table, so a process holding the same description holds it after a restore too), window, flags,
+block size and names. A file of a file system mounted from a loop device (EROFS, ext4) is saved
+as the device, its number there and its size: the file system's bytes are not saved. The
+filesystem's record opens with the disks its files are read from (device, depth, format); a
+restore makes a disk for each whose reader is given once the loop devices are back, made again
+over the device's file, shallowest first (a disk on another disk's file reads through it). The
+checkpoint holds only a disk whose device is still the bytes it was at the mount (the same
+frozen bytes: an image file, a file of another disk, or a file in memory not written since).
+
+A disk held in memory (`--disk`) saves its partitions, read-only settings and read-ahead, and
+its written pages in the last object space's keys (by their first byte on the disk; a disk
+written past 2^48 bytes is refused). The restored machine must be given the same partitions:
+another set, or none, is refused naming `--disk`.
+
 ## What blocks a checkpoint
 
 `Kernel::checkpoint` fails with a `CkptError` naming the first obstacle, and
@@ -153,13 +172,14 @@ sockets that are idle or listening with nothing queued, together with the provid
 
 - pseudo-terminals or an attached console;
 - SysV semaphores or message queues, POSIX message queues;
-- loop devices other than the eight of boot, or one bound, open or set read-only (`BLKROSET`);
-- a disk held in memory (`--disk`);
+- a file system mounted from a loop device whose bytes changed since the mount (its file written),
+  whose device was let go while its files are held, or a second one mounted from the same device
+  while the first's files are held;
 - a thread with a descriptor table of its own (made without `CLONE_FILES`);
 - a provider socket that is connecting, connected, closing, failed or has data queued;
 - a local socket with descriptors in flight (`SCM_RIGHTS` not yet received);
 - a network provider that cannot checkpoint its sockets;
-- a shared mapping of a file outside the filesystem, or more than 2^15 memory objects.
+- a shared mapping of a file outside the filesystem, or more than 2^15 - 1 memory objects.
 
 A provider may also refuse one socket. In `wasmshim-linux-node`, a socket whose query to the DNS
 stub (`--dns-stub`, [node.md](node.md#the-dns-stub)) waits for the embedder's lookup is refused

@@ -13,13 +13,14 @@
 //! `flock`); HID devices and framebuffers with the frames not taken yet; the DRM display (its
 //! device's whole state, its buffers, dma-bufs and sync files); local sockets (AF_UNIX,
 //! and AF_INET/AF_INET6 ones on the in-kernel loopback) unconnected, listening or connected, with
-//! their queued bytes, datagrams and connections not accepted yet; and the network provider's
-//! idle or listening sockets with nothing queued, with the provider's own records.
+//! their queued bytes, datagrams and connections not accepted yet; loop devices and the file systems mounted from them (their files read from the device again),
+//! and a disk held in memory; and the network provider's idle or listening sockets with nothing
+//! queued, with the provider's own records.
 //!
 //! **Refused** (the checkpoint fails and changes nothing; [`Kernel::checkpoint_blockers`] lists
 //! every obstacle): pseudo-terminals and the console, SysV semaphores and message queues, POSIX
-//! message queues, loop devices in use, a disk held in memory, a thread with a descriptor table of
-//! its own, provider sockets that are connecting, connected, closing, failed or have data
+//! message queues, a file system whose loop device's bytes changed since it was mounted, a thread
+//! with a descriptor table of its own, provider sockets that are connecting, connected, closing, failed or have data
 //! queued, local sockets with descriptors in flight, a shared mapping of a file outside the
 //! filesystem, more memory objects than a checkpoint holds, and sockets of a provider that cannot
 //! checkpoint them.
@@ -81,9 +82,11 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// whether it is dumpable. 24: after bpf(2)'s ring buffers' memory the group each socket's
 /// programs run for (bpf(2)'s objects carry the programs attached to groups). 25: after the
 /// settings the memory stall so far, and a pressure file's setting says whether it is
-/// `memory`'s and the trigger written to it. One version for
-/// every build.
-pub const SNAPSHOT_VERSION: u64 = 25;
+/// `memory`'s and the trigger written to it. 26: the loop devices whole (bound files through
+/// the object table) and a disk held in memory before the processes, in place of the loop
+/// devices' `nr_requests`; the filesystem opens with the disks its files are read from, and a
+/// file of one names its loop device. One version for every build.
+pub const SNAPSHOT_VERSION: u64 = 26;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -484,6 +487,10 @@ fn save_addr(a: &Option<std::net::SocketAddr>, w: &mut Writer) {
 /// compressed with them), each object under a space of its own from here up.
 const OBJECT_SPACES: u64 = 1 << 15;
 
+/// The space a disk held in memory keeps its written pages in, by their first byte on the disk:
+/// the last object space, which no memory object takes.
+const DISK_SPACE: u64 = 2 * OBJECT_SPACES - 1;
+
 /// A local socket's state tag with this bit: its record ends with what it has queued (bytes,
 /// datagrams, connections not accepted yet). Without it, the record is as
 /// before, so a socket with nothing queued saves the same bytes as it always did.
@@ -507,7 +514,7 @@ fn save_object_pages(
     w: &mut Writer,
 ) -> Result<(), CkptError> {
     let n = *out.next;
-    if n >= OBJECT_SPACES {
+    if n >= OBJECT_SPACES - 1 {
         return Err(unsupported("more memory objects than a checkpoint holds"));
     }
     *out.next += 1;
@@ -536,6 +543,63 @@ fn save_object_pages(
     Ok(())
 }
 
+/// Gives each disk a restore made for the files of mounted file systems its reader, made again
+/// over its restored loop device, shallowest first (a disk on another's file reads through it).
+fn give_disks(loops: &crate::block::Loops, vfs: &mut Vfs) -> Result<(), CkptError> {
+    let mut disks: Vec<_> = crate::vfs::ckpt::RESTORED_DISKS.with(|m| {
+        m.borrow()
+            .values()
+            .map(|(d, p)| (d.origin(), p.clone()))
+            .collect()
+    });
+    disks.sort_by_key(|(o, _)| (o.depth, o.device));
+    for (o, pending) in disks {
+        pending.give(disk_reader(o, loops, vfs)?);
+    }
+    Ok(())
+}
+
+/// The reader of the disk `o` names, over its restored loop device.
+#[cfg(any(feature = "ext4", feature = "erofs"))]
+fn disk_reader(
+    o: crate::vfs::disk::Origin,
+    loops: &crate::block::Loops,
+    vfs: &mut Vfs,
+) -> Result<Rc<dyn crate::vfs::disk::DiskFiles>, CkptError> {
+    use crate::vfs::disk::Format;
+    let (window, depth) = crate::loopfs::loop_bytes(loops, vfs, o.device)
+        .map_err(|e| CkptError(format!("loop{}'s disk: {e:?}", o.device)))?;
+    if depth != o.depth {
+        return Err(CkptError::new("a disk at another depth than saved"));
+    }
+    let files = match o.format {
+        #[cfg(feature = "erofs")]
+        Format::Erofs => crate::erofs::reader(window),
+        #[cfg(feature = "ext4")]
+        Format::Ext4 => crate::ext4::reader(window),
+        #[allow(unreachable_patterns)]
+        _ => {
+            return Err(CkptError::new(
+                "a disk of a format this build does not read",
+            ));
+        }
+    };
+    files.map_err(|e| CkptError(format!("loop{}'s disk: {e:?}", o.device)))
+}
+
+/// The reader of the disk `o` names: none in a build that reads no disk's format.
+#[cfg(not(any(feature = "ext4", feature = "erofs")))]
+fn disk_reader(
+    o: crate::vfs::disk::Origin,
+    _: &crate::block::Loops,
+    _: &mut Vfs,
+) -> Result<Rc<dyn crate::vfs::disk::DiskFiles>, CkptError> {
+    Err(CkptError(format!(
+        "a disk of loop{}, of a format this build does not read",
+        o.device
+    )))
+}
+
 /// A new memory object (this frontend's kind) as [`save_object_pages`] saved it: `baseline`'s
 /// pages (read as they are touched) with the saved ones over them.
 fn load_object_pages(
@@ -546,7 +610,7 @@ fn load_object_pages(
     r: &mut Reader<'_>,
 ) -> Result<Rc<dyn wasmshim_cpu::SharedMemory>, CkptError> {
     let n = u64::load(r)?;
-    if n >= OBJECT_SPACES {
+    if n >= OBJECT_SPACES - 1 {
         return Err(CkptError::new("a bad object space"));
     }
     let mem = frontend
@@ -1906,11 +1970,8 @@ impl Kernel {
         self.boot_id.save(&mut w);
         self.sysctl.save(&mut w);
         self.psi.save(&mut w);
-        // The uevents' sequence number, and the loop devices' queue settings (the devices are
-        // the eight of boot: `loops.at_rest`).
+        // The uevents' sequence number.
         self.uevent_seqnum.save(&mut w);
-        let requests: Vec<u32> = self.loops.0.values().map(|l| l.nr_requests).collect();
-        requests.save(&mut w);
         // The kernel's log.
         (self.kmsg.id, self.kmsg.next).save(&mut w);
         (self.kmsg.records.len() as u64).save(&mut w);
@@ -1938,6 +1999,9 @@ impl Kernel {
                 pages: &mut obj_pages,
             };
             save_object_pages(mem, *len, base.as_ref(), out, &mut w)?;
+        }
+        if let Some(why) = self.disks_blocker() {
+            return Err(unsupported(why));
         }
         self.vfs.save(&mut w)?;
         self.core.save(&mut w);
@@ -1992,6 +2056,23 @@ impl Kernel {
             inet: false,
             peers: Vec::new(),
         };
+        // The loop devices whole (their files through the object table), then a disk held in
+        // memory: its written pages under the disk's space.
+        self.loops.save(&mut w, &mut |w, f| s.file(w, f))?;
+        self.disk.is_some().save(&mut w);
+        if let Some(d) = &self.disk {
+            let mut far = false;
+            d.save(&mut w, &mut |at, bytes| {
+                far |= at >> SPACE_SHIFT != 0;
+                s.pages
+                    .push(((DISK_SPACE << SPACE_SHIFT) | at, bytes.to_vec()));
+            });
+            if far {
+                return Err(unsupported(
+                    "a disk held in memory written past the bytes a checkpoint holds",
+                ));
+            }
+        }
         (self.procs.len() as u64).save(&mut w);
         for (pid, p) in &self.procs {
             pid.save(&mut w);
@@ -2305,8 +2386,6 @@ impl Kernel {
             (!self.sem.objs.is_empty(), "SysV semaphores"),
             (!self.msg.objs.is_empty(), "SysV message queues"),
             (!self.mqueues.is_empty(), "POSIX message queues"),
-            (!self.loops.at_rest(), "loop devices in use"),
-            (self.disk.is_some(), "a disk held in memory"),
             (
                 self.core.tasks.values().any(|t| t.fds.is_some()),
                 "a thread with a descriptor table of its own",
@@ -2315,6 +2394,9 @@ impl Kernel {
             if bad {
                 add(what);
             }
+        }
+        if let Some(why) = self.disks_blocker() {
+            add(why);
         }
         let mut seen = std::collections::BTreeSet::new();
         for p in self.procs.values() {
@@ -2351,6 +2433,30 @@ impl Kernel {
         out.into_iter().collect()
     }
 
+    /// What keeps the disks of mounted file systems from a checkpoint, if anything: a restore
+    /// makes each one's reader again over its loop device's file, so the device must still be
+    /// the bytes it was at the mount, and one device may hold one disk.
+    fn disks_blocker(&self) -> Option<&'static str> {
+        let Ok(disks) = self.vfs.disks() else {
+            return Some("files of two file systems mounted from one loop device");
+        };
+        for (n, disk) in disks {
+            let Some((ino, base, size)) = self.loops.window(&self.vfs, n) else {
+                return Some("files of a file system whose loop device was let go");
+            };
+            let same = self
+                .vfs
+                .file_contents(ino)
+                .is_ok_and(|now| disk.reads(&now, base, size));
+            if !same {
+                return Some(
+                    "a file system whose loop device's bytes changed since it was mounted",
+                );
+            }
+        }
+        None
+    }
+
     fn refuse_unsupported(&self) -> Result<(), CkptError> {
         let checks = [
             (!self.ptys.is_empty(), "pseudo-terminals"),
@@ -2358,8 +2464,6 @@ impl Kernel {
             (!self.sem.objs.is_empty(), "SysV semaphores"),
             (!self.msg.objs.is_empty(), "SysV message queues"),
             (!self.mqueues.is_empty(), "POSIX message queues"),
-            (!self.loops.at_rest(), "loop devices in use"),
-            (self.disk.is_some(), "a disk held in memory"),
             (
                 self.core.tasks.values().any(|t| t.fds.is_some()),
                 "a thread with a descriptor table of its own",
@@ -2443,19 +2547,6 @@ impl Kernel {
         k.sysctl = crate::procfs::Sysctl::load(r)?;
         k.psi = crate::meminfo::Psi::load(r)?;
         k.uevent_seqnum = Ckpt::load(r)?;
-        let requests: Vec<u32> = Ckpt::load(r)?;
-        if requests.len() != k.loops.0.len()
-            || requests
-                .iter()
-                .any(|n| !(4..=crate::sysdev::NR_REQUESTS).contains(n))
-        {
-            return Err(CkptError::new(
-                "loop devices' queue settings out of their bounds",
-            ));
-        }
-        for (l, n) in k.loops.0.values_mut().zip(requests) {
-            l.nr_requests = n;
-        }
         let (id, next) = Ckpt::load(r)?;
         k.kmsg.id = id;
         k.kmsg.next = next;
@@ -2510,6 +2601,7 @@ impl Kernel {
         crate::vfs::ckpt::RESTORED_PAGES.with(|m| *m.borrow_mut() = files);
         let loaded = Self::restore_body(&mut k, r, pages, held);
         crate::vfs::ckpt::RESTORED_PAGES.with(|m| m.borrow_mut().clear());
+        crate::vfs::ckpt::RESTORED_DISKS.with(|m| m.borrow_mut().clear());
         loaded?;
         Ok(k)
     }
@@ -2567,6 +2659,19 @@ impl Kernel {
             ashmem: Vec::new(),
             depth: 0,
         };
+        // The loop devices, then each disk's reader over its device, a disk on another's file
+        // after it; then a disk held in memory, which this machine's configuration made.
+        k.loops = crate::block::Loops::load(r, &mut |r| l.file(r))?;
+        give_disks(&k.loops, l.vfs)?;
+        if bool::load(r)? != k.disk.is_some() {
+            return Err(CkptError::new(
+                "a disk held in memory in one of the checkpoint and this machine only (--disk)",
+            ));
+        }
+        if let Some(d) = &mut k.disk {
+            let pages = l.pages.remove(&DISK_SPACE).unwrap_or_default();
+            d.load(r, &pages)?;
+        }
         let n = u64::load(r)?;
         let mut procs = BTreeMap::new();
         for _ in 0..n {
@@ -5307,5 +5412,244 @@ pub(crate) mod tests {
         let mut buf = [1u8; 8];
         obj.pages.read(4096, &mut buf).unwrap();
         assert_eq!(buf, [0; 8]);
+    }
+
+    /// A machine over `image` with `cfg`, and one process (pid returned) with an empty table.
+    fn machine_on(image: &[u8], cfg: Config) -> (Kernel, Pid) {
+        let mut v = Vfs::new();
+        v.mount_image(Box::new(MemBlob(image.to_vec()))).unwrap();
+        let mut k = Kernel::new(cfg, Arch::Aarch64, Box::new(Front), v);
+        let pid = k.alloc_pid();
+        let p = process(&mut k, 0, Rc::new(RefCell::new(FdTable::new())));
+        k.procs.insert(pid, p);
+        k.add_thread(Thread::new(
+            pid,
+            Box::new(Regs::default()),
+            0,
+            LinuxThread::new(pid, 0),
+        ));
+        (k, pid)
+    }
+
+    /// `bytes` restored over `image` with `cfg`.
+    fn restored_on(bytes: &[u8], image: &[u8], cfg: Config) -> Result<Kernel, CkptError> {
+        let mut v = Vfs::new();
+        v.mount_image(Box::new(MemBlob(image.to_vec()))).unwrap();
+        let snap = Snapshot::decode(bytes).map_err(|e| CkptError(format!("{e:?}")))?;
+        Kernel::restore(cfg, Arch::Aarch64, Box::new(Front), v, &snap)
+    }
+
+    /// `loop<n>` bound read-only to `ino` (a description of it opened at `path`), as
+    /// `LOOP_CONFIGURE` binds it with `flags`: the description.
+    #[cfg(any(feature = "ext4", feature = "erofs"))]
+    fn bind_loop(
+        k: &mut Kernel,
+        n: u32,
+        (mnt, ino): (crate::vfs::MntId, crate::vfs::Ino),
+        path: &[u8],
+        flags: u32,
+    ) -> FileRef {
+        k.vfs.retain(ino);
+        let file = open_file(
+            FileKind::Inode {
+                mnt,
+                ino,
+                device: None,
+            },
+            wasmshim_linux_abi::consts::open::O_RDONLY,
+            path,
+        );
+        let mut file_name = [0u8; 64];
+        file_name[..path.len()].copy_from_slice(path);
+        k.loops.0.get_mut(&n).unwrap().bound = Some(crate::block::Bound {
+            file: file.clone(),
+            ino,
+            file_dev: k.vfs.stat(ino).dev,
+            offset: 0,
+            sizelimit: 0,
+            flags: flags | crate::block::lo::READ_ONLY,
+            block_size: 4096,
+            file_name,
+            crypt_name: [0; 64],
+        });
+        file
+    }
+
+    /// A file system on a loop device, its file's description also open in a process and a
+    /// description of the device itself: the devices come back whole (bound, settings, users,
+    /// the file the process holds), and the file system's files read from the device again.
+    /// A device whose file changed since the mount keeps the machine from a checkpoint.
+    #[cfg(feature = "erofs")]
+    #[test]
+    fn a_loop_device_and_the_file_system_on_it_round_trip() {
+        let erofs = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../linux-erofs/tests/fixtures/lz4.img"
+        ))
+        .unwrap();
+        let image = build_tar(&[
+            ("img/", b'5', 0o755, b""),
+            ("img/ro.img", b'0', 0o644, &erofs),
+        ]);
+        let (mut k, pid) = machine_on(&image, Config::default());
+        let t = wasmshim_linux_abi::structs::Timespec::default();
+        let ino = k.vfs.ino_at(b"/img/ro.img", true).unwrap();
+        let file = bind_loop(
+            &mut k,
+            3,
+            (crate::vfs::ROOT_MNT, ino),
+            b"/img/ro.img",
+            crate::block::lo::AUTOCLEAR,
+        );
+        let dev = open_file(
+            FileKind::Inode {
+                mnt: crate::vfs::ROOT_MNT,
+                ino: k.vfs.ino_at(b"/img", true).unwrap(),
+                device: Some(crate::vfs::Device::Loop(3)),
+            },
+            wasmshim_linux_abi::consts::open::O_RDONLY,
+            b"/dev/block/loop3",
+        );
+        k.loop_used(3);
+        {
+            let mut fds = k.procs[&pid].fds.borrow_mut();
+            fds.insert_at(4, file, false).unwrap();
+            fds.insert_at(5, dev, false).unwrap();
+        }
+        k.loops.0.get_mut(&3).unwrap().read_ahead = 64;
+        k.loops.0.get_mut(&3).unwrap().nr_requests = 32;
+        let (_, root) = k.erofs_mount(3, t).unwrap();
+        let d = k.vfs.lookup(root, b"d").unwrap();
+        let blob = k.vfs.lookup(d, b"blob").unwrap();
+        let want = k.vfs.read_all(blob).unwrap();
+        assert!(want.starts_with(b"line 00000 of a file"));
+        assert_eq!(k.checkpoint_blockers(), []);
+        let bytes = saved(&mut k);
+        let mut r = restored_on(&bytes, &image, Config::default()).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        assert_eq!(
+            r.vfs.read_all(blob).unwrap(),
+            want,
+            "read through the device again"
+        );
+        let l = &r.loops.0[&3];
+        assert_eq!((l.users, l.read_ahead, l.nr_requests), (2, 64, 32));
+        let b = l.bound.as_ref().unwrap();
+        assert_eq!(
+            (b.ino, b.flags & crate::block::lo::AUTOCLEAR),
+            (ino, crate::block::lo::AUTOCLEAR)
+        );
+        assert_eq!(&b.file_name[..11], b"/img/ro.img");
+        let held = r.procs[&pid].fds.borrow().get(4).unwrap();
+        assert!(
+            Rc::ptr_eq(&held, &b.file),
+            "the device's file is the one the process holds"
+        );
+        assert_eq!(r.loop_size(3), erofs.len() as u64);
+        // A file system over a file in memory checkpoints while the file is as it was at the
+        // mount, and not once it was written.
+        let mut k = r;
+        let tmp = k.vfs.ino_at(b"/img", true).unwrap();
+        let mem = k.vfs.create(tmp, b"rw.img", 0o644, t).unwrap();
+        k.vfs.write(mem, 0, &erofs, t).unwrap();
+        bind_loop(&mut k, 4, (crate::vfs::ROOT_MNT, mem), b"/img/rw.img", 0);
+        k.erofs_mount(4, t).unwrap();
+        let bytes = saved(&mut k);
+        let mut r = restored_on(&bytes, &image, Config::default()).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        k.vfs.write(mem, 0, b"x", t).unwrap();
+        let why = "a file system whose loop device's bytes changed since it was mounted";
+        assert_eq!(k.checkpoint_blockers(), [(why.to_owned(), 1)]);
+        assert!(k.checkpoint().unwrap_err().0.contains(why));
+    }
+
+    /// A file system mounted from a file of another (an image on an image): the inner one's
+    /// device reads through the outer one's, and both come back, the outer first.
+    #[cfg(feature = "ext4")]
+    #[test]
+    fn a_file_system_on_a_file_of_another_round_trips() {
+        let e4 = ext4_in_itself();
+        let image = build_tar(&[("img/", b'5', 0o755, b""), ("img/e4.img", b'0', 0o644, &e4)]);
+        let (mut k, _) = machine_on(&image, Config::default());
+        let t = wasmshim_linux_abi::structs::Timespec::default();
+        let ino = k.vfs.ino_at(b"/img/e4.img", true).unwrap();
+        bind_loop(&mut k, 6, (crate::vfs::ROOT_MNT, ino), b"/img/e4.img", 0);
+        let (sb, outer) = k.ext4_mount(6, t).unwrap();
+        let at = k.vfs.resolve(crate::vfs::ROOT_LOC, b"/img", true).unwrap();
+        let mnt = k.vfs.mounts.attach(at, sb, outer, 0);
+        let inner_file = k
+            .vfs
+            .lookup(k.vfs.lookup(outer, b"d").unwrap(), b"blob")
+            .unwrap();
+        bind_loop(&mut k, 2, (mnt, inner_file), b"/img/d/blob", 0);
+        let (_, inner) = k.ext4_mount(2, t).unwrap();
+        let deep = k
+            .vfs
+            .lookup(k.vfs.lookup(inner, b"d").unwrap(), b"blob")
+            .unwrap();
+        let want = k.vfs.read_all(deep).unwrap();
+        assert_eq!(want, e4, "the inner file system's file is the image again");
+        let bytes = saved(&mut k);
+        let mut r = restored_on(&bytes, &image, Config::default()).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        assert_eq!(r.vfs.read_all(deep).unwrap(), want);
+    }
+
+    /// `plain1k` with `/d/blob` (inode 14) made the image itself (as `tests/ext4.rs` makes it).
+    #[cfg(feature = "ext4")]
+    fn ext4_in_itself() -> Vec<u8> {
+        let kept = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../linux-ext4/tests/fixtures/plain1k.blocks"
+        ))
+        .unwrap();
+        let size = u64::from_le_bytes(kept[8..16].try_into().unwrap()) as usize;
+        let mut image = vec![0u8; size];
+        for rec in kept[16..].as_chunks::<{ 4 + 1024 }>().0 {
+            let at = u32::from_le_bytes(rec[..4].try_into().unwrap()) as usize * 1024;
+            image[at..at + 1024].copy_from_slice(&rec[4..]);
+        }
+        let table = u32::from_le_bytes(image[2048 + 8..2048 + 12].try_into().unwrap()) as usize;
+        let inode = table * 1024 + 13 * 128;
+        let field = |at: usize| inode + at;
+        image[field(0x4)..field(0x8)].copy_from_slice(&(2048u32 * 1024).to_le_bytes());
+        image[field(0x6c)..field(0x70)].copy_from_slice(&0u32.to_le_bytes());
+        image[field(0x20)..field(0x24)].copy_from_slice(&0x8_0000u32.to_le_bytes());
+        let mut root = Vec::new();
+        for h in [0xf30au16, 1, 4, 0, 0, 0, 0, 0, 2048, 0, 0, 0] {
+            root.extend(h.to_le_bytes());
+        }
+        image[field(0x28)..field(0x28) + root.len()].copy_from_slice(&root);
+        image
+    }
+
+    /// A disk held in memory comes back with what was written to it and its settings; a
+    /// machine with no disk, or another, refuses its checkpoint, naming `--disk`.
+    #[test]
+    fn a_disk_held_in_memory_round_trips() {
+        let image = build_tar(&[("img/", b'5', 0o755, b"")]);
+        let cfg = || Config {
+            disk: crate::DiskPartition::parse_list("frp=512K,misc=1M").unwrap(),
+            ..Config::default()
+        };
+        let (mut k, _) = machine_on(&image, cfg());
+        k.disk_write(1, 4096 + 7, b"written").unwrap();
+        k.disk_write(2, (1 << 20) - 1, &[1u8; 1]).unwrap();
+        let bytes = saved(&mut k);
+        let mut r = restored_on(&bytes, &image, cfg()).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let mut got = [0u8; 9];
+        r.disk_read(1, 4096 + 6, &mut got).unwrap();
+        assert_eq!(&got, b"\0written\0");
+        for other in [
+            Config::default(),
+            Config {
+                disk: crate::DiskPartition::parse_list("frp=512K,misc=2M").unwrap(),
+                ..Config::default()
+            },
+        ] {
+            let e = restored_on(&bytes, &image, other).err().expect("refused");
+            assert!(e.0.contains("--disk"), "{e:?}");
+        }
     }
 }

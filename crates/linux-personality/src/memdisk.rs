@@ -25,6 +25,7 @@
 
 use std::collections::BTreeMap;
 
+use wasmshim_kernel::checkpoint::{Ckpt, CkptError, Reader, Writer};
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::capability::CAP_SYS_ADMIN;
 use wasmshim_linux_abi::consts::open;
@@ -172,6 +173,63 @@ impl MemDisk {
             ro: BTreeMap::new(),
             read_ahead: 256,
         })
+    }
+
+    /// Saves the disk (a checkpoint): its partitions, settings, and each page written, by its
+    /// first byte on the disk, through `pages` (a page never written is not saved: it reads as
+    /// zeros).
+    pub(crate) fn save(&self, w: &mut Writer, pages: &mut dyn FnMut(u64, &[u8])) {
+        let parts: Vec<(Vec<u8>, u64)> = self
+            .parts
+            .iter()
+            .map(|p| (p.name.as_bytes().to_vec(), p.size))
+            .collect();
+        parts.save(w);
+        self.ro.save(w);
+        self.read_ahead.save(w);
+        (self.pages.len() as u64).save(w);
+        for (n, bytes) in &self.pages {
+            pages(n * PAGE, bytes);
+        }
+    }
+
+    /// Loads what [`MemDisk::save`] saved into this disk, made from the restored machine's
+    /// configuration: the partitions must be the same; `pages` are the saved pages.
+    pub(crate) fn load(
+        &mut self,
+        r: &mut Reader<'_>,
+        pages: &[(u64, &[u8])],
+    ) -> Result<(), CkptError> {
+        let parts: Vec<(Vec<u8>, u64)> = Ckpt::load(r)?;
+        let same = parts.len() == self.parts.len()
+            && parts
+                .iter()
+                .zip(&self.parts)
+                .all(|((name, size), p)| name == p.name.as_bytes() && *size == p.size);
+        if !same {
+            return Err(CkptError::new(
+                "a disk held in memory whose partitions are not this machine's (--disk)",
+            ));
+        }
+        let ro: BTreeMap<u32, bool> = Ckpt::load(r)?;
+        if ro.keys().any(|&p| self.window(p).is_none()) {
+            return Err(CkptError::new(
+                "a read-only setting of a partition the disk lacks",
+            ));
+        }
+        self.ro = ro;
+        self.read_ahead = Ckpt::load(r)?;
+        if u64::load(r)? != pages.len() as u64 {
+            return Err(CkptError::new("the disk's page count does not match"));
+        }
+        self.pages.clear();
+        for &(at, bytes) in pages {
+            if at % PAGE != 0 || at >= self.size || bytes.len() as u64 != PAGE {
+                return Err(CkptError::new("a bad page of the disk"));
+            }
+            self.pages.insert(at / PAGE, bytes.into());
+        }
+        Ok(())
     }
 
     /// Device `p`'s first byte on the disk and its size: the disk (0) or partition `p`.

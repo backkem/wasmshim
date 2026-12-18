@@ -16,7 +16,7 @@ use wasmshim_linux_ext4 as ext4;
 
 use crate::kernel::Kernel;
 use crate::loopfs::{Budget, Window};
-use crate::vfs::disk::{Disk, DiskFiles, DiskInode, DiskNode};
+use crate::vfs::disk::{Disk, DiskFiles, DiskInode, DiskNode, Format, Origin};
 use crate::vfs::mounts::{FsKind, SbId, SbOpts};
 use crate::vfs::{Ino, encode_dev};
 
@@ -37,6 +37,16 @@ impl DiskFiles for Files {
     fn read(&self, file: u32, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         self.0.read_at(file, offset, buf).map_err(errno)
     }
+
+    fn reads(&self, now: &crate::vfs::FileContents, base: u64, size: u64) -> bool {
+        self.0.source().is(now, base, size)
+    }
+}
+
+/// The reader of the ext4 on a device whose bytes are `window`, as a restore makes it again for
+/// the files of a mount it saved (they keep their numbers: the format numbers them).
+pub(crate) fn reader(window: Window) -> Result<Rc<dyn DiskFiles>, Errno> {
+    Ok(Rc::new(Files(ext4::Ext4::open(window).map_err(errno)?)))
 }
 
 /// What a refusal of the reader is to `mount` and `read` (general knowledge of Linux: a
@@ -97,7 +107,12 @@ impl Kernel {
             free_inodes: u.free_inodes,
         };
         let files = Rc::new(Files(fs));
-        let disk = Disk::new(files.clone(), depth);
+        let origin = Origin {
+            device: n,
+            depth,
+            format: Format::Ext4,
+        };
+        let disk = Disk::new(files.clone(), origin);
         let dev = encode_dev((crate::block::LOOP_MAJOR, n));
         let (sb, root) =
             self.vfs

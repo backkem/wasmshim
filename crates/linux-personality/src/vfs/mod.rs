@@ -1434,7 +1434,7 @@ impl Vfs {
     /// file of the image, in memory or of a disk are as they are now (a later write copies the
     /// file first); those of a file in a memory object are read from it as a page is asked for,
     /// as Linux's private mappings read a file's pages not yet written to.
-    pub fn file_contents(&mut self, ino: Ino) -> Result<FileContents, Errno> {
+    pub fn file_contents(&self, ino: Ino) -> Result<FileContents, Errno> {
         match &self.inodes.get(&ino).ok_or(Errno::EBADF)?.node {
             Node::File(FileData::Mem(v)) => Ok(FileContents::Mem(v.clone())),
             Node::File(FileData::Image { offset, len }) => Ok(FileContents::Image {
