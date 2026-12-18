@@ -530,3 +530,64 @@ fn a_script_is_frames_at_their_times() {
     );
     assert_eq!(parse(" ; # nothing\n\n", None), Ok(Vec::new()));
 }
+
+#[test]
+fn a_resyncing_reader_is_told_the_slot_it_was_last_told() {
+    let mut d = screen();
+    let a = d.open();
+    let mut m = mem();
+    d.emit(&down(0, 7, 100, 200), at(0));
+    d.read(a, 4096, now(20_000)).unwrap();
+    // Slot 1 chosen, nothing of it changed: no packet, and readers still think slot 0.
+    assert!(
+        d.emit(
+            &[Event::new(EV_ABS, ABS_MT_SLOT, 1), Event::report()],
+            at(16)
+        )
+        .is_empty()
+    );
+    assert_eq!(d.ioctl(a, eviocgabs(ABS_MT_SLOT), 0x1000, &mut m), Ok(0));
+    assert_eq!(i32::from_le_bytes(m.0[..4].try_into().unwrap()), 0);
+    // Once slot 1's value passes, its slot is told, and asked.
+    d.emit(
+        &[Event::new(EV_ABS, ABS_MT_TRACKING_ID, 8), Event::report()],
+        at(32),
+    );
+    assert_eq!(d.ioctl(a, eviocgabs(ABS_MT_SLOT), 0x1000, &mut m), Ok(0));
+    assert_eq!(i32::from_le_bytes(m.0[..4].try_into().unwrap()), 1);
+}
+
+#[test]
+fn a_frame_without_its_report_is_passed_at_its_bound() {
+    let mut d = Device::new(Capabilities::buttons("keys", &[KEY_POWER]));
+    let a = d.open();
+    let bound = d.frame_bound();
+    // A writer that never sends SYN_REPORT: the key down and up, again and again.
+    let mut rec = Vec::new();
+    for i in 0..10_000i32 {
+        rec.extend_from_slice(&[0u8; 16]);
+        rec.extend_from_slice(&EV_KEY.to_le_bytes());
+        rec.extend_from_slice(&KEY_POWER.to_le_bytes());
+        rec.extend_from_slice(&(1 - i % 2).to_le_bytes());
+    }
+    let (n, woken) = d.write(a, &rec, at(1)).unwrap();
+    assert_eq!(n, rec.len());
+    assert_eq!(woken, vec![a]);
+    assert!(d.pending.len() < bound, "{} held", d.pending.len());
+    // What reached the reader is whole frames, each its keys then the device's SYN_REPORT.
+    let got = tcv(&d.read(a, 1 << 20, now(20_000)).unwrap());
+    assert!(got.len() >= bound, "{got:?}");
+    for frame in got.split_inclusive(|e| *e == (EV_SYN, SYN_REPORT, 0)) {
+        assert!(frame.len() <= bound, "{frame:?}");
+    }
+}
+
+#[test]
+fn a_checkpoint_holding_a_frame_past_its_bound_is_refused() {
+    let mut d = Device::new(Capabilities::buttons("keys", &[KEY_POWER]));
+    let bound = d.frame_bound();
+    d.pending = vec![Event::new(EV_KEY, KEY_POWER, 1); bound - 1];
+    assert!(Device::load(&d.save()).is_ok());
+    d.pending.push(Event::new(EV_KEY, KEY_POWER, 0));
+    assert!(Device::load(&d.save()).is_err());
+}

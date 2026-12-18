@@ -432,7 +432,8 @@ impl Device {
     }
 
     /// A reader queue's size, in events.
-    pub fn capacity(&self) -> usize {
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
         self.capacity
     }
 
@@ -452,11 +453,6 @@ impl Device {
         }
     }
 
-    /// How many readers there are.
-    pub fn readers(&self) -> usize {
-        self.clients.len()
-    }
-
     /// Whether `client` is one of its readers.
     pub fn is_reader(&self, client: ClientId) -> bool {
         self.clients.contains_key(&client)
@@ -466,6 +462,12 @@ impl Device {
     /// nothing is dropped, a slot change is told only before the next multi-touch value of
     /// another slot, and `SYN_REPORT` passes the frame to the readers if anything in it
     /// survived. The readers that got a whole packet are added to `woken`.
+    ///
+    /// A frame is held up to its bound, the most events a packet of the device holds and two
+    /// more (gk: the input core's buffer). One that reaches it without a `SYN_REPORT` (a writer
+    /// that never sends one) is passed then with a `SYN_REPORT` of the device's own, as the
+    /// input core flushes a full buffer (gk), and the events after it start the next: none is
+    /// lost, and what is held stays bounded.
     fn handle(&mut self, e: Event, at: u64, woken: &mut Vec<ClientId>) {
         match e.ty {
             EV_SYN if e.code == SYN_REPORT => {
@@ -529,6 +531,16 @@ impl Device {
             EV_MSC if self.caps.msc.contains(&e.code) => self.pending.push(e),
             _ => {}
         }
+        if self.pending.len() + 1 >= self.frame_bound() {
+            self.pending.push(Event::report());
+            let frame = std::mem::take(&mut self.pending);
+            self.pass(&frame, at, woken);
+        }
+    }
+
+    /// The most events a frame holds, its `SYN_REPORT` included.
+    fn frame_bound(&self) -> usize {
+        self.caps.packet_hint() + 2
     }
 
     /// Queues a whole frame for every reader that gets it: the grabbing one alone while there is
@@ -659,11 +671,13 @@ impl Device {
         Ok(b.len() as u64)
     }
 
-    /// An axis's `input_absinfo`, its value the current slot's for a multi-touch axis.
+    /// An axis's `input_absinfo`, its value the current slot's for a multi-touch axis, and for
+    /// `ABS_MT_SLOT` the slot readers were last told.
     fn absinfo(&self, code: u16) -> AbsInfo {
         let mut a = self.caps.abs.get(&code).copied().unwrap_or_default();
+        // The slot readers were last told: a reader that resyncs applies the next change there.
         a.value = if code == ABS_MT_SLOT {
-            i32::from(self.slot)
+            i32::from(self.told_slot)
         } else if is_mt(code) && self.caps.slots > 0 {
             self.mt
                 .get(usize::from(self.slot))
@@ -988,6 +1002,10 @@ impl Device {
             let value = r.u32()? as i32;
             d.pending
                 .push(Event::new((tc >> 16) as u16, tc as u16, value));
+        }
+        // A frame is passed at its bound: one held is shorter.
+        if d.pending.len() >= d.frame_bound() {
+            return Err(Bad);
         }
         for _ in 0..r.count(20)? {
             let id = r.u32()?;
