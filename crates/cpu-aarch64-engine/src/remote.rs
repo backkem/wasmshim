@@ -1038,7 +1038,7 @@ impl SourceLinks {
         let p: PageRef = Rc::new(*page);
         if let Some(k) = key {
             clean.insert(k, Rc::downgrade(&p));
-            if clean.len() % 4096 == 0 {
+            if clean.len().is_multiple_of(4096) {
                 clean.retain(|_, w| w.strong_count() > 0);
             }
         }
@@ -1057,7 +1057,7 @@ impl LinkSource {
         probe: bool,
         page: Option<[u8; PAGE_SIZE as usize]>,
     ) -> bool {
-        let mut clean = self.links.clean.borrow_mut();
+        let clean = self.links.clean.borrow_mut();
         if probe {
             let held = key.and_then(|k| clean.get(&k)?.upgrade());
             let found = held.is_some();
