@@ -5249,7 +5249,7 @@ pub(crate) mod tests {
         for m in [&mut k, &mut r] {
             let mut b = [0u8; 16];
             assert_eq!(m.typed_read(&mut b, true), Ok(7));
-            assert_eq!(&b[..7], b" line\n");
+            assert_eq!(&b[..7], b"t line\n");
             assert_eq!(
                 m.typed_read(&mut b, true),
                 Err(wasmshim_linux_abi::Errno::EAGAIN),
