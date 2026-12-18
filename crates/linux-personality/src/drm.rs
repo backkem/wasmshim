@@ -194,6 +194,12 @@ impl Kernel {
         Ok(index)
     }
 
+    /// The attached display's number, if one is attached: after a restore, the display the
+    /// checkpoint held.
+    pub fn drm_display(&self) -> Option<u32> {
+        self.drm.as_ref().map(|d| d.index)
+    }
+
     /// The device a DRM or heap device number names, if the display is attached.
     pub(crate) fn drm_char_device(&self, major: u32, minor: u32) -> Option<Device> {
         self.drm.as_ref()?;

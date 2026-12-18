@@ -3,6 +3,7 @@
 //! ```text
 //! wasmshim-run [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel]
 //!           [--sample US [--sample-out FILE]] [--profile-out FILE] [--display-out DIR]
+//!           [--checkpoint-dir DIR]
 //!           NODE.wasm [NODE ARGS...]
 //! ```
 //!
@@ -35,6 +36,10 @@
 //!   preopens `DIR` (made if missing) as [`DISPLAY_DIR`] and gives the node `--display-out`
 //!   naming `display.ppm` in it: the node keeps the display's latest picture there as it
 //!   changes, a binary PPM.
+//! * **Saved machines:** `--checkpoint-dir DIR` (a node built with `checkpoint`) preopens `DIR`
+//!   (made if missing) as [`CHECKPOINT_DIR`], where the node's `--checkpoint-out`,
+//!   `--checkpoint-when` and `--restore` name files, and gives the node `--image-id
+//!   sha256:<hex>`, the SHA-256 of `--image`'s file, which a checkpoint is bound to.
 //!
 //! A timing line goes to stderr when the run ends:
 //! `wasmshim-run: load=… (cache hit|compiled) instantiate=… run=… virtual=…ns exit=…`.
@@ -408,6 +413,8 @@ struct Args {
     profile_out: Option<PathBuf>,
     /// Where the node keeps its display's picture (`--display-out`).
     display_out: Option<PathBuf>,
+    /// Where the node keeps and finds its checkpoints (`--checkpoint-dir`).
+    checkpoint_dir: Option<PathBuf>,
     node: PathBuf,
     rest: Vec<String>,
 }
@@ -424,6 +431,7 @@ fn parse() -> Result<Args> {
         sample_out: None,
         profile_out: None,
         display_out: None,
+        checkpoint_dir: None,
         node: PathBuf::new(),
         rest: Vec::new(),
     };
@@ -460,6 +468,13 @@ fn parse() -> Result<Args> {
                         .into(),
                 )
             }
+            "--checkpoint-dir" => {
+                a.checkpoint_dir = Some(
+                    it.next()
+                        .ok_or_else(|| format_err!("--checkpoint-dir needs a directory"))?
+                        .into(),
+                )
+            }
             "--sample-out" => {
                 a.sample_out = Some(
                     it.next()
@@ -486,7 +501,7 @@ fn parse() -> Result<Args> {
         bail!(
             "usage: wasmshim-run [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel] \
              [--sample US [--sample-out FILE]] [--profile-out FILE] [--display-out DIR] \
-             NODE.wasm [ARGS...]"
+             [--checkpoint-dir DIR] NODE.wasm [ARGS...]"
         );
     }
     Ok(a)
@@ -549,6 +564,16 @@ fn real_main() -> Result<u8> {
                 "--display-out",
                 format!("{DISPLAY_DIR}/display.ppm").as_str(),
             ]);
+    }
+    if let Some(dir) = &a.checkpoint_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format_err!("--checkpoint-dir {}: {e}", dir.display()))?;
+        // As for the profile: the node's opens and positional reads and writes on this thread.
+        b.allow_blocking_current_thread(true);
+        b.preopened_dir(dir, CHECKPOINT_DIR, wasmtime_wasi::FsPerms::ReadWrite)?;
+        if let Some(image) = &a.image {
+            b.args(&["--image-id", &format!("sha256:{}", file_sha256(image)?)]);
+        }
     }
     b.args(&a.rest)
         .stdin(stdin.clone())
@@ -636,10 +661,31 @@ fn real_main() -> Result<u8> {
     Ok(code)
 }
 
+/// The SHA-256 of file `path`, in hex: what `--checkpoint-dir` names the image by.
+fn file_sha256(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+    let mut f =
+        std::fs::File::open(path).map_err(|e| format_err!("image {}: {e}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format_err!("image {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 // ---- profiles ----
 
 /// Where the node sees the directory of its display's picture (`--display-out`).
 const DISPLAY_DIR: &str = "/display-out";
+/// Where the node sees the directory of its checkpoints (`--checkpoint-dir`).
+const CHECKPOINT_DIR: &str = "/checkpoint";
 /// Where the node sees its profile directory (`--profile-out`).
 const PROFILE_DIR: &str = "/profile-out";
 /// The profile's name in it.

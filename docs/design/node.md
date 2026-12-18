@@ -17,8 +17,9 @@ reproducible down to the retired-instruction count.
   between two composed components about eight times faster than a byte list;
 - with `net`: `wasi:sockets@0.3` (`types`) for traffic that leaves the node;
 - with `jit`: `translate:jit` ([engines-and-translation.md](engines-and-translation.md));
-- with `profile-out`: `wasi:filesystem@0.2.9` (`types`, `preopens`), for the one file
-  `--profile-out` writes. The plain node imports no file system.
+- with `profile-out`, `drm` or `checkpoint`: `wasi:filesystem@0.2.9` (`types`, `preopens`), for
+  the files `--profile-out`, `--display-out`, `--checkpoint-out` and `--restore` name. The plain
+  node imports no file system.
 
 ## Command line
 
@@ -59,7 +60,13 @@ The first argument that is not an option starts the guest's `argv`.
 | `--display-out PATH` | off | with `--drm`, the display's latest picture written to `PATH` as a binary PPM whenever it changes, and once when the display first shows something (a WASI path in a directory the host preopened; `drm` builds only) |
 | `--touch WxH` | off | a multi-touch screen of that many pixels (1 to 8192 a side, ten contacts) attached at boot as the first `/dev/input/event<n>` ([personality.md](personality.md#input-devices); `evdev` builds only) |
 | `--keys` | off | buttons attached at boot, after the touch screen: power, volume up and volume down (`evdev` builds only) |
-| `--input SCRIPT` | none | taps, swipes and key presses for those devices at virtual times, commands between `;` or on lines of their own: `tap MS X Y`, `swipe MS X1 Y1 X2 Y2 DURATION`, `key MS power\|volumeup\|volumedown\|CODE`, and `after-open MS COMMAND ARGS` for a time after the device is first opened, by anyone (a device manager's look counts) (`wasmshim_linux_evdev::script`; times in milliseconds since boot; `evdev` builds only) |
+| `--checkpoint-at MS` | off | once the node's clock reads `MS` milliseconds, `checkpoint:` lines on stderr: what keeps the machine from a checkpoint, then the checkpoint's pages and body; saved with `--checkpoint-out` ([below](#saved-machines)) |
+| `--checkpoint-when PATH` | off | the same at the first look (every 100 ms of the node's clock) after the embedder made file `PATH` (a WASI path in a directory the host preopened); needs `--checkpoint-out` |
+| `--checkpoint-out PATH` | off | the checkpoint saved to `PATH`, deflated, with what it was made for; a checkpoint it cannot save is a node failure (`checkpoint` builds only) |
+| `--checkpoint-stop` | off | the run ends, status 0, once the checkpoint is saved |
+| `--restore PATH` | off | the machine saved in `PATH` in place of a boot: no program is started (one given is ignored), and the run goes on from the instant of the save; refused, naming each difference, if it was made for another machine (not with `--console`; `checkpoint` builds only) |
+| `--image-id TEXT` | none | what the embedder names the image by (`wasmshim-run` gives `sha256:<hex>`); a checkpoint is bound to it |
+| `--input SCRIPT` | none | taps, swipes and key presses for those devices at virtual times, commands between `;` or on lines of their own: `tap MS X Y`, `swipe MS X1 Y1 X2 Y2 DURATION`, `key MS power\|volumeup\|volumedown\|CODE`, and `after-open MS COMMAND ARGS` for a time after the device is first opened, by anyone (a device manager's look counts) (`wasmshim_linux_evdev::script`; times in milliseconds since boot, or after `--restore` since the restore, which keeps what the saved run's script had left; `evdev` builds only) |
 
 The exit status is the guest's (128 + signal number for a signal death). When the guest calls
 `reboot(2)` to restart, halt or power off, the node exits 0, as a virtual machine told not to
@@ -84,6 +91,7 @@ that could wake one).
 | `bpf` | bpf(2) and the bpf file system in the personality (`wasmshim-linux`'s `bpf`; [bpf.md](bpf.md)): maps, BTF and programs loaded and pinned, cgroup programs run at their socket hooks; with the others or alone, `cargo xtask build --bpf` builds it into `target/bpf/` (`--binder --selinux --bpf` into `target/binder-selinux-bpf/`) |
 | `netfilter` | nfnetlink_log's configuration in the personality (`wasmshim-linux`'s `netfilter`; [personality.md](personality.md#sockets)): log groups bound and kept, nothing logged; with the others or alone, `cargo xtask build --netfilter` builds it into `target/netfilter/` (`--bpf --netfilter` into `target/bpf-netfilter/`) |
 | `evdev` | input devices in the personality (`wasmshim-linux`'s `evdev`; [personality.md](personality.md#input-devices)), and `--touch`, `--keys` and `--input`; with the others or alone, `cargo xtask build --evdev` builds it into `target/evdev/` |
+| `checkpoint` | saved machines: `--checkpoint-out` and `--restore`, which read and write through `wasi:filesystem` ([below](#saved-machines)); with the others or alone, `cargo xtask build --checkpoint` builds it into `target/checkpoint/` |
 
 **The profiling node.** The node's contract is WASI plus `linux:host`, and the plain node
 writes nothing but its standard streams. A profile is tooling output, so it leaves through a
@@ -108,12 +116,13 @@ the variable is unset or the crate is built as an embedder's dependency.
 
 ```text
 parse options; mount the image through the chunk cache; choose the frontend
-Kernel::new(config after NodeExt::config); NodeExt::attach
+Kernel::new(config after NodeExt::config), or --restore: Kernel::restore; NodeExt::attach
 net: install SocketExt, attach the WASI provider; console: attach, spawn the stdin pump
 NodeExt::start_devices
-paused? NodeExt::park(Restorer), wait until NodeExt::restored()   else Kernel::spawn
+paused? NodeExt::park(Restorer), wait until NodeExt::restored()   restored? nothing   else Kernel::spawn
 loop: console input -> NodeExt::before_run -> Kernel::run -> NodeExt::after_run
       -> --console-rate: drain what the line carried (a writer it frees runs at once)
+      -> --checkpoint-at, --checkpoint-when: the checkpoint, saved with --checkpoint-out
       Exited(status) -> stop;  Wait { until } -> wait for the deadline (or the line's), a socket, input
 --stats; exit with the guest's status (run_program: answer it)
 ```
@@ -121,6 +130,45 @@ loop: console input -> NodeExt::before_run -> Kernel::run -> NodeExt::after_run
 Waiting arms a WASI `wait-until` timer and never cancels it (a timer that fires late causes one
 spurious wake-up). Socket pumps and the console pump are async tasks inside `run` that wake the
 loop through a level-triggered notifier.
+
+### Saved machines
+
+With `checkpoint`, a run saves its machine and a later run starts from it
+([checkpoints.md](checkpoints.md) for what the machine's part holds). The trigger is the
+embedder's: a time on the node's clock (`--checkpoint-at`), or a file the embedder makes when it
+judges the machine ready (`--checkpoint-when`; the instant is then the embedder's, so a run is
+replayed up to it and not past it). After each kernel run the node checks the trigger, takes
+the checkpoint (`Kernel::checkpoint`), puts in its `meta` the machine it was made for and the
+run's own state, deflates it and writes it to `PATH.partial`, then renames it over `PATH`, so an
+embedder that waits for `PATH` never reads half of it. Each step has its `checkpoint:` line:
+under a virtual clock the node's own times read 0, and the host's are between the lines. The run
+goes on, or with `--checkpoint-stop` ends.
+
+The machine a checkpoint is made for ([`checkpoint.rs`](../../components/linux-node/src/checkpoint.rs))
+is the personality's features, the image (`--image-id` and its size) and every option that
+shapes the machine: `--memory`, `--disk`, `--ns-per-insn`, `--quantum`, `--drm`, `--touch`,
+`--keys`, `--hostname`, the three `--kernel-*`, `--cmdline`, `--bootconfig`, `--iface`,
+`--host-loopback`. `--restore` reads the file, refuses a body of another version and a machine
+that differs, naming each difference with the snapshot's value and this run's
+(`memory (the snapshot's 3221225472, this run's 5368709120)`), and builds the machine with
+`Kernel::restore` in place of `Kernel::new`. It then hands the sockets back, takes the display
+and the input devices from the restored machine instead of attaching them (an `--input` script
+adds its steps, timed from the restore), sets `SHIFT` so the node's clock reads the saved
+instant, and puts the host's randomness where the saved run's stood.
+
+**Randomness.** The guest's random bytes come from the host in blocks of 4096, one
+`get-random-bytes` call each, handed out in order. A host's stream then stands where a count of
+calls says, whatever the guest asked for and however the host turns its generator into bytes
+(wasmtime's makes each byte from a 32-bit draw): the checkpoint keeps the count and the unread
+rest of the last block, and a restore makes as many calls before the guest runs. Under
+`wasmshim-run` with the same `--seed` the restored guest reads what the saved run's would have.
+Machines restored from one checkpoint start with the same unread bytes, as they share the rest
+of the machine's state (its programs' own generators among it).
+
+Not chosen: the node's own seeded generator in place of the host's (the host's randomness is
+the guest's under a real wasmtime), counting the words the guest asked for (a host's stream does
+not move by them), and a trigger on the guest's output (a text that the guest could print, and
+a meaning the node would have to know).
 
 ### Pacing under a real clock
 
@@ -262,7 +310,7 @@ calls `shared.wake.notify()`.
 
 [`wasmshim-run`](../../crates/linux-run/src/main.rs) runs a node under wasmtime: `wasmshim-run
 [--image TAR] [--seed N] [--no-cache] [--quiet] [--fuel] [--sample US [--sample-out FILE]]
-[--profile-out FILE] [--display-out DIR] NODE.wasm [NODE ARGS...]`. Its clocks are virtual
+[--profile-out FILE] [--display-out DIR] [--checkpoint-dir DIR] NODE.wasm [NODE ARGS...]`. Its clocks are virtual
 (monotonic from 0, wall clock from 2026-01-01T00:00:00Z) and jump to the next timer whenever the
 node waits; every `wasi:random` stream is a splitmix64 generator from `--seed` (default 1);
 `--image` serves the tar as blob `rootfs`. It prints a timing line on stderr unless `--quiet`.
@@ -276,6 +324,14 @@ The guest sees none of this: its file system is the image.
 `--display-out DIR`, for a node built with `drm` and run with `--drm`, makes `DIR` if it is missing,
 preopens it as `/display-out` and gives the node `--display-out /display-out/display.ppm`: the
 display's latest picture is there as the run goes and after it.
+
+`--checkpoint-dir DIR`, for a node built with `checkpoint`, makes `DIR` if it is missing,
+preopens it as `/checkpoint` and gives the node `--image-id sha256:<hex>`, the SHA-256 of the
+`--image` file (about a second for 2 GB): the node's `--checkpoint-out`, `--checkpoint-when`
+and `--restore` name files in `/checkpoint`. `cargo xtask checkpoint` checks the two together
+on the toybox image: a restored run prints what the saving run printed after the save and
+retires the same instructions, twice the same, and the same on the translated node; another
+`--memory` and another image are refused.
 
 The guest's stdout and stderr are written through to the process's as they are produced. Its
 stdin is the process's, for a console (`--console`) and for a plain program alike, delivered one

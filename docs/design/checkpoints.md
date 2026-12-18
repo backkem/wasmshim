@@ -222,7 +222,8 @@ times (deadlines, busy-until, slice start) are instants on the saved machine's m
 clock: the embedder must make `Host::monotonic_ns` continue from the saved instant (in
 `wasmshim-linux-node`, the `SHIFT` offset, see [node.md](node.md)). Entropy is not part of the
 checkpoint; an embedder that wants the guest's random stream to continue must restore its own
-generator. Profile counters start from zero.
+generator (`wasmshim-linux-node` does, [node.md](node.md#saved-machines)). Profile counters start
+from zero.
 
 ## Trust model
 

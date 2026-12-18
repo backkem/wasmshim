@@ -78,7 +78,7 @@ pub mod vfs;
 mod walk;
 
 pub use arch::Arch;
-pub use checkpoint::{SNAPSHOT_KIND, SNAPSHOT_VERSION, Snapshot};
+pub use checkpoint::{SNAPSHOT_KIND, SNAPSHOT_VERSION, Snapshot, features};
 pub use host::{Blob, BlobError, Frontend, Host};
 pub use kernel::{Config, ExitStatus, Kernel, Limits, Pid, Reboot, RunStatus, Spawn, SpawnError};
 pub use memdisk::{DISK_BOOT_DEVICE, DiskPartition};

@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm] [--ext4]
-//!                   [--bpf] [--netfilter] [--erofs] [--ashmem] [--evdev]]
+//!                   [--bpf] [--netfilter] [--erofs] [--ashmem] [--evdev] [--checkpoint]]
 //!                              build the plain node (components/linux-node, wasm32-wasip2,
 //!                              release) and `wasm-tools validate` it; --jit the node with the
 //!                              run-time tier (feature `jit`) into target/jit/ and prints what
@@ -17,9 +17,10 @@
 //!                              configuration (feature `netfilter`), --erofs with EROFS from
 //!                              loop devices (feature `erofs`), --ashmem with the ashmem device
 //!                              (feature `ashmem`), --evdev with input devices (feature
-//!                              `evdev`), in any combination and order, into
+//!                              `evdev`), --checkpoint with saved machines (feature
+//!                              `checkpoint`), in any combination and order, into
 //!                              target/<profiler-binder-selinux-drm-ext4-bpf-netfilter-erofs-
-//!                              ashmem-evdev>/, the names in that order
+//!                              ashmem-evdev-checkpoint>/, the names in that order
 //!                              (target/binder/, target/profiler-selinux/, ...)
 //! cargo xtask image <recipe>   fetch, verify and assemble images/<recipe>.tar from
 //!                              images/<recipe>.toml into target/images/ (downloads cached in
@@ -39,6 +40,11 @@
 //!                              instruction, function sizes, bytes by what they do, for profile
 //!                              files or a directory of pages (see `census.rs`; xtask builds the
 //!                              translator with its `census` feature, which no node has)
+//! cargo xtask checkpoint [--no-build]
+//!                              a machine saved by the node and restored in fresh runs goes on
+//!                              as the run that saved it, on the interpreter and as translated
+//!                              code, and another machine or image is refused (see
+//!                              `checkpoint.rs`)
 //! cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build]
 //!                              profile the bench's workloads or the page's examples, build a node
 //!                              from the profile into target/aot/bench/ or target/aot/web/ and
@@ -77,6 +83,7 @@
 mod aot;
 mod bench;
 mod census;
+mod checkpoint;
 mod deps;
 mod profile;
 mod web;
@@ -179,14 +186,15 @@ fn build_node_with(root: &Path, aot: Option<&Path>, features: &[&str]) -> Result
 
 /// The usage of `cargo xtask build`.
 const BUILD_USAGE: &str = "usage: cargo xtask build [--jit | --jit-model | [--profiler] \
-     [--binder] [--selinux] [--drm] [--ext4] [--bpf] [--netfilter] [--erofs] [--ashmem] [--evdev]]";
+     [--binder] [--selinux] [--drm] [--ext4] [--bpf] [--netfilter] [--erofs] [--ashmem] [--evdev] [--checkpoint]]";
 
 /// The flavour of node `--profiler`, `--binder`, `--selinux`, `--drm`, `--ext4`, `--bpf`,
-/// `--netfilter`, `--erofs`, `--ashmem` and `--evdev` ask for, each at most once and in any order: its directory under `target/`
+/// `--netfilter`, `--erofs`, `--ashmem`, `--evdev` and `--checkpoint` ask for, each at most once and in any
+/// order: its directory under `target/`
 /// (the names in that order, joined by `-`) and its features. `None` for anything else, or for
 /// none of them.
 fn node_flavour(flags: &[String]) -> Option<(String, Vec<&'static str>)> {
-    const FLAVOURS: [(&str, &str); 10] = [
+    const FLAVOURS: [(&str, &str); 11] = [
         ("profiler", "profile-out"),
         ("binder", "binder"),
         ("selinux", "selinux"),
@@ -197,8 +205,9 @@ fn node_flavour(flags: &[String]) -> Option<(String, Vec<&'static str>)> {
         ("erofs", "erofs"),
         ("ashmem", "ashmem"),
         ("evdev", "evdev"),
+        ("checkpoint", "checkpoint"),
     ];
-    let mut given = [false; 10];
+    let mut given = [false; 11];
     for f in flags {
         let i = FLAVOURS
             .iter()
@@ -383,18 +392,19 @@ fn main() -> ExitCode {
         Some("aot") => aot(&args[1..]),
         Some("bench") => bench::bench(&args[1..]),
         Some("census") => census::run(&args[1..]),
+        Some("checkpoint") => checkpoint::check(&args[1..]),
         Some("profile") => profile::profile(&args[1..]),
         Some("check-deps") => check_deps(&args[1..]),
         Some("web") => web(&args[1..]),
         _ => Err(anyhow::anyhow!(
             "usage: cargo xtask build [--jit | --jit-model | [--profiler] [--binder] [--selinux] [--drm] \
-             [--ext4] [--bpf] [--netfilter] [--erofs] [--ashmem] [--evdev]] | \
+             [--ext4] [--bpf] [--netfilter] [--erofs] [--ashmem] [--evdev] [--checkpoint]] | \
              cargo xtask image <recipe> | \
              cargo xtask aot <recipe> [PATH... | --profile FILE... [--max-pages N]] [--out DIR] [--binder] \
              [--selinux] [--ext4] | \
              cargo xtask profile (--bench [WORKLOAD...] | --web) [--max-pages N] [--no-build] | \
              cargo xtask bench [--check] [--no-build] [--first N] [--later N] \
-             [--node NAME=PATH]... [WORKLOAD...] | cargo xtask check-deps | \
+             [--node NAME=PATH]... [WORKLOAD...] | cargo xtask check-deps | cargo xtask checkpoint [--no-build] | \
              cargo xtask web [--no-build] [--test] [--max-pages N] | \
              cargo xtask web --bench [--runs N] [--firsts N] [--loads N] [--caps N,N...] \
              [--eager-compile] [--jit-threshold N] [--no-build] [--dry-run]"

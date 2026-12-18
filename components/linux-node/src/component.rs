@@ -63,6 +63,8 @@ thread_local! {
     /// The node's clock minus the host's: zero, unless the node was restored from a state,
     /// whose instant its clock then reads at the moment of the restore.
     pub static SHIFT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// The host's randomness, as the guest gets it ([`Entropy`]).
+    static ENTROPY: std::cell::RefCell<Entropy> = std::cell::RefCell::new(Entropy::default());
 }
 
 fn shifted(t: u64, by: i64) -> u64 {
@@ -77,6 +79,51 @@ pub fn device_now() -> u64 {
 /// A node instant on the host's clock.
 fn host_time(t: u64) -> u64 {
     shifted(t, -SHIFT.with(std::cell::Cell::get))
+}
+
+/// The host's randomness as the guest gets it: drawn in blocks of [`ENTROPY_BLOCK`] bytes, one
+/// `get-random-bytes` call each, and handed out from the block in order. A host's stream then
+/// stands at a place a count of blocks says, whatever the guest asked for and however the host
+/// makes bytes from its generator: a checkpoint keeps the count and the block's unread bytes,
+/// and a restore makes the same calls before it goes on (`--restore`).
+#[derive(Default)]
+struct Entropy {
+    block: Vec<u8>,
+    used: usize,
+    blocks: u64,
+}
+
+/// Bytes per draw from the host ([`Entropy`]).
+const ENTROPY_BLOCK: u64 = 4096;
+
+impl Entropy {
+    fn fill(&mut self, buf: &mut [u8]) {
+        let mut at = 0;
+        while at < buf.len() {
+            if self.used == self.block.len() {
+                self.block = wasip3::random::random::get_random_bytes(ENTROPY_BLOCK);
+                self.used = 0;
+                self.blocks += 1;
+                if self.block.is_empty() {
+                    return;
+                }
+            }
+            let n = (buf.len() - at).min(self.block.len() - self.used);
+            buf[at..at + n].copy_from_slice(&self.block[self.used..self.used + n]);
+            at += n;
+            self.used += n;
+        }
+    }
+
+    /// Where a saved run's stood: `blocks` drawn, `left` of the last unread.
+    fn resume(&mut self, blocks: u64, left: Vec<u8>) {
+        for _ in self.blocks..blocks {
+            let _ = wasip3::random::random::get_random_bytes(ENTROPY_BLOCK);
+        }
+        self.blocks = self.blocks.max(blocks);
+        self.block = left;
+        self.used = 0;
+    }
 }
 
 /// What a restore needs from [`run`]: the machine to replace, the loop to wake, and how to make
@@ -148,8 +195,9 @@ pub trait NodeExt {
         true
     }
 
-    /// The personality drew `words` words of host randomness (8 bytes each, rounded up per
-    /// call), just before the draw.
+    /// The personality asks for `words` words of randomness (8 bytes each, rounded up per call),
+    /// just before it gets them. The node draws from the host in blocks of 4096 bytes, one
+    /// `get-random-bytes` call each, and hands the guest its bytes from them in order.
     fn drew_random(&self, words: u64) {
         let _ = words;
     }
@@ -227,11 +275,8 @@ impl Host for WasiHost {
         shifted(ns, SHIFT.with(std::cell::Cell::get))
     }
     fn random(&mut self, buf: &mut [u8]) {
-        // The host serves 8 bytes per word, a call rounding up (a restore replays the count).
         self.ext.drew_random((buf.len() as u64).div_ceil(8));
-        let bytes = wasip3::random::random::get_random_bytes(buf.len() as u64);
-        let n = bytes.len().min(buf.len());
-        buf[..n].copy_from_slice(&bytes[..n]);
+        ENTROPY.with(|e| e.borrow_mut().fill(buf));
     }
     fn stdout(&mut self, data: &[u8]) {
         if let Some(io) = &self.stdio {
@@ -404,17 +449,13 @@ fn write_profile(path: &str) -> Result<(), String> {
 
 /// Writes `bytes` as the whole of file `path`, in a directory the host preopened: through
 /// `wasi:filesystem@0.2` positional writes, for the reason [`write_profile`] gives.
-#[cfg(all(any(feature = "profile-out", feature = "drm"), target_family = "wasm"))]
+#[cfg(all(
+    any(feature = "profile-out", feature = "drm", feature = "checkpoint"),
+    target_family = "wasm"
+))]
 fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
-    let (dir, file) = wasip2::filesystem::preopens::get_directories()
-        .into_iter()
-        .find_map(|(dir, name)| {
-            let name = name.trim_end_matches('/');
-            let rest = path.strip_prefix(name)?.strip_prefix('/')?;
-            Some((dir, rest.to_owned()))
-        })
-        .ok_or("no preopened directory holds it")?;
+    let (dir, file) = preopened(path)?;
     let file = dir
         .open_at(
             PathFlags::empty(),
@@ -432,6 +473,88 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The preopened directory that holds `path`, and the rest of `path` in it.
+#[cfg(all(
+    any(feature = "profile-out", feature = "drm", feature = "checkpoint"),
+    target_family = "wasm"
+))]
+fn preopened(path: &str) -> Result<(wasip2::filesystem::types::Descriptor, String), String> {
+    wasip2::filesystem::preopens::get_directories()
+        .into_iter()
+        .find_map(|(dir, name)| {
+            let name = name.trim_end_matches('/');
+            let rest = path.strip_prefix(name)?.strip_prefix('/')?;
+            Some((dir, rest.to_owned()))
+        })
+        .ok_or_else(|| "no preopened directory holds it".to_owned())
+}
+
+/// Writes `bytes` as file `path` whole or not at all: to `path.partial`, then renamed over
+/// `path`, so an embedder that waits for `path` never reads half of it.
+#[cfg(all(feature = "checkpoint", target_family = "wasm"))]
+fn write_file_whole(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let partial = format!("{path}.partial");
+    write_file(&partial, bytes)?;
+    let (dir, from) = preopened(&partial)?;
+    let (_, to) = preopened(path)?;
+    dir.rename_at(&from, &dir, &to).map_err(|e| e.to_string())
+}
+
+/// The whole of file `path`, in a directory the host preopened: positional reads, for the reason
+/// `write_profile` gives.
+#[cfg(all(feature = "checkpoint", target_family = "wasm"))]
+fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    use wasip2::filesystem::types::{DescriptorFlags, OpenFlags, PathFlags};
+    let (dir, file) = preopened(path)?;
+    let file = dir
+        .open_at(
+            PathFlags::empty(),
+            &file,
+            OpenFlags::empty(),
+            DescriptorFlags::READ,
+        )
+        .map_err(|e| e.to_string())?;
+    let size = file.stat().map_err(|e| e.to_string())?.size;
+    let mut out = Vec::with_capacity(usize::try_from(size).map_err(|e| e.to_string())?);
+    while (out.len() as u64) < size {
+        let want = (size - out.len() as u64).min(1 << 24);
+        let (bytes, end) = file
+            .read(want, out.len() as u64)
+            .map_err(|e| e.to_string())?;
+        out.extend_from_slice(&bytes);
+        if end || bytes.is_empty() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether file `path` exists, in a directory the host preopened.
+#[cfg(all(feature = "checkpoint", target_family = "wasm"))]
+fn file_exists(path: &str) -> bool {
+    use wasip2::filesystem::types::PathFlags;
+    preopened(path).is_ok_and(|(dir, file)| dir.stat_at(PathFlags::empty(), &file).is_ok())
+}
+
+/// [`write_file_whole`], [`read_file`] and [`file_exists`] off wasm (the node's native tests):
+/// the host's file system.
+#[cfg(all(feature = "checkpoint", not(target_family = "wasm")))]
+fn write_file_whole(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let partial = format!("{path}.partial");
+    std::fs::write(&partial, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&partial, path).map_err(|e| e.to_string())
+}
+
+#[cfg(all(feature = "checkpoint", not(target_family = "wasm")))]
+fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| e.to_string())
+}
+
+#[cfg(all(feature = "checkpoint", not(target_family = "wasm")))]
+fn file_exists(path: &str) -> bool {
+    std::path::Path::new(path).exists()
 }
 
 /// `--drm`: the display the node attached, its frames taken after each run and its latest picture
@@ -468,6 +591,28 @@ impl Screen {
         let index = kernel
             .attach_drm(mode, now)
             .map_err(|e| format!("--drm: {e:?}"))?;
+        let (width, height) = (width as usize, height as usize);
+        Ok(Self {
+            index,
+            width,
+            height,
+            pixels: vec![0; width * height * 4],
+            frames: 0,
+            lit: false,
+            out,
+        })
+    }
+
+    /// The display of `--drm` that restored `kernel` holds: its picture starts empty and is
+    /// taken whole at the first pass, as when a display lights.
+    fn restored(
+        kernel: &Kernel,
+        (width, height, _): (u32, u32, u32),
+        out: Option<String>,
+    ) -> Result<Self, String> {
+        let index = kernel
+            .drm_display()
+            .ok_or("--drm: the restored machine has no display")?;
         let (width, height) = (width as usize, height as usize);
         Ok(Self {
             index,
@@ -543,9 +688,20 @@ fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
-/// `--checkpoint-at`: what keeps the machine from a checkpoint now, then the checkpoint, on
-/// standard error.
-fn check_checkpoint(k: &mut Kernel, host: &mut WasiHost) {
+/// `--checkpoint-at`, `--checkpoint-when`: what keeps the machine from a checkpoint now, then the
+/// checkpoint, on standard error; with `--checkpoint-out` (`out`: where, and the machine it is
+/// made for, [`crate::checkpoint::machine`]) it is saved there, deflated. `Ok(true)` once saved;
+/// a checkpoint `--checkpoint-out` cannot save is an `Err`. The node's clock stands still under a
+/// deterministic host, so each step also has a line of its own: the host's times are between
+/// them.
+fn check_checkpoint(
+    k: &mut Kernel,
+    host: &mut WasiHost,
+    out: Option<(
+        &str,
+        &std::collections::BTreeMap<String, wasmshim_cbor::Value>,
+    )>,
+) -> Result<bool, String> {
     let at = device_now();
     let blockers = k.checkpoint_blockers();
     if blockers.is_empty() {
@@ -556,24 +712,110 @@ fn check_checkpoint(k: &mut Kernel, host: &mut WasiHost) {
     }
     let t = monotonic_clock::now();
     let took = |t: u64| monotonic_clock::now().saturating_sub(t) / 1_000_000;
-    match k.checkpoint() {
-        Ok(snap) => {
-            let ms = took(t);
-            let (chunks, chunk_bytes) = snap.chunk_stats();
-            let t = monotonic_clock::now();
-            let bytes = snap.encode().len();
-            host.diag(&format!(
-                "checkpoint: t={at} taken in {ms} ms: {} pages, body {} bytes, {chunks} chunks of {chunk_bytes} bytes, encoded {bytes} bytes in {} ms",
-                snap.page_count(),
-                snap.body.len(),
-                took(t)
-            ));
+    let mut snap = match k.checkpoint() {
+        Ok(snap) => snap,
+        Err(e) => {
+            let line = format!("checkpoint: t={at} refused after {} ms: {e}", took(t));
+            host.diag(&line);
+            return match out {
+                Some((path, _)) => Err(format!("--checkpoint-out {path}: {e}")),
+                None => Ok(false),
+            };
         }
-        Err(e) => host.diag(&format!(
-            "checkpoint: t={at} refused after {} ms: {e}",
+    };
+    let ms = took(t);
+    let (chunks, chunk_bytes) = snap.chunk_stats();
+    host.diag(&format!(
+        "checkpoint: t={at} taken in {ms} ms: {} pages, body {} bytes, {chunks} chunks of {chunk_bytes} bytes",
+        snap.page_count(),
+        snap.body.len(),
+    ));
+    let Some((path, machine)) = out else {
+        let t = monotonic_clock::now();
+        let bytes = snap.encode().len();
+        host.diag(&format!(
+            "checkpoint: t={at} encoded {bytes} bytes in {} ms",
             took(t)
-        )),
+        ));
+        return Ok(false);
+    };
+    #[cfg(feature = "checkpoint")]
+    {
+        use crate::checkpoint::{AT, RANDOM_BLOCKS, RANDOM_LEFT};
+        use wasmshim_cbor::Value;
+        snap.meta = machine.clone();
+        snap.meta.insert(AT.into(), Value::Uint(at));
+        ENTROPY.with(|e| {
+            let e = e.borrow();
+            snap.meta
+                .insert(RANDOM_BLOCKS.into(), Value::Uint(e.blocks));
+            snap.meta
+                .insert(RANDOM_LEFT.into(), Value::Bytes(e.block[e.used..].to_vec()));
+        });
+        let t = monotonic_clock::now();
+        let bytes = snap.encode_deflated();
+        drop(snap);
+        host.diag(&format!(
+            "checkpoint: t={at} deflated to {} bytes in {} ms",
+            bytes.len(),
+            took(t)
+        ));
+        let t = monotonic_clock::now();
+        write_file_whole(path, &bytes).map_err(|e| format!("--checkpoint-out {path}: {e}"))?;
+        host.diag(&format!(
+            "checkpoint: t={at} saved to {path} in {} ms",
+            took(t)
+        ));
+        Ok(true)
     }
+    #[cfg(not(feature = "checkpoint"))]
+    {
+        let _ = (&mut snap, machine);
+        Err(format!(
+            "--checkpoint-out {path}: this node is built without the `checkpoint` feature"
+        ))
+    }
+}
+
+/// `--restore PATH`: the checkpoint saved there, checked against the machine this run makes
+/// (`ours`), and the saved run's clock and drawn randomness ([`crate::checkpoint::state`]).
+#[cfg(feature = "checkpoint")]
+fn read_checkpoint(
+    path: &str,
+    ours: &std::collections::BTreeMap<String, wasmshim_cbor::Value>,
+    host: &mut WasiHost,
+) -> Result<(wasmshim_linux::Snapshot, crate::checkpoint::Saved), String> {
+    let bad = |e: String| format!("--restore {path}: {e}");
+    let t = monotonic_clock::now();
+    let took = |t: u64| monotonic_clock::now().saturating_sub(t) / 1_000_000;
+    let bytes = read_file(path).map_err(bad)?;
+    host.diag(&format!(
+        "restore: read {} bytes from {path} in {} ms",
+        bytes.len(),
+        took(t)
+    ));
+    let t = monotonic_clock::now();
+    let snap = wasmshim_linux::Snapshot::decode(&bytes).map_err(|e| bad(format!("{e:?}")))?;
+    drop(bytes);
+    if snap.kind != wasmshim_linux::SNAPSHOT_KIND
+        || snap.version != wasmshim_linux::SNAPSHOT_VERSION
+    {
+        return Err(bad(format!(
+            "the snapshot's format is {} version {}, this node's {} version {}",
+            snap.kind,
+            snap.version,
+            wasmshim_linux::SNAPSHOT_KIND,
+            wasmshim_linux::SNAPSHOT_VERSION
+        )));
+    }
+    crate::checkpoint::check(&snap.meta, ours).map_err(bad)?;
+    let saved = crate::checkpoint::state(&snap.meta).map_err(bad)?;
+    host.diag(&format!(
+        "restore: decoded {} pages in {} ms",
+        snap.page_count(),
+        took(t)
+    ));
+    Ok((snap, saved))
 }
 
 /// The plain node's `wasi:cli/run`.
@@ -676,21 +918,45 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     let mut cfg = opts.config.to_config();
     provider_interfaces(ext.as_ref(), &mut cfg);
     ext.config(&mut cfg);
-    let kernel = std::rc::Rc::new(std::cell::RefCell::new(Kernel::new(
-        cfg,
-        Arch::Aarch64,
-        frontend,
-        vfs,
-    )));
+    // What a checkpoint of this run is bound to, and what a restore must find.
+    #[cfg(feature = "checkpoint")]
+    let machine = crate::checkpoint::machine(&opts, size);
+    // `--restore`: the saved machine in place of a boot; the node's clock and the host's
+    // randomness go on from where the saved run's stood.
+    #[cfg(feature = "checkpoint")]
+    let saved = match &opts.restore {
+        Some(path) => Some((path.as_str(), read_checkpoint(path, &machine, &mut host)?)),
+        None => None,
+    };
+    #[cfg(not(feature = "checkpoint"))]
+    let saved: Option<(&str, (wasmshim_linux::Snapshot, crate::checkpoint::Saved))> = None;
+    let is_restored = saved.is_some();
+    let kernel = match saved {
+        Some((path, (snap, state))) => {
+            let at = state.at;
+            let t = monotonic_clock::now();
+            let k = Kernel::restore(cfg, Arch::Aarch64, frontend, vfs, &snap)
+                .map_err(|e| format!("--restore {path}: {}", e.0))?;
+            drop(snap);
+            let shift = i128::from(at) - i128::from(monotonic_clock::now());
+            SHIFT.with(|s| s.set(shift.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64));
+            ENTROPY.with(|e| {
+                e.borrow_mut()
+                    .resume(state.random_blocks, state.random_left)
+            });
+            host.diag(&format!(
+                "restore: t={at} the machine is back in {} ms",
+                monotonic_clock::now().saturating_sub(t) / 1_000_000
+            ));
+            k
+        }
+        None => Kernel::new(cfg, Arch::Aarch64, frontend, vfs),
+    };
+    let kernel = std::rc::Rc::new(std::cell::RefCell::new(kernel));
     ext.attach(&kernel, &opts);
     if opts.trace_fds.is_some() {
         crate::fdtrace::FdTrace::arm(&mut kernel.borrow_mut());
     }
-    let spawn = Spawn {
-        path: opts.argv[0].clone().into_bytes(),
-        argv: opts.argv.iter().map(|a| a.clone().into_bytes()).collect(),
-        envp: opts.env.iter().map(|e| e.clone().into_bytes()).collect(),
-    };
     let shared = std::rc::Rc::new(Loop::default());
     #[cfg(feature = "net")]
     {
@@ -699,6 +965,12 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         kernel
             .borrow_mut()
             .set_network(Box::new(crate::net::WasiNet::new(shared.clone())));
+        if is_restored {
+            kernel
+                .borrow_mut()
+                .reattach_network()
+                .map_err(|e| format!("--restore: {}", e.0))?;
+        }
     }
     // `--console-loglevel`: the kernel log's console, on standard error.
     kernel
@@ -724,6 +996,12 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     let hid_open = ext.start_devices(&kernel, &shared)?;
     #[cfg(feature = "drm")]
     let mut screen = match opts.drm {
+        // A restored machine has its display: the node shows it whole at the first pass.
+        Some(mode) if is_restored => Some(Screen::restored(
+            &kernel.borrow(),
+            mode,
+            opts.display_out.clone(),
+        )?),
         Some(mode) => Some(Screen::attach(
             &mut kernel.borrow_mut(),
             mode,
@@ -732,8 +1010,15 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         )?),
         None => None,
     };
+    // A restored machine has its input devices and what their script had left; `--input` adds
+    // its steps, timed from the restore.
     #[cfg(feature = "evdev")]
-    attach_input(&mut kernel.borrow_mut(), &opts, host.monotonic_ns())?;
+    attach_input(
+        &mut kernel.borrow_mut(),
+        &opts,
+        host.monotonic_ns(),
+        !is_restored,
+    )?;
     // A node built paused does not boot; a restore replaces its machine, and the loop below
     // runs the restored machine.
     if ext.paused() {
@@ -760,7 +1045,12 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             let seen = shared.wake.generation();
             shared.wake.changed(seen).await;
         }
-    } else {
+    } else if !is_restored {
+        let spawn = Spawn {
+            path: opts.argv[0].clone().into_bytes(),
+            argv: opts.argv.iter().map(|a| a.clone().into_bytes()).collect(),
+            envp: opts.env.iter().map(|e| e.clone().into_bytes()).collect(),
+        };
         let spawned = kernel.borrow_mut().spawn(&spawn, &mut host);
         if let Err(e) = spawned {
             return Err(format!("{}: {e}", opts.argv[0]));
@@ -788,10 +1078,19 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     // Whether the clock is real (it moved while the node ran): then short deadlines are
     // yields, not host timers (`pause`).
     let mut clock = crate::ClockKind::default();
-    // `--checkpoint-at`: the instant, on the node's clock, of the one check.
-    let mut checkpoint_due = opts
-        .checkpoint_at
-        .map(|ms| device_now().saturating_add(ms.saturating_mul(1_000_000)));
+    // `--checkpoint-at`: the instant, on the node's clock, of the one checkpoint.
+    let mut checkpoint_due = opts.checkpoint_at.map(|ms| ms.saturating_mul(1_000_000));
+    // `--checkpoint-when`: when the node next looks for the embedder's file.
+    #[cfg(feature = "checkpoint")]
+    let mut checkpoint_look = opts.checkpoint_when.as_ref().map(|_| device_now());
+    // What a saved checkpoint is bound to (`--checkpoint-out`).
+    #[cfg(feature = "checkpoint")]
+    let checkpoint_out = opts.checkpoint_out.as_deref().map(|p| (p, &machine));
+    #[cfg(not(feature = "checkpoint"))]
+    let checkpoint_out: Option<(
+        &str,
+        &std::collections::BTreeMap<String, wasmshim_cbor::Value>,
+    )> = None;
     let status = loop {
         if let Some(c) = &console {
             // The embedder's console: what it typed since the last pass.
@@ -817,9 +1116,29 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         let ran = kernel.borrow_mut().run(&mut host);
         clock.observe(before, device_now());
         ext.after_run(&mut kernel.borrow_mut());
-        if checkpoint_due.is_some_and(|due| device_now() >= due) {
+        let now = device_now();
+        #[cfg_attr(not(feature = "checkpoint"), allow(unused_mut))]
+        let mut due = checkpoint_due.is_some_and(|due| now >= due);
+        #[cfg(feature = "checkpoint")]
+        if let (Some(look), Some(path)) = (checkpoint_look, &opts.checkpoint_when)
+            && now >= look
+        {
+            checkpoint_look = Some(now.saturating_add(100_000_000));
+            if file_exists(path) {
+                due = true;
+            }
+        }
+        if due {
             checkpoint_due = None;
-            check_checkpoint(&mut kernel.borrow_mut(), &mut host);
+            #[cfg(feature = "checkpoint")]
+            {
+                checkpoint_look = None;
+            }
+            let saved = check_checkpoint(&mut kernel.borrow_mut(), &mut host, checkpoint_out)?;
+            if saved && opts.checkpoint_stop {
+                host.diag("checkpoint: saved; the run stops (--checkpoint-stop)");
+                break wasmshim_linux::ExitStatus::Code(0);
+            }
         }
         #[cfg(feature = "drm")]
         if let Some(s) = screen.as_mut() {
@@ -1098,17 +1417,25 @@ fn interpreted_by_mapping(
     ));
 }
 
-/// `--touch`, `--keys` and `--input`: the input devices attached at boot, and the frames the
-/// script schedules for them, its times counted from `boot` (the clock now).
+/// `--touch`, `--keys` and `--input`: the input devices attached at boot (with `attach`; a
+/// restored machine has them, in the same order), and the frames the script schedules for them,
+/// its times counted from `boot` (the clock now).
 #[cfg(feature = "evdev")]
-fn attach_input(k: &mut Kernel, opts: &Options, boot: u64) -> Result<(), String> {
+fn attach_input(k: &mut Kernel, opts: &Options, boot: u64, attach: bool) -> Result<(), String> {
     use wasmshim_linux::evdev::{Capabilities, script, uapi};
-    let mut attach = |caps| {
-        k.attach_input(caps)
-            .map_err(|e| format!("an input device: {e:?}"))
+    let mut next = 0u32;
+    let mut device = |caps| {
+        let n = next;
+        next += 1;
+        if attach {
+            k.attach_input(caps)
+                .map_err(|e| format!("an input device: {e:?}"))
+        } else {
+            Ok(n)
+        }
     };
     let touch = match opts.touch {
-        Some((w, h)) => Some(attach(Capabilities::touchscreen(
+        Some((w, h)) => Some(device(Capabilities::touchscreen(
             "wasmshim touchscreen",
             w,
             h,
@@ -1118,7 +1445,7 @@ fn attach_input(k: &mut Kernel, opts: &Options, boot: u64) -> Result<(), String>
     };
     let keys = [uapi::KEY_POWER, uapi::KEY_VOLUMEDOWN, uapi::KEY_VOLUMEUP];
     let keys = match opts.keys {
-        true => Some(attach(Capabilities::buttons("wasmshim buttons", &keys))?),
+        true => Some(device(Capabilities::buttons("wasmshim buttons", &keys))?),
         false => None,
     };
     let Some(text) = &opts.input else {

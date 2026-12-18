@@ -91,6 +91,25 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// trigger last reported. One version for every build.
 pub const SNAPSHOT_VERSION: u64 = 26;
 
+/// The features this build of the personality has, in a fixed order: what a checkpoint's
+/// embedder binds it to, beside [`SNAPSHOT_VERSION`] (a body names only the features it holds).
+pub fn features() -> Vec<&'static str> {
+    [
+        ("binder", cfg!(feature = "binder")),
+        ("selinux", cfg!(feature = "selinux")),
+        ("drm", cfg!(feature = "drm")),
+        ("ext4", cfg!(feature = "ext4")),
+        ("erofs", cfg!(feature = "erofs")),
+        ("bpf", cfg!(feature = "bpf")),
+        ("netfilter", cfg!(feature = "netfilter")),
+        ("ashmem", cfg!(feature = "ashmem")),
+        ("evdev", cfg!(feature = "evdev")),
+    ]
+    .into_iter()
+    .filter_map(|(name, on)| on.then_some(name))
+    .collect()
+}
+
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
 /// The body holds SELinux's section (a build with the feature `selinux` writes it).

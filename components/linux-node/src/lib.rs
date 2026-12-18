@@ -6,6 +6,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod checkpoint;
 #[cfg(not(test))]
 mod component;
 pub mod dns;
@@ -97,10 +98,29 @@ pub struct Options {
     /// `--display-out PATH`: with `--drm`, the display's latest picture is written there (a WASI
     /// path, in a directory the host preopened) as a binary PPM whenever it changes.
     pub display_out: Option<String>,
-    /// `--checkpoint-at MS`: once the node's clock is `MS` milliseconds past the boot, the
-    /// machine is checked for a checkpoint: what keeps it from one (one `checkpoint:` line on
-    /// standard error each), then the checkpoint itself, its size and how long it took.
+    /// `--checkpoint-at MS`: once the node's clock reads `MS` milliseconds, the machine is
+    /// checked for a checkpoint: what keeps it from one (one `checkpoint:` line on standard error
+    /// each), then the checkpoint itself, its size and how long it took; saved with
+    /// `--checkpoint-out`.
     pub checkpoint_at: Option<u64>,
+    /// `--checkpoint-when PATH`: the same, at the first look after the embedder made file `PATH`
+    /// (a WASI path, in a directory the host preopened; looked for every 100 ms of the node's
+    /// clock). The instant is the embedder's: a run is replayed up to it, not past it.
+    pub checkpoint_when: Option<String>,
+    /// `--checkpoint-out PATH`: the checkpoint is saved there (a WASI path, in a directory the
+    /// host preopened), with what it was made for ([`checkpoint`]). Only a build with the
+    /// `checkpoint` feature accepts it.
+    pub checkpoint_out: Option<String>,
+    /// `--checkpoint-stop`: the run ends, with status 0, once the checkpoint is saved.
+    pub checkpoint_stop: bool,
+    /// `--restore PATH`: the machine is the one saved there, not a boot: the program is not
+    /// started (and may be left out), and the run goes on from the instant of the save. Refused,
+    /// in words, if the checkpoint was made for another machine ([`checkpoint::check`]). Only a
+    /// build with the `checkpoint` feature accepts it.
+    pub restore: Option<String>,
+    /// `--image-id TEXT`: what the embedder names the image by (`sha256:<hex>`, say): a
+    /// checkpoint is bound to it.
+    pub image_id: Option<String>,
     /// `--console`: stdio is a terminal of this size (columns, rows).
     pub console: Option<(u16, u16)>,
     /// `--console-hints`: the console signals a waiting reader in band.
@@ -327,6 +347,11 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         input: None,
         display_out: None,
         checkpoint_at: None,
+        checkpoint_when: None,
+        checkpoint_out: None,
+        checkpoint_stop: false,
+        restore: None,
+        image_id: None,
         console: None,
         console_hints: false,
         console_loglevel: 0,
@@ -439,6 +464,22 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                         .map_err(|e| format!("--checkpoint-at: {e}"))?,
                 );
             }
+            "--checkpoint-when" => o.checkpoint_when = Some(value("--checkpoint-when")?),
+            "--checkpoint-out" | "--restore" => {
+                if !cfg!(feature = "checkpoint") {
+                    return Err(format!(
+                        "{a}: this node is built without the `checkpoint` feature"
+                    ));
+                }
+                let path = value(a)?;
+                if a == "--restore" {
+                    o.restore = Some(path);
+                } else {
+                    o.checkpoint_out = Some(path);
+                }
+            }
+            "--checkpoint-stop" => o.checkpoint_stop = true,
+            "--image-id" => o.image_id = Some(value("--image-id")?),
             "--dns-stub" => {
                 if !cfg!(feature = "net") {
                     return Err("--dns-stub: this node is built without the `net` feature".into());
@@ -509,7 +550,19 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     if o.console_rate.is_some() && o.console.is_none() {
         return Err("--console-rate needs --console".into());
     }
-    if o.argv.is_empty() {
+    if o.checkpoint_when.is_some() && o.checkpoint_out.is_none() {
+        return Err("--checkpoint-when needs --checkpoint-out".into());
+    }
+    if o.checkpoint_stop && o.checkpoint_out.is_none() {
+        return Err("--checkpoint-stop needs --checkpoint-out".into());
+    }
+    if o.checkpoint_out.is_some() && o.checkpoint_at.is_none() && o.checkpoint_when.is_none() {
+        return Err("--checkpoint-out needs --checkpoint-at or --checkpoint-when".into());
+    }
+    if o.restore.is_some() && o.console.is_some() {
+        return Err("--restore: a console terminal is not checkpointed yet".into());
+    }
+    if o.argv.is_empty() && o.restore.is_none() {
         return Err("usage: linux-node [options] [--] PROGRAM [ARGS...]".into());
     }
     if o.env.is_empty() {
@@ -1604,5 +1657,51 @@ mod tests {
         assert!(blob.read_at(3 * CHUNK, &mut buf).is_err());
         drop(blob);
         assert_eq!(fetches, 2);
+    }
+
+    /// The checkpoint options: what each needs, a restore without a program, and a node built
+    /// without the `checkpoint` feature refusing the two that read or write files.
+    #[test]
+    fn checkpoint_options() {
+        let p = |v: &[&str]| parse_args(&s(v));
+        let o = p(&[
+            "--checkpoint-at",
+            "1500",
+            "--image-id",
+            "sha256:ab",
+            "/init",
+        ])
+        .unwrap();
+        assert_eq!(
+            (o.checkpoint_at, o.image_id.as_deref()),
+            (Some(1500), Some("sha256:ab"))
+        );
+        assert!(p(&["--checkpoint-when", "/c/now", "/init"]).is_err());
+        assert!(p(&["--checkpoint-stop", "/init"]).is_err());
+        let save = p(&[
+            "--checkpoint-out",
+            "/c/s",
+            "--checkpoint-when",
+            "/c/now",
+            "--checkpoint-stop",
+            "/init",
+        ]);
+        let restore = p(&["--restore", "/c/s"]);
+        if cfg!(feature = "checkpoint") {
+            let o = save.unwrap();
+            assert_eq!(o.checkpoint_out.as_deref(), Some("/c/s"));
+            assert_eq!(o.checkpoint_when.as_deref(), Some("/c/now"));
+            assert!(o.checkpoint_stop);
+            assert!(
+                p(&["--checkpoint-out", "/c/s", "/init"]).is_err(),
+                "no trigger"
+            );
+            let o = restore.unwrap();
+            assert_eq!((o.restore.as_deref(), o.argv.len()), (Some("/c/s"), 0));
+            assert!(p(&["--console", "--restore", "/c/s"]).is_err());
+        } else {
+            assert!(save.unwrap_err().contains("`checkpoint` feature"));
+            assert!(restore.unwrap_err().contains("`checkpoint` feature"));
+        }
     }
 }
