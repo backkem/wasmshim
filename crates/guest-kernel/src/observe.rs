@@ -535,7 +535,7 @@ fn watch_stop<P: Personality>(
     };
     let node = p.core().retired();
     let thread = p.core().tasks.get(&tid).map_or(0, |t| t.cpu.retired());
-    let info = (probe.hold && probe.info).then(|| StopInfo::Watch {
+    let info = probe.info.then(|| StopInfo::Watch {
         insn: node,
         tid,
         pc,
@@ -601,7 +601,7 @@ pub(crate) fn on_syscall<P: Personality>(
             continue;
         };
         held |= probe.hold;
-        let info = (probe.hold && probe.info).then(|| syscall_info(p, tid, frame, phase, n));
+        let info = probe.info.then(|| syscall_info(p, tid, frame, phase, n));
         let stop = Stop {
             probe: id,
             hold: probe.hold,
@@ -706,8 +706,9 @@ pub(crate) fn before_insn<P: Personality>(p: &mut P, tid: Tid, host: &mut dyn Ho
             continue;
         };
         held |= probe.hold;
-        let info =
-            (probe.hold && probe.info).then(|| insn_info(p, tid, pid, node, thread, pc, why));
+        let info = probe
+            .info
+            .then(|| insn_info(p, tid, pid, node, thread, pc, why));
         let stop = Stop {
             probe: id,
             hold: probe.hold,

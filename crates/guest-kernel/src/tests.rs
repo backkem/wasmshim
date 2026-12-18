@@ -475,6 +475,20 @@ fn syscall_stops_at_entry_and_exit_step_and_change_nothing() {
     let (_, host) = observed_run(&[action], vec![step(debug::StepBy::Sys)]);
     assert_eq!(host.stops.len(), 1);
     assert!(!host.stops[0].hold && host.stops[0].info.is_none());
+    // One that does not hold and asks for the facts gets them.
+    let mut action = probe(1, syscall(7, true));
+    action.hold = false;
+    let (_, host) = observed_run(&[action], Vec::new());
+    assert_eq!(host.stops.len(), 1);
+    assert!(!host.stops[0].hold);
+    assert!(
+        matches!(
+            host.stops[0].info,
+            Some(debug::StopInfo::Syscall { number: 7, .. })
+        ),
+        "{:?}",
+        host.stops[0]
+    );
 }
 #[test]
 fn a_run_charges_compute_sleeps_and_traces() {
