@@ -668,6 +668,20 @@ translates every block of every profiled page: a node three times the size, whic
 nine and a half minutes to compile. It was built for this measurement only; `cargo xtask aot`
 has no option for it.
 
+**Pages whose bytes change, not yet covered.** A run of a large managed runtime's service
+process (6.16 billion instructions, translated from a profile of its own run) still interpreted
+329 million of them, and 21.5 million exits of its translated code found no translation at
+their target. Two kinds of page are left. The hottest interpreted page moved its code version
+19 times and so never matched the ahead-of-time directory, whose pages are keyed by bytes that
+do not change. A runtime's JIT code cache is executable memory shared between two mappings, and
+shared pages get no translations at all (above). Covering them is the run-time tier's work, on
+nodes without it as well: translate a page once it is hot and its bytes are those of its
+current code version, key the translation by that version, and drop it when the version
+moves. A store to a shared object already drops exactly the pages it backs (**What a
+code-epoch move drops**), so that half is in place. The rest is a rung of its own: a hot page
+whose bytes keep changing must not be translated again on every change, and a shared page
+needs bytes that stay put while it is translated.
+
 ## Limits
 
 - Engine state is global to the engine instance (translated code calls back through symbols that
