@@ -45,6 +45,16 @@ back by replaying the mappings: the personality says what each mapping holds aft
 object). `Objects` keeps sharing: each shared object (`Rc`) is saved once and referenced by
 index, so `dup`ed descriptors, fork-shared tables and epoll interests stay shared.
 
+Memory keeps its sharing too. A page that `fork` left held by several address spaces (copy on
+write) is one frame: the save numbers frames in the order it meets them, across all spaces, and
+each space lists its pages that hold bytes of their own with their frame's number. A frame's
+bytes are stored once, with its first holder, and only where they differ from that holder's
+baseline; a restore makes one frame per number, from the stored bytes or from the baseline's
+page (a zero page, or the source's clean page, which is again the one the page cache holds), and
+gives it to every holder, so a write through one copies as it did before the save. Each space
+also lists its page-table leaves (16 MiB of addresses each), which a restore makes again: a
+restored machine's memory is what the saved one's was, not what its first writes would make.
+
 **The Linux part** ([`linux-personality/src/checkpoint.rs`](../../crates/linux-personality/src/checkpoint.rs)):
 page-cache objects, then the VFS (image files as references into the image, created or
 modified files with their bytes), the substrate, processes with their address spaces,
@@ -126,7 +136,11 @@ that made it, its `SO_PASSCRED` after its labels, the credentials its queued str
 message carries after its sender; queued messages are saved whatever
 they carry, as long as no description is in flight with one.
 Version 23 keeps whether each process is dumpable, after its `oom_score_adj` floor.
-Version 26 saves the loop devices whole and a disk held in memory; see below.
+Version 26 saves the loop devices whole and a disk held in memory (see below); the syscalls the
+machine has entered (the clock the memory tick and the code caches' trim go by) after the
+uevents' sequence number; each address space's frames and page-table leaves (above); and after
+a pressure file's trigger the window it last reported, so a restored trigger does not report
+it again.
 Each address space and memory object gets its own key space
 (`space << 48 | address`) in `pages`.
 

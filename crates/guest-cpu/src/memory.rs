@@ -448,6 +448,22 @@ pub trait GuestMemory {
             .map_err(|_| MapError::NotMapped)
     }
 
+    /// The page-table leaves this address space holds, each by the first address it maps,
+    /// rising, for checkpoints: a leaf stays once made (until the memory is dropped), whatever
+    /// is unmapped, and counts in [`crate::page_table_leaves`]. The default is empty: a memory
+    /// that keeps no such table.
+    fn table_leaves(&self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    /// Makes the page-table leaves that map each of `at` (addresses as
+    /// [`GuestMemory::table_leaves`] gives them), where there is none, for a restore. Maps
+    /// nothing. The default does nothing.
+    fn make_table_leaves(&mut self, at: &[u64]) -> Result<(), MapError> {
+        let _ = at;
+        Ok(())
+    }
+
     /// Calls `f(addr, pages, perms, view)` for every mapped page in address order, for
     /// checkpoints. Listing changes nothing the guest can observe. The default
     /// is `Err(MapError::Unsupported)`: this address space cannot list its pages.

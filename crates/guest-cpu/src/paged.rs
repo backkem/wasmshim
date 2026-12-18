@@ -1165,6 +1165,33 @@ impl GuestMemory for PagedMemory {
         Ok(())
     }
 
+    fn table_leaves(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for (a, mid) in self.root.iter().enumerate() {
+            let Some(mid) = mid else { continue };
+            for (b, leaf) in mid.iter().enumerate() {
+                if leaf.is_some() {
+                    let vpn = ((a as u64) << (2 * LEVEL_BITS)) | ((b as u64) << LEVEL_BITS);
+                    out.push(vpn << PAGE_SHIFT);
+                }
+            }
+        }
+        out
+    }
+
+    fn make_table_leaves(&mut self, at: &[u64]) -> Result<(), MapError> {
+        for &addr in at {
+            if addr >= ADDRESS_LIMIT {
+                return Err(MapError::OutOfRange);
+            }
+            if addr & ((PAGE_SIZE << LEVEL_BITS) - 1) != 0 {
+                return Err(MapError::Unaligned);
+            }
+            self.slot_create(addr >> PAGE_SHIFT);
+        }
+        Ok(())
+    }
+
     fn map_source(
         &mut self,
         addr: u64,

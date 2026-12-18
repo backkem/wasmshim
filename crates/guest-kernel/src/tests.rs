@@ -966,7 +966,7 @@ mod checkpoints {
         use wasmshim_cpu::{PAGE_SIZE, PageRef, PageSource, PageSourceError, PageView, Perms};
 
         use super::*;
-        use crate::checkpoint::Baseline;
+        use crate::checkpoint::{Baseline, FrameNumbers, Frames};
         use crate::space::{AddressSpace, MapKind, Vma};
 
         const P: u64 = PAGE_SIZE;
@@ -1043,55 +1043,160 @@ mod checkpoints {
             out
         }
 
-        /// The record, then (in this test's own framing) the pages it gave out.
-        fn save_space(s: &AddressSpace<Kind>, src: &Rc<dyn PageSource>) -> Vec<u8> {
+        fn base(src: &Rc<dyn PageSource>) -> impl FnMut(&Vma<Kind>) -> Baseline + '_ {
+            move |v: &Vma<Kind>| match v.kind {
+                Kind::Anon => Baseline::Zero,
+                Kind::File(i) => Baseline::Source(src.clone(), i),
+            }
+        }
+
+        /// The records of `spaces`, one frame table across them, then (in this test's own
+        /// framing) the pages each gave out.
+        fn save_spaces(spaces: &[&AddressSpace<Kind>], src: &Rc<dyn PageSource>) -> Vec<u8> {
+            let mut frames = FrameNumbers::default();
             let mut w = Writer::new();
-            let mut pages = Vec::new();
-            s.save(
-                &mut w,
-                &mut |v: &Vma<Kind>| match v.kind {
-                    Kind::Anon => Baseline::Zero,
-                    Kind::File(i) => Baseline::Source(src.clone(), i),
-                },
-                &mut |addr, page| pages.push((addr, page.to_vec())),
-            )
-            .unwrap();
-            let record = w.into_bytes();
-            let mut w = Writer::new();
-            w.bytes(&record);
-            pages.save(&mut w);
+            (spaces.len() as u64).save(&mut w);
+            for s in spaces {
+                let mut rec = Writer::new();
+                let mut pages = Vec::new();
+                s.save(
+                    &mut rec,
+                    &mut base(src),
+                    &mut |addr, page| pages.push((addr, page.to_vec())),
+                    &mut frames,
+                )
+                .unwrap();
+                w.bytes(&rec.into_bytes());
+                pages.save(&mut w);
+            }
             w.into_bytes()
+        }
+
+        fn load_spaces(
+            bytes: &[u8],
+            src: &Rc<dyn PageSource>,
+        ) -> Result<Vec<AddressSpace<Kind>>, CkptError> {
+            let new_frame = |p: PageRef| wasmshim_cpu::new_frame(p);
+            let mut frames = Frames::new(&new_frame);
+            let mut outer = Reader::new(bytes);
+            let mut out = Vec::new();
+            for _ in 0..u64::load(&mut outer)? {
+                let record = outer.bytes()?;
+                let pages: Vec<(u64, Vec<u8>)> = Ckpt::load(&mut outer)?;
+                let pages: Vec<(u64, &[u8])> = pages.iter().map(|(a, p)| (*a, &p[..])).collect();
+                let mut r = Reader::new(record);
+                let s = AddressSpace::<Kind>::load(
+                    &mut r,
+                    Box::new(PagedMemory::new()),
+                    &mut |mem: &mut dyn GuestMemory, v: &Vma<Kind>| {
+                        let len = v.end - v.start;
+                        match v.kind {
+                            Kind::Anon => mem.map(v.start, len, v.perms),
+                            Kind::File(i) => mem.map_source(v.start, len, v.perms, src.clone(), i),
+                        }
+                        .map_err(|_| CkptError::new("replay"))
+                    },
+                    &mut base(src),
+                    &pages,
+                    &mut frames,
+                )?;
+                if !r.done() {
+                    return Err(CkptError::new("trailing bytes"));
+                }
+                out.push(s);
+            }
+            if !outer.done() {
+                return Err(CkptError::new("trailing bytes"));
+            }
+            Ok(out)
+        }
+
+        fn save_space(s: &AddressSpace<Kind>, src: &Rc<dyn PageSource>) -> Vec<u8> {
+            save_spaces(&[s], src)
         }
 
         fn load_space(
             bytes: &[u8],
             src: &Rc<dyn PageSource>,
         ) -> Result<AddressSpace<Kind>, CkptError> {
-            let mut outer = Reader::new(bytes);
-            let record = outer.bytes()?;
-            let pages: Vec<(u64, Vec<u8>)> = Ckpt::load(&mut outer)?;
-            if !outer.done() {
-                return Err(CkptError::new("trailing bytes"));
-            }
-            let pages: Vec<(u64, &[u8])> = pages.iter().map(|(a, p)| (*a, &p[..])).collect();
-            let mut r = Reader::new(record);
-            let s = AddressSpace::<Kind>::load(
-                &mut r,
-                Box::new(PagedMemory::new()),
-                &mut |mem: &mut dyn GuestMemory, v: &Vma<Kind>| {
-                    let len = v.end - v.start;
-                    match v.kind {
-                        Kind::Anon => mem.map(v.start, len, v.perms),
-                        Kind::File(i) => mem.map_source(v.start, len, v.perms, src.clone(), i),
+            let mut spaces = load_spaces(bytes, src)?;
+            spaces.pop().ok_or_else(|| CkptError::new("no space"))
+        }
+
+        /// Each page with bytes of its own, by address, with its frame.
+        fn frames_of(s: &AddressSpace<Kind>) -> BTreeMap<u64, u64> {
+            let mut out = BTreeMap::new();
+            s.mem
+                .for_each_mapped(&mut |addr, _, _, view| {
+                    if let PageView::Data(_, f) = view {
+                        out.insert(addr, f);
                     }
-                    .map_err(|_| CkptError::new("replay"))
-                },
-                &pages,
-            )?;
-            if !r.done() {
-                return Err(CkptError::new("trailing bytes"));
+                })
+                .unwrap();
+            out
+        }
+
+        /// A parent and the child a `fork` made of it, each having written some pages since:
+        /// the pages they still share come back as one page in both (one copy of their bytes
+        /// in the checkpoint), each one's own pages as its own, pages read from the file and
+        /// pages written back to zeros as resident pages, and each one's page-table leaves.
+        #[test]
+        fn pages_shared_by_a_fork_come_back_shared() {
+            let src = file();
+            let mut a = AddressSpace::<Kind>::new(1, Box::new(PagedMemory::new()));
+            a.map(0x10000, 0x10000 + 4 * P, Perms::RW, Kind::Anon)
+                .unwrap();
+            for k in 0..4 {
+                a.mem.write_u8(0x10000 + k * P, k as u8 + 1).unwrap();
             }
-            Ok(s)
+            a.map(0x20000, 0x20000 + 2 * P, Perms::RX, Kind::File(3))
+                .unwrap();
+            a.mem
+                .map_source(0x20000, 2 * P, Perms::RX, src.clone(), 3)
+                .unwrap();
+            a.mem.read_u8(0x20000).unwrap();
+            // A leaf of a region unmapped since: it stays.
+            a.map(0x4000_0000, 0x4000_0000 + P, Perms::RW, Kind::Anon)
+                .unwrap();
+            a.mem.write_u8(0x4000_0000, 1).unwrap();
+            a.unmap(0x4000_0000, 0x4000_0000 + P).unwrap();
+            let mut b = a.duplicate(2);
+            b.mem.write_u8(0x10000 + P, 0x77).unwrap();
+            a.mem.write_u8(0x10000 + 2 * P, 0).unwrap();
+            let (fa, fb) = (frames_of(&a), frames_of(&b));
+            let shared: Vec<u64> = fa
+                .iter()
+                .filter(|(addr, f)| fb.get(addr) == Some(f))
+                .map(|(addr, _)| *addr)
+                .collect();
+            assert_eq!(shared, [0x10000, 0x10000 + 3 * P, 0x20000]);
+
+            let bytes = save_spaces(&[&a, &b], &src);
+            let mut spaces = load_spaces(&bytes, &src).unwrap();
+            let mut rb = spaces.pop().unwrap();
+            let ra = spaces.pop().unwrap();
+            assert_eq!(contents(&ra), contents(&a));
+            assert_eq!(contents(&rb), contents(&b));
+            let (ga, gb) = (frames_of(&ra), frames_of(&rb));
+            assert_eq!(ga.keys().collect::<Vec<_>>(), fa.keys().collect::<Vec<_>>());
+            assert_eq!(gb.keys().collect::<Vec<_>>(), fb.keys().collect::<Vec<_>>());
+            for addr in fa.keys() {
+                assert_eq!(
+                    ga[addr] == gb[addr],
+                    fa[addr] == fb[addr],
+                    "{addr:#x}: shared as it was"
+                );
+            }
+            assert_eq!(ra.mem.table_leaves(), a.mem.table_leaves());
+            assert_eq!(rb.mem.table_leaves(), b.mem.table_leaves());
+            assert_eq!(
+                save_spaces(&[&ra, &rb], &src),
+                bytes,
+                "save(restore(s)) == s"
+            );
+            // A write through the restored child copies the page it shares, as before.
+            rb.mem.write_u8(0x10000, 9).unwrap();
+            assert_eq!(ra.mem.read_u8(0x10000).ok(), Some(1));
         }
 
         #[test]
@@ -1125,7 +1230,9 @@ mod checkpoints {
             let bytes = save_space(&s, &src);
             // Three pages stored: the two written anonymous pages and the written file page.
             let header = 8 + 8 + s.vmas().count() * (8 + 8 + 1 + 9);
-            assert!(bytes.len() < header + 64 + 3 * (8 + PAGE_SIZE as usize) + 32);
+            // The pages with bytes of their own (at most six) with their frames, and the leaves.
+            let held = (8 + 6 * 16) + (8 + 4 * 8);
+            assert!(bytes.len() < header + held + 64 + 3 * (8 + PAGE_SIZE as usize) + 32);
             assert!(bytes.len() > 3 * PAGE_SIZE as usize);
 
             let d = load_space(&bytes, &src).unwrap();

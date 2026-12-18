@@ -85,7 +85,10 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// `memory`'s and the trigger written to it. 26: the loop devices whole (bound files through
 /// the object table) and a disk held in memory before the processes, in place of the loop
 /// devices' `nr_requests`; the filesystem opens with the disks its files are read from, and a
-/// file of one names its loop device. One version for every build.
+/// file of one names its loop device; after the uevents' sequence number the syscalls so far;
+/// each address space's pages with bytes of their own with their frames' numbers (one page held
+/// by several spaces is stored once) and its page-table leaves; a pressure file's window its
+/// trigger last reported. One version for every build.
 pub const SNAPSHOT_VERSION: u64 = 26;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
@@ -446,6 +449,9 @@ struct Saver<'k> {
     vfs: &'k mut Vfs,
     /// Address spaces saved so far (a space's pages are keyed by its number).
     spaces: u64,
+    /// The frames the address spaces saved so far hold, numbered (one page held by several is
+    /// saved once).
+    frames: wasmshim_kernel::checkpoint::FrameNumbers,
     /// Memory objects saved so far (their pages are keyed by `OBJECT_SPACES` + their number).
     obj_spaces: u64,
     /// The pages for the container, keyed `space << 48 | address` (increasing).
@@ -811,7 +817,7 @@ impl Saver<'_> {
                 key,
                 data,
                 ctl,
-                ..
+                watch,
             } => {
                 3u8.save(w);
                 mnt.save(w);
@@ -820,6 +826,10 @@ impl Saver<'_> {
                 ctl.is_some().save(w);
                 if let Some(c) = ctl {
                     c.save(w);
+                    // A pressure file: the window its trigger last reported.
+                    if let crate::procfs::Ctl::Pressure { .. } = c {
+                        watch.as_ref().map_or(0, |w| w.get()).save(w);
+                    }
                 }
             }
             FileKind::ProcDir { mnt, path } => {
@@ -1187,9 +1197,12 @@ impl Saver<'_> {
             let space = s.spaces << SPACE_SHIFT;
             s.spaces += 1;
             let pages = &mut s.pages;
-            mm.save(w, &mut |v| baseline(vfs, v), &mut |addr, page| {
-                pages.push((space | addr, page.to_vec()))
-            })
+            mm.save(
+                w,
+                &mut |v| baseline(vfs, v),
+                &mut |addr, page| pages.push((space | addr, page.to_vec())),
+                &mut s.frames,
+            )
         })?;
         self.rc(w, &p.fds, |s, w| {
             let fds = p.fds.borrow();
@@ -1245,6 +1258,8 @@ struct Loader<'k> {
     frontend: &'k dyn wasmshim_kernel::Frontend,
     /// Address spaces loaded so far.
     spaces: u64,
+    /// The frames of the address spaces loaded so far, by the numbers the checkpoint gave them.
+    frames: wasmshim_kernel::checkpoint::Frames<'k>,
     /// The container's pages by address space number: (address, bytes).
     pages: BTreeMap<u64, Vec<(u64, &'k [u8])>>,
     /// Provider sockets loaded so far, with their provider records.
@@ -1324,15 +1339,6 @@ impl Loader<'_> {
             // A process's mounts or mountinfo watches the table again, from its count now.
             {
                 let mut f = file.borrow_mut();
-                // A pressure file reports its trigger's next event as a fresh one would.
-                if let FileKind::Proc {
-                    ctl: Some(crate::procfs::Ctl::Pressure { .. }),
-                    watch,
-                    ..
-                } = &mut f.kind
-                {
-                    *watch = Some(Rc::new(std::cell::Cell::new(0)));
-                }
                 let watches = crate::procfs::Ctl::watches_mounts(&f.path);
                 if let FileKind::Proc { mnt, watch, .. } = &mut f.kind
                     && watches
@@ -1424,12 +1430,18 @@ impl Loader<'_> {
                 } else {
                     None
                 };
+                let watch = match ctl {
+                    Some(crate::procfs::Ctl::Pressure { .. }) => {
+                        Some(Rc::new(std::cell::Cell::new(u64::load(r)?)))
+                    }
+                    _ => None,
+                };
                 FileKind::Proc {
                     mnt,
                     key,
                     data,
                     ctl,
-                    watch: None,
+                    watch,
                 }
             }
             4 => {
@@ -1837,14 +1849,16 @@ impl Loader<'_> {
                 let obj = s.mem_object(r)?;
                 LOADING_OBJS.with(|m| m.borrow_mut().insert(obj.id, obj));
             }
-            let vfs = &mut *s.vfs;
             let pages = s.pages.remove(&s.spaces).unwrap_or_default();
             s.spaces += 1;
+            let vfs = RefCell::new(&mut *s.vfs);
             let mm = AddressSpace::load(
                 r,
                 s.frontend.new_memory(),
-                &mut |mem, v| replay(vfs, mem, v),
+                &mut |mem, v| replay(&mut vfs.borrow_mut(), mem, v),
+                &mut |v| baseline(&mut vfs.borrow_mut(), v),
                 &pages,
+                &mut s.frames,
             )?;
             LOADING_OBJS.with(|m| m.borrow_mut().clear());
             Ok(Rc::new(RefCell::new(mm)))
@@ -1970,8 +1984,10 @@ impl Kernel {
         self.boot_id.save(&mut w);
         self.sysctl.save(&mut w);
         self.psi.save(&mut w);
-        // The uevents' sequence number.
+        // The uevents' sequence number, and the syscalls so far (the clock the memory tick and
+        // the code caches' trim go by).
         self.uevent_seqnum.save(&mut w);
+        self.observer.syscalls().save(&mut w);
         // The kernel's log.
         (self.kmsg.id, self.kmsg.next).save(&mut w);
         (self.kmsg.records.len() as u64).save(&mut w);
@@ -2048,6 +2064,7 @@ impl Kernel {
             objs: Objects::default(),
             vfs: &mut self.vfs,
             spaces: 0,
+            frames: Default::default(),
             pages: obj_pages,
             obj_spaces,
             files: files.iter().map(|(m, _)| m.id).collect(),
@@ -2547,6 +2564,7 @@ impl Kernel {
         k.sysctl = crate::procfs::Sysctl::load(r)?;
         k.psi = crate::meminfo::Psi::load(r)?;
         k.uevent_seqnum = Ckpt::load(r)?;
+        k.observer.resume_syscalls(Ckpt::load(r)?);
         let (id, next) = Ckpt::load(r)?;
         k.kmsg.id = id;
         k.kmsg.next = next;
@@ -2644,11 +2662,13 @@ impl Kernel {
                 },
             );
         }
+        let new_frame = |page: wasmshim_cpu::PageRef| frontend.new_frame(page);
         let mut l = Loader {
             objs: Vec::new(),
             vfs: &mut k.vfs,
             frontend: &*k.frontend,
             spaces: 0,
+            frames: wasmshim_kernel::checkpoint::Frames::new(&new_frame),
             pages,
             inet: Vec::new(),
             fifos: Vec::new(),
@@ -3714,6 +3734,7 @@ pub(crate) mod tests {
             vfs: &mut vfs,
             frontend: &Front,
             spaces: 0,
+            frames: wasmshim_kernel::checkpoint::Frames::new(&wasmshim_cpu::new_frame),
             pages: BTreeMap::new(),
             inet: Vec::new(),
             fifos: Vec::new(),
@@ -3759,6 +3780,7 @@ pub(crate) mod tests {
                 vfs: &mut k.vfs,
                 frontend: &Front,
                 spaces: 0,
+                frames: wasmshim_kernel::checkpoint::Frames::new(&wasmshim_cpu::new_frame),
                 pages: BTreeMap::new(),
                 inet: Vec::new(),
                 fifos: Vec::new(),
@@ -5651,5 +5673,131 @@ pub(crate) mod tests {
             let e = restored_on(&bytes, &image, other).err().expect("refused");
             assert!(e.0.contains("--disk"), "{e:?}");
         }
+    }
+
+    /// Each page with bytes of its own in `pid`'s address space, by address, with its frame.
+    fn frames_of(k: &Kernel, pid: Pid) -> BTreeMap<u64, u64> {
+        let mut out = BTreeMap::new();
+        k.procs[&pid]
+            .mm
+            .borrow()
+            .mem
+            .for_each_mapped(&mut |addr, _, _, view| {
+                if let wasmshim_cpu::PageView::Data(_, f) = view {
+                    out.insert(addr, f);
+                }
+            })
+            .unwrap();
+        out
+    }
+
+    /// A process and the copy a `fork` made of its memory, each having written a page since:
+    /// the pages they still share come back as one page held by both, each one's own as its
+    /// own, and the page-table leaves as they were; the syscall clock goes on from where it
+    /// was.
+    #[test]
+    fn a_forked_address_space_shares_its_pages_after_a_restore() {
+        let mut k = machine();
+        let pids: Vec<Pid> = k.procs.keys().copied().collect();
+        let (parent, child) = (pids[0], pids[1]);
+        {
+            let mut mm = k.procs[&parent].mm.borrow_mut();
+            mm.mem.write_u64(0x10000, 1).unwrap();
+            mm.mem.write_u64(0x13000, 3).unwrap();
+        }
+        let id = k.alloc_mm_id();
+        let copy = k.procs[&parent].mm.borrow().duplicate(id);
+        k.procs.get_mut(&child).unwrap().mm = Rc::new(RefCell::new(copy));
+        k.procs[&child]
+            .mm
+            .borrow_mut()
+            .mem
+            .write_u64(0x10000, 2)
+            .unwrap();
+        k.observer.resume_syscalls(4097);
+        let (fp, fc) = (frames_of(&k, parent), frames_of(&k, child));
+        let shared = |a: &BTreeMap<u64, u64>, b: &BTreeMap<u64, u64>| -> Vec<u64> {
+            a.iter()
+                .filter(|(addr, f)| b.get(*addr) == Some(*f))
+                .map(|(addr, _)| *addr)
+                .collect()
+        };
+        let before = shared(&fp, &fc);
+        assert!(
+            before.contains(&0x11000) && before.contains(&0x13000),
+            "{before:x?}"
+        );
+        assert!(!before.contains(&0x10000));
+        let leaves = |k: &Kernel, pid: Pid| k.procs[&pid].mm.borrow().mem.table_leaves();
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let (rp, rc) = (frames_of(&r, parent), frames_of(&r, child));
+        assert_eq!(rp.keys().collect::<Vec<_>>(), fp.keys().collect::<Vec<_>>());
+        assert_eq!(rc.keys().collect::<Vec<_>>(), fc.keys().collect::<Vec<_>>());
+        assert_eq!(shared(&rp, &rc), before, "shared as they were");
+        assert_eq!(leaves(&r, parent), leaves(&k, parent));
+        assert_eq!(leaves(&r, child), leaves(&k, child));
+        assert_eq!(r.observer.syscalls(), 4097);
+        let read =
+            |k: &Kernel, pid: Pid, at: u64| k.procs[&pid].mm.borrow().mem.read_u64(at).unwrap();
+        assert_eq!(
+            (read(&r, parent, 0x10000), read(&r, child, 0x10000)),
+            (1, 2)
+        );
+        // A write through one copies the page it shares; the other keeps it.
+        r.procs[&child]
+            .mm
+            .borrow_mut()
+            .mem
+            .write_u64(0x13000, 9)
+            .unwrap();
+        assert_eq!(
+            (read(&r, parent, 0x13000), read(&r, child, 0x13000)),
+            (3, 9)
+        );
+    }
+
+    /// A pressure file with a trigger keeps the window its trigger last reported: a restored
+    /// machine does not report that window again.
+    #[test]
+    fn a_pressure_files_last_reported_window_round_trips() {
+        let mut k = machine();
+        let proc = (0..8)
+            .find(|&m| k.vfs.mounts.generated(m) == Some(&b"/proc"[..]))
+            .expect("proc is mounted");
+        let trigger = crate::meminfo::Trigger {
+            full: false,
+            threshold: 150_000,
+            window: 1_000_000,
+        };
+        let file = open_file(
+            FileKind::Proc {
+                mnt: proc,
+                key: Rc::from(&b"/proc/pressure/memory"[..]),
+                data: Rc::new(Vec::new()),
+                ctl: Some(crate::procfs::Ctl::Pressure {
+                    memory: true,
+                    trigger: Some(trigger),
+                }),
+                watch: Some(Rc::new(std::cell::Cell::new(37))),
+            },
+            wasmshim_linux_abi::consts::open::O_RDWR,
+            b"/proc/pressure/memory",
+        );
+        let pid = *k.procs.keys().next().unwrap();
+        k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert_at(30, file, false)
+            .unwrap();
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let file = r.procs[&pid].fds.borrow().get(30).unwrap();
+        let FileKind::Proc { watch, .. } = &file.borrow().kind else {
+            panic!("not a generated file")
+        };
+        assert_eq!(watch.as_ref().map(|w| w.get()), Some(37));
     }
 }
