@@ -312,7 +312,11 @@ learns the guest ISA.
 Nothing a guest observes changes: the engine retires the same instructions, so a run gives the
 same output, retired count and virtual time as with `--engine interp` in the same node, twice
 alike. `--stats` adds a `link:` line (the engine's split of instructions, its tier's work and
-the link's calls); `--stats-every` a `link:` line per tick (translated, interpreted, calls so far
+the link's calls, and the dispatcher's counters by cause, `service::CAUSES`: returns from
+translated code to continue elsewhere by what the target was (`exit-jumps-*`; an absent target
+with no translation is a branch target no translation covers), misses in translated code's
+software TLB (`tlb-fills`), translations dropped, most for a moved code version
+(`regions-dropped`), and with `step-stats` the steps by class (`steps-*`)); `--stats-every` a `link:` line per tick (translated, interpreted, calls so far
 and since the last tick); `wasmshim-run` prints the calls it served, by service, the time inside
 them and the module's compile. `--trace-fds` works as in the other engines, its stack walks
 included (registers and memory are read through the client).

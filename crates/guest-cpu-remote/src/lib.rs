@@ -248,6 +248,13 @@ pub mod service {
     /// `(id, offset, len) -> status`: zeroes `len` bytes of the object from `offset`, making no
     /// page it does not hold.
     pub const SHARED_ZERO_RANGE: u32 = 41;
+    /// `() -> [exit jumps, absent, absent translated, stale, current, epoch moves, TLB fills,
+    /// regions dropped, last cut translated, steps by class (six)]`: the dispatcher's counters by
+    /// cause (never guest-visible). Exit jumps: translated code returned to continue elsewhere,
+    /// by the target's chain entry; TLB fills: translated code's misses in the software TLB;
+    /// regions dropped: translations let go, most because their page's code changed; steps by
+    /// class: as `wasmshim_aarch64_engine::dispatch::step_classes` (zeros without step statistics).
+    pub const CAUSES: u32 = 42;
     /// `()`: the call that wanted pages ([`super::abi::WANTED`]) is done: the engine lets go of
     /// the pages and failures given for it ([`SOURCE_PUT`]). Until then a call made again finds
     /// every page given since, however often it reads one.
@@ -682,6 +689,7 @@ fn reads_only(svc: u32) -> bool {
             | service::GET_CONTEXT
             | service::STATS
             | service::TIER_STATS
+            | service::CAUSES
             | service::SHARED_READ
             | service::LIST
             | service::CENSUS
@@ -965,6 +973,11 @@ impl<L: Link + 'static> Remote<L> {
     /// The run-time tier's counters ([`service::TIER_STATS`]; empty from an engine without it).
     pub fn tier_stats(&self) -> Vec<u64> {
         self.call(service::TIER_STATS, &[], &[], |r| r.values.clone())
+    }
+
+    /// The dispatcher's counters by cause ([`service::CAUSES`]; empty from an engine without it).
+    pub fn causes(&self) -> Vec<u64> {
+        self.call(service::CAUSES, &[], &[], |r| r.values.clone())
     }
 }
 

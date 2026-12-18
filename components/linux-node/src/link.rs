@@ -127,13 +127,16 @@ impl Frontend for LinkFrontend {
         Ok(Rc::new(self.remote.new_shared(source)?))
     }
 
-    /// `stat:engine`: the engine's counters (`service::STATS`, `service::TIER_STATS`) and the
-    /// link's calls.
+    /// `stat:engine`: the engine's counters (`service::STATS`, `service::TIER_STATS`), the
+    /// dispatcher's by cause (`service::CAUSES`, named as the node's own engine names them) and
+    /// the link's calls.
     fn counters(&self) -> Vec<(&'static str, u64)> {
         let s = self.remote.stats();
         let at = |i: usize| s.get(i).copied().unwrap_or(0);
         let t = self.remote.tier_stats();
         let tier = |i: usize| t.get(i).copied().unwrap_or(0);
+        let c = self.remote.causes();
+        let cause = |i: usize| c.get(i).copied().unwrap_or(0);
         vec![
             ("insns-translated", at(10)),
             ("insns-interpreted", at(11)),
@@ -141,8 +144,36 @@ impl Frontend for LinkFrontend {
             ("steps", at(9)),
             ("interpreted-blocks", at(2)),
             ("budget-exits", at(6)),
+            // Returns to the dispatcher to continue elsewhere, by the target's chain entry; of
+            // the absent ones, those whose target has a translation (the rest: a branch target
+            // no translation covers, run interpreted).
+            ("exit-jumps", cause(0)),
+            ("exit-jumps-absent", cause(1)),
+            ("exit-jumps-absent-translated", cause(2)),
+            ("exit-jumps-stale", cause(3)),
+            ("exit-jumps-current", cause(4)),
+            ("epoch-moves", cause(5)),
+            // Translated code's misses in the software TLB (`jit_fill`).
+            ("tlb-fills", cause(6)),
+            // Translations dropped, most because their page's code version moved.
+            ("regions-dropped", cause(7)),
+            ("last-cut-translated", cause(8)),
+            // Steps by class (with the engine's step statistics; zeros without): memory
+            // operations translated code takes inline (TLB misses, page crossings), SIMD and FP,
+            // SIMD memory, exclusives and atomics, system, other.
+            ("steps-memory", cause(9)),
+            ("steps-simd", cause(10)),
+            ("steps-simd-memory", cause(11)),
+            ("steps-atomic", cause(12)),
+            ("steps-system", cause(13)),
+            ("steps-other", cause(14)),
+            ("tier-hot", tier(0)),
             ("tier-compiled", tier(1)),
             ("tier-cache-hits", tier(2)),
+            ("tier-declined", tier(3)),
+            ("tier-refused", tier(4)),
+            ("tier-evicted", tier(10)),
+            ("tier-retranslations", tier(15)),
             ("tier-wasm-bytes", tier(6)),
             ("tier-insns", tier(14)),
             ("link-calls", calls()),

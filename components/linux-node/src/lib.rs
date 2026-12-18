@@ -679,6 +679,8 @@ impl Frontend for DbtFrontend {
             ("exit-jumps-current", s.jumps_current),
             // Code-epoch moves seen by the dispatcher (each makes every chain entry stale).
             ("epoch-moves", s.epoch_moves),
+            // Translated code's misses in the software TLB (`jit_fill`).
+            ("tlb-fills", wasmshim_aarch64_engine::dispatch::fills()),
             // At an instruction-exact stop: 1 if the thread was inside a translated region.
             ("last-cut-translated", s.last_cut_translated),
         ];

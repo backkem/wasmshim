@@ -440,6 +440,11 @@ impl Pair {
             .unwrap();
     }
 
+    /// The dispatcher's counters by cause ([`wasmshim_cpu_remote::service::CAUSES`]).
+    pub fn causes(&self) -> Vec<u64> {
+        self.remote.causes()
+    }
+
     /// A memory object whose first page a page source holds (`bytes`, zeros after; a file's
     /// page cache), on both sides; returns its number.
     pub fn object_over(&mut self, bytes: &[u8]) -> usize {

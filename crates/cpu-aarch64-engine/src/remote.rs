@@ -470,6 +470,29 @@ impl Engine {
                 self.values.extend_from_slice(&classes[..2]);
                 self.values.push(crate::dispatch::fills());
             }
+            service::CAUSES => {
+                let killed = self.stats.killed
+                    + self
+                        .mems
+                        .iter()
+                        .flatten()
+                        .map(|m| m.stats.killed)
+                        .sum::<u64>();
+                let t = &self.tier.stats;
+                self.values.extend_from_slice(&[
+                    t.exit_jumps,
+                    t.jumps_absent,
+                    t.jumps_absent_translated,
+                    t.jumps_stale,
+                    t.jumps_current,
+                    t.epoch_moves,
+                    crate::dispatch::fills(),
+                    killed,
+                    t.last_cut_translated,
+                ]);
+                self.values
+                    .extend_from_slice(&crate::dispatch::step_classes());
+            }
             service::STEP_SHAPES => {
                 #[cfg(feature = "step-stats")]
                 {
