@@ -91,7 +91,10 @@ fn the_guest_is_told_its_memory_and_feels_it_run_short() {
         assert_eq!(g.u64_at(info + 32), 64 * MIB, "totalram");
         // The pages the calls between write to aside.
         let freeram = g.u64_at(info + 40);
-        assert!((free * 1024).abs_diff(freeram) <= 4 * 4096, "freeram {freeram}");
+        assert!(
+            (free * 1024).abs_diff(freeram) <= 4 * 4096,
+            "freeram {freeram}"
+        );
 
         // 8 MiB written: 8 MiB less free, and a page table for them.
         let p = touch(g, 8 * MIB);
