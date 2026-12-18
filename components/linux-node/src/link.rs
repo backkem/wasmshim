@@ -17,7 +17,7 @@ use std::rc::Rc;
 use wasmshim::engine::link;
 use wasmshim_cpu::{GuestCpu, GuestMemory, PageSource, PageSourceError, SharedMemory};
 use wasmshim_cpu_remote::{Link, Remote, Reply, config};
-use wasmshim_kernel::Frontend;
+use wasmshim_kernel::{Frontend, MemoryCounts};
 
 /// The engine's core module (`build.rs`: what `$WASMSHIM_ENGINE_MODULE` names, or nothing).
 static MODULE: &[u8] = include_bytes!(env!("WASMSHIM_ENGINE_MODULE_FILE"));
@@ -148,6 +148,25 @@ impl Frontend for LinkFrontend {
             ("link-calls", calls()),
             ("link-held-writes", self.remote.held_writes()),
             ("link-carried-reads", self.remote.carried_reads()),
+            ("link-pages-given", self.remote.pages_given().0),
+            ("link-pages-shared", self.remote.pages_given().1),
         ]
+    }
+
+    /// Not yet: the address spaces' pages and page-table leaves are in the engine.
+    fn checkpoints(&self) -> bool {
+        false
+    }
+
+    /// The engine's counts ([`wasmshim_cpu_remote::service::COUNTS`]): the guest's pages are there.
+    fn memory_counts(&self) -> MemoryCounts {
+        let (private_pages, object_pages, page_table_leaves, leaf_bytes) =
+            self.remote.memory_counts();
+        MemoryCounts {
+            private_pages,
+            object_pages,
+            page_table_leaves,
+            leaf_bytes,
+        }
     }
 }

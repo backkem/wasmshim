@@ -466,6 +466,86 @@ impl Pair {
         i
     }
 
+    /// Maps one page at `addr` with `perms` from a page source holding `bytes` (one that fails
+    /// for `None`), lazily on both sides.
+    pub fn map_source(&mut self, addr: u64, perms: Perms, bytes: Option<&[u8]>) {
+        let page = bytes.map(|b| {
+            let mut p = [0u8; PAGE];
+            p[..b.len()].copy_from_slice(b);
+            p
+        });
+        for m in [&mut self.imem, &mut self.emem] {
+            let source: Rc<dyn wasmshim_cpu::PageSource> = Rc::new(OnePage(page));
+            m.map_source(addr, PAGE_SIZE, perms, source, 0).unwrap();
+        }
+    }
+
+    /// Maps one page at `addr` from a page source that reads memory object `object` (each side
+    /// its own): the engine's client reads the engine's object to give the page.
+    pub fn map_source_over(&mut self, addr: u64, perms: Perms, object: usize) {
+        let (mine, theirs) = self.objects[object].clone();
+        let sources: [Rc<dyn wasmshim_cpu::PageSource>; 2] =
+            [Rc::new(ObjectPage(mine)), Rc::new(ObjectPage(theirs))];
+        for (m, s) in [&mut self.imem, &mut self.emem].into_iter().zip(sources) {
+            m.map_source(addr, PAGE_SIZE, perms, s, 0).unwrap();
+        }
+    }
+
+    /// The engine's memory object `object`.
+    pub fn engine_object(&self, object: usize) -> Rc<dyn SharedMemory> {
+        self.objects[object].1.clone()
+    }
+
+    /// The engine's memory counts.
+    pub fn engine_counts(&self) -> (u64, u64, u64, u64) {
+        self.remote.memory_counts()
+    }
+
+    /// Both CPUs' virtual time (`CNTVCT_EL0`) for the runs that follow.
+    pub fn set_vtime(&mut self, ns: u64) {
+        self.icpu.set_virtual_time(ns);
+        self.ecpu.set_virtual_time(ns);
+    }
+
+    /// What both list of their pages: `(addr, pages, perms, view)`, the view `zero`, the bytes
+    /// of a page of its own, `source <index>` or `shared <index>`. They must agree.
+    pub fn listing(&self) -> Vec<(u64, u64, Perms, String)> {
+        let list = |m: &dyn GuestMemory| {
+            let mut out = Vec::new();
+            m.for_each_mapped(&mut |a, n, p, v| {
+                let v = match v {
+                    wasmshim_cpu::PageView::Zero => "zero".to_owned(),
+                    wasmshim_cpu::PageView::Data(d) => format!("{:x?}", &d[..16]),
+                    wasmshim_cpu::PageView::Source(_, i) => format!("source {i}"),
+                    wasmshim_cpu::PageView::Shared(i) => format!("shared {i}"),
+                };
+                out.push((a, n, p, v));
+            })
+            .unwrap();
+            out
+        };
+        let want = list(&*self.imem);
+        assert_eq!(list(&*self.emem), want, "the pages listed");
+        want
+    }
+
+    /// Both address spaces' census: pages of their own, pages mapped shared. They must agree.
+    pub fn census(&self) -> (u64, u64) {
+        let count = |m: &dyn GuestMemory| {
+            let mut own = 0;
+            let shared = m.census(&mut |_| own += 1).unwrap();
+            (own, shared)
+        };
+        let want = count(&*self.imem);
+        assert_eq!(count(&*self.emem), want, "the census");
+        want
+    }
+
+    /// Pages the engine wanted of its sources, and those it held already.
+    pub fn pages_given(&self) -> (u64, u64) {
+        self.remote.pages_given()
+    }
+
     /// A read both refuse, with the same fault.
     pub fn read_fails(&self, addr: u64, len: usize) {
         let (mut i, mut e) = (vec![0; len], vec![0; len]);
@@ -651,5 +731,38 @@ impl Pair {
         let before = self.translated().1;
         f(self);
         self.translated().1 - before
+    }
+}
+
+/// A page source of one page (pages past it zeros), or one that fails.
+struct OnePage(Option<[u8; PAGE]>);
+
+impl wasmshim_cpu::PageSource for OnePage {
+    fn page(&self, index: u64) -> Result<wasmshim_cpu::PageRef, wasmshim_cpu::PageSourceError> {
+        match (self.0, index) {
+            (None, _) => Err(wasmshim_cpu::PageSourceError),
+            (Some(p), 0) => Ok(Rc::new(p)),
+            (Some(_), _) => Ok(Rc::new([0; PAGE])),
+        }
+    }
+}
+
+/// A page of the words `code` at `at` (zeros after).
+pub fn words(code: &[u32]) -> Vec<u8> {
+    let mut page: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    page.resize(PAGE, 0);
+    page
+}
+
+/// A page source that reads a memory object's page (pages past the first, zeros).
+struct ObjectPage<T: ?Sized>(Rc<T>);
+
+impl<T: SharedMemory + ?Sized> wasmshim_cpu::PageSource for ObjectPage<T> {
+    fn page(&self, index: u64) -> Result<wasmshim_cpu::PageRef, wasmshim_cpu::PageSourceError> {
+        let mut page = [0; PAGE];
+        if index == 0 {
+            self.0.read(0, &mut page)?;
+        }
+        Ok(Rc::new(page))
     }
 }

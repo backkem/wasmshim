@@ -13,12 +13,14 @@ use alloc::vec::Vec;
 use alloc::rc::Rc;
 use wasmshim_aarch64::Cpu;
 
+use core::cell::{Cell, RefCell};
 use wasmshim_cpu::{
-    Event, GuestCpu, GuestMemory, PAGE_SIZE, PagedMemory, SharedMemory, SharedPages,
+    Event, GuestCpu, GuestMemory, PAGE_SIZE, PageRef, PageSource, PageSourceError, PageView,
+    PagedMemory, SharedMemory, SharedPages,
 };
 use wasmshim_cpu_remote::{
     CARRY, abi, config, decode_context, encode_context, encode_event, encode_fault, map_error_code,
-    perms_code, perms_of, service,
+    perms_code, perms_of, run_kind, service,
 };
 
 use crate::dispatch::{Stop, Tier, dispatch};
@@ -45,6 +47,8 @@ struct RunState {
     cpu: u32,
     mem: u32,
     left: u64,
+    /// The CPU's retired count when the call began (a run cut short for a page: [`service::RUN`]).
+    start: u64,
 }
 
 #[derive(Default)]
@@ -77,6 +81,10 @@ pub struct Engine {
     pub release: (u32, u32),
     tier: Tier,
     stats: Stats,
+    /// The client's page sources the address spaces and objects map, by handle.
+    sources: Vec<Option<alloc::rc::Weak<LinkSource>>>,
+    /// What the sources share: the page a call wanted, and the handles of dropped sources.
+    links: Rc<SourceLinks>,
 }
 
 impl Default for Engine {
@@ -112,6 +120,8 @@ impl Engine {
                 ..Tier::default()
             },
             stats: Stats::default(),
+            sources: Vec::new(),
+            links: Rc::default(),
         }
     }
 
@@ -182,6 +192,7 @@ impl Engine {
     /// Starts a call.
     pub fn begin(&mut self, svc: u32, args: &[u64], input_len: usize) -> Outcome {
         self.stats.calls += 1;
+        self.links.wanted.set(None);
         self.values.clear();
         self.output.clear();
         let at = |i: usize| args.get(i).copied().unwrap_or(0);
@@ -223,13 +234,59 @@ impl Engine {
                     *slot = None;
                 }
             }
+            service::MAP_SOURCE => {
+                let (id, source) = self.new_source(u64::MAX);
+                let r = self
+                    .mem(at(0))
+                    .map_source(at(1), at(2), perms_of(at(3)), source, at(4));
+                self.values.push(map_error_code(r));
+                self.values.push(id);
+                self.report_freed();
+            }
+            service::SOURCE_PUT => {
+                let input = core::mem::take(&mut self.input);
+                let key = (at(2) != 0).then(|| [at(3), at(4), at(5)]);
+                let bytes = input
+                    .get(..input_len)
+                    .and_then(|b| <[u8; PAGE_SIZE as usize]>::try_from(b).ok());
+                let taken = self
+                    .sources
+                    .get(at(0) as usize)
+                    .and_then(Option::as_ref)
+                    .and_then(alloc::rc::Weak::upgrade)
+                    .is_some_and(|s| s.put(at(1), key, at(2) == 2, bytes));
+                self.values.push(u64::from(taken));
+                self.input = input;
+            }
+            service::LIST => self.list(at(0), at(1), at(2)),
+            service::CENSUS => {
+                let mut out = core::mem::take(&mut self.output);
+                let shared = self
+                    .mem(at(0))
+                    .census(&mut |id| out.extend_from_slice(&id.to_le_bytes()));
+                self.output = out;
+                self.values.push(shared.unwrap_or(0));
+            }
+            service::COUNTS => {
+                let (leaves, leaf_bytes) = wasmshim_cpu::page_table_leaves();
+                self.values.extend_from_slice(&[
+                    wasmshim_cpu::private_pages(),
+                    wasmshim_cpu::shared_pages(),
+                    leaves,
+                    leaf_bytes as u64,
+                ]);
+            }
             service::MAP => {
                 let r = self.mem(at(0)).map(at(1), at(2), perms_of(at(3)));
                 self.values.push(map_error_code(r));
             }
             service::SHARED_NEW => {
-                let id = Self::put(&mut self.shareds, Rc::new(SharedPages::new(None)));
+                let source = (at(0) != 0).then(|| self.new_source(at(1)));
+                let object = SharedPages::new(source.clone().map(|(_, s)| s as Rc<dyn PageSource>));
+                let id = Self::put(&mut self.shareds, Rc::new(object));
                 self.values.push(id);
+                self.values.push(source.map_or(0, |(id, _)| id));
+                self.report_freed();
             }
             service::SHARED_FREE => {
                 if let Some(slot) = self.shareds.get_mut(at(0) as usize) {
@@ -257,6 +314,12 @@ impl Engine {
                 let ok = self
                     .shared(at(0))
                     .is_some_and(|o| o.zero_from(at(1)).is_ok());
+                self.values.push(u64::from(!ok));
+            }
+            service::SHARED_ZERO_RANGE => {
+                let ok = self
+                    .shared(at(0))
+                    .is_some_and(|o| o.zero_range(at(1), at(2)).is_ok());
                 self.values.push(u64::from(!ok));
             }
             service::MAP_SHARED => {
@@ -472,16 +535,24 @@ impl Engine {
                 let cpu = self.cpu(at(0));
                 Self::apply_pending(cpu, args.get(4..).unwrap_or_default());
                 cpu.set_virtual_time(at(3));
+                let start = cpu.retired();
                 self.run = Some(RunState {
                     cpu: at(0) as u32,
                     mem: at(1) as u32,
                     left: at(2),
+                    start,
                 });
                 // Validate the handles before the dispatcher takes raw pointers.
                 let _ = self.mem(at(1));
                 return self.dispatch();
             }
             _ => {}
+        }
+        // A call that wanted a page its source has not given: the client gives it and calls again.
+        if let Some((source, index)) = self.links.wanted.take() {
+            self.values.clear();
+            self.values.extend_from_slice(&[abi::WANTED, source, index]);
+            self.output.clear();
         }
         Outcome::Done
     }
@@ -637,6 +708,75 @@ impl Engine {
         }
     }
 
+    /// A source for pages the client gives on demand (`limit`: zeros from that page on), and
+    /// its handle.
+    fn new_source(&mut self, limit: u64) -> (u64, Rc<LinkSource>) {
+        let source = Rc::new(LinkSource {
+            id: Cell::new(0),
+            limit,
+            given: RefCell::default(),
+            failed: RefCell::default(),
+            links: self.links.clone(),
+        });
+        let id = Self::put(&mut self.sources, Rc::downgrade(&source));
+        source.id.set(id);
+        (id, source)
+    }
+
+    /// Appends to the output the handles of the sources dropped since the last report (each a
+    /// little-endian `u64`), and frees them for reuse.
+    fn report_freed(&mut self) {
+        let freed = core::mem::take(&mut *self.links.freed.borrow_mut());
+        for id in freed {
+            if let Some(slot) = self.sources.get_mut(id as usize) {
+                *slot = None;
+            }
+            self.output.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+
+    /// `LIST`: the mapped pages of `[start, end)`, as records in the output, until
+    /// [`LIST_BYTES`]; the first value is where the next call goes on from (`end`: done).
+    fn list(&mut self, mem: u64, start: u64, end: u64) {
+        let ids: alloc::collections::BTreeMap<usize, u64> = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| Some((s.as_ref()?.as_ptr().cast::<u8>() as usize, i as u64)))
+            .collect();
+        let mut out = core::mem::take(&mut self.output);
+        let mut next = end;
+        let r = self
+            .mem(mem)
+            .for_each_mapped_in(start, end, &mut |addr, n, perms, view| {
+                if next != end {
+                    return;
+                }
+                if out.len() >= LIST_BYTES {
+                    next = addr;
+                    return;
+                }
+                let (kind, x, y, bytes) = match view {
+                    PageView::Zero => (0, 0, 0, None),
+                    PageView::Data(d) => (1, 0, 0, Some(d)),
+                    PageView::Source(s, index) => {
+                        let id = ids.get(&(Rc::as_ptr(s).cast::<u8>() as usize)).copied();
+                        (2, id.unwrap_or(u64::MAX), index, None)
+                    }
+                    PageView::Shared(index) => (3, index, 0, None),
+                };
+                for w in [addr, n, perms_code(perms), kind, x, y] {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+                if let Some(d) = bytes {
+                    out.extend_from_slice(d);
+                }
+            });
+        self.output = out;
+        self.values.push(next);
+        self.values.push(u64::from(r.is_err()));
+    }
+
     /// A run's output at a system call: guest memory at `addr` ([`service::RUN`]).
     fn carry(&mut self, mem: u64, addr: u64) {
         let len = (PAGE_SIZE - addr % PAGE_SIZE).min(CARRY);
@@ -650,7 +790,27 @@ impl Engine {
     }
 
     fn finish(&mut self, cpu: *mut Cpu, event: Event) {
-        let mem = self.run.take().map(|r| r.mem);
+        let run = self.run.take();
+        let mem = run.as_ref().map(|r| r.mem);
+        // A memory fault on a page its source has not given: the client gives it and runs on.
+        if let (Event::Fault(wasmshim_cpu::Fault::Memory { .. }), Some((source, index))) =
+            (&event, self.links.wanted.take())
+        {
+            // SAFETY: as below.
+            let cpu = unsafe { &mut *cpu };
+            self.values.clear();
+            self.values.extend_from_slice(&[
+                run_kind::WANTED,
+                cpu.retired(),
+                cpu.pc(),
+                cpu.sp(),
+                cpu.thread_pointer(),
+                source,
+                index,
+                run.map_or(0, |r| r.start),
+            ]);
+            return;
+        }
         if let (Event::Syscall(f), Some(mem)) = (&event, mem) {
             self.carry(u64::from(mem), f.args[1]);
         }
@@ -668,5 +828,94 @@ impl Engine {
         let mut payload = Vec::new();
         self.values[0] = encode_event(&event, &mut payload);
         self.values.extend_from_slice(&payload);
+    }
+}
+
+/// Bytes of records a `LIST` call answers at most (it may pass them by one record).
+const LIST_BYTES: usize = 1 << 20;
+
+/// What the client's page sources share with the engine.
+#[derive(Default)]
+struct SourceLinks {
+    /// The page a call asked a source for and the source did not have: `(source, index)`.
+    wanted: Cell<Option<(u64, u64)>>,
+    /// Sources dropped since they were last reported.
+    freed: RefCell<Vec<u64>>,
+    /// Pages given with a key ([`PageSource::key`]) that some address space holds: a page
+    /// wanted again under its key is this one, as the client's sources share it.
+    clean:
+        RefCell<alloc::collections::BTreeMap<[u64; 3], alloc::rc::Weak<[u8; PAGE_SIZE as usize]>>>,
+}
+
+/// A page source whose pages the client holds ([`service::MAP_SOURCE`]): a page it has given
+/// ([`service::SOURCE_PUT`]) is handed out once (whoever asked keeps it); one it has not is
+/// asked for ([`abi::WANTED`]) and fails, which faults the access that wanted it: the client gives
+/// it and makes the call again.
+struct LinkSource {
+    id: Cell<u64>,
+    /// Pages from here on read as zeros.
+    limit: u64,
+    given: RefCell<alloc::collections::BTreeMap<u64, PageRef>>,
+    /// Pages the client's source failed to give: the next access to each fails.
+    failed: RefCell<alloc::collections::BTreeSet<u64>>,
+    links: Rc<SourceLinks>,
+}
+
+impl LinkSource {
+    /// The client's answer for page `index`: with `probe`, only its key, to take the page held
+    /// under it (`false`: none is, send the bytes); else its bytes (kept under its key if it has
+    /// one), or `None` if its source failed.
+    fn put(
+        &self,
+        index: u64,
+        key: Option<[u64; 3]>,
+        probe: bool,
+        page: Option<[u8; PAGE_SIZE as usize]>,
+    ) -> bool {
+        let mut clean = self.links.clean.borrow_mut();
+        if probe {
+            let held = key.and_then(|k| clean.get(&k)?.upgrade());
+            let found = held.is_some();
+            if let Some(p) = held {
+                self.given.borrow_mut().insert(index, p);
+            }
+            return found;
+        }
+        let Some(p) = page else {
+            self.failed.borrow_mut().insert(index);
+            return true;
+        };
+        let p: PageRef = Rc::new(p);
+        if let Some(k) = key {
+            clean.insert(k, Rc::downgrade(&p));
+            if clean.len() % 4096 == 0 {
+                clean.retain(|_, w| w.strong_count() > 0);
+            }
+        }
+        self.given.borrow_mut().insert(index, p);
+        true
+    }
+}
+
+impl PageSource for LinkSource {
+    fn page(&self, index: u64) -> Result<PageRef, PageSourceError> {
+        if index >= self.limit {
+            return Ok(Rc::new([0; PAGE_SIZE as usize]));
+        }
+        if let Some(p) = self.given.borrow_mut().remove(&index) {
+            return Ok(p);
+        }
+        // A failure is the client's answer to the access that wanted the page; the next one asks
+        // again, as a source in the client is asked again.
+        if !self.failed.borrow_mut().remove(&index) {
+            self.links.wanted.set(Some((self.id.get(), index)));
+        }
+        Err(PageSourceError)
+    }
+}
+
+impl Drop for LinkSource {
+    fn drop(&mut self) {
+        self.links.freed.borrow_mut().push(self.id.get());
     }
 }

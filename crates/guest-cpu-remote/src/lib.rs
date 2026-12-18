@@ -28,7 +28,8 @@ use core::cell::RefCell;
 
 use wasmshim_cpu::{
     A64Context, Access, CpuContext, Event, Fault, GuestCpu, GuestMemory, MapError, MemFault,
-    MemFaultKind, PAGE_SIZE, PageSource, PageSourceError, Perms, SharedMemory, SyscallFrame,
+    MemFaultKind, PAGE_SIZE, PageSource, PageSourceError, PageView, Perms, SharedMemory,
+    SyscallFrame,
 };
 
 /// The engine core ABI (host ↔ engine module). See the crate documentation.
@@ -83,6 +84,11 @@ pub mod abi {
     pub const STATUS_RELEASE: i32 = 2;
     /// `req_slot` value: the host did not install the module.
     pub const SLOT_DECLINED: u32 = u32::MAX;
+
+    /// The first reply value of a call that wanted a page its source has not given, then
+    /// source and index: the client gives it ([`super::service::SOURCE_PUT`]) and makes the same
+    /// call again (every service a page can be wanted in does the same again).
+    pub const WANTED: u64 = u64::MAX - 1;
 
     /// Maximum arguments and reply values per call.
     pub const MAX_WORDS: usize = 16;
@@ -188,7 +194,9 @@ pub mod service {
     /// `()`, output: text, the instructions translated code handed to the interpreter, by
     /// shape and count (engines built with step statistics; diagnostics only).
     pub const STEP_SHAPES: u32 = 25;
-    /// `() -> id`: a new memory object ([`wasmshim_cpu::SharedPages`] in the engine).
+    /// `(has source, pages) -> [id, source]`, output: the sources dropped ([`MAP_SOURCE`]): a new
+    /// memory object ([`wasmshim_cpu::SharedPages`] in the engine), its first `pages` pages a
+    /// new source's if it has one (zeros past them).
     pub const SHARED_NEW: u32 = 26;
     /// `(id)`: drops the client's handle (mappings keep the object alive).
     pub const SHARED_FREE: u32 = 27;
@@ -215,6 +223,31 @@ pub mod service {
     /// pages a write had reached since the last change of mappings, so none faults; one that
     /// does is a broken client, and the engine traps.
     pub const WRITES: u32 = 35;
+    /// `(mem, addr, len, perms, first) -> [map error code, source]`, output: the handles of the
+    /// sources the engine dropped since it last said (little-endian `u64`s), which it may give
+    /// again: [`wasmshim_cpu::GuestMemory::map_source`] over a new source whose pages the client
+    /// gives when the engine wants them ([`super::abi::WANTED`], [`SOURCE_PUT`]).
+    pub const MAP_SOURCE: u32 = 36;
+    /// `(source, index, how, key...) -> [taken]`: page `index` of `source`, which the engine
+    /// wanted. `how` 0: input the page's bytes, or none if the client's source failed (the access
+    /// that wanted it then faults); 1: the same, with its key ([`wasmshim_cpu::PageSource::key`],
+    /// three words); 2: only the key, `taken` 1 if the engine holds a page under it and took that.
+    pub const SOURCE_PUT: u32 = 37;
+    /// `(mem, start, end) -> [next, unlisted]`, output: records of `addr, pages, perms, kind,
+    /// a, b` (`u64`s; kind 0: zeros, 1: bytes of its own, the page's bytes after the record,
+    /// 2: page `b` of source `a`, 3: page `a` of its memory object), up to about a MiB; `next`
+    /// is where to go on from (`end`: done), `unlisted` 1 if the space cannot list its pages:
+    /// [`wasmshim_cpu::GuestMemory::for_each_mapped_in`].
+    pub const LIST: u32 = 38;
+    /// `(mem) -> [pages mapped shared]`, output: an id per page with bytes of its own:
+    /// [`wasmshim_cpu::GuestMemory::census`].
+    pub const CENSUS: u32 = 39;
+    /// `() -> [private pages, object pages, page-table leaves, bytes per leaf]`: the engine's
+    /// memory counts ([`wasmshim_cpu::private_pages`] and the others).
+    pub const COUNTS: u32 = 40;
+    /// `(id, offset, len) -> status`: zeroes `len` bytes of the object from `offset`, making no
+    /// page it does not hold.
+    pub const SHARED_ZERO_RANGE: u32 = 41;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
@@ -299,6 +332,11 @@ pub mod run_kind {
     pub const FAULT_BREAKPOINT: u64 = 4;
     /// Payload: fault pc, addr.
     pub const FAULT_ALIGNMENT: u64 = 5;
+    /// The run stopped short of a memory fault, at a page its source has not given: payload
+    /// source, index, the retired count when the call began. The client gives the page
+    /// ([`super::service::SOURCE_PUT`]) and runs on, without pending registers and with the
+    /// rest of its budget: the guest sees one run.
+    pub const WANTED: u64 = 6;
 }
 
 /// Encodes an [`Event`] as `RUN` reply words (after `kind`, `retired`, `pc`, `sp`, `tp`).
@@ -519,7 +557,16 @@ pub struct Conn<L> {
     reply: Reply,
     held: Held,
     carried: Carried,
+    /// The page sources the engine's address spaces and objects map, by the engine's handle.
+    sources: alloc::collections::BTreeMap<u64, Rc<dyn PageSource>>,
+    /// Pages given to the engine when it wanted them, and those of them it held already under
+    /// their key (statistics).
+    given: u64,
+    shared_given: u64,
 }
+
+/// Where a listing of every page ends: the last page's address.
+const LIST_END: u64 = !(PAGE_SIZE - 1);
 
 /// Most bytes of writes held back at once; a write past them is sent by itself.
 const HELD_BYTES: usize = 64 * 1024;
@@ -627,6 +674,9 @@ fn reads_only(svc: u32) -> bool {
             | service::STATS
             | service::TIER_STATS
             | service::SHARED_READ
+            | service::LIST
+            | service::CENSUS
+            | service::COUNTS
     )
 }
 
@@ -642,6 +692,7 @@ fn keeps_writable(svc: u32) -> bool {
             | service::MAP_SHARED
             | service::SET_WATCH
             | service::SET_TOP_BYTE_IGNORE
+            | service::MAP_SOURCE
     )
 }
 
@@ -662,6 +713,13 @@ impl<L: Link> Conn<L> {
         }
         if !keeps_writable(svc) {
             self.held.writable.clear();
+        }
+    }
+
+    /// Forgets the sources the engine says it dropped (the output of `MAP_SOURCE`, `SHARED_NEW`).
+    fn forget_dropped(&mut self) {
+        for w in self.reply.output.as_chunks::<8>().0 {
+            self.sources.remove(&u64::from_le_bytes(*w));
         }
     }
 
@@ -698,6 +756,9 @@ impl<L: Link + 'static> Remote<L> {
                 reply: Reply::default(),
                 held: Held::default(),
                 carried: Carried::default(),
+                sources: alloc::collections::BTreeMap::new(),
+                given: 0,
+                shared_given: 0,
             })),
         }
     }
@@ -710,9 +771,65 @@ impl<L: Link + 'static> Remote<L> {
         input: &[u8],
         f: impl FnOnce(&Reply) -> R,
     ) -> R {
-        let mut c = self.conn.borrow_mut();
-        c.call(service, args, input);
-        f(&c.reply)
+        f(&self.exec(service, args, input).reply)
+    }
+
+    /// Performs a call to its end: a page its source has not given ([`abi::WANTED`]) is given
+    /// and the same call made again. The connection is returned borrowed, its reply the call's.
+    fn exec(&self, svc: u32, args: &[u64], input: &[u8]) -> core::cell::RefMut<'_, Conn<L>> {
+        loop {
+            let mut c = self.conn.borrow_mut();
+            c.call(svc, args, input);
+            let [abi::WANTED, source, index, ..] = c.reply.values[..] else {
+                return c;
+            };
+            drop(c);
+            self.give(source, index);
+        }
+    }
+
+    /// Gives the engine page `index` of `source`, which it wanted ([`abi::WANTED`]). A page with
+    /// a key ([`PageSource::key`]) is named first: the engine may hold it already. The source is
+    /// read with the connection free: it may read a memory object of the engine.
+    fn give(&self, source: u64, index: u64) {
+        let s = self
+            .conn
+            .borrow()
+            .sources
+            .get(&source)
+            .expect("the engine wants a page of a source it was given")
+            .clone();
+        let key = s.key(index);
+        let [k0, k1, k2] = key.unwrap_or_default();
+        let mut reply = Reply::default();
+        {
+            let mut c = self.conn.borrow_mut();
+            c.given += 1;
+            if key.is_some() {
+                c.link.call(
+                    service::SOURCE_PUT,
+                    &[source, index, 2, k0, k1, k2],
+                    &[],
+                    &mut reply,
+                );
+                if reply.values.first() == Some(&1) {
+                    c.shared_given += 1;
+                    return;
+                }
+            }
+        }
+        let page = s.page(index);
+        let bytes: &[u8] = match &page {
+            Ok(p) => &p[..],
+            Err(_) => &[],
+        };
+        let has = u64::from(key.is_some());
+        self.conn.borrow_mut().link.call(
+            service::SOURCE_PUT,
+            &[source, index, has, k0, k1, k2],
+            bytes,
+            &mut reply,
+        );
     }
 
     fn value(&self, service: u32, args: &[u64]) -> u64 {
@@ -736,19 +853,21 @@ impl<L: Link + 'static> Remote<L> {
         &self,
         source: Option<(Rc<dyn PageSource>, u64)>,
     ) -> Result<RemoteShared<L>, PageSourceError> {
-        let object = RemoteShared {
-            remote: self.clone(),
-            id: self.value(service::SHARED_NEW, &[]),
-        };
-        if let Some((source, pages)) = source {
-            for index in 0..pages {
-                let page = source.page(index)?;
-                if page.iter().any(|&b| b != 0) {
-                    object.write(index * PAGE_SIZE, &page[..])?;
-                }
-            }
+        let args = source.as_ref().map_or([0, 0], |(_, pages)| [1, *pages]);
+        let mut c = self.exec(service::SHARED_NEW, &args, &[]);
+        let (id, handle) = (
+            c.reply.values.first().copied().unwrap_or(0),
+            c.reply.values.get(1).copied(),
+        );
+        c.forget_dropped();
+        if let (Some((source, _)), Some(handle)) = (source, handle) {
+            c.sources.insert(handle, source);
         }
-        Ok(object)
+        drop(c);
+        Ok(RemoteShared {
+            remote: self.clone(),
+            id,
+        })
     }
 
     pub fn new_cpu(&self) -> RemoteCpu<L> {
@@ -764,6 +883,23 @@ impl<L: Link + 'static> Remote<L> {
     /// Guest-memory writes held back to go with a later call so far (statistics).
     pub fn held_writes(&self) -> u64 {
         self.conn.borrow().held.count
+    }
+
+    /// Pages the engine wanted of the sources it maps since it began, and those of them it held
+    /// already under their key (statistics).
+    pub fn pages_given(&self) -> (u64, u64) {
+        let c = self.conn.borrow();
+        (c.given, c.shared_given)
+    }
+
+    /// The engine's memory counts: `(private pages, object pages, page-table leaves, bytes per
+    /// leaf)`, as [`wasmshim_cpu::private_pages`], [`wasmshim_cpu::shared_pages`] and
+    /// [`wasmshim_cpu::page_table_leaves`] give them in the engine.
+    pub fn memory_counts(&self) -> (u64, u64, u64, u64) {
+        self.call(service::COUNTS, &[], &[], |r| {
+            let at = |i: usize| r.values.get(i).copied().unwrap_or(0);
+            (at(0), at(1), at(2), at(3))
+        })
     }
 
     /// Reads of guest memory answered from the bytes the last run carried back (statistics).
@@ -924,6 +1060,35 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
         )
     }
 
+    /// Lazy: the engine maps a source of its own whose pages it asks the client for when an
+    /// access first wants them ([`service::MAP_SOURCE`]).
+    fn map_source(
+        &mut self,
+        addr: u64,
+        len: u64,
+        perms: Perms,
+        source: Rc<dyn PageSource>,
+        first: u64,
+    ) -> Result<(), MapError> {
+        let mut c = self.remote.exec(
+            service::MAP_SOURCE,
+            &[self.id, addr, len, perms_code(perms), first],
+            &[],
+        );
+        let (code, handle) = (
+            c.reply.values.first().copied().unwrap_or(0),
+            c.reply.values.get(1).copied(),
+        );
+        c.forget_dropped();
+        let r = map_error_of(code);
+        if r.is_ok()
+            && let Some(handle) = handle
+        {
+            c.sources.insert(handle, source);
+        }
+        r
+    }
+
     fn unmap(&mut self, addr: u64, len: u64) -> Result<(), MapError> {
         self.map_call(service::UNMAP, &[self.id, addr, len])
     }
@@ -974,6 +1139,77 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
             remote: self.remote.clone(),
             id: self.remote.value(service::DUP_MEM, &[self.id]),
         })
+    }
+
+    fn for_each_mapped(
+        &self,
+        f: &mut dyn FnMut(u64, u64, Perms, PageView<'_>),
+    ) -> Result<(), MapError> {
+        self.for_each_mapped_in(0, LIST_END, f)
+    }
+
+    /// The engine lists the pages ([`service::LIST`]) a MiB of records at a time; a page's
+    /// bytes come with its record.
+    fn for_each_mapped_in(
+        &self,
+        start: u64,
+        end: u64,
+        f: &mut dyn FnMut(u64, u64, Perms, PageView<'_>),
+    ) -> Result<(), MapError> {
+        let mut at = start;
+        while at < end {
+            let (next, unlisted, records, sources) = {
+                let mut c = self.remote.exec(service::LIST, &[self.id, at, end], &[]);
+                let v = |i: usize| c.reply.values.get(i).copied().unwrap_or(0);
+                let (next, unlisted) = (v(0), v(1));
+                let records = core::mem::take(&mut c.reply.output);
+                let sources = c.sources.clone();
+                (next, unlisted, records, sources)
+            };
+            if unlisted != 0 {
+                return Err(MapError::Unsupported);
+            }
+            let mut rest = &records[..];
+            while let Some((head, tail)) = rest.split_first_chunk::<48>() {
+                let w = |i: usize| {
+                    u64::from_le_bytes(head[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]))
+                };
+                let (addr, n, perms) = (w(0), w(1), perms_of(w(2)));
+                rest = tail;
+                match w(3) {
+                    0 => f(addr, n, perms, PageView::Zero),
+                    1 => {
+                        let (page, tail) = rest
+                            .split_first_chunk::<{ PAGE_SIZE as usize }>()
+                            .expect("a listed page has its bytes");
+                        rest = tail;
+                        f(addr, n, perms, PageView::Data(page));
+                    }
+                    2 => {
+                        let source = sources
+                            .get(&w(4))
+                            .expect("a listed source is one the engine was given");
+                        f(addr, n, perms, PageView::Source(source, w(5)));
+                    }
+                    _ => f(addr, n, perms, PageView::Shared(w(4))),
+                }
+            }
+            if next <= at {
+                break;
+            }
+            at = next;
+        }
+        Ok(())
+    }
+
+    fn census(&self, data: &mut dyn FnMut(u64)) -> Result<u64, MapError> {
+        let (shared, ids) = self.remote.call(service::CENSUS, &[self.id], &[], |r| {
+            (r.values.first().copied().unwrap_or(0), r.output.clone())
+        });
+        for id in ids.as_chunks::<8>().0 {
+            data(u64::from_le_bytes(*id));
+        }
+        Ok(shared)
     }
 
     fn as_any(&self) -> Option<&dyn Any> {
@@ -1075,23 +1311,38 @@ impl<L: Link + 'static> GuestCpu for RemoteCpu<L> {
             .map(RemoteMemory::id)
             .expect("a remote CPU runs only against an address space of its own engine");
         let p = self.take_pending();
-        let args = [
+        let mut args = [
             self.id, mem_id, budget, self.vtime, p[0], p[1], p[2], p[3], p[4],
         ];
-        let (event, cached) = self.remote.call(service::RUN, &args, &[], |r| {
-            let v = &r.values;
+        // The retired count when the run began, once it was cut short for a page.
+        let mut began = None;
+        let (event, cached) = loop {
+            let mut c = self.remote.conn.borrow_mut();
+            c.call(service::RUN, &args, &[]);
+            let v = &c.reply.values;
             let at = |i: usize| v.get(i).copied().unwrap_or(0);
+            if at(0) == run_kind::WANTED {
+                // The page, then the rest of the run: no pending registers (they are set), the
+                // budget less what ran.
+                let began = *began.get_or_insert(at(7));
+                let left = budget.saturating_sub(at(1).saturating_sub(began));
+                let (source, index) = (at(5), at(6));
+                drop(c);
+                self.remote.give(source, index);
+                args = [self.id, mem_id, left, self.vtime, 0, 0, 0, 0, 0];
+                continue;
+            }
             let cached = Cached {
                 retired: at(1),
                 pc: at(2),
                 sp: at(3),
                 tp: at(4),
             };
-            (
+            break (
                 decode_event(at(0), cached.pc, v.get(5..).unwrap_or(&[])),
                 cached,
-            )
-        });
+            );
+        };
         self.cached = cached;
         let mut c = self.remote.conn.borrow_mut();
         let c = &mut *c;
@@ -1247,6 +1498,16 @@ impl<L: Link + 'static> SharedMemory for RemoteShared<L> {
         match self
             .remote
             .value(service::SHARED_ZERO_FROM, &[self.id, offset])
+        {
+            0 => Ok(()),
+            _ => Err(PageSourceError),
+        }
+    }
+
+    fn zero_range(&self, offset: u64, len: u64) -> Result<(), PageSourceError> {
+        match self
+            .remote
+            .value(service::SHARED_ZERO_RANGE, &[self.id, offset, len])
         {
             0 => Ok(()),
             _ => Err(PageSourceError),

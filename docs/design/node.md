@@ -333,11 +333,23 @@ with the tier off, 2 times with it on; md5sum of 1 MiB, 15 % longer with it off 
 faster with it on. `--stats` counts the writes held back (`link-held-writes`) and the reads the
 runs carried (`link-carried-reads`).
 
+A mapping of a file is filled as in the node: the engine maps a source of its own
+(`service::MAP_SOURCE`, a memory object's first pages likewise) and, when an access first wants
+one of its pages, stops the call short (`abi::WANTED`, a run `run_kind::WANTED` with what it
+retired so far); the client reads the page from its source, gives it (`service::SOURCE_PUT`) and
+makes the call again, a run with the rest of its budget, so the guest sees one run: the same
+instructions retired at the same virtual time, an exclusive monitor kept. A page of a file
+that does not change is named by where its bytes are (`PageSource::key`) and given by its name
+first: the engine keeps one copy of it while an address space holds it, as the node shares a
+library's pages between processes. Address spaces list their pages in the engine
+(`service::LIST`, a MiB of records a call: `userfaultfd`, copies between processes), and the
+counts of `/proc/meminfo`, `sysinfo` and memory pressure are the engine's (`service::COUNTS`,
+`Frontend::memory_counts`). `--stats` counts the pages given (`link-pages-given`) and those the
+engine held already (`link-pages-shared`).
+
 Not yet over the link: the debugger's instruction, pc and watch stops (`RemoteCpu` has no
-`DebugCpu`; a debugging run uses `--engine interp`), the `interpreted:` line, `userfaultfd`
-(an address space that cannot list its pages), lazily filled file mappings (a private mapping
-of a file is copied in when it is mapped) and the memory counts of `/proc/meminfo` (they
-count the node's own pages).
+`DebugCpu`; a debugging run uses `--engine interp`), the `interpreted:` line, and checkpoints
+(an address space's pages and page-table leaves are in the engine: a checkpoint is refused).
 
 ## Limits
 
