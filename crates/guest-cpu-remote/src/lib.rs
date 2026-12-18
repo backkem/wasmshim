@@ -248,6 +248,10 @@ pub mod service {
     /// `(id, offset, len) -> status`: zeroes `len` bytes of the object from `offset`, making no
     /// page it does not hold.
     pub const SHARED_ZERO_RANGE: u32 = 41;
+    /// `()`: the call that wanted pages ([`super::abi::WANTED`]) is done: the engine lets go of
+    /// the pages and failures given for it ([`SOURCE_PUT`]). Until then a call made again finds
+    /// every page given since, however often it reads one.
+    pub const SOURCE_SETTLE: u32 = 44;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
@@ -563,6 +567,11 @@ pub struct Conn<L> {
     /// their key (statistics).
     given: u64,
     shared_given: u64,
+    /// Calls in progress that may want pages ([`Remote::exec`], a run), nested when a source
+    /// reads an engine object to give one.
+    depth: u32,
+    /// Pages were given since the last settle.
+    unsettled: bool,
 }
 
 /// Where a listing of every page ends: the last page's address.
@@ -716,6 +725,18 @@ impl<L: Link> Conn<L> {
         }
     }
 
+    /// The outermost call that wanted pages is done: the engine lets go of what it was given
+    /// for it ([`service::SOURCE_SETTLE`]). A call made while a source gives a page (it may read
+    /// an engine object) is not the outermost.
+    fn leave(&mut self) {
+        self.depth -= 1;
+        if self.depth == 0 && self.unsettled {
+            self.unsettled = false;
+            let mut reply = Reply::default();
+            self.link.call(service::SOURCE_SETTLE, &[], &[], &mut reply);
+        }
+    }
+
     /// Forgets the sources the engine says it dropped (the output of `MAP_SOURCE`, `SHARED_NEW`).
     fn forget_dropped(&mut self) {
         for w in self.reply.output.as_chunks::<8>().0 {
@@ -759,6 +780,8 @@ impl<L: Link + 'static> Remote<L> {
                 sources: alloc::collections::BTreeMap::new(),
                 given: 0,
                 shared_given: 0,
+                depth: 0,
+                unsettled: false,
             })),
         }
     }
@@ -777,15 +800,31 @@ impl<L: Link + 'static> Remote<L> {
     /// Performs a call to its end: a page its source has not given ([`abi::WANTED`]) is given
     /// and the same call made again. The connection is returned borrowed, its reply the call's.
     fn exec(&self, svc: u32, args: &[u64], input: &[u8]) -> core::cell::RefMut<'_, Conn<L>> {
+        self.conn.borrow_mut().depth += 1;
+        let mut last = None;
         loop {
             let mut c = self.conn.borrow_mut();
             c.call(svc, args, input);
             let [abi::WANTED, source, index, ..] = c.reply.values[..] else {
+                c.leave();
                 return c;
             };
             drop(c);
-            self.give(source, index);
+            self.give_new(svc, &mut last, source, index);
         }
+    }
+
+    /// Gives a page a call wanted, which must not be the page it wanted last: the engine keeps
+    /// what it was given until the call is settled, so a page wanted again means a call that
+    /// can make no progress, and the node stops saying so rather than spin.
+    fn give_new(&self, svc: u32, last: &mut Option<(u64, u64)>, source: u64, index: u64) {
+        assert!(
+            *last != Some((source, index)),
+            "the engine wanted page {index} of source {source} again after it was given \
+             (service {svc}): the call makes no progress"
+        );
+        *last = Some((source, index));
+        self.give(source, index);
     }
 
     /// Gives the engine page `index` of `source`, which it wanted ([`abi::WANTED`]). A page with
@@ -805,6 +844,7 @@ impl<L: Link + 'static> Remote<L> {
         {
             let mut c = self.conn.borrow_mut();
             c.given += 1;
+            c.unsettled = true;
             if key.is_some() {
                 c.link.call(
                     service::SOURCE_PUT,
@@ -1316,6 +1356,8 @@ impl<L: Link + 'static> GuestCpu for RemoteCpu<L> {
         ];
         // The retired count when the run began, once it was cut short for a page.
         let mut began = None;
+        let mut last = None;
+        self.remote.conn.borrow_mut().depth += 1;
         let (event, cached) = loop {
             let mut c = self.remote.conn.borrow_mut();
             c.call(service::RUN, &args, &[]);
@@ -1328,7 +1370,7 @@ impl<L: Link + 'static> GuestCpu for RemoteCpu<L> {
                 let left = budget.saturating_sub(at(1).saturating_sub(began));
                 let (source, index) = (at(5), at(6));
                 drop(c);
-                self.remote.give(source, index);
+                self.remote.give_new(service::RUN, &mut last, source, index);
                 args = [self.id, mem_id, left, self.vtime, 0, 0, 0, 0, 0];
                 continue;
             }
@@ -1352,6 +1394,7 @@ impl<L: Link + 'static> GuestCpu for RemoteCpu<L> {
             c.carried.addr = f.args[1];
             c.carried.bytes.extend_from_slice(&c.reply.output);
         }
+        c.leave();
         event
     }
 

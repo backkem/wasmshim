@@ -122,7 +122,10 @@ both_tiers!(
     a_failing_source_faults_alike,
     reads_writes_and_listing,
     a_source_over_an_engine_object,
-    zeroing_a_range_makes_no_pages
+    zeroing_a_range_makes_no_pages,
+    truncating_inside_a_page_never_held,
+    a_load_across_two_pages_whose_sources_read_the_engine,
+    loads_from_a_shared_page_a_source_holds
 );
 
 /// A source that reads one of the engine's own memory objects: the client gives the page with
@@ -151,4 +154,49 @@ fn zeroing_a_range_makes_no_pages(tier: Tier) {
     assert_eq!(b, [0; 4]);
     o.read(0, &mut b).unwrap();
     assert_eq!(b, [0; 4]);
+}
+
+/// An object over a source truncated inside a page it never held, as a file is truncated
+/// (`ftruncate`) to a size that is no page's end: the page is read, then written. Both read
+/// the source page: the engine keeps what it was given until the call is done.
+fn truncating_inside_a_page_never_held(tier: Tier) {
+    let mut t = ready(tier, &[ADD_X5, SVC]);
+    let object = t.object_over(&[0x5a; 300]);
+    let o = t.engine_object(object);
+    o.zero_from(100).unwrap();
+    o.zero_range(10, 20).unwrap();
+    let mut want = vec![0x5a; 10];
+    want.extend([0; 20]);
+    want.extend([0x5a; 70]);
+    want.extend([0; 8]);
+    let mut got = vec![1; 108];
+    o.read(0, &mut got).unwrap();
+    assert_eq!(got, want);
+}
+
+/// A load across two pages, each from a source that reads an engine object to give its page:
+/// the first page given stays while the second is read through the engine.
+fn a_load_across_two_pages_whose_sources_read_the_engine(tier: Tier) {
+    let mut t = ready(tier, &[0xf85f_c067, SVC]); // ldur x7, [x3, #-4]
+    let object = t.object(&0x1122_3344_5566_7788u64.to_le_bytes());
+    t.map_source_over(SRC_DATA + PAGE as u64, Perms::RW, object);
+    t.map_source_over(SRC_DATA + 2 * PAGE as u64, Perms::RW, object);
+    t.set_x(3, SRC_DATA + 2 * PAGE as u64);
+    t.syscall(ANON_CODE);
+    assert_eq!(t.pages_given().0, 2);
+}
+
+/// Two loads in one run from a page of an object over a source that no store has made the
+/// object's own, as a process reads a file it maps shared: the object reads the source page at
+/// each load and keeps nothing (its counts stay those of a page not held), so the run wants the
+/// page once and is given it until the run is done; the next run asks again. (A source that
+/// handed a page out once made this run want the page again at its second load.)
+fn loads_from_a_shared_page_a_source_holds(tier: Tier) {
+    let mut t = ready(tier, &[LDR_X7_X3, 0xf940_0468, SVC]); // ldr x8, [x3, #8]
+    let object = t.object_over(&0x0102_0304_0506_0708_1112_1314_1516_1718u128.to_le_bytes());
+    t.map_shared_page(SRC_CODE, Perms::R, object, 0);
+    t.set_x(3, SRC_CODE);
+    t.syscall(ANON_CODE);
+    assert_eq!(t.pages_given().0, 1, "wanted once in the run");
+    t.syscall(ANON_CODE);
 }

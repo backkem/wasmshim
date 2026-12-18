@@ -249,14 +249,27 @@ impl Engine {
                 let bytes = input
                     .get(..input_len)
                     .and_then(|b| <[u8; PAGE_SIZE as usize]>::try_from(b).ok());
-                let taken = self
+                let source = self
                     .sources
                     .get(at(0) as usize)
                     .and_then(Option::as_ref)
-                    .and_then(alloc::rc::Weak::upgrade)
+                    .and_then(alloc::rc::Weak::upgrade);
+                let taken = source
+                    .as_ref()
                     .is_some_and(|s| s.put(at(1), key, at(2) == 2, bytes));
+                if let Some(s) = source {
+                    self.links.holding.borrow_mut().push(Rc::downgrade(&s));
+                }
                 self.values.push(u64::from(taken));
                 self.input = input;
+            }
+            service::SOURCE_SETTLE => {
+                for s in self.links.holding.take() {
+                    if let Some(s) = s.upgrade() {
+                        s.given.borrow_mut().clear();
+                        s.failed.borrow_mut().clear();
+                    }
+                }
             }
             service::LIST => self.list(at(0), at(1), at(2)),
             service::CENSUS => {
@@ -841,6 +854,8 @@ struct SourceLinks {
     wanted: Cell<Option<(u64, u64)>>,
     /// Sources dropped since they were last reported.
     freed: RefCell<Vec<u64>>,
+    /// Sources holding pages or failures given since the last settle.
+    holding: RefCell<Vec<alloc::rc::Weak<LinkSource>>>,
     /// Pages given with a key ([`PageSource::key`]) that some address space holds: a page
     /// wanted again under its key is this one, as the client's sources share it.
     clean:
@@ -848,15 +863,16 @@ struct SourceLinks {
 }
 
 /// A page source whose pages the client holds ([`service::MAP_SOURCE`]): a page it has given
-/// ([`service::SOURCE_PUT`]) is handed out once (whoever asked keeps it); one it has not is
+/// ([`service::SOURCE_PUT`]) is handed out until the call that wanted it is settled
+/// ([`service::SOURCE_SETTLE`]; whoever took it keeps it); one it has not is
 /// asked for ([`abi::WANTED`]) and fails, which faults the access that wanted it: the client gives
 /// it and makes the call again.
 struct LinkSource {
     id: Cell<u64>,
     /// Pages from here on read as zeros.
     limit: u64,
-    given: RefCell<alloc::collections::BTreeMap<u64, PageRef>>,
-    /// Pages the client's source failed to give: the next access to each fails.
+    given: RefCell<alloc::collections::BTreeMap<u64, Given>>,
+    /// Pages the client's source failed to give, until the call is settled.
     failed: RefCell<alloc::collections::BTreeSet<u64>>,
     links: Rc<SourceLinks>,
 }
@@ -877,7 +893,7 @@ impl LinkSource {
             let held = key.and_then(|k| clean.get(&k)?.upgrade());
             let found = held.is_some();
             if let Some(p) = held {
-                self.given.borrow_mut().insert(index, p);
+                self.given.borrow_mut().insert(index, Given::new(p));
             }
             return found;
         }
@@ -892,8 +908,37 @@ impl LinkSource {
                 clean.retain(|_, w| w.strong_count() > 0);
             }
         }
-        self.given.borrow_mut().insert(index, p);
+        self.given.borrow_mut().insert(index, Given::new(p));
         true
+    }
+}
+
+/// A page the client gave, until the call is settled. The engine holds no reference to it
+/// once it is handed out, so whoever takes it counts it as theirs alone ([`wasmshim_cpu::private_pages`]
+/// counts a page filled with no other holder); it hands out the same page again while one
+/// is held, else the same bytes in a new one.
+struct Given {
+    fresh: Option<PageRef>,
+    held: alloc::rc::Weak<[u8; PAGE_SIZE as usize]>,
+    bytes: alloc::boxed::Box<[u8; PAGE_SIZE as usize]>,
+}
+
+impl Given {
+    fn new(page: PageRef) -> Self {
+        Self {
+            held: Rc::downgrade(&page),
+            bytes: alloc::boxed::Box::new(*page),
+            fresh: Some(page),
+        }
+    }
+
+    fn take(&mut self) -> PageRef {
+        if let Some(p) = self.fresh.take().or_else(|| self.held.upgrade()) {
+            return p;
+        }
+        let p: PageRef = Rc::new(*self.bytes);
+        self.held = Rc::downgrade(&p);
+        p
     }
 }
 
@@ -902,12 +947,12 @@ impl PageSource for LinkSource {
         if index >= self.limit {
             return Ok(Rc::new([0; PAGE_SIZE as usize]));
         }
-        if let Some(p) = self.given.borrow_mut().remove(&index) {
-            return Ok(p);
+        // Given pages and failures hold until the client settles the call that wanted them
+        // ([`service::SOURCE_SETTLE`]): a call made again may read a page more than once.
+        if let Some(g) = self.given.borrow_mut().get_mut(&index) {
+            return Ok(g.take());
         }
-        // A failure is the client's answer to the access that wanted the page; the next one asks
-        // again, as a source in the client is asked again.
-        if !self.failed.borrow_mut().remove(&index) {
+        if !self.failed.borrow().contains(&index) {
             self.links.wanted.set(Some((self.id.get(), index)));
         }
         Err(PageSourceError)

@@ -429,6 +429,29 @@ impl Pair {
         self.objects.len() - 1
     }
 
+    /// Maps page `first` of memory object `object` at `addr` on both sides.
+    pub fn map_shared_page(&mut self, addr: u64, perms: Perms, object: usize, first: u64) {
+        let (mine, theirs) = self.objects[object].clone();
+        self.imem
+            .map_shared(addr, PAGE_SIZE, perms, mine, first)
+            .unwrap();
+        self.emem
+            .map_shared(addr, PAGE_SIZE, perms, theirs, first)
+            .unwrap();
+    }
+
+    /// A memory object whose first page a page source holds (`bytes`, zeros after; a file's
+    /// page cache), on both sides; returns its number.
+    pub fn object_over(&mut self, bytes: &[u8]) -> usize {
+        let mut page = [0u8; PAGE];
+        page[..bytes.len()].copy_from_slice(bytes);
+        let mine = Rc::new(SharedPages::new(Some(Rc::new(OnePage(Some(page))))));
+        let source: Rc<dyn wasmshim_cpu::PageSource> = Rc::new(OnePage(Some(page)));
+        let theirs = Rc::new(self.remote.new_shared(Some((source, 1))).unwrap());
+        self.objects.push((mine, theirs));
+        self.objects.len() - 1
+    }
+
     pub fn map_shared(&mut self, addr: u64, perms: Perms, object: usize) {
         let (mine, theirs) = self.objects[object].clone();
         self.imem

@@ -338,7 +338,14 @@ A mapping of a file is filled as in the node: the engine maps a source of its ow
 one of its pages, stops the call short (`abi::WANTED`, a run `run_kind::WANTED` with what it
 retired so far); the client reads the page from its source, gives it (`service::SOURCE_PUT`) and
 makes the call again, a run with the rest of its budget, so the guest sees one run: the same
-instructions retired at the same virtual time, an exclusive monitor kept. A page of a file
+instructions retired at the same virtual time, an exclusive monitor kept. The engine keeps what
+it was given (a page, or the source's failure to give one) until the outermost call that wanted
+it is done and the client says so (`service::SOURCE_SETTLE`): a call made again may read a page
+more than once (a memory object over a file reads its page, then writes it, when the file is
+truncated inside a page; every load from a page of a shared mapping the object does not hold
+reads the source), and a source may itself read an engine object to give its page. A page
+wanted again right after it was given would be a call that makes no progress: the node stops
+with a message naming the page, the source and the call, rather than spin. A page of a file
 that does not change is named by where its bytes are (`PageSource::key`) and given by its name
 first: the engine keeps one copy of it while an address space holds it, as the node shares a
 library's pages between processes. Address spaces list their pages in the engine
