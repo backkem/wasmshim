@@ -175,6 +175,30 @@ fn a_walk_of_sys_devices_reaches_every_input_uevent() {
     });
 }
 
+/// `/proc/bus/input/devices` describes each device as input tools read it.
+#[test]
+fn proc_lists_the_input_devices() {
+    machine(|_| {}).run(|g| {
+        let text = read_file(g, "/proc/bus/input/devices");
+        let devices: Vec<&str> = text.split("\n\n").filter(|d| !d.is_empty()).collect();
+        assert_eq!(devices.len(), 2, "{text:?}");
+        let touch: Vec<&str> = devices[0].lines().collect();
+        assert_eq!(touch[1], "N: Name=\"test touch\"");
+        assert_eq!(touch[3], "S: Sysfs=/devices/virtual/input/input0");
+        assert_eq!(touch[5], "H: Handlers=event0 ");
+        assert_eq!(touch[6], "B: PROP=2");
+        assert!(touch.iter().any(|l| l.starts_with("B: ABS=")), "{touch:?}");
+        let keys: Vec<&str> = devices[1].lines().collect();
+        assert_eq!(keys[1], "N: Name=\"test keys\"");
+        assert!(keys.iter().any(|l| l.starts_with("B: KEY=")), "{keys:?}");
+        assert!(!keys.iter().any(|l| l.starts_with("B: ABS=")), "{keys:?}");
+        assert_eq!(
+            read_file(g, "/proc/bus/input/handlers"),
+            "N: Number=0 Name=evdev Minor=64\n"
+        );
+    });
+}
+
 /// A reader's queries: the version, the name, the identity, the properties and an axis.
 #[test]
 fn a_reader_asks_what_the_device_is() {

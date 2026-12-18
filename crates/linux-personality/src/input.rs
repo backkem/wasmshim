@@ -581,11 +581,57 @@ impl Kernel {
         }
     }
 
+    /// `/proc/bus/input/devices`: each device as input tools read it (the input core's format, gk:
+    /// its identity, name, physical path, sysfs path, unique id, handlers, and the bitmaps of the
+    /// properties and of each event type it has), a blank line after each.
+    pub(crate) fn proc_input_devices(&self) -> String {
+        let mut s = String::new();
+        for (n, d) in self.input.iter().enumerate() {
+            let caps = d.dev.capabilities();
+            let id = caps.id;
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            s += &format!(
+                "I: Bus={:04x} Vendor={:04x} Product={:04x} Version={:04x}\nN: Name=\"{}\"\nP: Phys={}\nS: Sysfs={}\nU: Uniq={}\nH: Handlers=event{n} \nB: PROP={}\nB: EV={}\n",
+                id.bustype,
+                id.vendor,
+                id.product,
+                id.version,
+                text(&caps.name),
+                text(&caps.phys),
+                input_path(n as u32),
+                text(&caps.uniq),
+                caps.props_text(),
+                caps.bitmap_text(uapi::EV_SYN),
+            );
+            for (name, ty) in PROC_BITMAPS {
+                let bits = caps.bitmap_text(ty);
+                if bits != "0" {
+                    s += &format!("B: {name}={bits}\n");
+                }
+            }
+            s.push('\n');
+        }
+        s
+    }
+
     /// The event handlers' devices, for the table of devices.
     pub(crate) fn input_devs(&self) -> Vec<Dev> {
         (0..self.input.len() as u32).map(event_dev).collect()
     }
 }
+
+/// The bitmaps `/proc/bus/input/devices` prints after `EV`, in its order (gk), each when the
+/// device has events of its type.
+const PROC_BITMAPS: [(&str, u16); 8] = [
+    ("KEY", uapi::EV_KEY),
+    ("REL", uapi::EV_REL),
+    ("ABS", uapi::EV_ABS),
+    ("MSC", uapi::EV_MSC),
+    ("LED", uapi::EV_LED),
+    ("SND", uapi::EV_SND),
+    ("FF", uapi::EV_FF),
+    ("SW", uapi::EV_SW),
+];
 
 /// The files of a device's `capabilities` directory and the type each one's bitmap is of.
 const CAPABILITY_FILES: [(&str, u16); 9] = [

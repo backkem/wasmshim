@@ -1114,6 +1114,9 @@ impl Kernel {
                 entries.push((b"sys".to_vec(), dtype::DT_DIR));
                 entries.push((b"net".to_vec(), dtype::DT_DIR));
                 entries.push((b"pressure".to_vec(), dtype::DT_DIR));
+                if cfg!(feature = "evdev") {
+                    entries.push((b"bus".to_vec(), dtype::DT_DIR));
+                }
                 for pid in self.procs.keys() {
                     entries.push((pid.to_string().into_bytes(), dtype::DT_DIR));
                 }
@@ -1145,6 +1148,16 @@ impl Kernel {
                 (now_ns / 10_000_000) % 100
             )),
             ["cgroups"] => file(cgroups_text(self.cgroups.h.group_count())),
+            // The input core's files (feature `evdev`): its devices; `handlers` names the one
+            // handler there is, evdev (gk).
+            #[cfg(feature = "evdev")]
+            ["bus"] => Ok(dir(&["input"])),
+            #[cfg(feature = "evdev")]
+            ["bus", "input"] => Ok(dir(&["devices", "handlers"])),
+            #[cfg(feature = "evdev")]
+            ["bus", "input", "devices"] => file(self.proc_input_devices()),
+            #[cfg(feature = "evdev")]
+            ["bus", "input", "handlers"] => file("N: Number=0 Name=evdev Minor=64\n".to_owned()),
             ["pressure"] => Ok(dir(&PRESSURE)),
             ["pressure", "memory"] => file(self.memory_pressure_text(now_ns)),
             ["pressure", r] if PRESSURE.contains(r) => file(PRESSURE_TEXT.to_owned()),

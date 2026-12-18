@@ -250,7 +250,8 @@ reader that falls behind reads `SYN_DROPPED`. In `/sys` each is `/sys/devices/vi
 handler `event<n>` below it (`dev`, `uevent`, `device`), both linked from `/sys/class/input`;
 attaching one sends `add` for `input<n>`, then for `event<n>` (`SUBSYSTEM=input`,
 `DEVNAME=input/event<n>`), and `add` written to either `uevent` sends it again, as a device manager's
-coldplug asks.
+coldplug asks. `/proc/bus/input/devices` describes each device and `handlers` names evdev, in the
+input core's format (general knowledge, unchecked).
 
 Events reach a device two ways, both as frames at a virtual time. The schedule
 (`Kernel::input_at`, and `Kernel::input_after_open` for a time after the device's first open, which
