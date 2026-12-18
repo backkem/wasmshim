@@ -25,6 +25,7 @@ wasmshim-linux-drm = { workspace = true, optional = true }
 wasmshim-linux-ext4 = { workspace = true, optional = true }
 wasmshim-linux-erofs = { workspace = true, optional = true }
 wasmshim-linux-bpf = { workspace = true, optional = true }
+wasmshim-linux-ashmem = { workspace = true, optional = true }
 
 [features]
 # ext4 from a loop device, read-only (`mount -t ext4`), through `wasmshim-linux-ext4`. Off by
@@ -54,6 +55,10 @@ bpf = ["dep:wasmshim-linux-bpf"]
 # freed, with their settings. Nothing is ever logged to one (no rule is applied). Off by default;
 # with it off `NETLINK_NETFILTER` is `EPROTONOSUPPORT` and its code is compiled out.
 netfilter = []
+# The ashmem device (`/dev/ashmem`, `wasmshim-linux-ashmem`): anonymous shared memory regions
+# named, sized, pinned and unpinned, and mapped. Off by default; with it off there is no
+# `/dev/ashmem` and its code is compiled out.
+ashmem = ["dep:wasmshim-linux-ashmem"]
 
 [lints]
 workspace = true

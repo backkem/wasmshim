@@ -50,6 +50,8 @@ impl Ckpt for Device {
             Self::DmaHeap => (17, 0),
             Self::Loop(n) => (13, *n),
             Self::LoopControl => (14, 0),
+            #[cfg(feature = "ashmem")]
+            Self::Ashmem => (18, 0),
         };
         tag.save(w);
         n.save(w);
@@ -81,6 +83,8 @@ impl Ckpt for Device {
             17 => Self::DmaHeap,
             13 => Self::Loop(n),
             14 => Self::LoopControl,
+            #[cfg(feature = "ashmem")]
+            18 => Self::Ashmem,
             _ => return Err(CkptError::new("bad device")),
         })
     }

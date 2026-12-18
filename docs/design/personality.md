@@ -141,7 +141,7 @@ others, and for a socket, which only `bind` makes). A character device opens its
 whatever its name and wherever it is: the memory devices (1:3 `null`, 1:5 `zero`, 1:7 `full`, 1:8
 and 1:9 `random`, 1:11 `kmsg`), the terminals (5:0, 5:1 the console, 5:2 `ptmx`, 136:n a
 pseudoterminal's other side), attached framebuffers (29:n), HID devices (241:n) and the DRM display
-([below](#the-display-drm)), and `loop-control` (10:237). A block device opens likewise: loop
+([below](#the-display-drm)), and `loop-control` (10:237), and with the `ashmem` feature `ashmem` (10:58, [below](#ashmem)). A block device opens likewise: loop
 devices (7:n, [Loop devices](#loop-devices)). A number no driver has is made and not opened
 (`ENXIO`; `O_PATH` takes it), as in Linux with no driver loaded; so is binderfs's number, whatever
 the minor: its devices open through its own inodes only, as Linux registers no character device for
@@ -177,6 +177,25 @@ unmounted and closed. Not modelled: writing, the journal (an image that needs re
 and a later write to the loop's file showing in the mount. A checkpoint is refused while it is
 mounted (its loop device is in use). The errors are from general knowledge of Linux 6.12, not
 checked.
+
+### ashmem
+
+With the `ashmem` feature (off by default; `cargo xtask build --ashmem`), `/dev/ashmem` (`misc`,
+10:58, a fixed stand-in for the minor Linux allocates at boot) makes an anonymous shared memory
+region at each open ([`ashmem.rs`](../../crates/linux-personality/src/ashmem.rs), its rules in
+[`wasmshim-linux-ashmem`](../../crates/linux-ashmem/src/lib.rs), which says where its facts come
+from and which are unchecked). Its ioctls name and size the region, narrow the protections it may
+be mapped with, pin and unpin its pages and purge every region's unpinned pages
+(`ASHMEM_PURGE_ALL_CACHES`, for `CAP_SYS_ADMIN`). Its memory is made at the first `mmap`, after
+which its name and size are fixed; every shared mapping of it, in any process that holds a
+descriptor of it, maps that memory, shown in `/proc/<pid>/maps` as `/dev/ashmem/<name> (deleted)`;
+a private mapping is anonymous memory of its own. `read` and `lseek` reach its bytes once it is
+mapped; there is no `write` (`EINVAL`) and no `poll` (`epoll_ctl` is `EPERM`). Nothing is taken
+back under memory pressure: an unpinned page is lost only to a purge, and `ASHMEM_PIN` says
+`ASHMEM_WAS_PURGED` only after one. A descriptor's extended attributes are its node's, so under
+SELinux it carries the label the node has. A checkpoint keeps each region, its memory shared with
+its mappings. Not modelled: `ASHMEM_GET_FILE_ID` and the 32-bit ioctls (`ENOTTY`), and keeping
+`mprotect` from adding read or execute access the mask took away (write access is kept from it).
 
 ### EROFS
 

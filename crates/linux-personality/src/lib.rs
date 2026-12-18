@@ -19,6 +19,8 @@
 #![deny(unsafe_code)]
 
 mod arch;
+#[cfg(feature = "ashmem")]
+mod ashmem;
 #[cfg(feature = "binder")]
 mod binder;
 mod block;

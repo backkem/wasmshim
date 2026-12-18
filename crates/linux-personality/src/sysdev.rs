@@ -125,6 +125,8 @@ fn table(loops: impl Iterator<Item = u32>, display: bool) -> Vec<Dev> {
             devname: None,
         });
     let display = display.then(display_devs).into_iter().flatten();
+    #[cfg(feature = "ashmem")]
+    let fixed = fixed.chain([crate::ashmem::sys_dev()]);
     fixed.chain(loops.map(loop_dev)).chain(display).collect()
 }
 
@@ -643,6 +645,10 @@ mod tests {
         numbers.sort_unstable();
         numbers.dedup();
         assert_eq!(numbers.len(), t.len());
-        assert_eq!(t.len(), FIXED.len() + 8);
+        // The fixed devices, eight loop devices and, with its feature, `ashmem`.
+        assert_eq!(
+            t.len(),
+            FIXED.len() + 8 + usize::from(cfg!(feature = "ashmem"))
+        );
     }
 }

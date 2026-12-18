@@ -895,6 +895,22 @@ impl Saver<'_> {
                 16u8.save(w);
                 (*id, *ino).save(w);
             }
+            // A region: its state, its node, and its memory once mapped (the object its shared
+            // mappings name).
+            #[cfg(feature = "ashmem")]
+            FileKind::Ashmem(a) => {
+                24u8.save(w);
+                self.rc(w, a, |s, w| {
+                    let a = a.borrow();
+                    w.bytes(&a.region.to_bytes());
+                    a.ino.save(w);
+                    a.mem.is_some().save(w);
+                    if let Some(mem) = &a.mem {
+                        s.mem_object(w, mem)?;
+                    }
+                    Ok(())
+                })?;
+            }
             #[cfg(feature = "selinux")]
             FileKind::Selinux(s) => {
                 17u8.save(w);
@@ -1164,6 +1180,9 @@ struct Loader<'k> {
     /// The ids of the `NETLINK_NETFILTER` sockets loaded: the only owners a log group may have.
     #[cfg_attr(not(feature = "netfilter"), allow(dead_code))]
     netfilter_socks: Vec<u64>,
+    /// The ashmem regions loaded, for the kernel's list of them.
+    #[cfg(feature = "ashmem")]
+    ashmem: Vec<std::rc::Weak<RefCell<crate::ashmem::AshmemOpen>>>,
     /// How many object definitions enclose the one being read.
     depth: u32,
 }
@@ -1437,6 +1456,32 @@ impl Loader<'_> {
             16 => {
                 let (id, ino) = Ckpt::load(r)?;
                 FileKind::Binder { id, ino }
+            }
+            #[cfg(feature = "ashmem")]
+            24 => {
+                let a = self.rc(r, |s, r| {
+                    let region = wasmshim_linux_ashmem::Region::from_bytes(r.bytes()?)
+                        .map_err(|_| CkptError::new("an ashmem region"))?;
+                    let ino = Ckpt::load(r)?;
+                    let mem = if bool::load(r)? {
+                        Some(s.mem_object(r)?)
+                    } else {
+                        None
+                    };
+                    // Memory exactly when it was mapped, of its size.
+                    if region.is_mapped() != mem.is_some()
+                        || mem.as_ref().is_some_and(|m| m.size != Some(region.size()))
+                    {
+                        return Err(CkptError::new("an ashmem region's memory"));
+                    }
+                    Ok(Rc::new(RefCell::new(crate::ashmem::AshmemOpen {
+                        region,
+                        ino,
+                        mem,
+                    })))
+                })?;
+                self.ashmem.push(Rc::downgrade(&a));
+                FileKind::Ashmem(a)
             }
             #[cfg(feature = "selinux")]
             17 => {
@@ -2417,6 +2462,8 @@ impl Kernel {
             names: Vec::new(),
             bpf_files: Vec::new(),
             netfilter_socks: Vec::new(),
+            #[cfg(feature = "ashmem")]
+            ashmem: Vec::new(),
             depth: 0,
         };
         let n = u64::load(r)?;
@@ -2817,7 +2864,19 @@ impl Kernel {
         let inet = std::mem::take(&mut l.inet);
         let names = std::mem::take(&mut l.names);
         let fifos = std::mem::take(&mut l.fifos);
+        #[cfg(feature = "ashmem")]
+        let ashmem = std::mem::take(&mut l.ashmem);
         drop(l);
+        // Once each: a region shared by descriptions is loaded once and named again.
+        #[cfg(feature = "ashmem")]
+        {
+            k.ashmem.clear();
+            for a in ashmem {
+                if !k.ashmem.iter().any(|b| b.ptr_eq(&a)) {
+                    k.ashmem.push(a);
+                }
+            }
+        }
         {
             let mut sr = Reader::new(r.bytes()?);
             k.load_seccomp(&mut sr)?;
@@ -3395,6 +3454,8 @@ pub(crate) mod tests {
             names: Vec::new(),
             bpf_files: Vec::new(),
             netfilter_socks: Vec::new(),
+            #[cfg(feature = "ashmem")]
+            ashmem: Vec::new(),
             depth: 0,
         };
         let e = l.file(&mut Reader::new(&bytes)).expect_err("refused");
@@ -3438,6 +3499,8 @@ pub(crate) mod tests {
                 names: Vec::new(),
                 bpf_files: Vec::new(),
                 netfilter_socks: Vec::new(),
+                #[cfg(feature = "ashmem")]
+                ashmem: Vec::new(),
                 depth: 0,
             };
             // The body ends after the key, so even a good one fails, later.
@@ -4915,5 +4978,85 @@ pub(crate) mod tests {
         let e = restored(&saved(&mut k)).err().unwrap();
         assert!(e.to_string().contains("not of its size"), "{e}");
         drop(mapped);
+    }
+
+    /// An ashmem region: its state, its node and its memory, one object with the mapping of it,
+    /// and the kernel's list of regions a purge reaches.
+    #[cfg(feature = "ashmem")]
+    #[test]
+    fn an_ashmem_region_round_trips_with_its_mapping() {
+        let mut k = machine();
+        let pid = *k.procs.keys().next().unwrap();
+        let ino = k.vfs.ino_at(b"/dev/ashmem", true).unwrap();
+        let kind = k.ashmem_open(ino);
+        let FileKind::Ashmem(a) = &kind else {
+            unreachable!()
+        };
+        let a = a.clone();
+        let open = open_file(kind, 2, b"/dev/ashmem");
+        k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert_at(21, open, false)
+            .unwrap();
+        let mem = {
+            // Sized 3 pages and mapped, its middle page unpinned (as a process would through
+            // its ioctls, which the region's own tests cover).
+            let mut r = wasmshim_linux_ashmem::Region::from_bytes(&{
+                let mut b = vec![1u8, 1, b'x'];
+                b.extend_from_slice(&(3u64 * 4096).to_le_bytes());
+                b.extend_from_slice(&[7, 1]);
+                b.extend_from_slice(&1u32.to_le_bytes());
+                b.extend_from_slice(&1u64.to_le_bytes());
+                b.extend_from_slice(&2u64.to_le_bytes());
+                b.push(0);
+                b
+            })
+            .unwrap();
+            assert_eq!(r.map(4096, 3), Ok(false));
+            let mem = k.new_mem_object(None, Some(3 * 4096)).unwrap();
+            mem.pages.write(4096, b"unpinned").unwrap();
+            let mut o = a.borrow_mut();
+            (o.region, o.mem) = (r, Some(mem.clone()));
+            mem
+        };
+        k.procs[&pid]
+            .mm
+            .borrow_mut()
+            .map_shared(
+                0x90000,
+                0x90000 + 3 * 4096,
+                Perms::RW,
+                &mem,
+                0,
+                b"/dev/ashmem/x (deleted)".to_vec(),
+                true,
+            )
+            .unwrap();
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let file = r.procs[&pid].fds.borrow().get(21).unwrap();
+        let FileKind::Ashmem(b) = file.borrow().kind.clone() else {
+            panic!("not a region")
+        };
+        assert_eq!(b.borrow().region, a.borrow().region);
+        assert_eq!(b.borrow().ino, ino);
+        let obj = b.borrow().mem.clone().unwrap();
+        let mm = r.procs[&pid].mm.borrow();
+        let v = mm.vmas().find(|v| v.start == 0x90000).unwrap();
+        let VmaKind::Shared { obj: mapped, .. } = &v.kind else {
+            panic!("not shared")
+        };
+        assert!(
+            Rc::ptr_eq(mapped, &obj),
+            "the mapping is of the region's memory"
+        );
+        drop(mm);
+        // The restored kernel's purge reaches it: the unpinned page is zeroed.
+        assert_eq!(r.ashmem_purge_all(), Ok(1));
+        let mut buf = [1u8; 8];
+        obj.pages.read(4096, &mut buf).unwrap();
+        assert_eq!(buf, [0; 8]);
     }
 }

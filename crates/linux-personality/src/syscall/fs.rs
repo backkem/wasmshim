@@ -259,6 +259,8 @@ impl Kernel {
             FileKind::Stdio(s) => stdio_stat(s),
             #[cfg(feature = "binder")]
             FileKind::Binder { ino, .. } => self.vfs.stat(ino),
+            #[cfg(feature = "ashmem")]
+            FileKind::Ashmem(ref a) => self.vfs.stat(a.borrow().ino),
             #[cfg(feature = "drm")]
             FileKind::Drm { ino, .. } => self.vfs.stat(ino),
             // The dma-buf filesystem's inode of the buffer: its own number, the buffer's size.
@@ -460,6 +462,15 @@ impl Kernel {
             // No `read` in its file operations.
             #[cfg(feature = "binder")]
             FileKind::Binder { .. } => Err(Errno::EINVAL),
+            #[cfg(feature = "ashmem")]
+            FileKind::Ashmem(a) => {
+                let pos = at_offset.unwrap_or(f.offset);
+                let got = Kernel::ashmem_read(&a, pos, buf)?;
+                if at_offset.is_none() {
+                    f.offset = pos + got as u64;
+                }
+                Ok(got)
+            }
             #[cfg(feature = "drm")]
             FileKind::Drm { id, .. } => {
                 let nonblock = f.flags & open::O_NONBLOCK != 0;
@@ -600,6 +611,9 @@ impl Kernel {
                 Device::DrmCard | Device::DrmRender => return Err(Errno::EBADF),
                 #[cfg(feature = "drm")]
                 Device::DmaHeap => return Err(Errno::EINVAL),
+                // Opened by an `O_PATH` description only (each other open is a region).
+                #[cfg(feature = "ashmem")]
+                Device::Ashmem => return Err(Errno::EBADF),
             }),
             FileKind::Inode {
                 ino, device: None, ..
@@ -678,6 +692,9 @@ impl Kernel {
             | FileKind::MntNs { .. } => Err(Errno::EINVAL),
             #[cfg(feature = "binder")]
             FileKind::Binder { .. } => Err(Errno::EINVAL),
+            // No `write` in its file operations.
+            #[cfg(feature = "ashmem")]
+            FileKind::Ashmem(_) => Err(Errno::EINVAL),
             #[cfg(feature = "drm")]
             FileKind::Drm { .. } | FileKind::DmaBuf(_) | FileKind::SyncFile { .. } => {
                 Err(Errno::EINVAL)
@@ -1038,6 +1055,8 @@ impl Kernel {
             | FileKind::Tty { .. } => return Err(Errno::ESPIPE),
             #[cfg(feature = "binder")]
             FileKind::Binder { .. } => return Err(Errno::ESPIPE),
+            #[cfg(feature = "ashmem")]
+            FileKind::Ashmem(ref a) => Kernel::ashmem_seek_size(a)?,
             #[cfg(feature = "drm")]
             FileKind::Drm { .. } | FileKind::SyncFile { .. } => return Err(Errno::ESPIPE),
             #[cfg(feature = "bpf")]
@@ -1333,6 +1352,8 @@ impl Kernel {
             }
             #[cfg(feature = "binder")]
             Some(Device::BinderControl(_)) => None,
+            #[cfg(feature = "ashmem")]
+            Some(Device::Ashmem) if flags & open::O_PATH == 0 => Some(self.ashmem_open(ino)),
             #[cfg(feature = "drm")]
             Some(Device::DrmCard) if flags & open::O_PATH == 0 => Some(self.drm_open(false, ino)?),
             #[cfg(feature = "drm")]
@@ -1533,6 +1554,8 @@ impl Kernel {
                 FileKind::Userfaultfd(u) => return self.userfaultfd_ioctl(tid, &u, req, arg),
                 #[cfg(feature = "binder")]
                 FileKind::Binder { id, .. } => return self.binder_ioctl(tid, &file, id, req, arg),
+                #[cfg(feature = "ashmem")]
+                FileKind::Ashmem(a) => return self.ashmem_ioctl(tid, &a, req, arg),
                 #[cfg(feature = "binder")]
                 FileKind::Inode {
                     device: Some(Device::BinderControl(n)),
@@ -2771,6 +2794,8 @@ impl Kernel {
             FileKind::MntNs { ns } => self.release_ns(ns),
             #[cfg(feature = "binder")]
             FileKind::Binder { id, ino } => self.binder_release(id, ino),
+            #[cfg(feature = "ashmem")]
+            FileKind::Ashmem(a) => self.ashmem_release(&a),
             #[cfg(feature = "drm")]
             FileKind::Drm { id, ino } => self.drm_release(id, ino),
             #[cfg(feature = "bpf")]
@@ -2838,6 +2863,11 @@ impl Kernel {
                     let kind = match old {
                         #[cfg(feature = "binder")]
                         FileKind::Binder { ino, .. } => self.binder_reopen(tid, ino)?,
+                        #[cfg(feature = "ashmem")]
+                        FileKind::Ashmem(ref a) => {
+                            let ino = a.borrow().ino;
+                            self.ashmem_reopen(ino)?
+                        }
                         #[cfg(feature = "drm")]
                         FileKind::Drm { ino, .. } => self.drm_reopen(ino)?,
                         ref k => self.reopen_kind(k),

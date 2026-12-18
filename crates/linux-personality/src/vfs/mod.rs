@@ -114,6 +114,9 @@ pub enum Device {
     Loop(u32),
     /// `/dev/loop-control`.
     LoopControl,
+    /// `/dev/ashmem`: each open a new anonymous shared memory region.
+    #[cfg(feature = "ashmem")]
+    Ashmem,
 }
 
 /// A device number as `stat` gives it, Linux's 32-bit `dev_t` (the minor number's low 8 bits,
@@ -154,6 +157,8 @@ impl Device {
             Self::DrmRender => (crate::drm::MAJOR, crate::drm::RENDER_MINOR),
             #[cfg(feature = "drm")]
             Self::DmaHeap => (crate::drm::HEAP_MAJOR, 0),
+            #[cfg(feature = "ashmem")]
+            Self::Ashmem => crate::ashmem::DEV,
         }
     }
 }

@@ -82,21 +82,24 @@ impl Kernel {
         if Rc::ptr_eq(&file, &self.file(tid, epfd)?) {
             return Err(Errno::EINVAL);
         }
-        if matches!(
-            file.borrow().kind,
-            FileKind::Inode { .. } | FileKind::ProcDir { .. }
-        ) || matches!(
-            file.borrow().kind,
-            FileKind::Proc { watch: None, ctl, .. }
-                if !matches!(
-                    ctl,
-                    Some(
-                        crate::procfs::Ctl::Cgroup { .. }
-                            | crate::procfs::Ctl::Kmsg
-                            | crate::procfs::Ctl::Pressure { .. }
+        if file.borrow().kind.unpollable_device()
+            || matches!(
+                file.borrow().kind,
+                FileKind::Inode { .. } | FileKind::ProcDir { .. }
+            )
+            || matches!(
+                file.borrow().kind,
+                FileKind::Proc { watch: None, ctl, .. }
+                    if !matches!(
+                        ctl,
+                        Some(
+                            crate::procfs::Ctl::Cgroup { .. }
+                                | crate::procfs::Ctl::Kmsg
+                                | crate::procfs::Ctl::Pressure { .. }
+                        )
                     )
-                )
-        ) {
+            )
+        {
             // Regular files and directories cannot be polled by epoll; of /proc's files, a
             // process's mounts and mountinfo can, and so can a cgroup interface file (kernfs
             // has a `poll`), `/proc/kmsg` and a pressure file.

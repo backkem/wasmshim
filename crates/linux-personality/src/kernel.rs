@@ -420,6 +420,9 @@ pub struct Kernel {
     /// The console terminal, when the embedder attached one ([`Kernel::attach_console`]).
     pub(crate) console: Option<crate::objects::tty::TtyRef>,
     /// HID devices (`/dev/hidraw<n>`) the embedder attached.
+    /// The ashmem regions open, for a purge of them all.
+    #[cfg(feature = "ashmem")]
+    pub(crate) ashmem: Vec<std::rc::Weak<std::cell::RefCell<crate::ashmem::AshmemOpen>>>,
     pub(crate) hid: Vec<crate::devices::HidDevice>,
     /// Framebuffers (`/dev/fb<n>`) the embedder attached.
     pub(crate) fbs: Vec<crate::devices::Framebuffer>,
@@ -555,6 +558,8 @@ impl Kernel {
             fifo_resuming: None,
             ptys: BTreeMap::new(),
             console: None,
+            #[cfg(feature = "ashmem")]
+            ashmem: Vec::new(),
             hid: Vec::new(),
             fbs: Vec::new(),
             loops: crate::block::Loops::default(),

@@ -106,6 +106,12 @@ enum Backing {
         path: Vec<u8>,
         may_write: bool,
     },
+    /// An ashmem region, with its description's flags.
+    #[cfg(feature = "ashmem")]
+    Ashmem {
+        a: crate::ashmem::AshmemRef,
+        flags: u64,
+    },
     /// A bpf(2) ring buffer: its object, the path, and whether its description was opened for
     /// writing.
     #[cfg(feature = "bpf")]
@@ -257,6 +263,13 @@ impl Kernel {
                     fd_write: acc == open::O_RDWR,
                 });
             }
+            #[cfg(feature = "ashmem")]
+            FileKind::Ashmem(ref a) => {
+                return Ok(Backing::Ashmem {
+                    a: a.clone(),
+                    flags: f.flags,
+                });
+            }
             #[cfg(feature = "binder")]
             FileKind::Binder { id, .. } => {
                 self.binder_mmap_check(tid, &file, id, prot_)?;
@@ -373,6 +386,8 @@ impl Kernel {
                 }
                 Some(mem.clone())
             }
+            #[cfg(feature = "ashmem")]
+            Backing::Ashmem { a, flags } => self.ashmem_map(a, *flags, len, prot_, shared)?,
             Backing::Anon if shared => Some(self.new_mem_object(None, Some(len))?),
             Backing::File { ino, .. } if shared => Some(self.file_object(*ino)?),
             #[cfg(feature = "binder")]
@@ -444,6 +459,20 @@ impl Kernel {
                 )?;
             }
             (Backing::Anon, None) => mm.map(start, end, perms, VmaKind::Anon)?,
+            // Shared: the region's memory, writable later only if its mask allows writing and its
+            // description was opened to write. Private: anonymous memory named as the region is.
+            #[cfg(feature = "ashmem")]
+            (Backing::Ashmem { a, flags }, Some(obj)) => {
+                let a = a.borrow();
+                let may_write = a.region.prot_mask() & prot::PROT_WRITE != 0
+                    && flags & open::O_ACCMODE == open::O_RDWR;
+                mm.map_shared(start, end, perms, &obj, off, a.region.map_name(), may_write)?
+            }
+            #[cfg(feature = "ashmem")]
+            (Backing::Ashmem { a, .. }, None) => {
+                let path = a.borrow().region.map_name();
+                mm.map(start, end, perms, VmaKind::File { path, offset: off })?
+            }
             (Backing::Fb { path, .. }, Some(obj)) => {
                 mm.map_shared(start, end, perms, &obj, off, path, true)?
             }

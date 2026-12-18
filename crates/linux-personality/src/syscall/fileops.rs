@@ -124,6 +124,11 @@ impl Kernel {
             FileKind::Tty { ino, .. } if self.vfs.exists(ino) => {
                 XattrTarget::Inode { ino, ro: false }
             }
+            #[cfg(feature = "ashmem")]
+            FileKind::Ashmem(ref a) if self.vfs.exists(a.borrow().ino) => XattrTarget::Inode {
+                ino: a.borrow().ino,
+                ro: false,
+            },
             FileKind::Proc { .. } => XattrTarget::Generated {
                 path: f.path.clone(),
                 dir: false,

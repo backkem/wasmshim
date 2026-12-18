@@ -95,6 +95,9 @@ pub enum FileKind {
     /// through inode `ino`.
     #[cfg(feature = "drm")]
     Drm { id: u64, ino: Ino },
+    /// An open of `/dev/ashmem` (inode `ino` of the description): its region.
+    #[cfg(feature = "ashmem")]
+    Ashmem(crate::ashmem::AshmemRef),
     /// A dma-buf: a buffer's memory object (its `size` the buffer's).
     #[cfg(feature = "drm")]
     DmaBuf(crate::shm::MemRef),
@@ -115,6 +118,18 @@ pub enum FileKind {
         master: bool,
         ino: Ino,
     },
+}
+
+impl FileKind {
+    /// An open of a device with no `poll` of its own that is no inode here (`/dev/ashmem`):
+    /// `epoll` refuses it, as it does a device node.
+    pub(crate) fn unpollable_device(&self) -> bool {
+        #[cfg(feature = "ashmem")]
+        if matches!(self, Self::Ashmem(_)) {
+            return true;
+        }
+        false
+    }
 }
 
 /// An open file description (shared by `dup`ed descriptors and across `fork`).

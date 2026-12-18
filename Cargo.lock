@@ -1570,6 +1570,7 @@ dependencies = [
  "wasmshim-debuginfo",
  "wasmshim-kernel",
  "wasmshim-linux-abi",
+ "wasmshim-linux-ashmem",
  "wasmshim-linux-binder",
  "wasmshim-linux-bpf",
  "wasmshim-linux-capability",
@@ -1587,6 +1588,13 @@ dependencies = [
 [[package]]
 name = "wasmshim-linux-abi"
 version = "0.0.0"
+
+[[package]]
+name = "wasmshim-linux-ashmem"
+version = "0.0.0"
+dependencies = [
+ "wasmshim-linux-abi",
+]
 
 [[package]]
 name = "wasmshim-linux-binder"
