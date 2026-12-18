@@ -449,3 +449,80 @@ fn a_descriptors_link_is_answered_for_its_file() {
         });
     });
 }
+
+/// Every kind of inode another user makes is its file system user's, and in a set-group-ID
+/// directory the directory's group: a FIFO, a symbolic link and a bound socket made by user
+/// 1000, a device node made by root under group 2000 (inode(7), mkdir(2)).
+#[test]
+fn every_kind_of_new_inode_is_its_makers_and_its_directorys_group() {
+    run(|g| {
+        dir(g, "/shared", 0o2777, 0, 3000);
+        let mknod = |g: &mut Guest, path: &str, mode: u64, dev: u64| {
+            let p = g.cstr(path);
+            g.syscall(Sysno::mknodat, &[AT_FDCWD as u64, p, mode, dev])
+        };
+        in_child(g, move |g| {
+            assert_eq!(g.syscall(Sysno::setresgid, &[2000, 2000, 2000]), 0);
+            assert_eq!(mknod(g, "/shared/dev", 0o020_644, (1 << 8) | 3), 0);
+            let (_, st) = g.stat("/shared/dev");
+            assert_eq!((st.uid, st.gid), (0, 3000));
+        });
+        in_child(g, move |g| {
+            assert_eq!(g.syscall(Sysno::setresgid, &[1000, 1000, 1000]), 0);
+            assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+            assert_eq!(mknod(g, "/shared/fifo", 0o010_644, 0), 0);
+            assert_eq!(g.symlink("fifo", "/shared/link"), 0);
+            let sock = g.syscall(Sysno::socket, &[1, 1, 0]);
+            assert!(sock >= 0, "{sock}");
+            let mut addr = 1u16.to_le_bytes().to_vec();
+            addr.extend(b"/shared/sock\0");
+            let a = g.put(&addr);
+            assert_eq!(
+                g.syscall(Sysno::bind, &[sock as u64, a, addr.len() as u64]),
+                0
+            );
+            for path in ["/shared/fifo", "/shared/link", "/shared/sock"] {
+                let (r, st) = g.stat_at(AT_FDCWD as i32, path, AT_SYMLINK_NOFOLLOW);
+                assert_eq!((r, st.uid, st.gid), (0, 1000, 3000), "{path}");
+            }
+        });
+    });
+}
+
+/// `faccessat2(2)`'s other forms: a path relative to a directory's descriptor, the descriptor
+/// itself with `AT_EMPTY_PATH`, a mode of 0 (existence alone), and execute on a `noexec` mount.
+#[test]
+fn access_by_a_descriptor_a_relative_path_and_on_a_noexec_mount() {
+    run(|g| {
+        dir(g, "/acc", 0o755, 0, 0);
+        make(g, "/acc/f0644", 0o644, 0, 0);
+        make(g, "/acc/f0755", 0o755, 0, 0);
+        dir(g, "/acc/nx", 0o755, 0, 0);
+        assert_eq!(mount(g, "tmpfs", "/acc/nx", "tmpfs", 8), 0);
+        make(g, "/acc/nx/f0755", 0o755, 0, 0);
+        in_child(g, |g| {
+            assert_eq!(g.syscall(Sysno::setresgid, &[1000, 1000, 1000]), 0);
+            assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+            let d = g.open("/acc", 0o200_000);
+            assert!(d >= 0, "{d}");
+            let at = |g: &mut Guest, path: &str, mode: u64, flags: u64| {
+                let p = g.cstr(path);
+                g.syscall(Sysno::faccessat2, &[d as u64, p, mode, flags])
+            };
+            assert_eq!(at(g, "f0644", R, 0), OK);
+            assert_eq!(at(g, "f0644", W, 0), NO);
+            assert_eq!(at(g, "none", 0, 0), ENOENT);
+            assert_eq!(at(g, "f0644", 0, 0), OK);
+            let f = g.open("/acc/f0644", 0);
+            let empty = |g: &mut Guest, mode: u64| {
+                let p = g.cstr("");
+                g.syscall(Sysno::faccessat2, &[f as u64, p, mode, 0x1000])
+            };
+            assert_eq!(empty(g, R), OK);
+            assert_eq!(empty(g, W), NO);
+            assert_eq!(access(g, "/acc/f0755", X), OK);
+            assert_eq!(access(g, "/acc/nx/f0755", X), NO);
+            assert_eq!(access(g, "/acc/nx/f0755", R), OK);
+        });
+    });
+}
