@@ -114,3 +114,8 @@ jobs:
       # translated run runs translated code.
       - name: translated from a profile, with the interpreter's result
         run: cargo xtask profile --bench shell-loop sort --max-pages 16
+      # A machine saved by the node and restored in fresh runs (the interpreted node and a
+      # translated one, both built with `checkpoint`) goes on as the run that saved it, and
+      # another machine or image is refused.
+      - name: a saved machine goes on as the run that saved it
+        run: cargo xtask checkpoint
