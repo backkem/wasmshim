@@ -211,6 +211,8 @@ impl NodeExt for Plain {}
 struct WasiHost {
     ext: Rc<dyn NodeExt>,
     stdio: Option<Rc<dyn Stdio>>,
+    /// `--trace-fds`.
+    fdtrace: Option<crate::fdtrace::FdTrace>,
 }
 
 impl Host for WasiHost {
@@ -262,6 +264,9 @@ impl Host for WasiHost {
         stop: &wasmshim_kernel::debug::Stop,
         at: &mut dyn wasmshim_kernel::debug::StopTarget,
     ) -> wasmshim_kernel::debug::Resume {
+        if let Some(r) = self.fdtrace.as_mut().and_then(|t| t.stop(stop, at)) {
+            return r;
+        }
         self.ext.stop(stop, at)
     }
 }
@@ -619,6 +624,7 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     let mut host = WasiHost {
         ext: ext.clone(),
         stdio: stdio.clone(),
+        fdtrace: opts.trace_fds.as_deref().map(crate::fdtrace::FdTrace::new),
     };
     let (frontend, tier) = crate::frontend(opts.engine);
     // `--profile-out` on the two-tier engine: record the code pages it interprets.
@@ -644,6 +650,9 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         vfs,
     )));
     ext.attach(&kernel, &opts);
+    if opts.trace_fds.is_some() {
+        crate::fdtrace::FdTrace::arm(&mut kernel.borrow_mut());
+    }
     let spawn = Spawn {
         path: opts.argv[0].clone().into_bytes(),
         argv: opts.argv.iter().map(|a| a.clone().into_bytes()).collect(),

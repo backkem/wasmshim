@@ -9,6 +9,8 @@
 #[cfg(not(test))]
 mod component;
 pub mod dns;
+#[cfg(not(test))]
+mod fdtrace;
 #[cfg(all(not(test), feature = "jit"))]
 mod jit;
 #[cfg(all(not(test), feature = "net"))]
@@ -44,6 +46,9 @@ pub struct Options {
     pub image: String,
     /// Print retired instructions, virtual time and MIPS to stderr at exit.
     pub stats: bool,
+    /// `--trace-fds COMM`: the descriptor calls of the processes whose `comm` (or pid) is
+    /// `COMM`, one line each on stderr (`fdtrace.rs`).
+    pub trace_fds: Option<String>,
     /// `--stats-every MS` (measuring): also a `tick` line on stderr at most every `MS`
     /// milliseconds of the host's monotonic clock while the guest runs: the clock, the retired
     /// instructions and the engine's split so far. Idle stretches print nothing.
@@ -258,6 +263,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         },
         image: "rootfs".into(),
         stats: false,
+        trace_fds: None,
         stats_every: None,
         engine: EngineChoice::Auto,
         jit_threshold: None,
@@ -282,6 +288,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         match a.as_str() {
             "--trace" => o.config.trace = true,
             "--stats" => o.stats = true,
+            "--trace-fds" => o.trace_fds = Some(value("--trace-fds")?),
             "--stats-every" => {
                 o.stats_every = Some(
                     value("--stats-every")?
