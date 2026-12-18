@@ -117,6 +117,12 @@ fn a_store_to_the_data_page_keeps_the_code_translated() {
     store(&mut p, CODE_W, &generated(7));
     call(&mut p, 7);
     assert!(call(&mut p, 7) > 0);
+    // The same stores once first, so the copy routine is as translated as it gets under either
+    // trigger (the page trigger translates its page once it is hot) before anything is counted.
+    for n in 0..5u64 {
+        store(&mut p, DATA_W, &n.to_le_bytes());
+        call(&mut p, 7);
+    }
     let (tier, dropped) = (p.tier(), p.causes()[DROPPED]);
     for n in 0..5u64 {
         store(&mut p, DATA_W, &n.to_le_bytes());
