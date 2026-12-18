@@ -68,6 +68,11 @@ impl Kernel {
             .vfs
             .create_unlinked(perm, FileData::Pages { mem, len: 0 }, now);
         self.vfs.set_seals(ino, Some(seals));
+        #[cfg(feature = "selinux")]
+        {
+            let label = self.sel_memfd_label(tid);
+            self.sel_set_label(ino, label, now);
+        }
         let (uid, gid) = {
             let c = self.creds(tid);
             (c.fsuid, c.fsgid)

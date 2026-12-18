@@ -1369,6 +1369,26 @@ impl Kernel {
         self.sel_new_label_in(tid, dir_sid, name, Class::ChrFile)
     }
 
+    /// The label of a new memfd, made by `tid`: Linux makes a memfd on shmem's internal mount,
+    /// which the policy labels as it labels tmpfs, by transition (`fs_use_trans tmpfs`), so
+    /// the file takes the policy's transition from its maker's context to tmpfs's for class
+    /// `file`, tmpfs's own context when the policy names none. `None` before a policy, and
+    /// when the policy labels tmpfs otherwise. A process is refused a file passed to it whose
+    /// label its policy does not let it use, so a memfd without one cannot be handed on.
+    /// Not here (gk): Linux 6.18's policy capability `memfd_class`, under which a memfd is of
+    /// class `memfd_file`.
+    pub(crate) fn sel_memfd_label(&mut self, tid: Tid) -> Option<Vec<u8>> {
+        if !self.selinux.server.initialized() {
+            return None;
+        }
+        let Some(wasmshim_linux_selinux::FsUse::Trans(fs)) = self.selinux.server.fs_use(b"tmpfs")
+        else {
+            return None;
+        };
+        let maker = self.sel_task(self.pid_of(tid)).sid;
+        Some(self.sel_trans_label(maker, fs, Class::File))
+    }
+
     /// The label a file system labelled by transition (`fs_use_trans`, from context `fs`) gives
     /// an inode of `class` that has none of its own and was made by `creator`: the policy's
     /// transition from the creator's context to the file system's (the file system's own

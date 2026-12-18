@@ -131,6 +131,14 @@ Once a policy is loaded:
   file made before it, as made by the kernel's context (every process's until then), the roots
   of those file systems among them; a tmpfs or devpts mounted after it has its root labelled as
   made by its mounter. These labels change no time of the file and no watch hears of them.
+- A memfd is labelled as tmpfs labels a file, by the transition from its maker's context to
+  tmpfs's `fs_use_trans` context for class `file`: Linux makes a memfd on shmem's internal
+  mount, which the policy labels as tmpfs. A process is refused a file passed to it whose label
+  its policy does not let it use, so without a label a memfd could not be handed on. One made
+  before a policy is not labelled by it as its own file system's are at the load: it is the root
+  file system's here, and is labelled as that file system labels its files.
+  Linux 6.18's policy capability `memfd_class` (a memfd of class `memfd_file`) is not here
+  (general knowledge, not checked).
 - The files of `/proc`, `/sys` and selinuxfs, and those of a binderfs instance, have the label
   the policy's `genfscon` gives their path (`proc`, `sysfs`, `selinuxfs`, `binder`), or
   `unlabeled` when no line covers it; a process's `/proc/<pid>` has the process's context.

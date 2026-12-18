@@ -684,6 +684,37 @@ fn a_tmpfs_made_before_the_policy_is_labelled_when_it_loads() {
     });
 }
 
+/// A memfd is labelled as tmpfs labels a file (the test policy's `fs_use_trans` to `file_t`): by
+/// the transition from its maker's context, `sm_exec` from the kernel's, `file_t` itself from a
+/// domain with no rule; before a policy it has no label.
+#[test]
+fn a_memfd_is_labelled_as_tmpfs_labels_a_file() {
+    fn memfd_label(g: &mut Guest) -> Result<Vec<u8>, i64> {
+        let name = g.cstr("m");
+        let fd = g.syscall(Sysno::memfd_create, &[name, 0]);
+        assert!(fd >= 0, "{fd}");
+        let (attr, buf) = (g.cstr("security.selinux"), g.alloc(256));
+        let n = g.syscall(Sysno::fgetxattr, &[fd as u64, attr, buf, 256]);
+        g.close(fd);
+        if n < 0 {
+            Err(n)
+        } else {
+            Ok(g.bytes(buf, n as usize))
+        }
+    }
+    run(|g| {
+        assert_eq!(memfd_label(g), Err(ENODATA));
+        loaded(g);
+        assert_eq!(memfd_label(g), Ok(b"u:object_r:sm_exec:s0\0".to_vec()));
+        assert_eq!(
+            put(g, "/proc/self/attr/current", b"u:r:sm:s0"),
+            b"u:r:sm:s0".len() as i64
+        );
+        assert_eq!(memfd_label(g), Ok(b"u:object_r:file_t:s0\0".to_vec()));
+        g.exit(0);
+    });
+}
+
 /// `getsockopt(SO_PEERSEC)` of `fd` with a buffer of `cap` bytes: the label, or the error and
 /// the length `optlen` says.
 fn peersec(g: &mut Guest, fd: i64, cap: u32) -> Result<Vec<u8>, (i64, u32)> {
