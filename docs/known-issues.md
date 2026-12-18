@@ -18,6 +18,10 @@ hardware in the last bit. And `MIDR_EL1` (and `/proc/cpuinfo`'s `CPU part`) say 
 `AT_HWCAP` advertises LSE atomics and SHA-512, which that core lacks; only a program that
 compares the two can tell ([cpu.md](design/cpu.md)).
 
+The host of a remote engine (`wasmshim-wasmtime`, `wasmshim-run --engine link`) keeps every module
+it compiled and every instance it made until the engine is dropped: its memory grows with the
+code a run makes hot, and nothing gives it back during a run
+([engines-and-translation.md](design/engines-and-translation.md), "Limits").
 ## Linux semantics
 
 - **Most calls do not check file permissions.** `access(2)` answers by the permission bits,

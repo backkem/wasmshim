@@ -708,8 +708,11 @@ change across a version move needs the extents of its blocks; that is not built.
   threads are independent; engines on one thread share the run-time tier and the counters.
 - The run-time tier's memory is bounded by its caps: at most `max_records` records (about 165
   bytes each, measured, so about 11 MB at the default 65,536) and, with a host that honours
-  `release`, at most `max_funcs` live functions in the host's table and their compiled code.
-  A host that ignores `release` keeps every module it was given and its table only grows.
+  `release`, at most `max_funcs` live functions in the host's table. The host's own memory is
+  not bounded: `wasmshim-wasmtime` keeps every module it compiled, its bytes and its code, for a
+  later request of the same bytes, and every instance it made stays in its store until the
+  engine is dropped. A boot of 411 s of wall time compiled 1,394 modules of 10.1 MB of
+  Wasm, none dropped (measured). A host that ignores `release` also grows its table.
 - When code changes are not listed page by page (too many pages at once, or a shared object
   stored to from elsewhere), every page with regions is checked: a cost per address space of
   its translated pages, paid only then.
