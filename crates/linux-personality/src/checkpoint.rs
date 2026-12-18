@@ -18,7 +18,8 @@
 //!
 //! **Refused** (the checkpoint fails and changes nothing; [`Kernel::checkpoint_blockers`] lists
 //! every obstacle): pseudo-terminals and the console, SysV semaphores and message queues, POSIX
-//! message queues, provider sockets that are connecting, connected, closing, failed or have data
+//! message queues, loop devices in use, a disk held in memory, a thread with a descriptor table of
+//! its own, provider sockets that are connecting, connected, closing, failed or have data
 //! queued, local sockets with descriptors in flight, a shared mapping of a file outside the
 //! filesystem, more memory objects than a checkpoint holds, and sockets of a provider that cannot
 //! checkpoint them.

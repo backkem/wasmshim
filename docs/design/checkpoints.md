@@ -36,8 +36,9 @@ error.
 `Writer`/`Reader` (little-endian, length-prefixed, maps in key order) and the `Ckpt` trait.
 `Core::save` writes the scheduler configuration (which a restore must match: same ISA, quantum
 and `ps_per_insn`; a whole number of nanoseconds is written as it always was, another rate as
-`u64::MAX`, the picoseconds and the charge carried, so checkpoints of whole rates read as before), every task's register state, own retired count, blocker, timed deadline and
-personality state, the run queue, id counters, time accounting and pending diagnostics.
+`u64::MAX`, the picoseconds and the charge carried, so checkpoints of whole rates read as
+before), every task's register state, own retired count, blocker, timed deadline and personality
+state, the run queue, id counters, time accounting and pending diagnostics.
 `AddressSpace::save` writes the mapping list and stores only the pages a restore would not get
 back by replaying the mappings: the personality says what each mapping holds after a replay
 (`Baseline::Zero`, `Source` for a private file mapping, `Shared` for an object saved with the
@@ -153,6 +154,8 @@ sockets that are idle or listening with nothing queued, together with the provid
 - pseudo-terminals or an attached console;
 - SysV semaphores or message queues, POSIX message queues;
 - loop devices other than the eight of boot, or one bound, open or set read-only (`BLKROSET`);
+- a disk held in memory (`--disk`);
+- a thread with a descriptor table of its own (made without `CLONE_FILES`);
 - a provider socket that is connecting, connected, closing, failed or has data queued;
 - a local socket with descriptors in flight (`SCM_RIGHTS` not yet received);
 - a network provider that cannot checkpoint its sockets;
