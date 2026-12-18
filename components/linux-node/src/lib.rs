@@ -112,6 +112,10 @@ pub struct Options {
     /// (a WASI path, in a directory the host preopened; looked for every 100 ms of the node's
     /// clock). The instant is the embedder's: a run is replayed up to it, not past it.
     pub checkpoint_when: Option<String>,
+    /// `--checkpoint-on TEXT`: the same, at the end of the run slice in which the guest wrote `TEXT`
+    /// to its standard output (the first time it does): an instant of the guest's, so a run with
+    /// input at virtual times (`--type`) saves the same machine at any host speed.
+    pub checkpoint_on: Option<String>,
     /// `--checkpoint-out PATH`: the checkpoint is saved there (a WASI path, in a directory the
     /// host preopened), with what it was made for ([`checkpoint`]). Only a build with the
     /// `checkpoint` feature accepts it.
@@ -413,6 +417,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         display_out: None,
         checkpoint_at: None,
         checkpoint_when: None,
+        checkpoint_on: None,
         checkpoint_out: None,
         checkpoint_stop: false,
         restore: None,
@@ -533,6 +538,13 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 );
             }
             "--checkpoint-when" => o.checkpoint_when = Some(value("--checkpoint-when")?),
+            "--checkpoint-on" => {
+                let text = value("--checkpoint-on")?;
+                if text.is_empty() {
+                    return Err("--checkpoint-on: an empty text".into());
+                }
+                o.checkpoint_on = Some(text);
+            }
             "--checkpoint-out" | "--restore" => {
                 if !cfg!(feature = "checkpoint") {
                     return Err(format!(
@@ -633,11 +645,20 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     if o.checkpoint_when.is_some() && o.checkpoint_out.is_none() {
         return Err("--checkpoint-when needs --checkpoint-out".into());
     }
+    if o.checkpoint_on.is_some() && o.checkpoint_out.is_none() {
+        return Err("--checkpoint-on needs --checkpoint-out".into());
+    }
     if o.checkpoint_stop && o.checkpoint_out.is_none() {
         return Err("--checkpoint-stop needs --checkpoint-out".into());
     }
-    if o.checkpoint_out.is_some() && o.checkpoint_at.is_none() && o.checkpoint_when.is_none() {
-        return Err("--checkpoint-out needs --checkpoint-at or --checkpoint-when".into());
+    if o.checkpoint_out.is_some()
+        && o.checkpoint_at.is_none()
+        && o.checkpoint_when.is_none()
+        && o.checkpoint_on.is_none()
+    {
+        return Err(
+            "--checkpoint-out needs --checkpoint-at, --checkpoint-when or --checkpoint-on".into(),
+        );
     }
     if o.restore.is_some() && o.console.is_some() {
         return Err("--restore: a console terminal is not checkpointed yet".into());
@@ -1320,6 +1341,47 @@ pub fn parse_rate(s: &str) -> Result<u64, String> {
     }
 }
 
+/// Looks for a text in what the guest writes to its standard output, across writes
+/// (`--checkpoint-on`).
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct OutputWatch {
+    text: Vec<u8>,
+    /// The last bytes written, fewer than `text`'s: a text split between writes is still found.
+    tail: Vec<u8>,
+    seen: bool,
+}
+
+impl OutputWatch {
+    /// A watch for `text`, which is not empty.
+    pub(crate) fn new(text: &[u8]) -> Self {
+        Self {
+            text: text.to_vec(),
+            tail: Vec::new(),
+            seen: false,
+        }
+    }
+
+    /// The guest wrote `data`.
+    pub(crate) fn wrote(&mut self, data: &[u8]) {
+        if self.seen || self.text.is_empty() {
+            return;
+        }
+        let mut joined = std::mem::take(&mut self.tail);
+        joined.extend_from_slice(data);
+        if joined.windows(self.text.len()).any(|w| w == self.text) {
+            self.seen = true;
+            return;
+        }
+        let keep = joined.len().min(self.text.len() - 1);
+        self.tail = joined.split_off(joined.len() - keep);
+    }
+
+    /// Whether the text was written.
+    pub(crate) fn seen(&self) -> bool {
+        self.seen
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1815,6 +1877,7 @@ mod tests {
             (Some(1500), Some("sha256:ab"))
         );
         assert!(p(&["--checkpoint-when", "/c/now", "/init"]).is_err());
+        assert!(p(&["--checkpoint-on", "@@save", "/init"]).is_err());
         assert!(p(&["--checkpoint-stop", "/init"]).is_err());
         let save = p(&[
             "--checkpoint-out",
@@ -1830,6 +1893,16 @@ mod tests {
             assert_eq!(o.checkpoint_out.as_deref(), Some("/c/s"));
             assert_eq!(o.checkpoint_when.as_deref(), Some("/c/now"));
             assert!(o.checkpoint_stop);
+            let on = p(&[
+                "--checkpoint-out",
+                "/c/s",
+                "--checkpoint-on",
+                "@@save",
+                "/init",
+            ])
+            .unwrap();
+            assert_eq!(on.checkpoint_on.as_deref(), Some("@@save"));
+            assert!(p(&["--checkpoint-out", "/c/s", "--checkpoint-on", "", "/init"]).is_err());
             assert!(
                 p(&["--checkpoint-out", "/c/s", "/init"]).is_err(),
                 "no trigger"
@@ -1841,5 +1914,22 @@ mod tests {
             assert!(save.unwrap_err().contains("`checkpoint` feature"));
             assert!(restore.unwrap_err().contains("`checkpoint` feature"));
         }
+    }
+
+    #[test]
+    fn the_checkpoint_text_is_found_across_writes_and_once() {
+        let mut w = OutputWatch::new(b"@@begin 7\n");
+        for part in [&b"x@@beg"[..], b"in 7", b"\n"] {
+            assert!(!w.seen());
+            w.wrote(part);
+        }
+        assert!(w.seen());
+        let mut w = OutputWatch::new(b"@@begin 7\n");
+        w.wrote(b"@@begin 17\n@@begin 7");
+        assert!(!w.seen(), "a longer number is not the text");
+        for b in b"\n" {
+            w.wrote(&[*b]);
+        }
+        assert!(w.seen());
     }
 }

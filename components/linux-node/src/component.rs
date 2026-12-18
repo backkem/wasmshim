@@ -65,6 +65,20 @@ thread_local! {
     pub static SHIFT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     /// The bytes of randomness drawn from the host so far ([`draw_random`]).
     static RANDOM_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// `--checkpoint-on`: the guest's output watched for its text ([`crate::OutputWatch`]).
+    static OUTPUT_WATCH: std::cell::RefCell<Option<crate::OutputWatch>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the guest wrote `--checkpoint-on`'s text (once: the watch ends with it).
+fn output_seen() -> bool {
+    OUTPUT_WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        let seen = w.as_ref().is_some_and(crate::OutputWatch::seen);
+        if seen {
+            *w = None;
+        }
+        seen
+    })
 }
 
 fn shifted(t: u64, by: i64) -> u64 {
@@ -260,6 +274,11 @@ impl Host for WasiHost {
         draw_random(buf);
     }
     fn stdout(&mut self, data: &[u8]) {
+        OUTPUT_WATCH.with(|w| {
+            if let Some(w) = w.borrow_mut().as_mut() {
+                w.wrote(data);
+            }
+        });
         if let Some(io) = &self.stdio {
             return io.write(false, data);
         }
@@ -1164,6 +1183,12 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
     // `--checkpoint-when`: when the node next looks for the embedder's file.
     #[cfg(feature = "checkpoint")]
     let mut checkpoint_look = opts.checkpoint_when.as_ref().map(|_| device_now());
+    // `--checkpoint-on`: the text the guest's output is watched for.
+    if let Some(text) = &opts.checkpoint_on {
+        OUTPUT_WATCH.with(|w| {
+            *w.borrow_mut() = Some(crate::OutputWatch::new(text.as_bytes()));
+        });
+    }
     // What a saved checkpoint is bound to (`--checkpoint-out`).
     #[cfg(feature = "checkpoint")]
     let checkpoint_out = opts.checkpoint_out.as_deref().map(|p| (p, &machine));
@@ -1200,6 +1225,9 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         let now = device_now();
         #[cfg_attr(not(feature = "checkpoint"), allow(unused_mut))]
         let mut due = checkpoint_due.is_some_and(|due| now >= due);
+        if output_seen() {
+            due = true;
+        }
         #[cfg(feature = "checkpoint")]
         if let (Some(look), Some(path)) = (checkpoint_look, &opts.checkpoint_when)
             && now >= look
