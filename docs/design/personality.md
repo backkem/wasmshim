@@ -498,7 +498,16 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
   charged no more than `SO_RCVBUF`, each datagram its bytes and 2 KiB; past it the answer is
   dropped and the next receive, once the queue is read, is `ENOBUFS`, said once (netlink(7)).
 
-`SOCK_RAW` is `EPERM`; other families are `EAFNOSUPPORT`.
+A PF_KEY socket (`AF_KEY`, RFC 2367's key management for IPsec) is made as Linux makes one: for a
+caller with `CAP_NET_ADMIN` (`EPERM` else), of type `SOCK_RAW` (`ESOCKTNOSUPPORT` else) and
+protocol `PF_KEY_V2` (`EPROTONOSUPPORT` else). Nothing here keeps a security association or a
+policy, so it is a socket that opens and closes and does nothing else: no message arrives on it,
+and every other call on it, a read, a write and `getsockopt` among them, is `EOPNOTSUPP`, which
+Linux does not answer. A program that opens one and closes it at once, as one does to wait for
+the kernel's RCU grace period after it changes a BPF map, needs no more: a change is seen at
+once here.
+
+`SOCK_RAW` of `AF_INET` and `AF_INET6` is `EPERM`; other families are `EAFNOSUPPORT`.
 
 ## `/proc` and `/sys`
 

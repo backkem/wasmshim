@@ -18,6 +18,9 @@ use crate::kernel::{Kernel, Tid};
 /// The address family of local sockets.
 const AF_UNIX: u16 = 1;
 
+/// The address family of PF_KEY sockets (RFC 2367's key management for IPsec).
+pub(crate) const AF_KEY: u16 = 15;
+
 /// Per-socket receive capacity (Linux's default `SO_RCVBUF` for AF_UNIX).
 pub(crate) const UNIX_BUF: usize = 212_992;
 
@@ -191,6 +194,12 @@ pub(crate) struct UnixMsg {
 }
 
 impl UnixSocket {
+    /// Whether it is a PF_KEY socket, which does nothing but open and close
+    /// ([`Kernel::sys_socket`]): every other call on it is refused (`EOPNOTSUPP`).
+    pub(crate) fn is_key(&self) -> bool {
+        self.family == AF_KEY
+    }
+
     pub(crate) fn new(id: u64, family: u16, ty: SockType) -> Self {
         Self {
             id,

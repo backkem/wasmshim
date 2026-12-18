@@ -358,6 +358,7 @@ impl Kernel {
         let f = file.borrow();
         let nb = f.flags & open::O_NONBLOCK != 0;
         match &f.kind {
+            FileKind::Unix(s) if s.borrow().is_key() => Err(Errno::EOPNOTSUPP),
             FileKind::Unix(s) => Ok((Sock::Local(s.clone()), nb)),
             FileKind::Inet(s) => Ok((Sock::Net(s.clone()), nb)),
             _ => Err(Errno::ENOTSOCK),
@@ -759,6 +760,9 @@ impl Kernel {
         if family == AF_NETLINK {
             return self.netlink_socket(tid, ty, proto);
         }
+        if family == crate::objects::unix::AF_KEY {
+            return self.key_socket(tid, ty, proto);
+        }
         if matches!(family, AF_INET | AF_INET6) && ty & SOCK_TYPE_MASK == SOCK_RAW {
             // Raw sockets are refused to every process, whatever its capabilities, as Linux
             // refuses one without CAP_NET_RAW: EPERM, so ping falls back to an ICMP datagram
@@ -797,6 +801,30 @@ impl Kernel {
         if self.bpf.attached() != 0 && family != AF_UNIX {
             return self.bpf_socket_made(tid, sock, ty);
         }
+        self.install_sock(tid, Rc::new(RefCell::new(sock)), ty)
+    }
+
+    /// A PF_KEY socket (`AF_KEY`, RFC 2367's key management for IPsec), as Linux makes one:
+    /// for a caller with `CAP_NET_ADMIN` (`EPERM` else), of type `SOCK_RAW` (`ESOCKTNOSUPPORT`
+    /// else) and protocol `PF_KEY_V2` (`EPROTONOSUPPORT` else; the checks' order from general
+    /// knowledge, not checked). Nothing here keeps a security association or a policy, so it is
+    /// a socket that opens and closes and does nothing else: no message arrives on it, and
+    /// every other call on it, a read and a write among them, is refused (`EOPNOTSUPP`). A
+    /// program that opens one and closes it at once, as one does to wait for the kernel's RCU
+    /// grace period after it changes a BPF map, needs no more: a change is seen at once here.
+    fn key_socket(&mut self, tid: Tid, ty: u64, proto: u64) -> SysResult {
+        const PF_KEY_V2: u64 = 2;
+        if !self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_NET_ADMIN) {
+            return Err(Errno::EPERM);
+        }
+        if ty & SOCK_TYPE_MASK != SOCK_RAW {
+            return Err(Errno::ESOCKTNOSUPPORT);
+        }
+        if proto != PF_KEY_V2 {
+            return Err(Errno::EPROTONOSUPPORT);
+        }
+        let id = self.new_object_id();
+        let sock = UnixSocket::new(id, crate::objects::unix::AF_KEY, SockType::Dgram);
         self.install_sock(tid, Rc::new(RefCell::new(sock)), ty)
     }
 

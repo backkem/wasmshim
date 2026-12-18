@@ -487,6 +487,9 @@ impl Kernel {
                 if at_offset.is_some() {
                     return Err(Errno::ESPIPE);
                 }
+                if s.borrow().is_key() {
+                    return Err(Errno::EOPNOTSUPP);
+                }
                 let nonblock = f.flags & open::O_NONBLOCK != 0;
                 drop(f);
                 self.unix_recv(&s, buf, false, nonblock).map(|(n, _, _)| n)
@@ -684,6 +687,9 @@ impl Kernel {
             FileKind::Unix(s) => {
                 if at_offset.is_some() {
                     return Err(Errno::ESPIPE);
+                }
+                if s.borrow().is_key() {
+                    return Err(Errno::EOPNOTSUPP);
                 }
                 let nonblock = f.flags & open::O_NONBLOCK != 0;
                 drop(f);
