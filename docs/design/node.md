@@ -421,6 +421,11 @@ before, at most one now, and none for a call that touches no memory (an init boo
 engine's is at most 4 GiB), and `--stats-every` every counter on each `link:` line, and its
 `interpreted:` line from the engine's own count by code page (`INTERPRETED_PAGES`, each address space by its handle).
 
+When it opens its engine the node asks which version of the services it speaks
+(`service::VERSION`, `abi::VERSION`) and refuses to run with one that is not its own, saying
+both. A service the engine does not know is answered `abi::UNKNOWN` and the service's number,
+never an empty reply, and the node stops naming it.
+
 A mapping of a file is filled as in the node: the engine maps a source of its own
 (`service::MAP_SOURCE`, a memory object's first pages likewise) and, when an access first wants
 one of its pages, stops the call short (`abi::WANTED`, a run `run_kind::WANTED` with what it

@@ -21,7 +21,9 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
+use alloc::format;
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::{Cell, RefCell};
@@ -93,6 +95,14 @@ pub mod abi {
     /// source and index: the client gives it ([`super::service::SOURCE_PUT`]) and makes the same
     /// call again (every service a page can be wanted in does the same again).
     pub const WANTED: u64 = u64::MAX - 1;
+
+    /// The first reply value of a call to a service the engine does not know, then the service
+    /// number: client and engine are of different versions ([`VERSION`]).
+    pub const UNKNOWN: u64 = u64::MAX - 2;
+
+    /// The version of the services, their arguments, replies and output as this crate states
+    /// them ([`super::service::VERSION`]); it moves whenever one of them changes.
+    pub const VERSION: u64 = 1;
 
     /// Maximum arguments and reply values per call.
     pub const MAX_WORDS: usize = 16;
@@ -304,6 +314,9 @@ pub mod service {
     /// read, which do not count until written (`SharedMemory::write_uncounted`); status 0: all
     /// written.
     pub const SHARED_WRITE_UNCOUNTED: u32 = 52;
+    /// `() -> [version]`: the engine's [`super::abi::VERSION`]. An engine that predates it
+    /// answers nothing.
+    pub const VERSION: u32 = 53;
 
     /// The pending register writes that ride along with `RUN`, `DUP_CPU` and `GET_CONTEXT`:
     /// `mask, x0, pc, sp, tp` (bits of `mask`: 1 = x0, 2 = pc, 4 = sp, 8 = tp).
@@ -859,6 +872,27 @@ impl<L: Link + 'static> Remote<L> {
         f(&self.exec(service, args, input).reply)
     }
 
+    /// Whether the engine speaks this client's version of the services ([`abi::VERSION`]): a
+    /// node checks once, when it opens its engine, and says what it found.
+    ///
+    /// # Errors
+    ///
+    /// The versions, in words, when they differ or the engine says none.
+    pub fn check_version(&self) -> Result<(), String> {
+        let found = self.call(service::VERSION, &[], &[], |r| r.values.clone());
+        match found[..] {
+            [v] if v == abi::VERSION => Ok(()),
+            [v] => Err(format!(
+                "the engine speaks version {v} of its services, this client version {}",
+                abi::VERSION
+            )),
+            _ => Err(format!(
+                "the engine predates versions of its services; this client speaks version {}",
+                abi::VERSION
+            )),
+        }
+    }
+
     /// Performs a call to its end: a page its source has not given ([`abi::WANTED`]) is given
     /// and the same call made again. The connection is returned borrowed, its reply the call's.
     fn exec(&self, svc: u32, args: &[u64], input: &[u8]) -> core::cell::RefMut<'_, Conn<L>> {
@@ -867,6 +901,14 @@ impl<L: Link + 'static> Remote<L> {
         loop {
             let mut c = self.conn.borrow_mut();
             c.call(svc, args, input);
+            if let [abi::UNKNOWN, s, ..] = c.reply.values[..]
+                && svc != service::VERSION
+            {
+                panic!(
+                    "the engine does not know service {s}: it is of another version than its \
+                     client (see `Remote::check_version`)"
+                );
+            }
             let [abi::WANTED, source, index, ..] = c.reply.values[..] else {
                 c.leave();
                 return c;

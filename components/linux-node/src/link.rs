@@ -61,6 +61,8 @@ pub fn remote() -> Result<Remote<WitLink>, String> {
         }
         link::open(MODULE).map_err(|e| format!("--engine link: the host cannot run the engine: {e}"))?;
         let r = Remote::new(WitLink);
+        r.check_version()
+            .map_err(|e| format!("--engine link: the node's engine module does not fit it: {e}"))?;
         *slot = Some(r.clone());
         Ok(r)
     })

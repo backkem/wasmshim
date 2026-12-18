@@ -722,7 +722,10 @@ impl Engine {
                 let _ = self.mem(at(1));
                 return self.dispatch();
             }
-            _ => {}
+            service::VERSION => self.values.push(abi::VERSION),
+            _ => self
+                .values
+                .extend_from_slice(&[abi::UNKNOWN, u64::from(svc)]),
         }
         // A call that wanted a page its source has not given: the client gives it and calls again.
         if let Some((source, index)) = self.links.wanted.take() {
