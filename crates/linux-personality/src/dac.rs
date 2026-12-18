@@ -78,12 +78,15 @@ impl Subject {
     /// The check by the bits and the list alone: the owner's bits for the owner, the list's
     /// answer for anyone else where there is one, else the group's bits for a member of the
     /// file's group and the others' for the rest. The class that matches decides, even if a
-    /// later one would grant more.
+    /// later one would grant more. A list is not read where the group bits (the list's mask) grant
+    /// nothing: the group's and the others' bits decide, as a reference machine (Linux 6.12)
+    /// answered for a named user and a named group under a mask of `---`.
     fn by_bits(&self, (mode, uid, gid): (u32, u32, u32), acl: Option<&[u8]>, want: u32) -> bool {
         if self.uid == uid {
             return want & !(mode >> 6) & 7 == 0;
         }
         if let Some(granted) = acl
+            .filter(|_| mode & 0o070 != 0)
             .and_then(|a| acl::permits(a, self.uid, self.in_group(gid), |g| self.in_group(g), want))
         {
             return granted;

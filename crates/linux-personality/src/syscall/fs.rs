@@ -2161,7 +2161,9 @@ impl Kernel {
         };
         let i = self.vfs.inode(at.ino);
         // access(2): a regular file on a noexec mount is not executable (EACCES); EROFS for
-        // write access to a file (not a device, FIFO or socket) on a read-only file system.
+        // write access to a file (not a device, FIFO or socket) on a read-only file system: before
+        // the permission bits where the file system is read-only, after them where only the mount
+        // is (a read-only bind mount), as a reference machine (Linux 6.12) answered.
         if amode & access::X_OK != 0
             && matches!(i.node, Node::File(_))
             && self
@@ -2171,19 +2173,20 @@ impl Kernel {
         {
             return Err(Errno::EACCES);
         }
-        if amode & access::W_OK != 0
-            && self.vfs.mounts.read_only(at.mnt)
-            && matches!(i.node, Node::File(_) | Node::Dir(_) | Node::Symlink(_))
-        {
+        let rofs = amode & access::W_OK != 0
+            && matches!(i.node, Node::File(_) | Node::Dir(_) | Node::Symlink(_));
+        if rofs && self.vfs.mounts.fs_read_only(at.mnt) {
             return Err(Errno::EROFS);
         }
         let want = amode as u32;
+        if want != 0 && !self.dac_permits(&self.dac_subject(tid, ids), at.ino, want) {
+            return Err(Errno::EACCES);
+        }
+        if rofs && self.vfs.mounts.read_only(at.mnt) {
+            return Err(Errno::EROFS);
+        }
         if want == 0 {
             return Ok(0);
-        }
-        let subject = self.dac_subject(tid, ids);
-        if !self.dac_permits(&subject, at.ino, want) {
-            return Err(Errno::EACCES);
         }
         #[cfg(feature = "selinux")]
         self.sel_access(tid, at.ino, want, host)?;

@@ -272,9 +272,7 @@ impl Kernel {
         if name.is_empty() {
             return Err(Errno::ENOENT);
         }
-        if name.len() > NAME_MAX {
-            return Err(Errno::ENAMETOOLONG);
-        }
+        let search = rules.search;
         let start = self.start_place(tid, dirfd, path)?;
         // Walked as a directory: a magic link last in it is followed, as one in the middle is.
         let mut dir_path = dir_path.to_vec();
@@ -287,6 +285,16 @@ impl Kernel {
             && !self.vfs.inode(l.ino).is_dir()
         {
             return Err(Errno::ENOTDIR);
+        }
+        // The directory is searched for the name before its length counts, as a reference machine
+        // (Linux 6.12) answered: `EACCES` first.
+        if name.len() > NAME_MAX {
+            if let (Place::Vfs(l), Some(ids)) = (&dir, search)
+                && !self.dac_permits(&self.dac_subject(tid, ids), l.ino, crate::dac::MAY_EXEC)
+            {
+                return Err(Errno::EACCES);
+            }
+            return Err(Errno::ENAMETOOLONG);
         }
         Ok((dir, name.to_vec()))
     }
@@ -375,9 +383,6 @@ impl Kernel {
             Ok(())
         };
         while let Some(name) = todo.pop_front() {
-            if name.len() > NAME_MAX {
-                return Err(Errno::ENAMETOOLONG);
-            }
             let is_last = todo.is_empty();
             if let Place::Vfs(l) = &cur
                 && !self.vfs.inode(l.ino).is_dir()
@@ -388,6 +393,10 @@ impl Kernel {
                 && !self.dac_permits(s, l.ino, crate::dac::MAY_EXEC)
             {
                 return Err(Errno::EACCES);
+            }
+            // After the search permission, as a reference machine (Linux 6.12) answered.
+            if name.len() > NAME_MAX {
+                return Err(Errno::ENAMETOOLONG);
             }
             match name.as_slice() {
                 b"." => continue,

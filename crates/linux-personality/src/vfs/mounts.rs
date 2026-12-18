@@ -666,6 +666,13 @@ impl Mounts {
         }
     }
 
+    /// Whether mount `mnt`'s file system itself is read-only (not only this mount of it).
+    pub fn fs_read_only(&self, mnt: MntId) -> bool {
+        self.mounts
+            .get(&mnt)
+            .is_some_and(|m| self.sbs.get(&m.sb).is_some_and(|s| s.ro))
+    }
+
     /// Adds a superblock; its id is the lowest free one.
     pub(crate) fn add_superblock(&mut self, sb: Superblock) -> SbId {
         if let Some(d) = anon_minor(sb.dev) {

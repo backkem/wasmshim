@@ -311,3 +311,120 @@ fn a_new_file_is_its_makers() {
         });
     });
 }
+
+fn mount(g: &mut Guest, source: &str, target: &str, ty: &str, flags: u64) -> i64 {
+    let (s, t, ty) = (g.cstr(source), g.cstr(target), g.cstr(ty));
+    g.syscall(Sysno::mount, &[s, t, ty, flags, 0])
+}
+
+const EROFS: i64 = -30;
+const ENAMETOOLONG: i64 = -36;
+
+/// A list whose mask grants nothing (the group bits 0) is not read: the others' bits decide,
+/// for a named user and a named group alike. Under a mask of `r--` the named user's empty entry
+/// decides.
+#[test]
+fn a_list_under_an_empty_mask_is_not_read() {
+    run(|g| {
+        dir(g, "/acc", 0o755, 0, 0);
+        make(g, "/acc/user", 0o644, 0, 0);
+        acl(
+            g,
+            "/acc/user",
+            &[
+                (1, 6, 0),
+                (2, 4, 1000),
+                (4, 4, 0),
+                (0x10, 0, 0),
+                (0x20, 4, 0),
+            ],
+        );
+        make(g, "/acc/group", 0o644, 0, 0);
+        acl(
+            g,
+            "/acc/group",
+            &[
+                (1, 6, 0),
+                (4, 4, 0),
+                (8, 4, 2000),
+                (0x10, 0, 0),
+                (0x20, 4, 0),
+            ],
+        );
+        make(g, "/acc/mask-r", 0o644, 0, 0);
+        acl(
+            g,
+            "/acc/mask-r",
+            &[
+                (1, 6, 0),
+                (2, 0, 1000),
+                (4, 4, 0),
+                (0x10, 4, 0),
+                (0x20, 4, 0),
+            ],
+        );
+        let (_, st) = g.stat("/acc/user");
+        assert_eq!(st.mode & 0o777, 0o604);
+        in_child(g, |g| {
+            let groups = g.put(&2000u32.to_le_bytes());
+            assert_eq!(g.syscall(Sysno::setgroups, &[1, groups]), 0);
+            assert_eq!(g.syscall(Sysno::setresgid, &[1000, 1000, 1000]), 0);
+            assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+            assert_eq!(access(g, "/acc/user", R), OK);
+            assert_eq!(access(g, "/acc/group", R), OK);
+            assert_eq!(access(g, "/acc/mask-r", R), NO);
+        });
+    });
+}
+
+/// Write access on a read-only file system is `EROFS` before the permission bits; on a
+/// read-only bind mount of a writable one, after them.
+#[test]
+fn a_read_only_file_system_is_said_before_the_bits_and_a_read_only_mount_after() {
+    run(|g| {
+        dir(g, "/acc", 0o755, 0, 0);
+        dir(g, "/acc/src", 0o755, 0, 0);
+        dir(g, "/acc/bind", 0o755, 0, 0);
+        dir(g, "/acc/ro", 0o755, 0, 0);
+        make(g, "/acc/src/f", 0o444, 0, 0);
+        assert_eq!(mount(g, "/acc/src", "/acc/bind", "", 4096), 0);
+        assert_eq!(mount(g, "", "/acc/bind", "", 32 | 4096 | 1), 0);
+        assert_eq!(mount(g, "tmpfs", "/acc/ro", "tmpfs", 0), 0);
+        make(g, "/acc/ro/f", 0o444, 0, 0);
+        make(g, "/acc/ro/g", 0o666, 0, 0);
+        assert_eq!(mount(g, "", "/acc/ro", "", 32 | 1), 0);
+        for p in ["/acc/bind/f", "/acc/ro/f", "/acc/ro/g"] {
+            assert_eq!(access(g, p, W), EROFS, "root: {p}");
+        }
+        in_child(g, |g| {
+            assert_eq!(g.syscall(Sysno::setresgid, &[1000, 1000, 1000]), 0);
+            assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+            assert_eq!(access(g, "/acc/bind/f", W), NO);
+            assert_eq!(access(g, "/acc/bind", W), NO);
+            assert_eq!(access(g, "/acc/ro/f", W), EROFS);
+            assert_eq!(access(g, "/acc/ro/g", W), EROFS);
+        });
+    });
+}
+
+/// A name too long under a directory the caller may not search: `EACCES`, the search first;
+/// under one it may, `ENAMETOOLONG`, and so for a directory made there (gk: `mkdir` was not asked
+/// of the reference machine).
+#[test]
+fn a_directory_is_searched_before_a_names_length_counts() {
+    run(|g| {
+        dir(g, "/acc", 0o755, 0, 0);
+        dir(g, "/acc/closed", 0o700, 0, 0);
+        in_child(g, |g| {
+            assert_eq!(g.syscall(Sysno::setresgid, &[1000, 1000, 1000]), 0);
+            assert_eq!(g.syscall(Sysno::setresuid, &[1000, 1000, 1000]), 0);
+            let long = "x".repeat(300);
+            assert_eq!(access(g, &format!("/acc/closed/{long}"), 0), NO);
+            assert_eq!(access(g, &format!("/acc/closed/{long}/y"), 0), NO);
+            assert_eq!(access(g, "/acc/closed/y", 0), NO);
+            assert_eq!(access(g, &format!("/acc/{long}"), 0), ENAMETOOLONG);
+            assert_eq!(access(g, &format!("/acc/{long}/y"), 0), ENAMETOOLONG);
+            assert_eq!(g.mkdir(&format!("/acc/{long}"), 0o755), ENAMETOOLONG);
+        });
+    });
+}
