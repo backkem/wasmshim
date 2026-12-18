@@ -246,15 +246,19 @@ await step('every example runs as wasmshim-run runs it, translated', async () =>
   return { translated };
 });
 
-// A program no example runs (so nothing of it was translated ahead of time from the page's
-// profile): the run-time tier must translate it in the page, through the page's `translate:jit`
-// host, with wasmshim-run's results; with the host declining (`?jit=off`) the results are the
-// same again. A host that silently never translates fails here (`modules=0`, `compiled=0`).
+// A program whose hot code is on pages no example runs (so none of it was translated ahead of
+// time from the page's profile): the run-time tier must translate it in the page, through the
+// page's `translate:jit` host, with wasmshim-run's results; with the host declining (`?jit=off`)
+// the results are the same again. A host that silently never translates fails here
+// (`modules=0`, `compiled=0`). Not md5sum: toybox's md5sum shares its pages with the
+// sha256sum example, and the profile translates every block its sweep finds on a page it saw.
 await step('a program the profile never saw runs translated at run time, exact', async () => {
   if (!haveNative) return { skipped: 'needs wasmshim-run (LINUX_RUN) and the node' };
   if (!translatedNode) return { skipped: 'the page ships the plain node (no WASMSHIM_NODE)' };
-  const command = '/bin/toybox md5sum /bin/toybox';
+  const command = '/bin/toybox cksum /bin/toybox';
   const on = await compareStats(command);
+  const hot = Number(/\[linux\] jit: hot=(\d+)/.exec(on.stderr)?.[1] ?? 0);
+  if (hot === 0) throw new Error(`${command}: no page went hot, so the page's profile covers it now; the step needs a program it does not`);
   const compiled = Number(/\[linux\] jit: .*compiled=(\d+)/.exec(on.stderr)?.[1] ?? 0);
   if (!on.jit || on.jit.modules === 0 || compiled === 0) throw new Error(`no run-time translation: host ${JSON.stringify(on.jit)}, engine compiled=${compiled}`);
   if (on.jit.invalid > 0) throw new Error(`the host found invalid modules: ${JSON.stringify(on.jit)}`);

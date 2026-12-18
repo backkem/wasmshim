@@ -93,8 +93,9 @@ shell scripts, `cat`, `sha256sum` and `sleep 10`, each compared with `wasmshim-r
 virtual time. It then runs every example button with the page at `?stats` (the node prints its
 `--stats` lines) and requires the same of those lines as `wasmshim-run --stats` gives, except
 the `engine:` and `jit:` lines (the page serves the run-time tier, `wasmshim-run` declines it),
-and, with `WASMSHIM_NODE` set, that every example ran translated code. It runs a program no
-example runs (`md5sum`) and requires that the tier translated it in the page (the host's
+and, with `WASMSHIM_NODE` set, that every example ran translated code. It runs a program whose hot
+code is on pages no example runs (`cksum`; the step fails saying so if the profile covers it) and
+requires that the tier translated it in the page (the host's
 `modules` and the engine's `compiled` above 0) with `wasmshim-run`'s results, and the same
 results again with the host declining (`?jit=off`). Before all that, `test/jit-host.mjs`
 checks the host alone. It checks that `sleep 10` takes ten
