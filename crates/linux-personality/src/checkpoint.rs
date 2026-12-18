@@ -78,9 +78,11 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// A local socket's peer's credentials replace the process that made it. 22: after bpf(2)'s
 /// objects the memory of each ring buffer mapped. 23: after each process's `oom_score_adj` floor
 /// whether it is dumpable. 24: after bpf(2)'s ring buffers' memory the group each socket's
-/// programs run for (bpf(2)'s objects carry the programs attached to groups). One version for
+/// programs run for (bpf(2)'s objects carry the programs attached to groups). 25: after the
+/// settings the memory stall so far, and a pressure file's setting says whether it is
+/// `memory`'s and the trigger written to it. One version for
 /// every build.
-pub const SNAPSHOT_VERSION: u64 = 24;
+pub const SNAPSHOT_VERSION: u64 = 25;
 
 /// The body holds the binder driver's section (a build with the feature `binder` writes it).
 const BODY_BINDER: u64 = 1;
@@ -1243,6 +1245,15 @@ impl Loader<'_> {
             // A process's mounts or mountinfo watches the table again, from its count now.
             {
                 let mut f = file.borrow_mut();
+                // A pressure file reports its trigger's next event as a fresh one would.
+                if let FileKind::Proc {
+                    ctl: Some(crate::procfs::Ctl::Pressure { .. }),
+                    watch,
+                    ..
+                } = &mut f.kind
+                {
+                    *watch = Some(Rc::new(std::cell::Cell::new(0)));
+                }
                 let watches = crate::procfs::Ctl::watches_mounts(&f.path);
                 if let FileKind::Proc { mnt, watch, .. } = &mut f.kind
                     && watches
@@ -1864,6 +1875,7 @@ impl Kernel {
         held.save(&mut w);
         self.boot_id.save(&mut w);
         self.sysctl.save(&mut w);
+        self.psi.save(&mut w);
         // The uevents' sequence number, and the loop devices' queue settings (the devices are
         // the eight of boot: `loops.at_rest`).
         self.uevent_seqnum.save(&mut w);
@@ -2353,6 +2365,7 @@ impl Kernel {
         }
         k.boot_id = Ckpt::load(r)?;
         k.sysctl = crate::procfs::Sysctl::load(r)?;
+        k.psi = crate::meminfo::Psi::load(r)?;
         k.uevent_seqnum = Ckpt::load(r)?;
         let requests: Vec<u32> = Ckpt::load(r)?;
         if requests.len() != k.loops.0.len()

@@ -136,6 +136,32 @@ pub fn page_table_leaves() -> (u64, usize) {
     )
 }
 
+/// Pages with bytes that address spaces hold, each counted once however many hold it (memory
+/// accounting): a page shared copy-on-write after a `fork`, or a file's clean page read by
+/// several mappings, is one page. Pages of memory objects are not among them
+/// ([`crate::shared_pages`]).
+static LIVE_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// How many pages with bytes the address spaces of the node hold, each counted once.
+pub fn private_pages() -> u64 {
+    LIVE_PAGES.load(Ordering::Relaxed)
+}
+
+/// A slot gives up `page`: the last holder's page is gone from the count.
+fn page_gone(page: PageData) {
+    if Rc::strong_count(&page) == 1 {
+        LIVE_PAGES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// `page`, made this holder's own to write: a page others hold is copied (a page more).
+fn page_own(page: &mut PageData) -> &mut [u8; PAGE_SIZE as usize] {
+    if Rc::strong_count(page) > 1 {
+        LIVE_PAGES.fetch_add(1, Ordering::Relaxed);
+    }
+    Rc::make_mut(page)
+}
+
 /// One leaf of a page table: the slots of 4,096 pages.
 struct Leaf(Box<[Slot]>);
 
@@ -155,6 +181,11 @@ impl Clone for Leaf {
 
 impl Drop for Leaf {
     fn drop(&mut self) {
+        for slot in self.0.iter_mut() {
+            if let Some(page) = slot.data.take() {
+                page_gone(page);
+            }
+        }
         LIVE_LEAVES.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -473,7 +504,8 @@ impl PagedMemory {
         let mut code = false;
         let mut dropped = 0;
         self.for_each_own_slot(pages, |slot| {
-            if slot.data.take().is_some() {
+            if let Some(page) = slot.data.take() {
+                page_gone(page);
                 dropped += 1;
             }
             if slot.perms.is_some_and(Perms::exec) {
@@ -547,6 +579,9 @@ impl PagedMemory {
         });
         if fresh {
             self.resident.set(self.resident.get() + 1);
+            if Rc::strong_count(data) == 1 {
+                LIVE_PAGES.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(data)
     }
@@ -820,7 +855,7 @@ impl PagedMemory {
         };
         match (slot.perms, slot.data.get_mut()) {
             (Some(p), Some(page)) if p.write() && !p.exec() => {
-                Rc::make_mut(page)[offset..offset + n].copy_from_slice(bytes);
+                page_own(page)[offset..offset + n].copy_from_slice(bytes);
                 true
             }
             _ => false,
@@ -872,7 +907,8 @@ impl PagedMemory {
         let mut dropped = 0;
         for vpn in pages.clone() {
             let slot = self.slot_create(vpn);
-            if slot.data.take().is_some() {
+            if let Some(page) = slot.data.take() {
+                page_gone(page);
                 dropped += 1;
             }
             // A fresh page replaces whatever was there: code changed if either side is code.
@@ -900,9 +936,10 @@ fn writable<'s>(
 ) -> Option<&'s mut [u8; PAGE_SIZE as usize]> {
     if slot.data.get().is_none() {
         *resident += 1;
+        LIVE_PAGES.fetch_add(1, Ordering::Relaxed);
         let _ = slot.data.set(Rc::new([0; PAGE_SIZE as usize]));
     }
-    slot.data.get_mut().map(Rc::make_mut)
+    slot.data.get_mut().map(page_own)
 }
 
 /// Hands pages to a [`GuestMemory::for_each_mapped`] callback, joining contiguous zero pages

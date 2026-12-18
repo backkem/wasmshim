@@ -152,6 +152,10 @@ impl Kernel {
         if self.observer.syscalls().is_multiple_of(1024) {
             self.trim_code_caches(tid);
         }
+        // What is free moves the memory stall; a rise may fire a trigger someone polls for.
+        if self.observer.syscalls().is_multiple_of(64) && self.memory_tick(host.monotonic_ns()) {
+            self.wake(WaitKey::AnyIo, usize::MAX, u32::MAX);
+        }
         let Some(sys) = self.arch.sysno(frame.number) else {
             return Flow::Ret(Errno::ENOSYS.ret());
         };

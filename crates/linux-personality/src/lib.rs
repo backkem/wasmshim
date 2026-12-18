@@ -49,6 +49,7 @@ mod locks;
 #[cfg(any(feature = "ext4", feature = "erofs"))]
 mod loopfs;
 mod memdisk;
+mod meminfo;
 mod mm;
 mod mntns;
 pub mod net;
@@ -78,6 +79,7 @@ pub use checkpoint::{SNAPSHOT_KIND, SNAPSHOT_VERSION, Snapshot};
 pub use host::{Blob, BlobError, Frontend, Host};
 pub use kernel::{Config, ExitStatus, Kernel, Limits, Pid, Reboot, RunStatus, Spawn, SpawnError};
 pub use memdisk::{DISK_BOOT_DEVICE, DiskPartition};
+pub use meminfo::parse_memory;
 pub use mm::SIGTRAMP;
 pub use objects::netlink::NetInterface;
 pub use objects::tty::{ConsoleDecoder, ConsoleEvent, READING_HINT};

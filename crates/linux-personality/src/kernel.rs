@@ -138,6 +138,12 @@ pub struct Config {
     /// by default. A list [`DiskPartition::check`](crate::DiskPartition::check) refuses gives
     /// no disk.
     pub disk: Vec<crate::DiskPartition>,
+    /// The memory the machine has, in bytes (`MemTotal`): what the guest is told it may use,
+    /// and what its free memory and memory pressure are measured against (`/proc/meminfo`,
+    /// `/proc/zoneinfo`, `sysinfo`, `/proc/pressure/memory`). The default, 3 GiB, leaves the
+    /// rest of a 4 GiB node for the node's own memory. Nothing refuses an allocation past it:
+    /// the guest's own memory management acts on what it reads.
+    pub memory: u64,
     /// What the guest may make the node hold.
     pub limits: Limits,
 }
@@ -194,6 +200,7 @@ impl Default for Config {
             cmdline: String::new(),
             bootconfig: Vec::new(),
             disk: Vec::new(),
+            memory: 3 << 30,
             limits: Limits::default(),
         }
     }
@@ -462,6 +469,8 @@ pub struct Kernel {
     pub(crate) boot_id: Option<[u8; 16]>,
     /// The settings `vm.mmap_rnd_bits` and `kernel.kptr_restrict`.
     pub(crate) sysctl: crate::procfs::Sysctl,
+    /// The memory stall so far ([`crate::meminfo`]).
+    pub(crate) psi: crate::meminfo::Psi,
     /// The last uevent's sequence number (`SEQNUM`).
     pub(crate) uevent_seqnum: u64,
     /// Some thread has ever been put under seccomp: until then a system call asks no filter.
@@ -589,6 +598,7 @@ impl Kernel {
             boot_id: None,
             uevent_seqnum: 0,
             sysctl: crate::procfs::Sysctl::default(),
+            psi: crate::meminfo::Psi::default(),
             seccomp_on: false,
             roots_moved: false,
             mnt_ns_max: crate::mntns::MNT_NS_MAX,

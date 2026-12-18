@@ -396,6 +396,30 @@ Its numbers and layouts are from drm(7), drm-kms(7), drm-memory(7), libdrm's hea
 the programs run on it asked of it. The order of its errors and the cases its crate lists as "from
 knowledge of Linux, unchecked against it" were not compared with a kernel.
 
+## Memory
+
+The machine has `Config::memory` bytes (the node's `--memory`, 3 GiB by default), and the guest is
+told what holds them, counted from its own state ([`meminfo.rs`](../../crates/linux-personality/src/meminfo.rs)):
+the pages its address spaces hold with bytes of their own, each once however many share it (a
+fork's copy-on-write pages, a file's clean pages that several private mappings read); the pages
+of memory objects (page caches of files mapped shared, shared memory, memfds, SysV segments,
+ashmem); the page tables; and the bytes of written files. The rest is free. `/proc/meminfo` gives
+`MemTotal`, `MemFree` and `MemAvailable` (the same: nothing is reclaimed or swapped),
+`AnonPages`, `Cached` and `Shmem` (memory objects and written files), `PageTables`, no swap;
+`sysinfo` the same total, free and shared bytes; `/proc/zoneinfo` one zone, `Normal` of node 0,
+with Linux's default watermarks for its size (`min_free_kbytes` the square root of 16 times the
+KiB, from 128 KiB to 256 MiB; `low` and `high` a step of a quarter of `min` or 0.1% of the zone
+above it). Nothing refuses an allocation past the total; the guest's own memory management
+acts on what it reads.
+
+With nothing to reclaim, the guest never stalls by itself; `/proc/pressure/memory` states what
+a machine of this size would as its free memory nears the watermarks: some task stalls a share
+of the time that grows from nothing at a tenth of the machine free (or `high`, if more) to all of
+it at `min`, and every task from a twentieth (or `low`) down. The rate is measured again every 64
+syscalls, its averages and totals are exact over those stretches (averages are means over the
+last 10, 60 and 300 s, where Linux keeps decaying averages), and a rise wakes the guest's
+waiters. The model and the watermarks are from general knowledge, not checked.
+
 ## Processes and threads
 
 Every thread is a substrate task; a `Process` has its address space, descriptor table, signal
@@ -606,16 +630,19 @@ mappings take no random offset and no kernel address is shown; `dmesg_restrict` 
 the whole log, by `syslog(2)` and `/dev/kmsg` (above). The bounds of `mmap_rnd_bits`, the floor's start and `kptr_restrict`'s `EPERM` are
 from general knowledge, not checked.
 `pressure/cpu`, `pressure/io` and `pressure/memory` (pressure stall information,
-Documentation/accounting/psi.rst) read no stall: every average and total of their `some` and
-`full` lines is 0, as nothing here measures the time a task waits for a resource. Anyone may
+Documentation/accounting/psi.rst): `cpu` and `io` read no stall, every average and total of
+their `some` and `full` lines 0, as nothing here measures the time a task waits for a processor
+or a device; `memory` reads the stall of [Memory](#memory). Anyone may
 write a trigger to a description (mode 0666): of the first 32 bytes the last is dropped (Linux
 puts its NUL there, so a writer ends its line with a newline or a NUL), and what is left is
 `some` or `full`, a stall threshold and a window in microseconds, the window from 0.5 to 10 s,
 a whole number of 2 s for a writer without `CAP_SYS_RESOURCE`, the threshold above 0 and at most
-the window (`EINVAL` else); a second trigger on a description is `EBUSY`. A trigger is kept and
-never fires. A description without one reports `POLLPRI | POLLERR` to `poll` and `epoll`, as
-Linux does, and one with a trigger never does: a memory manager that waits on it waits for ever,
-as it would on a machine never short of memory. Linux asks the opener's `CAP_SYS_RESOURCE`, here
+the window (`EINVAL` else); a second trigger on a description is `EBUSY`. A description without
+one reports `POLLPRI | POLLERR` to `poll` and `epoll`, as Linux does. A trigger on `cpu` or `io`
+never fires; one on `memory` reports `POLLPRI` once in each window (counted from boot) in which
+the stall rate in force gives a window its threshold, and while it does an `epoll` waiting on it
+wakes at the next window. A restored description reports its next event as a fresh trigger
+would. Linux asks the opener's `CAP_SYS_RESOURCE`, here
 the writer's; `irq` (with interrupt time accounting) and each cgroup's `*.pressure` are not here.
 The formats and bounds are from general knowledge, not checked.
 [`sysfs.rs`](../../crates/linux-personality/src/sysfs.rs) is a static skeleton: one CPU, one NUMA

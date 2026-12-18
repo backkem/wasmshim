@@ -216,6 +216,6 @@ with the `bpf` feature, [design/bpf.md](design/bpf.md)), `cachestat`, `clock_adj
 |---|---|
 | `getrandom` | From the host's (seeded) entropy; never blocks; at most 16 MiB per call. |
 | `uname` | `sysname` `Linux`; node name, release and version from the configuration; machine `aarch64`. |
-| `sysinfo` | Uptime from the monotonic clock; fixed 4 GiB total and 3 GiB free memory. |
+| `sysinfo` | Uptime from the monotonic clock; total, free and shared memory as `/proc/meminfo` states them ([personality.md](design/personality.md#memory)). |
 | `syslog` | The kernel's log ([design/personality.md](design/personality.md)): a read takes from the position `/proc/kmsg` shares, waiting while nothing is unread; a whole-log read (`READ_ALL`, `READ_CLEAR`) the newest records that fit, taking nothing, from the last `CLEAR` on; `SIZE_UNREAD` in bytes, `SIZE_BUFFER` 131072; the three console actions change the console's level. Every action needs `CAP_SYSLOG` (`EPERM`, asked before the arguments are looked at) but `READ_ALL` and `SIZE_BUFFER`, and those too while `kernel.dmesg_restrict` is 1, as does an open of `/dev/kmsg` to read; with `selinux`, `system:syslog_read`, `syslog_console` or `syslog_mod` of the kernel. An unknown action, a read into no buffer and a level outside 1 to 8 are `EINVAL`. |
 | `bpf` | With the `bpf` feature: maps, BTF and programs made, loaded, pinned in a mount of `bpf` and got again; every attach refused, and no program runs ([design/bpf.md](design/bpf.md)). Without it `ENOSYS`. |

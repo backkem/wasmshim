@@ -76,8 +76,12 @@ pub(crate) enum Ctl {
     Scheduler { n: u32 },
     /// Loop device `n`'s `queue/nr_requests`.
     NrRequests { n: u32 },
-    /// A file of `/proc/pressure`, open: whether a trigger was written to this description.
-    Pressure { trigger: bool },
+    /// A file of `/proc/pressure`, open: whether it is `memory`'s (the one that stalls), and
+    /// the trigger written to this description, if one was.
+    Pressure {
+        memory: bool,
+        trigger: Option<crate::meminfo::Trigger>,
+    },
 }
 
 impl Ctl {
@@ -96,9 +100,14 @@ impl Ctl {
             b"/proc/sys/kernel/kptr_restrict" => Some(Self::KptrRestrict),
             b"/proc/sys/kernel/dmesg_restrict" => Some(Self::DmesgRestrict),
             b"/proc/kmsg" => Some(Self::Kmsg),
-            b"/proc/pressure/cpu" | b"/proc/pressure/io" | b"/proc/pressure/memory" => {
-                Some(Self::Pressure { trigger: false })
-            }
+            b"/proc/pressure/cpu" | b"/proc/pressure/io" => Some(Self::Pressure {
+                memory: false,
+                trigger: None,
+            }),
+            b"/proc/pressure/memory" => Some(Self::Pressure {
+                memory: true,
+                trigger: None,
+            }),
             #[cfg(feature = "bpf")]
             k if crate::bpf::BpfCtl::of(k).is_some() => crate::bpf::BpfCtl::of(k).map(Self::Bpf),
             _ => {
@@ -146,9 +155,10 @@ impl Ctl {
             }
             Self::DmesgRestrict => 9u8.save(w),
             Self::Kmsg => 10u8.save(w),
-            Self::Pressure { trigger } => {
+            Self::Pressure { memory, trigger } => {
                 11u8.save(w);
-                trigger.save(w);
+                memory.save(w);
+                trigger.map(|t| (t.full, t.threshold, t.window)).save(w);
             }
         }
     }
@@ -185,9 +195,18 @@ impl Ctl {
                 .ok_or_else(|| CkptError::new("a bad setting of bpf")),
             9 => Ok(Self::DmesgRestrict),
             10 => Ok(Self::Kmsg),
-            11 => Ok(Self::Pressure {
-                trigger: Ckpt::load(r)?,
-            }),
+            11 => {
+                let memory = Ckpt::load(r)?;
+                let t: Option<(bool, u64, u64)> = Ckpt::load(r)?;
+                Ok(Self::Pressure {
+                    memory,
+                    trigger: t.map(|(full, threshold, window)| crate::meminfo::Trigger {
+                        full,
+                        threshold,
+                        window,
+                    }),
+                })
+            }
             _ => Err(CkptError::new("a bad setting")),
         }
     }
@@ -283,8 +302,8 @@ fn cgroups_text(groups: usize) -> String {
 /// Linux with interrupt time accounting has `irq` too; not here.
 const PRESSURE: [&str; 3] = ["cpu", "io", "memory"];
 
-/// What each of them reads: no stall, ever. Nothing here measures the time a task waits for a
-/// resource, so every average and total is 0, `full` as `some` (the system-wide `full` of
+/// What `cpu` and `io` read: no stall, ever. Nothing here measures the time a task waits for a
+/// processor or a device, so every average and total is 0, `full` as `some` (the system-wide `full` of
 /// `cpu` is 0 on Linux too).
 const PRESSURE_TEXT: &str = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
                              full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
@@ -302,12 +321,16 @@ const PRESSURE_UNPRIVILEGED_WINDOW: u64 = 2_000_000;
 /// NUL), and what is left up to a NUL is `some` or `full`, a stall threshold and a window in
 /// microseconds: the window from 0.5 to 10 s, a whole number of 2 s for a writer that is not
 /// `privileged`, the threshold more than 0 and at most the window. Anything after them is
-/// ignored. `EINVAL` else (and for a number past `u64`). A trigger is kept and never fires:
-/// nothing here stalls.
-fn pressure_trigger(data: &[u8], privileged: bool) -> Result<(), Errno> {
+/// ignored. `EINVAL` else (and for a number past `u64`). A trigger of `cpu` and `io` never fires:
+/// nothing here stalls for them; of `memory`, see [`crate::meminfo`].
+pub(crate) fn pressure_trigger(
+    data: &[u8],
+    privileged: bool,
+) -> Result<crate::meminfo::Trigger, Errno> {
     let buf = data.get(..data.len().min(32)).unwrap_or_default();
     let buf = buf.get(..buf.len().saturating_sub(1)).unwrap_or_default();
     let buf = buf.split(|&b| b == 0).next().unwrap_or_default();
+    let full = buf.starts_with(b"full");
     let mut rest = buf
         .strip_prefix(b"some")
         .or_else(|| buf.strip_prefix(b"full"))
@@ -339,7 +362,11 @@ fn pressure_trigger(data: &[u8], privileged: bool) -> Result<(), Errno> {
     {
         return Err(Errno::EINVAL);
     }
-    Ok(())
+    Ok(crate::meminfo::Trigger {
+        full,
+        threshold,
+        window,
+    })
 }
 
 impl Kernel {
@@ -378,8 +405,8 @@ impl Kernel {
             Ctl::NrRequests { n } => self.nr_requests_write(n, data)?,
             // One trigger a description (`EBUSY` for a second); the writer's `CAP_SYS_RESOURCE`
             // decides what window it may ask, where Linux asks the opener's.
-            Ctl::Pressure { trigger } => {
-                if trigger {
+            Ctl::Pressure { trigger, .. } => {
+                if trigger.is_some() {
                     return Err(Errno::EBUSY);
                 }
                 let privileged = self.capable(
@@ -991,10 +1018,23 @@ impl Kernel {
         let file = |s: String| Ok(ProcNode::File(s.into_bytes()));
         match parts.as_slice() {
             [] => {
-                let mut entries: Vec<(Vec<u8>, u8)> = ["self", "thread-self", "mounts"].iter().map(|n| (n.as_bytes().to_vec(), dtype::DT_LNK)).collect();
+                let mut entries: Vec<(Vec<u8>, u8)> = ["self", "thread-self", "mounts"]
+                    .iter()
+                    .map(|n| (n.as_bytes().to_vec(), dtype::DT_LNK))
+                    .collect();
                 for n in [
-                    "cpuinfo", "meminfo", "stat", "uptime", "version", "loadavg", "filesystems", "cmdline",
-                    "bootconfig", "kmsg", "cgroups",
+                    "cpuinfo",
+                    "meminfo",
+                    "zoneinfo",
+                    "stat",
+                    "uptime",
+                    "version",
+                    "loadavg",
+                    "filesystems",
+                    "cmdline",
+                    "bootconfig",
+                    "kmsg",
+                    "cgroups",
                 ] {
                     entries.push((n.as_bytes().to_vec(), dtype::DT_REG));
                 }
@@ -1016,23 +1056,33 @@ impl Kernel {
                 "processor\t: 0\nBogoMIPS\t: 2000.00\nFeatures\t: {}\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd08\nCPU revision\t: 3\n\n",
                 self.arch.cpuinfo_features()
             )),
-            ["meminfo"] => file(
-                "MemTotal:        4194304 kB\nMemFree:         3145728 kB\nMemAvailable:    3145728 kB\nBuffers:               0 kB\nCached:                0 kB\nSwapCached:            0 kB\nActive:                0 kB\nInactive:              0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nShmem:                 0 kB\n"
-                    .to_owned(),
-            ),
+            ["meminfo"] => file(self.meminfo_text()),
+            ["zoneinfo"] => file(self.zoneinfo_text()),
             ["stat"] => file(format!(
                 "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running 1\nprocs_blocked 0\n",
                 (wall_ns - now_ns) / 1_000_000_000,
                 self.procs.len()
             )),
-            ["uptime"] => file(format!("{}.{:02} 0.00\n", now_ns / 1_000_000_000, (now_ns / 10_000_000) % 100)),
+            ["uptime"] => file(format!(
+                "{}.{:02} 0.00\n",
+                now_ns / 1_000_000_000,
+                (now_ns / 10_000_000) % 100
+            )),
             ["cgroups"] => file(cgroups_text(self.cgroups.h.group_count())),
             ["pressure"] => Ok(dir(&PRESSURE)),
+            ["pressure", "memory"] => file(self.memory_pressure_text(now_ns)),
             ["pressure", r] if PRESSURE.contains(r) => file(PRESSURE_TEXT.to_owned()),
             ["cmdline"] => file(format!("{}\n", self.cfg.cmdline)),
             ["bootconfig"] => file(bootconfig_text(&self.cfg.bootconfig)),
-            ["version"] => file(format!("Linux version {} ({}) {}\n", self.cfg.kernel_release, self.cfg.kernel_builder, self.cfg.kernel_version)),
-            ["loadavg"] => file(format!("0.00 0.00 0.00 1/{} {}\n", self.core.tasks.len(), self.procs.keys().max().copied().unwrap_or(1))),
+            ["version"] => file(format!(
+                "Linux version {} ({}) {}\n",
+                self.cfg.kernel_release, self.cfg.kernel_builder, self.cfg.kernel_version
+            )),
+            ["loadavg"] => file(format!(
+                "0.00 0.00 0.00 1/{} {}\n",
+                self.core.tasks.len(),
+                self.procs.keys().max().copied().unwrap_or(1)
+            )),
             ["filesystems"] => {
                 // The file system types `mount` takes, as a library looks for them.
                 let mut s = "nodev\tproc\nnodev\ttmpfs\nnodev\tcgroup2\n".to_owned();
@@ -1051,36 +1101,69 @@ impl Kernel {
                 file(s)
             }
             #[cfg(feature = "bpf")]
-            ["sys"] => Ok(ProcNode::Dir(vec![(b"fs".to_vec(), dtype::DT_DIR), (b"kernel".to_vec(), dtype::DT_DIR), (b"net".to_vec(), dtype::DT_DIR), (b"user".to_vec(), dtype::DT_DIR), (b"vm".to_vec(), dtype::DT_DIR)])),
+            ["sys"] => Ok(ProcNode::Dir(vec![
+                (b"fs".to_vec(), dtype::DT_DIR),
+                (b"kernel".to_vec(), dtype::DT_DIR),
+                (b"net".to_vec(), dtype::DT_DIR),
+                (b"user".to_vec(), dtype::DT_DIR),
+                (b"vm".to_vec(), dtype::DT_DIR),
+            ])),
             #[cfg(not(feature = "bpf"))]
-            ["sys"] => Ok(ProcNode::Dir(vec![(b"fs".to_vec(), dtype::DT_DIR), (b"kernel".to_vec(), dtype::DT_DIR), (b"user".to_vec(), dtype::DT_DIR), (b"vm".to_vec(), dtype::DT_DIR)])),
+            ["sys"] => Ok(ProcNode::Dir(vec![
+                (b"fs".to_vec(), dtype::DT_DIR),
+                (b"kernel".to_vec(), dtype::DT_DIR),
+                (b"user".to_vec(), dtype::DT_DIR),
+                (b"vm".to_vec(), dtype::DT_DIR),
+            ])),
             #[cfg(feature = "bpf")]
             ["sys", "net"] => Ok(ProcNode::Dir(vec![(b"core".to_vec(), dtype::DT_DIR)])),
             #[cfg(feature = "bpf")]
             ["sys", "net", "core"] => Ok(dir(&["bpf_jit_enable", "bpf_jit_kallsyms"])),
             #[cfg(feature = "bpf")]
-            ["sys", "net", "core", "bpf_jit_enable"] => file(self.bpf_ctl_text(crate::bpf::BpfCtl::JitEnable)),
+            ["sys", "net", "core", "bpf_jit_enable"] => {
+                file(self.bpf_ctl_text(crate::bpf::BpfCtl::JitEnable))
+            }
             #[cfg(feature = "bpf")]
-            ["sys", "net", "core", "bpf_jit_kallsyms"] => file(self.bpf_ctl_text(crate::bpf::BpfCtl::JitKallsyms)),
+            ["sys", "net", "core", "bpf_jit_kallsyms"] => {
+                file(self.bpf_ctl_text(crate::bpf::BpfCtl::JitKallsyms))
+            }
             #[cfg(feature = "bpf")]
-            ["sys", "kernel", "unprivileged_bpf_disabled"] => file(self.bpf_ctl_text(crate::bpf::BpfCtl::UnprivilegedDisabled)),
+            ["sys", "kernel", "unprivileged_bpf_disabled"] => {
+                file(self.bpf_ctl_text(crate::bpf::BpfCtl::UnprivilegedDisabled))
+            }
             ["sys", "fs"] => Ok(dir(&["mount-max"])),
             ["sys", "fs", "mount-max"] => file(format!("{}\n", self.vfs.mount_max)),
             // Read-only here: the bound is fixed at boot.
             ["sys", "user"] => Ok(dir(&["max_mnt_namespaces"])),
             ["sys", "user", "max_mnt_namespaces"] => file(format!("{}\n", self.mnt_ns_max)),
             ["sys", "kernel"] => Ok(ProcNode::Dir(
-                ["hostname", "osrelease", "ostype", "version", "pid_max", "ngroups_max", "cap_last_cap", "kptr_restrict", "dmesg_restrict"]
-                    .iter()
-                    .chain(if cfg!(feature = "bpf") { &["unprivileged_bpf_disabled"][..] } else { &[] })
-                    .map(|n| (n.as_bytes().to_vec(), dtype::DT_REG))
-                    .chain([(b"random".to_vec(), dtype::DT_DIR)])
-                    .collect(),
+                [
+                    "hostname",
+                    "osrelease",
+                    "ostype",
+                    "version",
+                    "pid_max",
+                    "ngroups_max",
+                    "cap_last_cap",
+                    "kptr_restrict",
+                    "dmesg_restrict",
+                ]
+                .iter()
+                .chain(if cfg!(feature = "bpf") {
+                    &["unprivileged_bpf_disabled"][..]
+                } else {
+                    &[]
+                })
+                .map(|n| (n.as_bytes().to_vec(), dtype::DT_REG))
+                .chain([(b"random".to_vec(), dtype::DT_DIR)])
+                .collect(),
             )),
             ["sys", "kernel", "random"] => Ok(dir(&["boot_id", "uuid"])),
             // What a read shows is made at the open (`Kernel::proc_random`); a lookup that opens
             // nothing (stat) draws no entropy.
-            ["sys", "kernel", "random", "boot_id"] => file(uuid_text(&self.boot_id.unwrap_or_default())),
+            ["sys", "kernel", "random", "boot_id"] => {
+                file(uuid_text(&self.boot_id.unwrap_or_default()))
+            }
             ["sys", "kernel", "random", "uuid"] => file(uuid_text(&[0; 16])),
             ["sys", "kernel", "hostname"] => file(format!("{}\n", self.cfg.hostname)),
             ["sys", "kernel", "osrelease"] => file(format!("{}\n", self.cfg.kernel_release)),
@@ -1090,10 +1173,16 @@ impl Kernel {
             ["sys", "kernel", "ngroups_max"] => file("65536\n".to_owned()),
             ["sys", "kernel", "cap_last_cap"] => file("40\n".to_owned()),
             ["sys", "kernel", "kptr_restrict"] => file(format!("{}\n", self.sysctl.kptr_restrict)),
-            ["sys", "kernel", "dmesg_restrict"] => file(format!("{}\n", self.sysctl.dmesg_restrict)),
+            ["sys", "kernel", "dmesg_restrict"] => {
+                file(format!("{}\n", self.sysctl.dmesg_restrict))
+            }
             // What it gives is read through the description (`Kernel::proc_kmsg_read`).
             ["kmsg"] => file(String::new()),
-            ["sys", "vm"] => Ok(dir(&["overcommit_memory", "max_map_count", "mmap_rnd_bits"])),
+            ["sys", "vm"] => Ok(dir(&[
+                "overcommit_memory",
+                "max_map_count",
+                "mmap_rnd_bits",
+            ])),
             ["sys", "vm", "overcommit_memory"] => file("0\n".to_owned()),
             ["sys", "vm", "max_map_count"] => file("65530\n".to_owned()),
             ["sys", "vm", "mmap_rnd_bits"] => file(format!("{}\n", self.sysctl.mmap_rnd_bits)),
@@ -1105,7 +1194,12 @@ impl Kernel {
                 match rest {
                     ["task"] => {
                         let p = &self.procs[&pid];
-                        Ok(ProcNode::Dir(p.threads.iter().map(|t| (t.to_string().into_bytes(), dtype::DT_DIR)).collect()))
+                        Ok(ProcNode::Dir(
+                            p.threads
+                                .iter()
+                                .map(|t| (t.to_string().into_bytes(), dtype::DT_DIR))
+                                .collect(),
+                        ))
                     }
                     ["task", tid, more @ ..] => {
                         let tid: Tid = tid.parse().map_err(|_| Errno::ENOENT)?;

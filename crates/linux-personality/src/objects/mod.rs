@@ -131,6 +131,30 @@ impl Kernel {
                 };
                 (ev, self.kmsg.next)
             }
+            // A pressure file: readable and writable; with no trigger written, `POLLERR` and
+            // `POLLPRI` too, as Linux says of one. A trigger on `memory` reports `POLLPRI` once
+            // for each window whose stall reaches it ([`crate::meminfo`]); one on `cpu` or `io`
+            // never fires, nothing stalls for them.
+            FileKind::Proc {
+                ctl: Some(crate::procfs::Ctl::Pressure { memory, trigger }),
+                watch,
+                ..
+            } => {
+                let ev = EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM;
+                match (trigger, watch) {
+                    (None, _) => (ev | EPOLLERR | EPOLLPRI, 0),
+                    (Some(t), Some(seen)) if *memory => {
+                        match self.pressure_event(*t, seen.get(), now) {
+                            Some(window) => {
+                                seen.set(window);
+                                (ev | EPOLLPRI, window)
+                            }
+                            None => (ev, seen.get()),
+                        }
+                    }
+                    (Some(_), _) => (ev, 0),
+                }
+            }
             // proc(5): a process's `mounts` and `mountinfo` are readable, and report a change of
             // the mount table once, to the first poll after it.
             FileKind::Proc {
@@ -149,22 +173,6 @@ impl Kernel {
                 ctl: Some(crate::procfs::Ctl::Kmsg),
                 ..
             } => (self.proc_kmsg_events(), self.kmsg.next),
-            // A pressure file: readable and writable; with no trigger written, `POLLERR` and
-            // `POLLPRI` too, as Linux says of one; a trigger never fires, nothing here stalls.
-            FileKind::Proc {
-                ctl: Some(crate::procfs::Ctl::Pressure { trigger }),
-                ..
-            } => {
-                let ev = EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM;
-                (
-                    if *trigger {
-                        ev
-                    } else {
-                        ev | EPOLLERR | EPOLLPRI
-                    },
-                    0,
-                )
-            }
             // A cgroup interface file: kernfs's mask, and `POLLPRI` for an event not read past.
             FileKind::Proc {
                 ctl: Some(c @ crate::procfs::Ctl::Cgroup { .. }),
@@ -192,6 +200,15 @@ impl Kernel {
             FileKind::Drm { id, .. } => self.drm_deadline(*id),
             #[cfg(feature = "drm")]
             FileKind::SyncFile { at } => Some(*at),
+            FileKind::Proc {
+                ctl:
+                    Some(crate::procfs::Ctl::Pressure {
+                        memory: true,
+                        trigger: Some(t),
+                    }),
+                watch: Some(seen),
+                ..
+            } => self.pressure_deadline(*t, seen.get()),
             FileKind::Epoll(e) if depth > 0 => self.epoll_deadline(&e.borrow(), depth - 1),
             _ => None,
         }

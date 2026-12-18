@@ -669,11 +669,11 @@ impl Kernel {
                 self.ctl_write(tid, ctl, data)?;
                 // A pressure file's description keeps the trigger it was given.
                 if let FileKind::Proc {
-                    ctl: Some(crate::procfs::Ctl::Pressure { trigger }),
+                    ctl: Some(crate::procfs::Ctl::Pressure { trigger, .. }),
                     ..
                 } = &mut file.borrow_mut().kind
                 {
-                    *trigger = true;
+                    *trigger = crate::procfs::pressure_trigger(data, true).ok();
                 }
                 Ok(data.len())
             }
@@ -2991,8 +2991,13 @@ impl Kernel {
                 if flags & open::O_DIRECTORY != 0 {
                     return Err(Errno::ENOTDIR);
                 }
-                let watch = crate::procfs::Ctl::watches_mounts(&g.key)
-                    .then(|| std::rc::Rc::new(std::cell::Cell::new(self.vfs.mounts.event)));
+                // A pressure file keeps the window it last reported a trigger's event in.
+                let watch = if matches!(ctl, Some(crate::procfs::Ctl::Pressure { .. })) {
+                    Some(std::rc::Rc::new(std::cell::Cell::new(0)))
+                } else {
+                    crate::procfs::Ctl::watches_mounts(&g.key)
+                        .then(|| std::rc::Rc::new(std::cell::Cell::new(self.vfs.mounts.event)))
+                };
                 FileKind::Proc {
                     mnt: g.mnt,
                     key: std::rc::Rc::from(&g.key[..]),

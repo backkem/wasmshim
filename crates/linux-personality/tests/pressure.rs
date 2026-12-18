@@ -1,8 +1,8 @@
 //! Pressure stall information (`/proc/pressure`, Documentation/accounting/psi.rst): each file
-//! reads no stall; a trigger written to a description is checked as Linux checks one (its
-//! window, its threshold, a window of whole 2 s for a writer without `CAP_SYS_RESOURCE`, one a
-//! description) and kept, and never fires: `POLLPRI` and `POLLERR` while no trigger is written,
-//! nothing after. From general knowledge of Linux 6.18, not checked.
+//! reads no stall while memory is plentiful; a trigger written to a description is checked as
+//! Linux checks one (its window, its threshold, a window of whole 2 s for a writer without
+//! `CAP_SYS_RESOURCE`, one a description) and kept, and does not fire then: `POLLPRI` and
+//! `POLLERR` while no trigger is written, nothing after. `tests/meminfo.rs` has one fire. From general knowledge of Linux 6.18, not checked.
 
 mod support;
 
@@ -65,7 +65,8 @@ fn every_file_reads_no_stall() {
     });
 }
 
-/// A trigger is taken once a description and fires never; before it, `POLLPRI` and `POLLERR`.
+/// A trigger is taken once a description and, memory plentiful, does not fire; before it,
+/// `POLLPRI` and `POLLERR`.
 #[test]
 fn a_trigger_is_kept_and_never_fires() {
     run(|g| {

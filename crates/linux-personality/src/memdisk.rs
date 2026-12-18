@@ -120,7 +120,7 @@ impl DiskPartition {
 }
 
 /// `SIZE[K|M|G|T]`.
-fn parse_size(s: &str) -> Option<u64> {
+pub(crate) fn parse_size(s: &str) -> Option<u64> {
     let (num, shift) = match s.as_bytes().last()? {
         b'K' | b'k' => (&s[..s.len() - 1], 10),
         b'M' | b'm' => (&s[..s.len() - 1], 20),

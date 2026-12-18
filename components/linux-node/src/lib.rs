@@ -129,6 +129,8 @@ pub struct ConfigOpts {
     /// `--disk NAME=SIZE[,NAME=SIZE...]` (repeatable): the disk held in memory and its named
     /// partitions.
     pub disk: Vec<wasmshim_linux::DiskPartition>,
+    /// `--memory SIZE`: the machine's memory, `MemTotal`.
+    pub memory: u64,
 }
 
 impl ConfigOpts {
@@ -147,6 +149,7 @@ impl ConfigOpts {
             cmdline: self.cmdline.clone(),
             bootconfig: self.bootconfig.clone(),
             disk: self.disk.clone(),
+            memory: self.memory,
             ..Config::default()
         }
     }
@@ -260,6 +263,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             cmdline: d.cmdline,
             bootconfig: d.bootconfig,
             disk: d.disk,
+            memory: d.memory,
         },
         image: "rootfs".into(),
         stats: false,
@@ -318,6 +322,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             "--kernel-builder" => o.config.kernel_builder = value("--kernel-builder")?,
             "--cmdline" => o.config.cmdline = parse_cmdline(&value("--cmdline")?)?,
             "--bootconfig" => add_bootconfig(&mut o.config.bootconfig, &value("--bootconfig")?)?,
+            "--memory" => o.config.memory = wasmshim_linux::parse_memory(&value("--memory")?)?,
             "--disk" => {
                 let mut disk = o.config.disk.clone();
                 disk.extend(wasmshim_linux::DiskPartition::parse_list(&value(

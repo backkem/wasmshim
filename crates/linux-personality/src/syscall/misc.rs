@@ -241,8 +241,10 @@ impl Kernel {
         let mut b = [0u8; 112];
         let uptime = host.monotonic_ns() / 1_000_000_000;
         b[..8].copy_from_slice(&uptime.to_le_bytes());
-        b[32..40].copy_from_slice(&(4u64 << 30).to_le_bytes()); // totalram
-        b[40..48].copy_from_slice(&(3u64 << 30).to_le_bytes()); // freeram
+        let (total, free, shared) = self.memory_bytes();
+        b[32..40].copy_from_slice(&total.to_le_bytes()); // totalram
+        b[40..48].copy_from_slice(&free.to_le_bytes()); // freeram
+        b[48..56].copy_from_slice(&shared.to_le_bytes()); // sharedram
         b[80..82].copy_from_slice(&(self.procs.len() as u16).to_le_bytes());
         b[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
         write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &b)?;

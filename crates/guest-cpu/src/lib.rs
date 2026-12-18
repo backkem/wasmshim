@@ -25,7 +25,7 @@ pub use memory::{
     Access, GuestMemory, MapError, MemFault, MemFaultKind, PAGE_SIZE, PageRef, PageSource,
     PageSourceError, PageView, Perms, SharedMemory, TAG_MASK, untagged,
 };
-pub use paged::{PagedMemory, page_table_leaves};
+pub use paged::{PagedMemory, page_table_leaves, private_pages};
 pub use shared::{SharedPages, shared_pages};
 
 /// A supervisor call, decoded with the backend's calling convention.
