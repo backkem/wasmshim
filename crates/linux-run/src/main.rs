@@ -39,7 +39,8 @@
 //! * **Saved machines:** `--checkpoint-dir DIR` (a node built with `checkpoint`) preopens `DIR`
 //!   (made if missing) as [`CHECKPOINT_DIR`], where the node's `--checkpoint-out`,
 //!   `--checkpoint-when` and `--restore` name files, and gives the node `--image-id
-//!   sha256:<hex>`, the SHA-256 of `--image`'s file, which a checkpoint is bound to.
+//!   sha256:<hex>,seed=<n>`, the SHA-256 of `--image`'s file and `--seed`, which a checkpoint is
+//!   bound to (a restore goes on with the saved run's randomness only under its seed).
 //! * **Files for the disk:** `--disk-load NAME=FILE` (repeatable; a node built with `checkpoint`)
 //!   preopens `FILE`'s directory, read only, and gives the node `--disk-load NAME=PATH` naming
 //!   it there: partition `NAME` of the node's disk holds `FILE`'s bytes, a booted machine's or a
@@ -595,7 +596,10 @@ fn real_main() -> Result<u8> {
         b.allow_blocking_current_thread(true);
         b.preopened_dir(dir, CHECKPOINT_DIR, wasmtime_wasi::FsPerms::ReadWrite)?;
         if let Some(image) = &a.image {
-            b.args(&["--image-id", &format!("sha256:{}", file_sha256(image)?)]);
+            // The seed too: a restore draws on from where the saved run's stream stood, so the
+            // same machine under another seed is not the saved run going on.
+            let id = format!("sha256:{},seed={}", file_sha256(image)?, a.seed);
+            b.args(&["--image-id", &id]);
         }
     }
     for (i, (name, file)) in a.disk_load.iter().enumerate() {

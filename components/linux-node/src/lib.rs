@@ -666,6 +666,20 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     if o.restore.is_some() && o.console.is_some() {
         return Err("--restore: a console terminal is not checkpointed yet".into());
     }
+    if o.restore.is_some() && (!o.argv.is_empty() || !o.env.is_empty()) {
+        return Err(
+            "--restore: the saved machine goes on with its own programs and environment: give no \
+             program and no --env"
+                .into(),
+        );
+    }
+    if (o.restore.is_some() || o.checkpoint_out.is_some()) && o.image_id.is_none() {
+        return Err(
+            "--checkpoint-out and --restore need --image-id: a checkpoint is bound to the image by \
+             it (wasmshim-run gives it)"
+                .into(),
+        );
+    }
     if o.argv.is_empty() && o.restore.is_none() {
         return Err("usage: linux-node [options] [--] PROGRAM [ARGS...]".into());
     }
@@ -1883,6 +1897,8 @@ mod tests {
         assert!(p(&["--checkpoint-on", "@@save", "/init"]).is_err());
         assert!(p(&["--checkpoint-stop", "/init"]).is_err());
         let save = p(&[
+            "--image-id",
+            "i",
             "--checkpoint-out",
             "/c/s",
             "--checkpoint-when",
@@ -1890,13 +1906,15 @@ mod tests {
             "--checkpoint-stop",
             "/init",
         ]);
-        let restore = p(&["--restore", "/c/s"]);
+        let restore = p(&["--image-id", "i", "--restore", "/c/s"]);
         if cfg!(feature = "checkpoint") {
             let o = save.unwrap();
             assert_eq!(o.checkpoint_out.as_deref(), Some("/c/s"));
             assert_eq!(o.checkpoint_when.as_deref(), Some("/c/now"));
             assert!(o.checkpoint_stop);
             let on = p(&[
+                "--image-id",
+                "i",
                 "--checkpoint-out",
                 "/c/s",
                 "--checkpoint-on",
@@ -1912,7 +1930,21 @@ mod tests {
             );
             let o = restore.unwrap();
             assert_eq!((o.restore.as_deref(), o.argv.len()), (Some("/c/s"), 0));
-            assert!(p(&["--console", "--restore", "/c/s"]).is_err());
+            assert!(p(&["--console", "--image-id", "i", "--restore", "/c/s"]).is_err());
+            assert!(
+                p(&["--image-id", "i", "--restore", "/c/s", "/init"]).is_err(),
+                "a program"
+            );
+            assert!(
+                p(&["--image-id", "i", "--restore", "/c/s", "--env", "A=1"]).is_err(),
+                "an environment"
+            );
+            assert!(
+                p(&["--restore", "/c/s"])
+                    .unwrap_err()
+                    .contains("--image-id"),
+                "no image named"
+            );
         } else {
             assert!(save.unwrap_err().contains("`checkpoint` feature"));
             assert!(restore.unwrap_err().contains("`checkpoint` feature"));
