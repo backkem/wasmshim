@@ -104,6 +104,19 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   Linux gives its old path followed by ` (deleted)`. Paths through the link still reach the
   removed directory, as on Linux.
 
+- **`clone` with `CLONE_FS` between processes** gives the child a copy of the working directory,
+  root and umask, where Linux shares them; and a thread made without `CLONE_FS` still shares its
+  process's (it is only marked as having its own, which `setns` asks).
+- **`CLONE_SYSVSEM`** is not looked at: a new process always gets an undo list of its own and a
+  thread always shares its process's, where Linux shares with the flag and starts a fresh list
+  without it.
+- **`/proc/<pid>/task/<tid>/fd`** lists the process's descriptor table, also for a thread that
+  has one of its own (made without `CLONE_FILES`).
+- **A UDP `connect` on the loopback address to a port nothing is bound to** fails with
+  `ECONNREFUSED` at once, where Linux connects and reports the refusal on a later send or
+  receive.
+- **tmpfs's default size** is half of 4 GiB whatever the machine's memory (`--memory`).
+
 ## Limits that can be got around
 
 `Config::limits` bounds the bytes written to files. Extended attributes (`setxattr`) and
