@@ -490,6 +490,16 @@ impl Pair {
         assert_eq!(self.emem.write(addr, bytes), want);
     }
 
+    /// A check for a write of `len` bytes at `addr`, which both must answer alike.
+    pub fn check_write(&self, addr: u64, len: u64) -> Result<(), wasmshim_cpu::MemFault> {
+        let want = self.imem.check(addr, len, wasmshim_cpu::Access::Write);
+        assert_eq!(
+            self.emem.check(addr, len, wasmshim_cpu::Access::Write),
+            want
+        );
+        want
+    }
+
     /// Reads `len` bytes at `addr` from both; they must agree.
     pub fn read(&self, addr: u64, len: usize) -> Vec<u8> {
         let (mut i, mut e) = (vec![0; len], vec![0; len]);

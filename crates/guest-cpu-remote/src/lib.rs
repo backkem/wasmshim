@@ -713,7 +713,7 @@ impl Held {
         true
     }
 
-    /// A write (or a check for one) of `[addr, addr + len)` succeeded.
+    /// A write of `[addr, addr + len)` succeeded.
     fn reached(&mut self, mem: u64, addr: u64, len: usize) {
         if let Some(pages) = Self::pages(addr, len) {
             for p in pages {
@@ -1261,16 +1261,9 @@ impl<L: Link + 'static> GuestMemory for RemoteMemory<L> {
             &[self.id, addr, len, access_code(access)],
             &[],
         );
-        if r.is_ok()
-            && access == Access::Write
-            && let Ok(len) = usize::try_from(len)
-        {
-            self.remote
-                .conn
-                .borrow_mut()
-                .held
-                .reached(self.id, addr, len);
-        }
+        // A check says the permissions allow a write, not that one would take: a first write to
+        // a page may still fault (no frame to give it, a page past a file's end). Only a write
+        // the engine took makes the page known writable.
         r
     }
 
