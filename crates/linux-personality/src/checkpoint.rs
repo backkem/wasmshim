@@ -1301,6 +1301,16 @@ impl Saver<'_> {
             let queued = !b.rx.is_empty()
                 || !b.msgs.is_empty()
                 || matches!(&b.state, UnixState::Listening { queue, .. } if !queue.is_empty());
+            // An unconnected datagram socket's default destination (`connect` on a datagram
+            // socket) is linked as a connected socket's peer is; one whose destination has gone
+            // keeps that it had one (`peer_gone`), so its next send is refused as before.
+            let dgram = b.ty == crate::objects::unix::SockType::Dgram
+                && matches!(b.state, UnixState::Unconnected);
+            let had_peer = dgram && !b.peer.ptr_eq(&std::rc::Weak::new());
+            let dest_gone = had_peer && b.peer.upgrade().is_none();
+            if had_peer && !dest_gone {
+                s.peers.push((u.clone(), b.peer.clone()));
+            }
             let state: (u8, u64) = match &b.state {
                 UnixState::Unconnected => (0, 0),
                 UnixState::Listening { backlog, .. } => (1, *backlog as u64),
@@ -1318,7 +1328,11 @@ impl Saver<'_> {
             save_sock_name(&b.name, w);
             save_unix_name(&b.reg, w);
             save_sock_name(&b.peer_name, w);
-            (b.rx_read, (b.read_shut, b.write_shut, b.peer_gone)).save(w);
+            (
+                b.rx_read,
+                (b.read_shut, b.write_shut, b.peer_gone || dest_gone),
+            )
+                .save(w);
             (b.peer_cred.map(ucred), b.v6only, b.generation).save(w);
             (b.rcvtimeo, b.sndtimeo, b.nodelay).save(w);
             b.opts.save(w);
@@ -2333,8 +2347,9 @@ impl Kernel {
             pid.save(&mut w);
             s.process(&mut w, p)?;
         }
-        // Connected local sockets and their peers, by object index: a peer nobody
-        // holds any more is gone (none), one held only in flight cannot be saved.
+        // Connected local sockets and their peers, and datagram sockets and their default
+        // destinations, by object index: a peer nobody holds any more is gone (none), one held
+        // only in flight cannot be saved (a destination held only in flight is gone).
         let ptr = |u: &crate::objects::unix::UnixRef| Rc::as_ptr(u) as *const () as usize;
         (s.peers.len() as u64).save(&mut w);
         for (u, peer) in &s.peers {
@@ -2344,6 +2359,11 @@ impl Kernel {
                 .ok_or_else(|| CkptError::new("a connected socket that was not saved"))?;
             let other = match peer.upgrade() {
                 None => None,
+                Some(p)
+                    if !matches!(u.borrow().state, crate::objects::unix::UnixState::Connected) =>
+                {
+                    s.objs.get(ptr(&p))
+                }
                 Some(p) => Some(
                     s.objs
                         .get(ptr(&p))
@@ -4601,6 +4621,59 @@ pub(crate) mod tests {
         assert_eq!(
             s.rx_creds,
             VecDeque::from([(5, 7, c), (9, 11, Ucred::NONE)])
+        );
+    }
+
+    /// A datagram socket's default destination (`connect` on a datagram socket) survives a
+    /// restore, linked to the restored destination; one whose destination has gone still
+    /// knows it had one, so its next send is refused `ECONNREFUSED` as before, not `ENOTCONN`.
+    #[test]
+    fn a_datagram_socket_keeps_its_destination() {
+        use crate::objects::unix::{SockType, UnixSocket};
+        let mut k = machine();
+        let pid = *k.procs.keys().next().unwrap();
+        let to = Rc::new(RefCell::new(UnixSocket::new(
+            k.new_object_id(),
+            1,
+            SockType::Dgram,
+        )));
+        let mut d = UnixSocket::new(k.new_object_id(), 1, SockType::Dgram);
+        d.peer = Rc::downgrade(&to);
+        let gone = Rc::new(RefCell::new(UnixSocket::new(
+            k.new_object_id(),
+            1,
+            SockType::Dgram,
+        )));
+        let mut e = UnixSocket::new(k.new_object_id(), 1, SockType::Dgram);
+        e.peer = Rc::downgrade(&gone);
+        drop(gone);
+        for (fd, sock) in [
+            (20, Rc::new(RefCell::new(d))),
+            (21, Rc::new(RefCell::new(e))),
+            (22, to),
+        ] {
+            let f = open_file(FileKind::Unix(sock), 2, b"socket:[unix]");
+            k.procs[&pid]
+                .fds
+                .borrow_mut()
+                .insert_at(fd, f, false)
+                .unwrap();
+        }
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let fds = r.procs[&pid].fds.borrow();
+        let unix = |fd| match &fds.get(fd).unwrap().borrow().kind {
+            FileKind::Unix(u) => u.clone(),
+            _ => panic!("not a local socket"),
+        };
+        let (d, e, to) = (unix(20), unix(21), unix(22));
+        let dest = d.borrow().peer.upgrade().expect("a destination");
+        assert!(Rc::ptr_eq(&dest, &to), "the restored destination");
+        let e = e.borrow();
+        assert!(
+            e.peer.upgrade().is_none() && e.peer_gone,
+            "a destination that had gone"
         );
     }
 
