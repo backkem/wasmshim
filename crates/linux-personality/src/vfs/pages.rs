@@ -1,5 +1,6 @@
-//! File pages for lazy mappings: a [`PageSource`] over a file's bytes as they were when the
-//! mapping was made (`execve`'s segments, `mmap` of a file).
+//! File pages for lazy mappings: a [`PageSource`] over a file's bytes (`execve`'s segments,
+//! `mmap` of a file), as they were when the mapping was made, or, for a file whose bytes are in
+//! a memory object, as they are when a page is first asked for.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -12,8 +13,9 @@ use crate::host::Blob;
 /// The image blob, shared by the VFS and the file pages that read from it.
 pub type SharedBlob = Rc<RefCell<Box<dyn Blob>>>;
 
-/// A regular file's contents, frozen at the moment they were taken (cheap: nothing is read or
-/// copied). See [`super::Vfs::file_contents`].
+/// A regular file's contents, taken for a mapping (cheap: nothing is read or copied). All but
+/// [`FileContents::Pages`] are frozen at the moment they were taken. See
+/// [`super::Vfs::file_contents`].
 #[derive(Clone)]
 pub enum FileContents {
     /// `len` bytes at `base` in the image blob (which never changes).
@@ -30,6 +32,13 @@ pub enum FileContents {
         file: u32,
         len: u64,
     },
+    /// A file whose bytes are in a memory object (its page cache: a file mapped shared, a
+    /// memfd), the first `len` of them. Not frozen: read as the object is when a page is first
+    /// asked for, as Linux reads a privately mapped file's pages not yet written to, so many
+    /// private mappings of a large file hold no copy of it each. Linux goes on showing the
+    /// file's changes in a page that was read and not written; here a page read is the
+    /// mapping's from then on.
+    Pages { mem: crate::shm::MemRef, len: u64 },
 }
 
 impl FileContents {
@@ -39,6 +48,7 @@ impl FileContents {
             Self::Image { len, .. } => *len,
             Self::Mem(v) => v.len() as u64,
             Self::Disk { len, .. } => *len,
+            Self::Pages { len, .. } => *len,
         }
     }
 
@@ -62,6 +72,7 @@ impl FileContents {
                     return Err(Errno::EIO);
                 }
             }
+            Self::Pages { mem, .. } => mem.pages.read(offset, buf).map_err(|_| Errno::EIO)?,
         }
         Ok(n)
     }

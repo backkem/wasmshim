@@ -1410,9 +1410,10 @@ impl Vfs {
         }
     }
 
-    /// The contents of regular file `ino` as they are now, for mappings (their private copy:
-    /// later writes to the file do not show in them). Nothing is read or copied, except for a
-    /// file in a memory object, whose bytes are copied now (the object keeps changing).
+    /// The contents of regular file `ino`, for mappings. Nothing is read or copied. Those of a
+    /// file of the image, in memory or of a disk are as they are now (a later write copies the
+    /// file first); those of a file in a memory object are read from it as a page is asked for,
+    /// as Linux's private mappings read a file's pages not yet written to.
     pub fn file_contents(&mut self, ino: Ino) -> Result<FileContents, Errno> {
         match &self.inodes.get(&ino).ok_or(Errno::EBADF)?.node {
             Node::File(FileData::Mem(v)) => Ok(FileContents::Mem(v.clone())),
@@ -1421,9 +1422,10 @@ impl Vfs {
                 base: *offset,
                 len: *len,
             }),
-            Node::File(FileData::Pages { .. }) => {
-                Ok(FileContents::Mem(Rc::new(self.read_all(ino)?)))
-            }
+            Node::File(FileData::Pages { mem, len }) => Ok(FileContents::Pages {
+                mem: mem.clone(),
+                len: *len,
+            }),
             Node::File(FileData::Disk { disk, file, len }) => Ok(FileContents::Disk {
                 disk: disk.clone(),
                 file: *file,
