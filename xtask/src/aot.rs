@@ -39,8 +39,8 @@ use wasmshim_translate::aot::{ObjectStats, PAGE, PageKey, page_key, static_entri
 
 /// The usage of `cargo xtask aot`.
 pub const USAGE: &str = "usage: cargo xtask aot <recipe> [PATH...] [--out DIR] [--binder] [--selinux] \
-     [--ext4] [--drm] [--bpf] [--netfilter] | cargo xtask aot <recipe> --profile FILE... [--max-pages N] [--out DIR] \
-     [--binder] [--selinux] [--ext4] [--drm] [--bpf] [--netfilter]";
+     [--ext4] [--drm] [--bpf] [--netfilter] [--profiler] | cargo xtask aot <recipe> --profile FILE... [--max-pages N] \
+     [--out DIR] [--binder] [--selinux] [--ext4] [--drm] [--bpf] [--netfilter] [--profiler]";
 
 /// Where the pages to translate come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +88,9 @@ impl Request {
                 "--drm" => features.push("drm".to_owned()),
                 "--bpf" => features.push("bpf".to_owned()),
                 "--netfilter" => features.push("netfilter".to_owned()),
+                // A node that also records what it still interprets (`--profile-out PATH` on the
+                // two-tier engine), as `cargo xtask build --profiler`'s.
+                "--profiler" => features.push("profile-out".to_owned()),
                 "--max-pages" => {
                     let n = it.next().context("--max-pages needs a number")?;
                     let n: usize = n.parse().with_context(|| format!("--max-pages {n}"))?;
@@ -550,7 +553,7 @@ mod tests {
                 max_pages: Some(8),
             }
         );
-        // `--binder`, `--selinux`, `--ext4`, `--drm`, `--bpf`, `--netfilter`: the node's
+        // `--binder`, `--selinux`, `--ext4`, `--drm`, `--bpf`, `--netfilter`, `--profiler`: the node's
         // features, wherever the options stand.
         let features = |v: &[&str]| Request::parse(&args(v)).unwrap().features;
         assert_eq!(features(&["toybox"]), Vec::<String>::new());
@@ -570,9 +573,18 @@ mod tests {
                 "--drm",
                 "--ext4",
                 "--bpf",
-                "--netfilter"
+                "--netfilter",
+                "--profiler"
             ]),
-            ["binder", "selinux", "drm", "ext4", "bpf", "netfilter"]
+            [
+                "binder",
+                "selinux",
+                "drm",
+                "ext4",
+                "bpf",
+                "netfilter",
+                "profile-out"
+            ]
         );
         assert_eq!(
             parse(&["toybox", "--binder", "--profile", "p"]).unwrap().1,

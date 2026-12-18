@@ -647,7 +647,8 @@ nothing when off (a test of one cell per interpreted run) and one map lookup per
 run when on. `--engine interp` refuses `--profile-out`: it has nothing translated to miss.
 
 ```sh
-wasmshim-run ... node-translated.wasm --profile-out interpreted.profile ...   # at full speed
+cargo xtask aot <recipe> --profile first.profile --profiler --out rec   # the recording node
+wasmshim-run ... rec/wasmshim_linux_node.wasm --profile-out interpreted.profile ...   # at full speed
 cargo xtask aot <recipe> --profile first.profile --profile interpreted.profile
 ```
 
