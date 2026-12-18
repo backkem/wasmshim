@@ -194,10 +194,10 @@ impl MemDisk {
 
     /// Loads what [`MemDisk::save`] saved into this disk, made from the restored machine's
     /// configuration: the partitions must be the same; `pages` are the saved pages.
-    pub(crate) fn load(
+    pub(crate) fn load<'p>(
         &mut self,
         r: &mut Reader<'_>,
-        pages: &[(u64, &[u8])],
+        pages: impl ExactSizeIterator<Item = Result<(u64, std::borrow::Cow<'p, [u8]>), CkptError>>,
     ) -> Result<(), CkptError> {
         let parts: Vec<(Vec<u8>, u64)> = Ckpt::load(r)?;
         let same = parts.len() == self.parts.len()
@@ -222,11 +222,12 @@ impl MemDisk {
             return Err(CkptError::new("the disk's page count does not match"));
         }
         self.pages.clear();
-        for &(at, bytes) in pages {
+        for page in pages {
+            let (at, bytes) = page?;
             if at % PAGE != 0 || at >= self.size || bytes.len() as u64 != PAGE {
                 return Err(CkptError::new("a bad page of the disk"));
             }
-            self.pages.insert(at / PAGE, bytes.into());
+            self.pages.insert(at / PAGE, bytes.into_owned().into());
         }
         Ok(())
     }

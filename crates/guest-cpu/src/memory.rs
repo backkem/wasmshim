@@ -281,6 +281,15 @@ pub trait SharedMemory {
     fn counted(&self, _index: u64) -> bool {
         false
     }
+    /// Writes each of `pages` (offset, a whole page) as a page held to be read, not written: it
+    /// does not count ([`SharedMemory::counted`]) until it is written. What a restore puts back
+    /// for a page the saved object held with bytes other than its source's but did not count
+    /// (read before its file changed, or past a truncation). A page already counted stays counted:
+    /// its bytes are replaced. The default writes them ([`SharedMemory::write_pages`]): an object
+    /// that does not count its pages.
+    fn write_uncounted(&self, pages: &[(u64, &[u8])]) -> Result<(), PageSourceError> {
+        self.write_pages(pages)
+    }
     /// This object as [`Any`], for the address space implementation that recognises it.
     fn into_any(self: Rc<Self>) -> Rc<dyn Any>;
 

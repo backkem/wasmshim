@@ -538,6 +538,14 @@ impl Pair {
         theirs.write_pages(pages).unwrap();
     }
 
+    /// Writes whole pages of memory object `object` on both sides as pages held to be read, which
+    /// do not count until written (a restore's, `SharedMemory::write_uncounted`).
+    pub fn write_uncounted(&self, object: usize, pages: &[(u64, &[u8])]) {
+        let (mine, theirs) = self.objects[object].clone();
+        mine.write_uncounted(pages).unwrap();
+        theirs.write_uncounted(pages).unwrap();
+    }
+
     /// The engine's memory counts.
     /// The engine's client, for address spaces and frames of its own.
     /// The engine's handle of the current address space.

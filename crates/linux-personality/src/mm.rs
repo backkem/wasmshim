@@ -197,7 +197,7 @@ impl AddressSpace {
         mem: Box<dyn GuestMemory>,
         replay: Replay<'_, VmaKind>,
         baseline: &mut dyn FnMut(&Vma) -> Baseline,
-        pages: &[(u64, &[u8])],
+        pages: wasmshim_kernel::checkpoint::PageFeed<'_, '_>,
         frames: &mut Frames<'_>,
     ) -> Result<Self, CkptError> {
         Ok(Self {

@@ -82,6 +82,11 @@ fn inflate(bytes: &[u8], left: &mut u64) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// A reader's look at a snapshot's kind, version and `meta` before the rest is read
+/// ([`Snapshot::decode_compact_checked`]): its refusal, in its own words.
+pub type HeaderCheck<'c> =
+    dyn FnMut(&str, u64, &BTreeMap<String, Value>) -> Result<(), String> + 'c;
+
 /// Why a snapshot cannot be read or used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -103,6 +108,9 @@ pub enum Error {
     Kind { found: String, want: &'static str },
     /// The kind's body version is not the one this reader knows.
     Version { found: u64, want: u64 },
+    /// The reader refused what the snapshot says it is (its kind, version or `meta`), in its own
+    /// words, before the body and the chunks were read ([`Snapshot::decode_compact_checked`]).
+    Refused(String),
 }
 
 impl core::fmt::Display for Error {
@@ -129,6 +137,7 @@ impl core::fmt::Display for Error {
             Self::Version { found, want } => {
                 write!(f, "body version {found}, this reader knows {want}")
             }
+            Self::Refused(why) => f.write_str(why),
         }
     }
 }
@@ -455,7 +464,7 @@ impl Snapshot {
 
     /// Reads a snapshot in container format `format` (any other is [`Error::Format`]).
     pub fn decode_in(format: &str, bytes: &[u8]) -> Result<Self, Error> {
-        Self::decode_limited(format, bytes, INFLATE_TOTAL, false)
+        Self::decode_limited(format, bytes, INFLATE_TOTAL, false, &mut |_, _, _| Ok(()))
     }
 
     /// [`Snapshot::decode_compact_in`] in the [`DEFAULT_FORMAT`].
@@ -466,7 +475,17 @@ impl Snapshot {
     /// [`Snapshot::decode_in`] for a [`Snapshot::compact`] snapshot: the chunks of the compact
     /// encoding stay deflated (each inflated once, to check its name).
     pub fn decode_compact_in(format: &str, bytes: &[u8]) -> Result<Self, Error> {
-        Self::decode_limited(format, bytes, INFLATE_TOTAL, true)
+        Self::decode_limited(format, bytes, INFLATE_TOTAL, true, &mut |_, _, _| Ok(()))
+    }
+
+    /// [`Snapshot::decode_compact`], with `check` asked about the snapshot's kind, version and
+    /// `meta` as soon as they are read: a snapshot it refuses ([`Error::Refused`]) is refused before
+    /// its body is inflated or a chunk is inflated and hashed.
+    pub fn decode_compact_checked(
+        bytes: &[u8],
+        check: &mut HeaderCheck<'_>,
+    ) -> Result<Self, Error> {
+        Self::decode_limited(DEFAULT_FORMAT, bytes, INFLATE_TOTAL, true, check)
     }
 
     /// [`Snapshot::decode_in`], deflated fields inflating to at most `total` bytes in all; a
@@ -476,6 +495,7 @@ impl Snapshot {
         bytes: &[u8],
         total: u64,
         compact: bool,
+        check: &mut HeaderCheck<'_>,
     ) -> Result<Self, Error> {
         let v = wasmshim_cbor::decode(bytes).map_err(|_| Error::Cbor)?;
         let Value::Map(entries) = v else {
@@ -511,11 +531,6 @@ impl Snapshot {
             .get("version")
             .and_then(Value::as_uint)
             .ok_or(Error::Malformed("version"))?;
-        let body = match fields.remove("body") {
-            Some(Value::Bytes(b)) if deflated => inflate(&b, &mut left)?,
-            Some(Value::Bytes(b)) => b,
-            _ => return Err(Error::Malformed("body")),
-        };
         let mut meta = BTreeMap::new();
         match fields.remove("meta") {
             Some(Value::Map(m)) => {
@@ -531,6 +546,12 @@ impl Snapshot {
             }
             _ => return Err(Error::Malformed("meta")),
         }
+        check(&kind, version, &meta).map_err(Error::Refused)?;
+        let body = match fields.remove("body") {
+            Some(Value::Bytes(b)) if deflated => inflate(&b, &mut left)?,
+            Some(Value::Bytes(b)) => b,
+            _ => return Err(Error::Malformed("body")),
+        };
         let mut pages = BTreeMap::new();
         match fields.remove("pages") {
             Some(Value::Array(ps)) => {
@@ -653,6 +674,34 @@ mod tests {
         s
     }
 
+    /// A reader that refuses what a snapshot says it is refuses it before reading its body or
+    /// its chunks: a damaged chunk is never met; one that accepts reads the whole snapshot.
+    #[test]
+    fn a_checked_read_refuses_before_the_body() {
+        let mut bytes = sample().compact().encode_deflated();
+        let mut seen = None;
+        let back = Snapshot::decode_compact_checked(&bytes, &mut |kind, version, meta| {
+            seen = Some((String::from(kind), version, meta.get("image").cloned()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(back, sample());
+        assert_eq!(
+            seen,
+            Some(("linux".into(), 1, Some(Value::text("conformance"))))
+        );
+        // A chunk missing: refused by its reader before the chunks are looked at.
+        let mut short = sample().compact();
+        let first = *short.chunks.keys().next().unwrap();
+        short.chunks.remove(&first);
+        bytes = short.encode_deflated();
+        let refused = Snapshot::decode_compact_checked(&bytes, &mut |_, v, _| {
+            Err(alloc::format!("version {v} is not mine"))
+        });
+        assert_eq!(refused, Err(Error::Refused("version 1 is not mine".into())));
+        assert!(Snapshot::decode_compact(&bytes).is_err());
+    }
+
     #[test]
     fn round_trips_and_dedups() {
         let s = sample();
@@ -741,16 +790,31 @@ mod tests {
         let compact = s.encode_deflated();
         // The body and the two distinct 4 KiB chunks: 18_192 bytes in all.
         let plain = 10_000 + 2 * 4096;
-        let d = Snapshot::decode_limited(DEFAULT_FORMAT, &compact, plain, false).unwrap();
+        let d =
+            Snapshot::decode_limited(
+                DEFAULT_FORMAT,
+                &compact,
+                plain,
+                false,
+                &mut |_, _, _| Ok(()),
+            )
+            .unwrap();
         assert_eq!(d, s, "a budget of exactly the plain size");
         // One byte less: the last chunk no longer fits, though every field alone would.
         assert_eq!(
-            Snapshot::decode_limited(DEFAULT_FORMAT, &compact, plain - 1, false),
+            Snapshot::decode_limited(
+                DEFAULT_FORMAT,
+                &compact,
+                plain - 1,
+                false,
+                &mut |_, _, _| Ok(())
+            ),
             Err(Error::Malformed("a deflated field"))
         );
         // The plain encoding is bounded by its own size: no budget applies.
         assert_eq!(
-            Snapshot::decode_limited(DEFAULT_FORMAT, &s.encode(), 0, false).unwrap(),
+            Snapshot::decode_limited(DEFAULT_FORMAT, &s.encode(), 0, false, &mut |_, _, _| Ok(()))
+                .unwrap(),
             s
         );
     }

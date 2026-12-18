@@ -10,6 +10,7 @@
 //!
 //! Loading never trusts the bytes: a malformed checkpoint is an error, never a panic.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
@@ -18,7 +19,8 @@ use alloc::vec::Vec;
 use alloc::rc::Rc;
 use core::any::Any;
 use wasmshim_cpu::{
-    A64Context, CpuContext, GuestCpu, GuestMemory, PAGE_SIZE, PageRef, PageSource, PageView, Perms,
+    A64Context, CpuContext, GuestCpu, GuestMemory, PAGE_SIZE, PageRef, PageSource, PageSourceError,
+    PageView, Perms,
 };
 
 use crate::sched::{Isa, SchedConfig};
@@ -669,6 +671,28 @@ impl FrameNumbers {
     }
 }
 
+/// A space's stored pages for [`AddressSpace::load`], each its address and its bytes, in order of
+/// address and taken one at a time: a container that holds pages deflated inflates each as it
+/// is taken, so a restore holds no space's pages twice.
+/// A page a restore maps as a source of its own ([`AddressSpace::load`]): the bytes a saved page
+/// read before it was read, which its mapping's source no longer gives.
+struct KeptPage(PageRef);
+
+impl PageSource for KeptPage {
+    fn page(&self, index: u64) -> Result<PageRef, PageSourceError> {
+        if index == 0 {
+            Ok(self.0.clone())
+        } else {
+            Err(PageSourceError)
+        }
+    }
+}
+
+/// A stored page: its address and its bytes.
+pub type StoredPage<'p> = (u64, Cow<'p, [u8]>);
+
+pub type PageFeed<'f, 'p> = &'f mut dyn ExactSizeIterator<Item = Result<StoredPage<'p>, CkptError>>;
+
 /// The frames of a restore ([`AddressSpace::load`]), by the numbers the checkpoint gave them:
 /// the first address space that holds one makes it (`new_frame`, the frontend's, given the page
 /// and its name where it is a file's clean page), and every other is given the same. Hold it until every address space is restored.
@@ -881,14 +905,16 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
     /// mapping's memory the way `baseline` (the save's) describes it (it must not record
     /// mappings: the list is restored as it was), then the saved permissions; then each page
     /// that held bytes of its own is given its frame from `frames` (made, the first time, of
-    /// its stored bytes or its baseline's page); then the other stored `pages` (the ones
-    /// `save` gave out, in order) are written back, and the page table's leaves made.
-    pub fn load(
+    /// its stored bytes or its baseline's page); the other stored `pages` (the ones `save` gave
+    /// out, in order of address) are written back, and the page table's leaves made. `pages` is
+    /// read once, a page at a time: a container that holds them deflated inflates each as it is
+    /// taken, and none is kept past its frame or its write.
+    pub fn load<'p>(
         r: &mut Reader<'_>,
         mem: Box<dyn GuestMemory>,
         replay: Replay<'_, K>,
         baseline: &mut dyn FnMut(&Vma<K>) -> Baseline,
-        pages: &[(u64, &[u8])],
+        pages: PageFeed<'_, 'p>,
         frames: &mut Frames<'_>,
     ) -> Result<Self, CkptError> {
         let id = u64::load(r)?;
@@ -944,51 +970,103 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
                 "the address space's page count does not match",
             ));
         }
-        let mut stored: BTreeMap<u64, &[u8]> = BTreeMap::new();
-        for &(addr, bytes) in pages {
-            if bytes.len() != PAGE {
-                return Err(CkptError::new("a saved page of the wrong size"));
-            }
-            if stored.insert(addr, bytes).is_some() {
-                return Err(CkptError::new("a page saved twice"));
-            }
-        }
         if held.windows(2).any(|p| p[0].0 >= p[1].0) {
             return Err(CkptError::new("held pages out of order"));
         }
+        // The stored pages, a page at a time in order of address, checked as they come.
+        let mut last: Option<u64> = None;
+        let mut next_stored = || -> Result<Option<StoredPage<'p>>, CkptError> {
+            let Some(page) = pages.next() else {
+                return Ok(None);
+            };
+            let (addr, bytes) = page?;
+            if bytes.len() != PAGE {
+                return Err(CkptError::new("a saved page of the wrong size"));
+            }
+            if last.is_some_and(|l| l >= addr) {
+                return Err(CkptError::new(
+                    "saved pages out of order, or one saved twice",
+                ));
+            }
+            last = Some(addr);
+            Ok(Some((addr, bytes)))
+        };
+        let mut stored = next_stored()?;
+        // Stored pages of held pages whose frame an earlier space made: written over it after.
+        let mut over: Vec<StoredPage<'p>> = Vec::new();
+        let poke = |space: &mut Self, addr: u64, bytes: &[u8]| {
+            space
+                .mem
+                .poke(addr, bytes)
+                .map_err(|_| CkptError::new("a saved page outside the restored mappings"))
+        };
+        // A stored page that held no bytes of its own (not read from its source yet, or zeros the
+        // source does not give) stays so: mapped as its stored bytes, read on first touch, neither
+        // resident nor private until then.
+        let keep = |space: &mut Self, addr: u64, bytes: Cow<'p, [u8]>| {
+            let outside = || CkptError::new("a saved page outside the restored mappings");
+            let perms = space.mem.perms(addr).ok_or_else(outside)?;
+            let mut page = [0u8; PAGE];
+            page.copy_from_slice(&bytes);
+            space
+                .mem
+                .map_source(addr, PAGE_SIZE, perms, Rc::new(KeptPage(Rc::new(page))), 0)
+                .map_err(|_| outside())
+        };
         // Each mapping's baseline, made when a frame first needs one.
         let mut bases: BTreeMap<u64, Baseline> = BTreeMap::new();
         for &(addr, number) in &held {
+            // The stored pages before this one hold no frame: written back as they come.
+            while let Some((at, bytes)) = stored.take_if(|(at, _)| *at < addr) {
+                keep(&mut space, at, bytes)?;
+                stored = next_stored()?;
+            }
+            let own = match stored.take_if(|(at, _)| *at == addr) {
+                Some((_, bytes)) => {
+                    stored = next_stored()?;
+                    Some(bytes)
+                }
+                None => None,
+            };
             let made = frames.made.len() as u64;
             if number > made {
                 return Err(CkptError::new("a frame numbered before it is met"));
             }
-            if number == made {
-                let (page, key): (PageRef, Option<[u64; 3]>) = match stored.remove(&addr) {
-                    Some(bytes) => {
-                        let mut p = [0u8; PAGE];
-                        p.copy_from_slice(bytes);
-                        (Rc::new(p), None)
-                    }
-                    None => {
-                        let v = space
-                            .vma_at(addr)
-                            .ok_or_else(|| CkptError::new("a held page outside the mappings"))?;
-                        let base = bases.entry(v.start).or_insert_with(|| baseline(v));
-                        match base {
-                            Baseline::Zero => (Rc::new([0; PAGE]), None),
-                            Baseline::Source(s, first) => {
-                                let index = *first + (addr - v.start) / PAGE_SIZE;
-                                (source_page(s, index)?, s.key(index))
-                            }
-                            Baseline::Shared => {
-                                return Err(CkptError::new("a held page of a shared mapping"));
-                            }
+            if number < made {
+                if let Some(bytes) = own {
+                    over.push((addr, bytes));
+                }
+                continue;
+            }
+            let (page, key): (PageRef, Option<[u64; 3]>) = match own {
+                Some(bytes) => {
+                    let mut p = [0u8; PAGE];
+                    p.copy_from_slice(&bytes);
+                    (Rc::new(p), None)
+                }
+                None => {
+                    let v = space
+                        .vma_at(addr)
+                        .ok_or_else(|| CkptError::new("a held page outside the mappings"))?;
+                    let base = bases.entry(v.start).or_insert_with(|| baseline(v));
+                    match base {
+                        Baseline::Zero => (Rc::new([0; PAGE]), None),
+                        Baseline::Source(s, first) => {
+                            let index = *first + (addr - v.start) / PAGE_SIZE;
+                            (source_page(s, index)?, s.key(index))
+                        }
+                        Baseline::Shared => {
+                            return Err(CkptError::new("a held page of a shared mapping"));
                         }
                     }
-                };
-                frames.made.push((frames.new_frame)(page, key));
-            }
+                }
+            };
+            frames.made.push((frames.new_frame)(page, key));
+        }
+        // The stored pages after the last held one.
+        while let Some((at, bytes)) = stored.take() {
+            keep(&mut space, at, bytes)?;
+            stored = next_stored()?;
         }
         // Every held page given its frame in one call (a memory reached over a link sends them
         // together).
@@ -1006,11 +1084,8 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
             .mem
             .set_frames(&at)
             .map_err(|_| CkptError::new("a held page outside the restored mappings"))?;
-        for (addr, bytes) in stored {
-            space
-                .mem
-                .poke(addr, bytes)
-                .map_err(|_| CkptError::new("a saved page outside the restored mappings"))?;
+        for (addr, bytes) in over {
+            poke(&mut space, addr, &bytes)?;
         }
         space
             .mem

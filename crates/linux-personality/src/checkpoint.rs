@@ -93,8 +93,11 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// from a file of a mounted disk keeps only its pages that differ from the file, as one made
 /// from the image does; its origin names the disk by its loop device. 29: input typed at virtual
 /// times (what is to come, and what is typed and not read). 30: a zombie's session, ids and name
-/// (what `/proc/<pid>` shows of it). One version for every build.
-pub const SNAPSHOT_VERSION: u64 = 30;
+/// (what `/proc/<pid>` shows of it). 31: each memory object's stored pages it did not count; the
+/// console's level after the kernel log's reading positions; a zombie's capability sets,
+/// no_new_privs, seccomp mode and filter count, exit signal and start time, and a process's start
+/// time. One version for every build.
+pub const SNAPSHOT_VERSION: u64 = 31;
 
 /// The features this build of the personality has, in a fixed order: what a checkpoint's
 /// embedder binds it to, beside [`SNAPSHOT_VERSION`] (a body names only the features it holds).
@@ -565,6 +568,9 @@ fn save_object_pages(
     let space = (OBJECT_SPACES + n) << SPACE_SHIFT;
     let count = crate::mm::page_up(len) / wasmshim_cpu::PAGE_SIZE;
     let mut page = vec![0u8; wasmshim_cpu::PAGE_SIZE as usize];
+    // The pages stored that the object did not count (read and not written: bytes its source no
+    // longer gives, or zeros past a truncation), restored uncounted.
+    let mut uncounted: Vec<u64> = Vec::new();
     for i in 0..count {
         obj.pages
             .read(i * wasmshim_cpu::PAGE_SIZE, &mut page)
@@ -580,12 +586,17 @@ fn save_object_pages(
         };
         // A page the guest wrote counts in its memory: stored even with its source's bytes, so that
         // the restore, which counts what it writes, counts it as the saved machine did.
-        if differs || obj.pages.counted(i) {
+        let counted = obj.pages.counted(i);
+        if differs || counted {
             out.pages
                 .put_page(space | (i * wasmshim_cpu::PAGE_SIZE), &page)
                 .map_err(|e| CkptError(format!("snapshot pages: {e:?}")))?;
+            if !counted {
+                uncounted.push(i);
+            }
         }
     }
+    uncounted.save(w);
     Ok(())
 }
 
@@ -646,12 +657,94 @@ fn disk_reader(
     )))
 }
 
-/// A space's pages: each one's place in the space and its bytes.
-type SpacePages<'s> = Vec<(u64, std::borrow::Cow<'s, [u8]>)>;
+/// A space's stored pages, in order of place: each inflated only when it is taken.
+struct SpacePages<'s> {
+    snap: &'s Snapshot,
+    pages: std::vec::IntoIter<(u64, &'s wasmshim_snapshot::Digest)>,
+}
+
+impl<'s> Iterator for SpacePages<'s> {
+    type Item = Result<(u64, std::borrow::Cow<'s, [u8]>), CkptError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (at, d) = self.pages.next()?;
+        Some(
+            self.snap
+                .chunk(d)
+                .map(|bytes| (at, bytes))
+                .ok_or_else(|| CkptError::new("the snapshot lacks a page's chunk")),
+        )
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.pages.size_hint()
+    }
+}
+
+impl ExactSizeIterator for SpacePages<'_> {}
+
+/// Pages written to a memory object in one call: a memory reached over a link sends each call's
+/// together, and a restore holds no more than these inflated at once besides the frames.
+const WRITE_BATCH: usize = 256;
+
+/// Writes `pages` into `mem` a batch at a time, inflating each as it is taken: those at the
+/// indices `uncounted` names (ascending) as pages held to be read, which do not count
+/// ([`wasmshim_cpu::SharedMemory::write_uncounted`]), the others as written.
+fn write_object_pages(
+    mem: &dyn wasmshim_cpu::SharedMemory,
+    len: u64,
+    pages: SpacePages<'_>,
+    uncounted: &[u64],
+) -> Result<(), CkptError> {
+    if uncounted.windows(2).any(|p| p[0] >= p[1]) {
+        return Err(CkptError::new("an object's uncounted pages out of order"));
+    }
+    let flush = |batch: &mut Vec<(u64, std::borrow::Cow<'_, [u8]>)>, counted: bool| {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let at: Vec<(u64, &[u8])> = batch.iter().map(|(o, b)| (*o, &b[..])).collect();
+        let written = if counted {
+            mem.write_pages(&at)
+        } else {
+            mem.write_uncounted(&at)
+        };
+        batch.clear();
+        written.map_err(|_| CkptError::new("a shared object's page could not be written"))
+    };
+    let mut batch = Vec::with_capacity(WRITE_BATCH.min(pages.len()));
+    let mut batch_counted = true;
+    let mut rest = uncounted.iter().peekable();
+    for page in pages {
+        let (offset, bytes) = page?;
+        if bytes.len() as u64 != wasmshim_cpu::PAGE_SIZE || offset >= crate::mm::page_up(len) {
+            return Err(CkptError::new("a bad page of a shared object"));
+        }
+        let index = offset / wasmshim_cpu::PAGE_SIZE;
+        if rest.peek().is_some_and(|&&u| u < index) {
+            return Err(CkptError::new(
+                "an uncounted page the object does not store",
+            ));
+        }
+        let counted = rest.next_if(|&&u| u == index).is_none();
+        if counted != batch_counted || batch.len() == WRITE_BATCH {
+            flush(&mut batch, batch_counted)?;
+            batch_counted = counted;
+        }
+        batch.push((offset, bytes));
+    }
+    if rest.next().is_some() {
+        return Err(CkptError::new(
+            "an uncounted page the object does not store",
+        ));
+    }
+    flush(&mut batch, batch_counted)
+}
 
 /// The container's pages by space (an address space, a memory object, the disk), each a page's
-/// place in its space and its chunk: a restore takes a space's bytes when it loads the space,
-/// so a container that holds its chunks deflated is inflated a space at a time, never whole.
+/// place in its space and its chunk: a restore takes a space's pages when it loads the space,
+/// and inflates each page as it is taken, so a container that holds its chunks deflated is
+/// never inflated whole, nor a space at a time.
 struct SavedPages<'s> {
     snap: &'s Snapshot,
     by_space: BTreeMap<u64, Vec<(u64, &'s wasmshim_snapshot::Digest)>>,
@@ -670,19 +763,11 @@ impl<'s> SavedPages<'s> {
     }
 
     /// Space `space`'s pages, (place, bytes), in order of place; none if it has none.
-    fn take(&mut self, space: u64) -> Result<SpacePages<'s>, CkptError> {
-        self.by_space
-            .remove(&space)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(at, d)| {
-                let bytes = self
-                    .snap
-                    .chunk(d)
-                    .ok_or_else(|| CkptError::new("the snapshot lacks a page's chunk"))?;
-                Ok((at, bytes))
-            })
-            .collect()
+    fn take(&mut self, space: u64) -> SpacePages<'s> {
+        SpacePages {
+            snap: self.snap,
+            pages: self.by_space.remove(&space).unwrap_or_default().into_iter(),
+        }
     }
 
     /// Every space was taken.
@@ -693,18 +778,23 @@ impl<'s> SavedPages<'s> {
 
 /// Saved pages of memory objects to write once the disks they came from read ([`Kernel::restore`]):
 /// a write may read the rest of its page from the object's baseline first.
-type Later = Vec<(Rc<dyn wasmshim_cpu::SharedMemory>, Vec<(u64, Vec<u8>)>)>;
+type Later<'s> = Vec<(
+    Rc<dyn wasmshim_cpu::SharedMemory>,
+    u64,
+    SpacePages<'s>,
+    Vec<u64>,
+)>;
 
 /// A new memory object (this frontend's kind) as [`save_object_pages`] saved it: `baseline`'s
 /// pages (read as they are touched) with the saved ones over them, written now or, with `later`,
 /// put there to write once its baseline reads.
-fn load_object_pages(
+fn load_object_pages<'s>(
     frontend: &dyn wasmshim_kernel::Frontend,
     len: u64,
     baseline: Option<(Rc<dyn wasmshim_cpu::PageSource>, u64)>,
-    pages: &mut SavedPages<'_>,
+    pages: &mut SavedPages<'s>,
     r: &mut Reader<'_>,
-    later: Option<&mut Later>,
+    later: Option<&mut Later<'s>>,
 ) -> Result<Rc<dyn wasmshim_cpu::SharedMemory>, CkptError> {
     let n = u64::load(r)?;
     if n >= OBJECT_SPACES - 1 {
@@ -713,20 +803,13 @@ fn load_object_pages(
     let mem = frontend
         .new_shared_memory(baseline)
         .map_err(|_| CkptError::new("a shared object could not be made"))?;
-    let held = pages.take(OBJECT_SPACES + n)?;
-    if held.iter().any(|(offset, bytes)| {
-        bytes.len() as u64 != wasmshim_cpu::PAGE_SIZE || *offset >= crate::mm::page_up(len)
-    }) {
-        return Err(CkptError::new("a bad page of a shared object"));
-    }
+    let held = pages.take(OBJECT_SPACES + n);
+    let uncounted: Vec<u64> = Ckpt::load(r)?;
     if let Some(later) = later {
-        let owned = held.into_iter().map(|(o, b)| (o, b.into_owned())).collect();
-        later.push((mem.clone(), owned));
+        later.push((mem.clone(), len, held, uncounted));
         return Ok(mem);
     }
-    let at: Vec<(u64, &[u8])> = held.iter().map(|(o, b)| (*o, &b[..])).collect();
-    mem.write_pages(&at)
-        .map_err(|_| CkptError::new("a shared object's page could not be written"))?;
+    write_object_pages(&*mem, len, held, &uncounted)?;
     Ok(mem)
 }
 
@@ -1993,8 +2076,7 @@ impl Loader<'_> {
                 let obj = s.mem_object(r)?;
                 LOADING_OBJS.with(|m| m.borrow_mut().insert(obj.id, obj));
             }
-            let held = s.pages.take(s.spaces)?;
-            let pages: Vec<(u64, &[u8])> = held.iter().map(|(a, b)| (*a, &b[..])).collect();
+            let mut pages = s.pages.take(s.spaces);
             s.spaces += 1;
             let vfs = RefCell::new(&mut *s.vfs);
             let mm = AddressSpace::load(
@@ -2002,7 +2084,7 @@ impl Loader<'_> {
                 s.frontend.new_memory(),
                 &mut |mem, v| replay(&mut vfs.borrow_mut(), mem, v),
                 &mut |v| baseline(&mut vfs.borrow_mut(), v),
-                &pages,
+                &mut pages,
                 &mut s.frames,
             )?;
             LOADING_OBJS.with(|m| m.borrow_mut().clear());
@@ -2143,6 +2225,8 @@ impl Kernel {
         }
         // Where its readers by `/proc/kmsg` and `syslog(2)` are, and where whole-log reads start.
         (self.kmsg.syslog, self.kmsg.clear).save(&mut w);
+        // The console's level, and the one `syslog(2)`'s console-off keeps to put back.
+        (self.kmsg.console_level, self.kmsg.console_saved).save(&mut w);
         // Page-cache objects (files mapped shared, memfds) ahead of the filesystem,
         // whose files and the shared mappings of them name them by id.
         let mut files = self.vfs.page_objects();
@@ -2507,17 +2591,23 @@ impl Kernel {
     }
 
     /// After [`Kernel::restore`] and [`Kernel::set_network`]: hands the restored provider
-    /// sockets back to the provider, its own record first, in the order they were saved. A
-    /// machine restored without provider sockets needs no call.
+    /// sockets back to the provider, its own record first, in the order they were saved. Called
+    /// after every restore: a machine with provider sockets is refused where no provider was
+    /// set; without them, a provider's own record is dropped there.
     pub fn reattach_network(&mut self) -> Result<(), CkptError> {
         let (provider, socks) = std::mem::take(&mut self.net_restored);
         if provider.is_none() && socks.is_empty() {
             return Ok(());
         }
-        let net = self
-            .net
-            .as_mut()
-            .ok_or_else(|| CkptError::new("restored sockets need a network provider"))?;
+        let Some(net) = self.net.as_mut() else {
+            if socks.is_empty() {
+                return Ok(());
+            }
+            return Err(CkptError(format!(
+                "the snapshot holds {} socket(s) of a network provider, and this machine has none",
+                socks.len()
+            )));
+        };
         if let Some(p) = provider {
             net.restore_provider(&p)
                 .map_err(|e| CkptError(format!("restoring the network: {e}")))?;
@@ -2769,6 +2859,12 @@ impl Kernel {
         }
         k.kmsg.syslog = syslog;
         k.kmsg.clear = clear;
+        let (level, kept): (u32, Option<u32>) = Ckpt::load(r)?;
+        if level > 8 || kept.is_some_and(|l| l > 8) {
+            return Err(CkptError::new("a console log level past 8"));
+        }
+        k.kmsg.console_level = level;
+        k.kmsg.console_saved = kept;
         // Disks a page cache came from are made as the objects are (`load_origin`).
         crate::vfs::ckpt::RESTORED_DISKS.with(|m| m.borrow_mut().clear());
         let mut files = BTreeMap::new();
@@ -2813,7 +2909,7 @@ impl Kernel {
         r: &mut Reader<'_>,
         pages: SavedPages<'_>,
         held: u64,
-        later: Later,
+        later: Later<'_>,
     ) -> Result<(), CkptError> {
         k.vfs.load_saved(r)?;
         let sched = k.core.cfg;
@@ -2869,10 +2965,8 @@ impl Kernel {
         k.loops = crate::block::Loops::load(r, &mut |r| l.file(r))?;
         give_disks(&k.loops, l.vfs)?;
         // The pages written to page caches of the disks' files, now that the disks read.
-        for (mem, pages) in later {
-            let at: Vec<(u64, &[u8])> = pages.iter().map(|(o, b)| (*o, &b[..])).collect();
-            mem.write_pages(&at)
-                .map_err(|_| CkptError::new("a shared object's page could not be written"))?;
+        for (mem, len, pages, uncounted) in later {
+            write_object_pages(&*mem, len, pages, &uncounted)?;
         }
         if bool::load(r)? != k.disk.is_some() {
             return Err(CkptError::new(
@@ -2880,9 +2974,7 @@ impl Kernel {
             ));
         }
         if let Some(d) = &mut k.disk {
-            let held = l.pages.take(DISK_SPACE)?;
-            let pages: Vec<(u64, &[u8])> = held.iter().map(|(a, b)| (*a, &b[..])).collect();
-            d.load(r, &pages)?;
+            d.load(r, l.pages.take(DISK_SPACE))?;
         }
         let n = u64::load(r)?;
         let mut procs = BTreeMap::new();
@@ -3810,6 +3902,11 @@ pub(crate) mod tests {
         k.kmsg.clear = 2;
         let r = restored(&saved(&mut k)).unwrap();
         assert_eq!((r.kmsg.syslog, r.kmsg.clear), ((1, 3), 2));
+        // The console's level as `syslog(2)` left it: off, the level to put back kept.
+        k.kmsg.console_level = 1;
+        k.kmsg.console_saved = Some(7);
+        let r = restored(&saved(&mut k)).unwrap();
+        assert_eq!((r.kmsg.console_level, r.kmsg.console_saved), (1, Some(7)));
         k.kmsg.syslog = (3, 0);
         let e = restored(&saved(&mut k)).err().unwrap();
         assert!(e.to_string().contains("past"), "{e}");
@@ -5822,6 +5919,76 @@ pub(crate) mod tests {
         assert_eq!(got, want, "the rest read from the disk again");
     }
 
+    /// A page cache of a disk's file truncated and grown again: its pages past the cut read as
+    /// zeros and differ from the file, so they are stored, and were never written, so they do not
+    /// count. The restored page cache reads them as zeros and counts them no more than the saved
+    /// one did.
+    #[cfg(feature = "erofs")]
+    #[test]
+    fn a_page_cache_s_pages_that_do_not_count_are_restored_uncounted() {
+        let erofs = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../linux-erofs/tests/fixtures/lz4.img"
+        ))
+        .unwrap();
+        let image = build_tar(&[
+            ("img/", b'5', 0o755, b""),
+            ("img/ro.img", b'0', 0o644, &erofs),
+        ]);
+        let (mut k, pid) = machine_on(&image, Config::default());
+        let t = wasmshim_linux_abi::structs::Timespec::default();
+        let ino = k.vfs.ino_at(b"/img/ro.img", true).unwrap();
+        let file = bind_loop(
+            &mut k,
+            3,
+            (crate::vfs::ROOT_MNT, ino),
+            b"/img/ro.img",
+            crate::block::lo::AUTOCLEAR,
+        );
+        k.loop_used(3);
+        k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert_at(4, file, false)
+            .unwrap();
+        let (_, root) = k.erofs_mount(3, t).unwrap();
+        let d = k.vfs.lookup(root, b"d").unwrap();
+        let blob = k.vfs.lookup(d, b"blob").unwrap();
+        let want = k.vfs.read_all(blob).unwrap();
+        let pages = crate::mm::page_up(want.len() as u64) / wasmshim_cpu::PAGE_SIZE;
+        assert!(pages > 4, "{pages}");
+        let obj = k.file_object(blob).unwrap();
+        obj.pages
+            .write(wasmshim_cpu::PAGE_SIZE, b"written")
+            .unwrap();
+        obj.pages.zero_from(3 * wasmshim_cpu::PAGE_SIZE).unwrap();
+        let counted = |o: &crate::shm::MemObject| -> Vec<u64> {
+            (0..pages).filter(|&i| o.pages.counted(i)).collect()
+        };
+        assert_eq!(counted(&obj), [1]);
+        let snap = k.checkpoint().unwrap();
+        assert_eq!(
+            snap.page_count() as u64,
+            1 + (pages - 3),
+            "the page written and those past the cut"
+        );
+        let bytes = snap.encode();
+        let mut r = restored_on(&bytes, &image, Config::default()).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        let back = r.file_object(blob).unwrap();
+        assert_eq!(
+            counted(&back),
+            [1],
+            "the restored page cache counts what the saved one did"
+        );
+        let mut got = vec![0u8; want.len()];
+        back.pages.read(0, &mut got).unwrap();
+        let cut = 3 * wasmshim_cpu::PAGE_SIZE as usize;
+        assert!(got[cut..].iter().all(|&b| b == 0), "zeros past the cut");
+        assert_eq!(&got[4096..4103], b"written");
+        assert_eq!(got[..4096], want[..4096]);
+    }
+
     /// A file system on a loop device, its file's description also open in a process and a
     /// description of the device itself: the devices come back whole (bound, settings, users,
     /// the file the process holds), and the file system's files read from the device again.
@@ -6117,6 +6284,82 @@ pub(crate) mod tests {
             assert_eq!(got[..], file[5 * 4096..6 * 4096], "{pid:?}");
         }
     }
+    /// A file mapped privately and read nowhere, then changed through its page cache: the
+    /// mapping still reads the bytes the file had, so the checkpoint stores the changed page,
+    /// and the restore maps it as those bytes, held by no one until read, as the saved mapping
+    /// held it: the same pages hold bytes of their own after the restore as before.
+    #[test]
+    fn a_page_a_private_mapping_has_not_read_stays_unread_after_a_restore() {
+        const PAGES: u64 = 8;
+        let file: Vec<u8> = (0..PAGES * 4096).map(|i| (i % 251) as u8 + 1).collect();
+        let image = build_tar(&[
+            ("lib/", b'5', 0o755, b""),
+            ("lib/app.oat", b'0', 0o644, &file),
+        ]);
+        let (mut k, pid) = machine_on(&image, Config::default());
+        let ino = k.vfs.ino_at(b"/lib/app.oat", true).unwrap();
+        let start = 0x4000_0000;
+        let len = PAGES * 4096;
+        {
+            let contents = k.vfs.file_contents(ino).unwrap();
+            let mut mm = k.procs[&pid].mm.borrow_mut();
+            mm.map(
+                start,
+                start + len,
+                Perms::R,
+                VmaKind::File {
+                    path: b"/lib/app.oat".to_vec(),
+                    offset: 0,
+                },
+            )
+            .unwrap();
+            mm.mem
+                .map_source(start, len, Perms::R, contents.pages(0, len), 0)
+                .unwrap();
+            let mut one = [0u8; 1];
+            mm.mem.read(start, &mut one).unwrap();
+        }
+        k.file_object(ino)
+            .unwrap()
+            .pages
+            .write(3 * 4096, b"changed")
+            .unwrap();
+        let own = |k: &Kernel| -> Vec<u64> {
+            let mm = k.procs[&pid].mm.borrow();
+            let mut out = Vec::new();
+            mm.mem
+                .for_each_mapped(&mut |addr, _, _, view| {
+                    if matches!(view, wasmshim_cpu::PageView::Data(..)) {
+                        out.push((addr - start) / 4096);
+                    }
+                })
+                .unwrap();
+            out
+        };
+        assert_eq!(own(&k), [0], "the page read, and no other");
+        let snap = k.checkpoint().unwrap();
+        assert_eq!(
+            snap.page_count(),
+            2,
+            "the page cache's page written, and the mapping's page whose file changed under it"
+        );
+        let mut r = restored_on(&snap.encode(), &image, Config::default()).expect("restore");
+        assert_eq!(saved(&mut r), snap.encode(), "save(restore(s)) == s");
+        assert_eq!(
+            own(&r),
+            [0],
+            "the restored mapping holds what the saved one held"
+        );
+        let mut got = vec![0; 4096];
+        r.procs[&pid]
+            .mm
+            .borrow()
+            .mem
+            .read(start + 3 * 4096, &mut got)
+            .unwrap();
+        assert_eq!(got[..], file[3 * 4096..4 * 4096], "the bytes the file had");
+    }
+
     /// A process and the copy a `fork` made of its memory, each having written a page since:
     /// the pages they still share come back as one page held by both, each one's own as its
     /// own, and the page-table leaves as they were; the syscall clock goes on from where it
@@ -6182,6 +6425,82 @@ pub(crate) mod tests {
             (read(&r, parent, 0x13000), read(&r, child, 0x13000)),
             (3, 9)
         );
+    }
+
+    /// A provider that keeps nothing: its records are fixed bytes.
+    struct Recorded;
+
+    impl crate::net::Network for Recorded {
+        fn bind(
+            &mut self,
+            _: &crate::net::NetRef,
+            _: std::net::SocketAddr,
+        ) -> Result<(), wasmshim_linux_abi::Errno> {
+            Ok(())
+        }
+        fn listen(&mut self, _: &crate::net::NetRef) -> Result<(), wasmshim_linux_abi::Errno> {
+            Ok(())
+        }
+        fn connect(
+            &mut self,
+            _: &crate::net::NetRef,
+            _: std::net::SocketAddr,
+        ) -> Result<(), wasmshim_linux_abi::Errno> {
+            Ok(())
+        }
+        fn kick(&mut self, _: &crate::net::NetRef) {}
+        fn set_option(
+            &mut self,
+            _: &crate::net::NetRef,
+            _: crate::net::NetOption,
+        ) -> Result<(), wasmshim_linux_abi::Errno> {
+            Ok(())
+        }
+        fn take_changed(&mut self) -> Vec<u64> {
+            Vec::new()
+        }
+        fn checkpoint(&self, _: &crate::net::NetRef) -> Result<Vec<u8>, String> {
+            Ok(b"socket".to_vec())
+        }
+        fn restore(&mut self, _: &crate::net::NetRef, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn checkpoint_provider(&self) -> Result<Vec<u8>, String> {
+            Ok(b"provider".to_vec())
+        }
+        fn restore_provider(&mut self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A machine saved with a provider: restored where no provider is set, its provider
+    /// sockets are refused in words; without them, the provider's own record is dropped.
+    #[test]
+    fn provider_sockets_need_a_provider_on_restore() {
+        use crate::net::{NetSocket, Proto};
+        let mut k = machine();
+        k.set_network(Box::new(Recorded));
+        let bare = saved(&mut k);
+        let mut r = restored(&bare).expect("restore");
+        assert!(
+            r.reattach_network().is_ok(),
+            "no sockets: nothing to refuse"
+        );
+        let sock = Rc::new(RefCell::new(NetSocket::new(9, Proto::Tcp, false)));
+        let f = open_file(FileKind::Inet(sock), 2, b"socket:[tcp]");
+        let pid = *k.procs.keys().next().unwrap();
+        k.procs[&pid]
+            .fds
+            .borrow_mut()
+            .insert_at(30, f, false)
+            .unwrap();
+        let with = saved(&mut k);
+        let mut r = restored(&with).expect("restore");
+        let e = r.reattach_network().expect_err("a socket with no provider");
+        assert!(e.0.contains("1 socket(s) of a network provider"), "{}", e.0);
+        let mut r = restored(&with).expect("restore");
+        r.set_network(Box::new(Recorded));
+        assert!(r.reattach_network().is_ok());
     }
 
     /// A pressure file with a trigger keeps the window its trigger last reported: a restored

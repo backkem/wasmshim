@@ -140,8 +140,9 @@ pub struct Options {
     /// `--console-hints`: the console signals a waiting reader in band.
     pub console_hints: bool,
     /// `--console-loglevel N`: the kernel log's records below level `N` go to standard error
-    /// (Linux's `loglevel=`); 0, none, by default.
-    pub console_loglevel: u32,
+    /// (Linux's `loglevel=`); 0, none, by default. A restored machine keeps the level it was
+    /// saved with (the guest may have set it, `syslog(2)`) unless this is given.
+    pub console_loglevel: Option<u32>,
     /// `--console-rate BYTES`: the console's line speed, in bytes a second of the node's clock
     /// ([`ConsoleLine`]); a writer blocks while [`CONSOLE_QUEUE`] bytes wait. None by default:
     /// the console takes every write at once.
@@ -425,7 +426,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         disk_load: Vec::new(),
         console: None,
         console_hints: false,
-        console_loglevel: 0,
+        console_loglevel: None,
         console_rate: None,
         dns_stub: None,
         env: Vec::new(),
@@ -450,11 +451,13 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--console-hints" => o.console_hints = true,
             "--console-loglevel" => {
-                o.console_loglevel = value("--console-loglevel")?
-                    .parse()
-                    .ok()
-                    .filter(|n| *n <= 8)
-                    .ok_or("--console-loglevel: expected a level from 0 to 8")?;
+                o.console_loglevel = Some(
+                    value("--console-loglevel")?
+                        .parse()
+                        .ok()
+                        .filter(|n| *n <= 8)
+                        .ok_or("--console-loglevel: expected a level from 0 to 8")?,
+                );
             }
             "--console-rate" => o.console_rate = Some(parse_rate(&value("--console-rate")?)?),
             "--console-size" => {
@@ -1662,9 +1665,9 @@ mod tests {
         }
         assert!(parse_args(&s(&["--display-out", "/d/p", "/init"])).is_err());
         assert!(parse_args(&s(&[])).is_err());
-        assert_eq!(parse_args(&s(&["/init"])).unwrap().console_loglevel, 0);
+        assert_eq!(parse_args(&s(&["/init"])).unwrap().console_loglevel, None);
         let o = parse_args(&s(&["--console-loglevel", "8", "/init"])).unwrap();
-        assert_eq!(o.console_loglevel, 8);
+        assert_eq!(o.console_loglevel, Some(8));
         assert!(parse_args(&s(&["--console-loglevel", "9", "/init"])).is_err());
         let o = parse_args(&s(&[
             "--cmdline",

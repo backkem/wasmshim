@@ -851,21 +851,22 @@ fn read_checkpoint(
         took(t)
     ));
     let t = monotonic_clock::now();
+    // Its kind, version and machine are checked as soon as they are read, before its body and
+    // pages are inflated and hashed.
     let snap =
-        wasmshim_linux::Snapshot::decode_compact(&bytes).map_err(|e| bad(format!("{e:?}")))?;
+        wasmshim_linux::Snapshot::decode_compact_checked(&bytes, &mut |kind, version, meta| {
+            if kind != wasmshim_linux::SNAPSHOT_KIND || version != wasmshim_linux::SNAPSHOT_VERSION
+            {
+                return Err(format!(
+                    "the snapshot's format is {kind} version {version}, this node's {} version {}",
+                    wasmshim_linux::SNAPSHOT_KIND,
+                    wasmshim_linux::SNAPSHOT_VERSION
+                ));
+            }
+            crate::checkpoint::check(meta, ours)
+        })
+        .map_err(|e| bad(e.to_string()))?;
     drop(bytes);
-    if snap.kind != wasmshim_linux::SNAPSHOT_KIND
-        || snap.version != wasmshim_linux::SNAPSHOT_VERSION
-    {
-        return Err(bad(format!(
-            "the snapshot's format is {} version {}, this node's {} version {}",
-            snap.kind,
-            snap.version,
-            wasmshim_linux::SNAPSHOT_KIND,
-            wasmshim_linux::SNAPSHOT_VERSION
-        )));
-    }
-    crate::checkpoint::check(&snap.meta, ours).map_err(bad)?;
     let saved = crate::checkpoint::state(&snap.meta).map_err(bad)?;
     host.diag(&format!(
         "restore: decoded {} pages in {} ms",
@@ -1032,17 +1033,20 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         kernel
             .borrow_mut()
             .set_network(Box::new(crate::net::WasiNet::new(shared.clone())));
-        if is_restored {
-            kernel
-                .borrow_mut()
-                .reattach_network()
-                .map_err(|e| format!("--restore: {}", e.0))?;
-        }
     }
-    // `--console-loglevel`: the kernel log's console, on standard error.
-    kernel
-        .borrow_mut()
-        .set_console_loglevel(opts.console_loglevel);
+    // After every restore: a node built without `net` refuses a machine whose sockets were
+    // a network provider's.
+    if is_restored {
+        kernel
+            .borrow_mut()
+            .reattach_network()
+            .map_err(|e| format!("--restore: {}", e.0))?;
+    }
+    // `--console-loglevel`: the kernel log's console, on standard error (0 on a boot without it;
+    // a restored machine keeps its own unless it is given).
+    if let Some(level) = opts.console_loglevel.or((!is_restored).then_some(0)) {
+        kernel.borrow_mut().set_console_loglevel(level);
+    }
     // With `--console`, stdio is a terminal; its input is a raw byte stream read from
     // wasi:cli/stdin by a pump task, or typed by the embedder ([`Stdio::typed`]).
     let console = opts.console.map(|(cols, rows)| {
@@ -1197,6 +1201,9 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         &str,
         &std::collections::BTreeMap<String, wasmshim_cbor::Value>,
     )> = None;
+    // Whether `--checkpoint-out` (or a look without it) saved the machine.
+    #[cfg_attr(not(feature = "checkpoint"), allow(unused_mut, unused_variables))]
+    let mut checkpoint_saved = false;
     let status = loop {
         if let Some(c) = &console {
             // The embedder's console: what it typed since the last pass.
@@ -1223,6 +1230,8 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         clock.observe(before, device_now());
         ext.after_run(&mut kernel.borrow_mut());
         let now = device_now();
+        // A machine that exited or rebooted is not saved: the run ends below.
+        let ended = matches!(ran, RunStatus::Exited(_) | RunStatus::Rebooted(_));
         #[cfg_attr(not(feature = "checkpoint"), allow(unused_mut))]
         let mut due = checkpoint_due.is_some_and(|due| now >= due);
         if output_seen() {
@@ -1237,13 +1246,14 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
                 due = true;
             }
         }
-        if due {
+        if due && !ended {
             checkpoint_due = None;
             #[cfg(feature = "checkpoint")]
             {
                 checkpoint_look = None;
             }
             let saved = check_checkpoint(&mut kernel.borrow_mut(), &mut host, checkpoint_out)?;
+            checkpoint_saved |= saved;
             if saved && opts.checkpoint_stop {
                 host.diag("checkpoint: saved; the run stops (--checkpoint-stop)");
                 break wasmshim_linux::ExitStatus::Code(0);
@@ -1341,7 +1351,20 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             }
             line_due = line.due(k.console_output_pending());
         }
-        let ran = match (ran, line_due) {
+        // The checkpoint's own instants wake an idle guest too: `--checkpoint-at`'s, and the
+        // next look for `--checkpoint-when`'s file.
+        #[cfg(feature = "checkpoint")]
+        let checkpoint_next = match (checkpoint_due, checkpoint_look) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        #[cfg(not(feature = "checkpoint"))]
+        let checkpoint_next = checkpoint_due;
+        let wake = match (line_due, checkpoint_next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let ran = match (ran, wake) {
             (RunStatus::Wait { until }, Some(due)) => RunStatus::Wait {
                 until: Some(until.map_or(due, |t| t.min(due))),
             },
@@ -1406,6 +1429,19 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             }
         }
     };
+    // A run told to save that ended without saving says so; told to stop at the save, it fails.
+    if let Some((path, _)) = checkpoint_out
+        && !checkpoint_saved
+    {
+        host.diag(&format!(
+            "checkpoint: the run ended with nothing saved to {path} (the time, text or file never came)"
+        ));
+        if opts.checkpoint_stop {
+            return Err(format!(
+                "--checkpoint-out {path}: the run ended with nothing saved"
+            ));
+        }
+    }
     if opts.stats {
         // The monotonic clock is real under stock wasmtime (MIPS is meaningful there) and
         // virtual under a deterministic host (where it equals retired x ns-per-insn plus idle
