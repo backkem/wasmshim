@@ -122,7 +122,7 @@ impl Default for Machine {
             config: Config {
                 hostname: "testhost".into(),
                 // Instructions cost no time here: the clock moves only by sleeps and timeouts.
-                ns_per_insn: 0,
+                ps_per_insn: 0,
                 ..Config::default()
             },
             seed: 1,

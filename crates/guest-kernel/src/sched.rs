@@ -2,7 +2,7 @@
 //!
 //! * Tasks are green threads in one instance. The scheduler runs the first runnable task of a
 //!   FIFO run queue for up to one quantum of retired instructions, then rotates.
-//! * Every quantum of guest work is charged as virtual time (`ns_per_insn`) and yields to the
+//! * Every quantum of guest work is charged as virtual time (`ps_per_insn`) and yields to the
 //!   host ([`Status::Wait`]), so compute advances the clock and other machines, timers and
 //!   sockets progress.
 //! * A syscall is entered here (time taken at entry), dispatched to the
@@ -46,8 +46,10 @@ pub struct SchedConfig {
     /// At least 1: a [`Core`] made with 0 uses 1, since a quantum of nothing
     /// would yield before every instruction and never run one.
     pub quantum: u64,
-    /// Virtual nanoseconds charged per retired instruction (`0` disables).
-    pub ns_per_insn: u64,
+    /// Virtual picoseconds charged per retired instruction (`0` disables): 1,000 is a 1 GHz CPU
+    /// retiring one instruction a cycle. What falls short of a whole nanosecond is carried into
+    /// the next charge.
+    pub ps_per_insn: u64,
     /// Emit a syscall trace through [`Host::diag`].
     pub trace: bool,
 }
@@ -200,8 +202,7 @@ fn run_inner<P: Personality>(p: &mut P, host: &mut dyn Host) -> Status {
             if core.since_yield >= core.cfg.quantum {
                 // The deadline counts from when the work started: identical under virtual
                 // time, and usually already past under a real clock (then a pure yield).
-                let charge = core.since_yield.saturating_mul(core.cfg.ns_per_insn);
-                core.since_yield = 0;
+                let charge = core.take_charge();
                 core.busy_until = core.accrual_start.saturating_add(charge);
                 return Status::Wait {
                     until: Some(core.busy_until),
@@ -226,8 +227,7 @@ fn run_inner<P: Personality>(p: &mut P, host: &mut dyn Host) -> Status {
                 .min();
             let core = p.core_mut();
             // Compute not yet charged is charged before the tasks sleep.
-            let charge = core.since_yield.saturating_mul(core.cfg.ns_per_insn);
-            core.since_yield = 0;
+            let charge = core.take_charge();
             let floor = core.accrual_start.saturating_add(charge);
             if charge > 0 {
                 // Even if nothing has a deadline (tasks wait for I/O), the CPU time just spent
@@ -242,6 +242,18 @@ fn run_inner<P: Personality>(p: &mut P, host: &mut dyn Host) -> Status {
             };
         };
         run_slice(p, tid, now, host);
+    }
+}
+
+impl<T: Types> Core<T> {
+    /// The virtual nanoseconds the instructions retired since the last charge cost, the
+    /// picoseconds short of one carried to the next.
+    pub(crate) fn take_charge(&mut self) -> u64 {
+        let ps = u128::from(self.since_yield) * u128::from(self.cfg.ps_per_insn)
+            + u128::from(self.charge_carry);
+        self.since_yield = 0;
+        self.charge_carry = (ps % 1000) as u64;
+        u64::try_from(ps / 1000).unwrap_or(u64::MAX)
     }
 }
 

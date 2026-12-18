@@ -138,7 +138,7 @@ impl Kernel {
 
     pub(super) fn sys_times(&mut self, tid: Tid, buf: u64) -> SysResult {
         // clock_t ticks at AT_CLKTCK = 100 Hz.
-        let ticks = self.retired().saturating_mul(self.cfg.ns_per_insn.max(1)) / 10_000_000;
+        let ticks = super::ptimer::insns_to_ns(self.retired(), self.cpu_ps_per_insn()) / 10_000_000;
         if buf != 0 {
             let mut b = [0u8; 32];
             b[..8].copy_from_slice(&ticks.to_le_bytes());

@@ -35,7 +35,8 @@ error.
 **The substrate's part** ([`guest-kernel/src/checkpoint.rs`](../../crates/guest-kernel/src/checkpoint.rs)):
 `Writer`/`Reader` (little-endian, length-prefixed, maps in key order) and the `Ckpt` trait.
 `Core::save` writes the scheduler configuration (which a restore must match: same ISA, quantum
-and `ns_per_insn`), every task's register state, own retired count, blocker, timed deadline and
+and `ps_per_insn`; a whole number of nanoseconds is written as it always was, another rate as
+`u64::MAX`, the picoseconds and the charge carried, so checkpoints of whole rates read as before), every task's register state, own retired count, blocker, timed deadline and
 personality state, the run queue, id counters, time accounting and pending diagnostics.
 `AddressSpace::save` writes the mapping list and stores only the pages a restore would not get
 back by replaying the mappings: the personality says what each mapping holds after a replay

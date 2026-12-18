@@ -105,9 +105,12 @@ pub struct Config {
     /// would never run an instruction). It sets scheduling granularity only, so 1 is a valid,
     /// if slow, choice; `Kernel::new` cannot fail, so 0 is not an error.
     pub quantum: u64,
-    /// Virtual nanoseconds charged per retired instruction (`0` disables): guest compute
-    /// advances the virtual clock deterministically, like QEMU's `icount`.
-    pub ns_per_insn: u64,
+    /// Virtual picoseconds charged per retired instruction (`0` disables): guest compute
+    /// advances the virtual clock deterministically, like QEMU's `icount`. The default, 1,000
+    /// (1 ns), is a round number: a 1 GHz CPU retiring one instruction a cycle. A phone's cores
+    /// retire several times that, so a machine that runs a phone's software wants a rate to
+    /// match (100 is ten times as fast). Totals stay exact at any rate.
+    pub ps_per_insn: u64,
     /// Emit a syscall trace through [`Host::diag`].
     pub trace: bool,
     /// Share the host's loopback (stock wasmtime development): a loopback `connect`/`sendto`
@@ -188,7 +191,7 @@ impl Default for Config {
         Self {
             hostname: "linux".into(),
             quantum: 100_000,
-            ns_per_insn: 1,
+            ps_per_insn: 1000,
             trace: false,
             host_loopback: false,
             interfaces: Vec::new(),
@@ -553,7 +556,7 @@ impl Kernel {
         let sched = wasmshim_kernel::SchedConfig {
             isa: arch.isa(),
             quantum: cfg.quantum,
-            ns_per_insn: cfg.ns_per_insn,
+            ps_per_insn: cfg.ps_per_insn,
             trace: cfg.trace,
         };
         #[cfg(feature = "bpf")]

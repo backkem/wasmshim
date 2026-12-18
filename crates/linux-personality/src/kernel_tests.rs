@@ -45,7 +45,7 @@ fn core_with(blockers: &[(Tid, Blocker)]) -> wasmshim_kernel::Core<Linux> {
     let mut core = wasmshim_kernel::Core::<Linux>::new(wasmshim_kernel::SchedConfig {
         isa: wasmshim_kernel::Isa::Aarch64,
         quantum: 100_000,
-        ns_per_insn: 1,
+        ps_per_insn: 1000,
         trace: false,
     });
     for &(tid, b) in blockers {

@@ -78,6 +78,9 @@ pub struct Core<T: Types> {
     pub(crate) since_yield: u64,
     /// Monotonic time when the instructions in `since_yield` started to accrue.
     pub(crate) accrual_start: u64,
+    /// Picoseconds of compute charged short of a whole nanosecond, carried into the next charge
+    /// so the totals are exact at any rate ([`SchedConfig::ps_per_insn`]).
+    pub(crate) charge_carry: u64,
     /// The virtual CPU is busy (charged compute) until this instant: [`run`] runs nothing
     /// before it, even when the embedder calls early (e.g. on a network event).
     pub(crate) busy_until: u64,
@@ -110,6 +113,7 @@ impl<T: Types> Core<T> {
             next_object_id: 1,
             since_yield: 0,
             accrual_start: 0,
+            charge_carry: 0,
             busy_until: 0,
             retired_dead: 0,
             block_on: None,

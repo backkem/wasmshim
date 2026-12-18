@@ -499,7 +499,13 @@ where
             Isa::Aarch64 => 0u8.save(w),
         }
         cfg.quantum.save(w);
-        cfg.ns_per_insn.save(w);
+        // A rate of whole nanoseconds as it always was (its carry is 0); another as `u64::MAX`,
+        // then the picoseconds and the carry.
+        if cfg.ps_per_insn.is_multiple_of(1000) {
+            (cfg.ps_per_insn / 1000).save(w);
+        } else {
+            (u64::MAX, cfg.ps_per_insn, self.charge_carry).save(w);
+        }
         (self.tasks.len() as u64).save(w);
         for t in self.tasks.values() {
             t.tid.save(w);
@@ -541,12 +547,21 @@ where
             _ => return Err(CkptError::new("unknown ISA")),
         };
         let cfg = cfg.checked();
-        if isa != cfg.isa || u64::load(r)? != cfg.quantum || u64::load(r)? != cfg.ns_per_insn {
+        let quantum = u64::load(r)?;
+        let (ps_per_insn, carry) = match u64::load(r)? {
+            u64::MAX => (u64::load(r)?, u64::load(r)?),
+            ns => (ns.saturating_mul(1000), 0),
+        };
+        if isa != cfg.isa || quantum != cfg.quantum || ps_per_insn != cfg.ps_per_insn {
             return Err(CkptError::new(
                 "the checkpoint was taken with another scheduler configuration",
             ));
         }
+        if carry >= 1000 {
+            return Err(CkptError::new("a charge carried past a nanosecond"));
+        }
         let mut core = Self::new(cfg);
+        core.charge_carry = carry;
         let n = u64::load(r)?;
         for _ in 0..n {
             let tid = Tid::load(r)?;

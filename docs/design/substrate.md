@@ -33,7 +33,7 @@ run(p, host)
   on_run()                                  personality hook
   busy_until > now?  -> Wait { until: busy_until }
   loop
-    since_yield >= quantum?  -> Wait { until: accrual_start + since_yield * ns_per_insn }
+    since_yield >= quantum?  -> Wait { until: accrual_start + (since_yield * ps_per_insn + carry) / 1000 }
     now = host.monotonic_ns(); expire(now); expire_deadlines(now)
     tid = first Runnable task of the FIFO run queue, or
           -> Wait { until: earliest task or personality deadline }   (None: nothing can happen)
@@ -43,14 +43,33 @@ run(p, host)
 ```
 
 `SchedConfig` holds the tunables: `isa`, `quantum` (instructions per slice, and per yield to
-the host), `ns_per_insn` (virtual nanoseconds charged per retired instruction, 0 disables) and
-`trace`. Every one of them changes guest-visible behaviour.
+the host), `ps_per_insn` (virtual picoseconds charged per retired instruction, 0 disables) and `trace`.
+Every one of them changes guest-visible behaviour.
+
+**The rate.** The default, 1,000 ps (`--ns-per-insn 1`), is a round number: a 1 GHz CPU that
+retires one instruction a cycle. A phone's or a desktop's cores retire several times that, so a
+node that runs software written for such a machine (which keeps deadlines in its own seconds:
+a frame, a response timeout) wants a rate to match: `--ns-per-insn 0.25` is a 4 GHz CPU at one
+instruction a cycle. The rate is in picoseconds so that a rate below a nanosecond is one; what
+a charge falls short of a whole nanosecond is carried into the next (`Core::charge_carry`), so
+the virtual time of any count of instructions is that count times the rate, rounded down once,
+however the quanta fell. Not chosen: *a rate in whole nanoseconds with a divisor* (two numbers
+for one), and *instructions per second* (a rate that does not divide a second evenly would
+carry the same remainder, and the charge is a product, not a quotient).
+
+**One CPU.** The guest sees one CPU: `sched_getaffinity`'s mask, `/proc/cpuinfo`, `/proc/stat`
+and `/sys/devices/system/cpu` say so, and the substrate runs one task at a time on one host
+thread, which keeps a run deterministic. A model of N CPUs would advance virtual time by one
+quantum for every N slices run, so N runnable tasks share the time one does now, and say N
+everywhere the guest asks; it is a change to `run` and the charge, not to the CPUs. For
+throughput alone a faster rate does the same; what it does not give is a guest that sizes its
+thread pools by the CPUs it sees.
 
 Compute is charged as virtual time. After each quantum of retired instructions `run` returns
 `Status::Wait { until }` with the instant at which that work is paid for; until then the CPU is
 busy (`busy_until`) and a call that arrives early returns at once. Under a virtual clock the
 host jumps to `until`. Under a real clock `until` is past when the CPU ran slower than
-`ns_per_insn` paces it (the interpreter always does), and the return is a plain yield, so other
+the rate paces it (the interpreter always does), and the return is a plain yield, so other
 work on the host can run. Translated code can retire a quantum faster than its charge, and then
 `until` is a few microseconds ahead.
 
@@ -61,13 +80,13 @@ So the node waits for a deadline at most 1 ms ahead by yielding to the host and 
 again, once it knows its clock is real ([node.md](node.md), "Pacing under a real clock"). The
 substrate does not change: `run`, the charge and `busy_until` are the same under every clock, so
 a virtual-clock host sees the same deadlines, retired counts and virtual times as before, and
-the guest's CPU-time clocks still count `retired x ns_per_insn`. Not chosen:
+the guest's CPU-time clocks still count `retired x ps_per_insn`. Not chosen:
 - *Carrying the charge as a debt* and waiting only past a threshold: the substrate would differ
   between clocks, and a virtual clock's times depend on where the charge is paid.
 - *A pacing mode that skips the charge's wait*: the guest's CPU would no longer have the pace
-  `ns_per_insn` gives it, and translated code would let it run faster than configured. With
+  the rate gives it, and translated code would let it run faster than configured. With
   yields the pace holds, at the price of the host thread yielding for the rest of a quantum
-  that translated code finished early (at most `quantum x ns_per_insn`, 100 µs with the
+  that translated code finished early (at most `quantum x ps_per_insn`, 100 µs with the
   defaults).
 - *`--ns-per-insn 0`*: it turns the charge off, and with it the CPU-time clocks.
 

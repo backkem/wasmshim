@@ -110,7 +110,7 @@ fn cfg() -> SchedConfig {
     SchedConfig {
         isa: Isa::Aarch64,
         quantum: 100,
-        ns_per_insn: 1,
+        ps_per_insn: 1000,
         trace: true,
     }
 }
@@ -531,6 +531,60 @@ fn a_run_charges_compute_sleeps_and_traces() {
     );
 }
 
+/// Runs `script` on a [`Mini`] under `cfg` and returns every instant it waits until.
+fn waits_of(cfg: SchedConfig, script: Vec<(u64, Option<u64>)>) -> (Vec<u64>, u64) {
+    let mut p = Mini {
+        core: Core::new(cfg),
+        space: Rc::new(RefCell::new(Mem(PagedMemory::new()))),
+        exited: false,
+        obs: None,
+        state: 7,
+    };
+    p.core
+        .add_task(Task::new(1, Box::new(Script::new(script)), 0, 1));
+    let mut host = NullHost {
+        now: 0,
+        diags: Vec::new(),
+    };
+    let mut waits = Vec::new();
+    while let Status::Wait { until } = run(&mut p, &mut host) {
+        let until = until.expect("never stuck");
+        waits.push(until);
+        host.now = until;
+    }
+    (waits, p.core.retired())
+}
+
+#[test]
+fn a_tenth_of_a_nanosecond_fits_ten_times_the_instructions() {
+    let script = |n: u64| vec![(30 * n, Some(1)), (250 * n, Some(7)), (10 * n, Some(0))];
+    let one = waits_of(cfg(), script(1));
+    let tenth = SchedConfig {
+        quantum: 1000,
+        ps_per_insn: 100,
+        ..cfg()
+    };
+    let ten = waits_of(tenth, script(10));
+    assert_eq!(one, (vec![50, 150, 250], 290));
+    assert_eq!(ten, (vec![50, 150, 250], 2900));
+}
+
+#[test]
+fn a_rate_short_of_a_nanosecond_loses_nothing() {
+    // 7 instructions at 333 ps are 2.331 ns: charged one quantum at a time without a carry, 428
+    // quanta would be 856 ns; with it, each instant is the exact total, rounded down. (The last
+    // quantum ends in the exit, which waits for nothing.)
+    let odd = SchedConfig {
+        quantum: 7,
+        ps_per_insn: 333,
+        ..cfg()
+    };
+    let (waits, retired) = waits_of(odd, vec![(2996, Some(0))]);
+    let exact: Vec<u64> = (1..=427).map(|k| 7 * k * 333 / 1000).collect();
+    assert_eq!(retired, 2996);
+    assert_eq!(waits, exact);
+}
+
 /// A straight-line CPU for instruction stops: instruction `i` is at `0x1000 + 4i`.
 /// Instructions `LL..=LL+3` are a load-exclusive/store-exclusive sequence: the store at `LL+3`
 /// fails if the monitor was cleared since the load at `LL`, and the sequence repeats (the
@@ -803,6 +857,30 @@ mod checkpoints {
             assert_eq!(d.tasks[&2].state, c.tasks[&2].state);
             assert_eq!(d.run_queue, c.run_queue);
         }
+    }
+
+    #[test]
+    fn a_rate_short_of_a_nanosecond_keeps_its_carry() {
+        let odd = SchedConfig {
+            ps_per_insn: 333,
+            ..cfg()
+        };
+        let mut c = Core::<T>::new(odd);
+        c.since_yield = 7;
+        assert_eq!(c.take_charge(), 2);
+        assert_eq!(c.charge_carry, 331);
+        let mut w = Writer::new();
+        c.save(&mut w);
+        let bytes = w.into_bytes();
+        let mut new_cpu = |_: &CpuContext| -> Box<dyn GuestCpu> { Box::new(Script::new(vec![])) };
+        let d = Core::<T>::load(odd, &mut Reader::new(&bytes), &mut new_cpu).unwrap();
+        assert_eq!(d.charge_carry, 331);
+        // Under another rate, or a whole one, it is refused.
+        assert!(Core::<T>::load(cfg(), &mut Reader::new(&bytes), &mut new_cpu).is_err());
+        // A whole rate writes what it always did: no carry, no marker.
+        let mut w = Writer::new();
+        Core::<T>::new(cfg()).save(&mut w);
+        assert_eq!(w.into_bytes()[9..17], 1u64.to_le_bytes());
     }
 
     #[test]

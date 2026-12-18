@@ -103,6 +103,12 @@ compares the two can tell ([cpu.md](design/cpu.md)).
 - **The link of a directory removed while open** (`readlink /proc/self/fd/<n>`) reads `/`, where
   Linux gives its old path followed by ` (deleted)`. Paths through the link still reach the
   removed directory, as on Linux.
+- **One CPU.** The guest sees one CPU and the node runs one of its threads at a time, which
+  keeps a run deterministic. A program that sizes its thread pools by the CPUs gets one, and N
+  runnable threads share the virtual time one would have. A model of N CPUs would advance
+  virtual time by one quantum for every N slices run and say N where the guest asks
+  ([substrate.md](design/substrate.md), "One CPU"); for throughput alone, a faster
+  `--ns-per-insn` does the same.
 
 - **`clone` with `CLONE_FS` between processes** gives the child a copy of the working directory,
   root and umask, where Linux shares them; and a thread made without `CLONE_FS` still shares its

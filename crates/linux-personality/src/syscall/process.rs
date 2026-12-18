@@ -311,12 +311,8 @@ impl Kernel {
 
     pub(super) fn sys_getrusage(&mut self, tid: Tid, buf: u64) -> SysResult {
         let mut b = [0u8; RUSAGE_SIZE];
-        let cpu_ns = self
-            .core
-            .tasks
-            .get(&tid)
-            .map_or(0, |t| t.own_retired())
-            .saturating_mul(self.cfg.ns_per_insn.max(1));
+        let insns = self.core.tasks.get(&tid).map_or(0, |t| t.own_retired());
+        let cpu_ns = super::ptimer::insns_to_ns(insns, self.cpu_ps_per_insn());
         b[..16].copy_from_slice(&Timeval::from_nanos(cpu_ns).to_bytes());
         write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &b)?;
         Ok(0)

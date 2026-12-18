@@ -160,10 +160,15 @@ fn format_itimerspec(interval: u64, value: u64) -> [u8; 32] {
     b
 }
 
+/// `insns` instructions at `ps` picoseconds each, in whole nanoseconds.
+pub(crate) fn insns_to_ns(insns: u64, ps: u64) -> u64 {
+    u64::try_from(u128::from(insns) * u128::from(ps) / 1000).unwrap_or(u64::MAX)
+}
+
 impl Kernel {
     /// CPU time in ns of thread `tid` (`Some`) or of process `pid`.
     pub(crate) fn cpu_time(&self, pid: Pid, tid: Option<Tid>) -> u64 {
-        let rate = self.cfg.ns_per_insn.max(1);
+        let rate = self.cpu_ps_per_insn();
         let insns: u64 = match tid {
             Some(t) => self.core.tasks.get(&t).map_or(0, |t| t.own_retired()),
             None => self.procs.get(&pid).map_or(0, |p| {
@@ -174,7 +179,17 @@ impl Kernel {
                     .sum()
             }),
         };
-        insns.saturating_mul(rate)
+        insns_to_ns(insns, rate)
+    }
+
+    /// The rate CPU-time clocks count at: the machine's, or 1 ns where it charges nothing (so a
+    /// program that measures its own work still sees it).
+    pub(crate) fn cpu_ps_per_insn(&self) -> u64 {
+        if self.cfg.ps_per_insn == 0 {
+            1000
+        } else {
+            self.cfg.ps_per_insn
+        }
     }
 
     /// The current value of a timer's clock.

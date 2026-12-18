@@ -111,7 +111,8 @@ pub struct Options {
 pub struct ConfigOpts {
     pub trace: bool,
     pub hostname: String,
-    pub ns_per_insn: u64,
+    /// `--ns-per-insn N`, in picoseconds.
+    pub ps_per_insn: u64,
     pub quantum: u64,
     pub host_loopback: bool,
     /// `--iface`: interfaces besides `lo` that netlink reports.
@@ -139,7 +140,7 @@ impl ConfigOpts {
         Config {
             hostname: self.hostname.clone(),
             quantum: self.quantum,
-            ns_per_insn: self.ns_per_insn,
+            ps_per_insn: self.ps_per_insn,
             trace: self.trace,
             host_loopback: self.host_loopback,
             interfaces: self.interfaces.clone(),
@@ -246,6 +247,35 @@ pub fn parse_mode(s: &str) -> Result<(u32, u32, u32), String> {
     Ok((num(w, 8192)?, num(h, 8192)?, num(hz, 240)?))
 }
 
+/// `--ns-per-insn N`: nanoseconds with at most three decimals (`1`, `0.1`, `0.25`), in picoseconds.
+pub fn parse_ns_per_insn(s: &str) -> Result<u64, String> {
+    let bad = || format!("--ns-per-insn: {s} is not nanoseconds to at most three decimals");
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    if frac.len() > 3
+        || (whole.is_empty() && frac.is_empty())
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Err(bad());
+    }
+    let whole: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().map_err(|_| bad())?
+    };
+    let frac: u64 = if frac.is_empty() {
+        0
+    } else {
+        format!("{frac:0<3}").parse().map_err(|_| bad())?
+    };
+    whole
+        .checked_mul(1000)
+        .and_then(|ps| ps.checked_add(frac))
+        .ok_or_else(bad)
+}
+
 /// Parses `args` (without the component's own `argv[0]`).
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let d = Config::default();
@@ -253,7 +283,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         config: ConfigOpts {
             trace: false,
             hostname: d.hostname,
-            ns_per_insn: d.ns_per_insn,
+            ps_per_insn: d.ps_per_insn,
             quantum: d.quantum,
             host_loopback: d.host_loopback,
             interfaces: Vec::new(),
@@ -401,11 +431,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 }
                 o.jit_log = true;
             }
-            "--ns-per-insn" => {
-                o.config.ns_per_insn = value("--ns-per-insn")?
-                    .parse()
-                    .map_err(|e| format!("--ns-per-insn: {e}"))?
-            }
+            "--ns-per-insn" => o.config.ps_per_insn = parse_ns_per_insn(&value("--ns-per-insn")?)?,
             "--quantum" => {
                 o.config.quantum = value("--quantum")?
                     .parse()
@@ -916,7 +942,7 @@ impl Lookups {
 }
 
 /// Under a real clock, a deadline at most this far ahead is waited out by yielding to the host,
-/// not on a host timer ([`pause`]). A quantum's charge is at most `quantum x ns_per_insn`
+/// not on a host timer ([`pause`]). A quantum's charge is at most `quantum x ps_per_insn / 1000` ns
 /// (100 µs with the defaults); a host timer may take ten milliseconds and more to fire.
 pub(crate) const SHORT_WAIT_NS: u64 = 1_000_000;
 
@@ -937,7 +963,7 @@ pub(crate) enum Pause {
 /// real (`real_clock`, [`ClockKind`]) and the deadline is at most [`SHORT_WAIT_NS`] ahead: then
 /// it is a yield too, and the loop comes back, finds the deadline still ahead or past, and
 /// yields again or runs. Such a deadline is nearly always the charge of a quantum that
-/// translated code retired faster than `ns_per_insn` paces it. Yielding keeps that pace, where a
+/// translated code retired faster than `ps_per_insn` paces it. Yielding keeps that pace, where a
 /// timer would oversleep it by the host timer's granularity. A virtual clock moves only when the
 /// node waits, so there every future deadline stays a timer, as before.
 pub(crate) fn pause(until: Option<u64>, now: u64, real_clock: bool) -> Pause {
@@ -1086,6 +1112,32 @@ pub fn parse_rate(s: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rate_is_nanoseconds_to_three_decimals() {
+        for (s, ps) in [
+            ("1", 1000),
+            ("0", 0),
+            ("0.1", 100),
+            (".25", 250),
+            ("2.5", 2500),
+            ("3.", 3000),
+        ] {
+            assert_eq!(parse_ns_per_insn(s), Ok(ps), "{s}");
+        }
+        for s in [
+            "",
+            ".",
+            "0.0001",
+            "-1",
+            "1e3",
+            "0.1.2",
+            " 1",
+            "99999999999999999999",
+        ] {
+            assert!(parse_ns_per_insn(s).is_err(), "{s}");
+        }
+    }
 
     /// Under a virtual clock every future deadline is a host timer, whatever its distance: the
     /// node waits exactly as it did before real clocks were told apart. Under a real clock a

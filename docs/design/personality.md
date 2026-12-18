@@ -26,7 +26,7 @@ loop {
 ```
 
 `Config` holds what changes guest-visible behaviour: `hostname`, `quantum` (0 runs as 1),
-`ns_per_insn`, `trace`, `host_loopback`, the netlink `interfaces`, `kernel_release`/
+`ps_per_insn`, `trace`, `host_loopback`, the netlink `interfaces`, `kernel_release`/
 `kernel_version`/`kernel_builder` (`uname`, `/proc/version`), `fb_id`, `snapshot_format`, and
 the boot loader's `cmdline` and `bootconfig` (`/proc/cmdline`, `/proc/bootconfig`). The run is
 over when pid 1 exits (after the line Linux panics with, in the kernel's log) or when a process
@@ -787,7 +787,8 @@ space, and `setrlimit` succeeds without effect: the limits are the embedder's, n
 ## Deliberately not modelled
 
 Namespaces but the mount namespace, `ptrace`, io_uring, permission checks on files,
-guest-set resource limits (`setrlimit` succeeds without effect; see Limits), more than one CPU,
+guest-set resource limits (`setrlimit` succeeds without effect; see Limits), more than one CPU
+([substrate.md](substrate.md), "One CPU"),
 real memory pressure (`sysinfo` and `meminfo` report fixed sizes), job control, `SIGIO`,
 core dumps, robust futex lists, priority-inheritance futexes, `ITIMER_VIRTUAL`/`ITIMER_PROF`
 expiry, and lock deadlock detection. Unimplemented calls return `ENOSYS`;

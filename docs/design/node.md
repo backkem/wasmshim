@@ -41,7 +41,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--jit-policy KEY=N,...` | the default policy | the run-time tier's policy, each key with its default: `page-insns` 16000 (interpreted instructions that make a page hot; 0: no page trigger), `rent` 1000 and `rent-base` 64 (a page is translated once it has interpreted `rent` times the instructions its translation takes plus `rent-base`; `rent` 0: at once), `warm` 64 (executions in the counting window that take a block into the translation), `retranslations` 8, `incremental` 1, `probe` 1, `budget` 0 (see "What the tier costs, counted" in [engines-and-translation.md](engines-and-translation.md); `jit` builds only) |
 | `--jit-log` | off | at exit, one `jit-page` line per page the run-time tier compiled (bytes in hex, entries), the input of `translate_speed` in `wasmshim-aarch64-translate` (`jit-model` builds only) |
 | `--quantum N` | 100000 | instructions per scheduling slice (positive) |
-| `--ns-per-insn N` | 1 | virtual nanoseconds per retired instruction |
+| `--ns-per-insn N` | 1 | virtual nanoseconds per retired instruction, to three decimals (`0.1` is ten times as fast; `0` charges nothing) |
 | `--console`, `--console-size COLSxROWS` | off, 80x24 | stdio is a terminal; stdin is raw keystrokes |
 | `--console-hints` | off | an in-band marker on output when a reader waits for input |
 | `--console-rate BYTES` | off | the console's line speed, in bytes a second of the node's clock ([below](#the-consoles-line-speed); needs `--console`) |
