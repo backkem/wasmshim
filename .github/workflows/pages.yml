@@ -10,8 +10,10 @@ name: Pages
 # Source: GitHub Actions.
 
 on:
+  # The page holds nothing of the docs, so a change to them alone does not rebuild it.
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
   workflow_dispatch:
 
 permissions:

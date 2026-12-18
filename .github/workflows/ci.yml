@@ -1,9 +1,12 @@
 name: ci
 
 on:
+  # A change to the docs alone builds and tests nothing: no build or test reads a Markdown file.
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**.md"]
 
 env:
   CARGO_TERM_COLOR: always
