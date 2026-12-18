@@ -6,8 +6,8 @@
 //! personality's features, the image, and the options that make the machine (its memory, its
 //! disk held in memory, its clock's rate and quantum, the devices attached at boot, what
 //! `uname`, `/proc/cmdline`, `/proc/bootconfig` and netlink report). What the run then did
-//! (the program, its input) is the checkpoint's own. Three keys are the saved run's state, not
-//! its machine: [`AT`], [`RANDOM_BLOCKS`] and [`RANDOM_LEFT`].
+//! (the program, its input) is the checkpoint's own. Two keys are the saved run's state, not
+//! its machine: [`AT`] and [`RANDOM_BYTES`].
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -17,28 +17,22 @@ use wasmshim_cbor::Value;
 use crate::Options;
 
 /// The node's layout of a checkpoint's `meta`, its keys and what each says. Bound as the rest.
-pub const META_FORMAT: u64 = 1;
+pub const META_FORMAT: u64 = 2;
 
 /// The node's clock at the save, in nanoseconds: a restored node's clock goes on from it.
 pub const AT: &str = "at";
-/// The blocks of randomness the saved run drew from its host (one `get-random-bytes` call of the
-/// same size each): a restored node makes as many calls first, so the host's stream goes on from
-/// where the saved run's stood.
-pub const RANDOM_BLOCKS: &str = "random-blocks";
-/// The bytes of the last block the saved run had not yet handed the guest: a restored guest gets
-/// them first. Machines restored from one checkpoint get the same ones, as they share the rest
-/// of the saved machine's state.
-pub const RANDOM_LEFT: &str = "random-left";
+/// The bytes of randomness the saved run drew from its host: a restored node draws as many first,
+/// so a host that makes each byte by one draw of its generator (wasmtime) goes on from where the
+/// saved run's stood.
+pub const RANDOM_BYTES: &str = "random-bytes";
 
 /// The saved run's state in a checkpoint's `meta` ([`state`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Saved {
     /// [`AT`].
     pub at: u64,
-    /// [`RANDOM_BLOCKS`].
-    pub random_blocks: u64,
-    /// [`RANDOM_LEFT`].
-    pub random_left: Vec<u8>,
+    /// [`RANDOM_BYTES`].
+    pub random_bytes: u64,
 }
 
 /// The machine `opts` makes, over an image of `image_size` bytes, as `meta`.
@@ -116,7 +110,7 @@ pub fn check(
     keys.dedup();
     let differ: Vec<String> = keys
         .into_iter()
-        .filter(|k| ![AT, RANDOM_BLOCKS, RANDOM_LEFT].contains(&k.as_str()))
+        .filter(|k| ![AT, RANDOM_BYTES].contains(&k.as_str()))
         .filter(|k| saved.get(*k) != ours.get(*k))
         .map(|k| {
             format!(
@@ -137,20 +131,15 @@ pub fn check(
 }
 
 /// The saved run's state in `meta`: its clock and where its randomness stood ([`AT`],
-/// [`RANDOM_BLOCKS`], [`RANDOM_LEFT`]).
+/// [`RANDOM_BYTES`]).
 pub fn state(saved: &BTreeMap<String, Value>) -> Result<Saved, String> {
     let get = |k: &str| match saved.get(k) {
         Some(Value::Uint(n)) => Ok(*n),
         _ => Err(format!("the snapshot does not say its {k}")),
     };
-    let random_left = match saved.get(RANDOM_LEFT) {
-        Some(Value::Bytes(b)) => b.clone(),
-        _ => return Err(format!("the snapshot does not say its {RANDOM_LEFT}")),
-    };
     Ok(Saved {
         at: get(AT)?,
-        random_blocks: get(RANDOM_BLOCKS)?,
-        random_left,
+        random_bytes: get(RANDOM_BYTES)?,
     })
 }
 
@@ -169,12 +158,11 @@ mod tests {
     fn the_same_machine_is_accepted() {
         let mut saved = meta(&["--memory", "2G", "--image-id", "sha256:ab", "/init"]);
         saved.insert(AT.into(), Value::Uint(7));
-        saved.insert(RANDOM_BLOCKS.into(), Value::Uint(3));
-        saved.insert(RANDOM_LEFT.into(), Value::Bytes(vec![9; 5]));
+        saved.insert(RANDOM_BYTES.into(), Value::Uint(3));
         let ours = meta(&["--memory", "2G", "--image-id", "sha256:ab", "/bin/sh"]);
         assert_eq!(check(&saved, &ours), Ok(()));
         let s = state(&saved).unwrap();
-        assert_eq!((s.at, s.random_blocks, s.random_left), (7, 3, vec![9; 5]));
+        assert_eq!((s.at, s.random_bytes), (7, 3));
         assert!(state(&ours).is_err());
     }
 

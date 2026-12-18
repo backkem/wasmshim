@@ -163,19 +163,22 @@ and the input devices from the restored machine instead of attaching them (an `-
 adds its steps, timed from the restore), sets `SHIFT` so the node's clock reads the saved
 instant, and puts the host's randomness where the saved run's stood.
 
-**Randomness.** The guest's random bytes come from the host in blocks of 4096, one
-`get-random-bytes` call each, handed out in order. A host's stream then stands where a count of
-calls says, whatever the guest asked for and however the host turns its generator into bytes
-(wasmtime's makes each byte from a 32-bit draw): the checkpoint keeps the count and the unread
-rest of the last block, and a restore makes as many calls before the guest runs. Under
-`wasmshim-run` with the same `--seed` the restored guest reads what the saved run's would have.
-Machines restored from one checkpoint start with the same unread bytes, as they share the rest
-of the machine's state (its programs' own generators among it).
+**Randomness.** The guest's random bytes are the host's, one `get-random-bytes` call of the size
+the guest asked for each, as in a run without checkpoints: the same `--seed` gives the guest the
+same bytes whether or not the node was built with `checkpoint`. The node counts the bytes drawn.
+Wasmtime makes each byte of `get-random-bytes` by one draw of its generator, whatever the calls'
+sizes, so its stream stands where that count says: the checkpoint keeps the count, and a restore
+draws as many (1 MiB a call) before the guest runs. Under `wasmshim-run` with the same `--seed`
+the restored guest reads what the saved run's would have. Machines restored from one checkpoint
+share the rest of the machine's state (its programs' own generators among it).
 
 Not chosen: the node's own seeded generator in place of the host's (the host's randomness is
-the guest's under a real wasmtime), counting the words the guest asked for (a host's stream does
-not move by them), and a trigger on the guest's output (a text that the guest could print, and
-a meaning the node would have to know).
+the guest's under a real wasmtime); blocks of 4096 bytes drawn ahead and handed out in order,
+which made the count independent of how a host turns its generator into bytes but gave the guest
+other bytes than a run without checkpoints for the same seed (recorded runs no longer replay, and
+a boot met other values); counting the words the guest asked for (wasmtime's stream moves by
+bytes); and a trigger on the guest's output (a text that the guest could print, and a meaning the
+node would have to know).
 
 ### Pacing under a real clock
 
