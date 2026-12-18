@@ -1647,6 +1647,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasmshim-linux-evdev"
+version = "0.0.0"
+dependencies = [
+ "wasmshim-linux-abi",
+]
+
+[[package]]
 name = "wasmshim-linux-ext4"
 version = "0.0.0"
 dependencies = [
