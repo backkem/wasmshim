@@ -67,10 +67,15 @@ impl Kernel {
     /// as 0x03). In-band window size reports (`ESC [ 48 ; rows ; cols ; ypix ; xpix t`) are
     /// taken out and applied. Echo goes to [`Host::stdout`] at once.
     pub fn console_input(&mut self, data: &[u8], host: &mut dyn Host) {
+        self.console_feed(data, host.monotonic_ns());
+        self.flush_console(host);
+    }
+
+    /// [`Kernel::console_input`] at `now`, its echo left for the next flush of the console.
+    pub(crate) fn console_feed(&mut self, data: &[u8], now: u64) {
         let Some(console) = self.console.clone() else {
             return;
         };
-        let now = host.monotonic_ns();
         for event in ConsoleDecoder.decode(data) {
             match event {
                 ConsoleEvent::Input(bytes) => {
@@ -84,7 +89,6 @@ impl Kernel {
         }
         let id = console.borrow().id;
         self.object_changed(id);
-        self.flush_console(host);
     }
 
     /// The console's input ended (the terminal detached): a partial line is handed over, and

@@ -1067,6 +1067,20 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         host.monotonic_ns(),
         !is_restored,
     )?;
+    // `--type`: bytes typed at standard input at virtual times, from boot or from the restore
+    // (a restored machine keeps what the saved run had left to type).
+    {
+        let base = host.monotonic_ns();
+        let enter = if opts.console.is_some() { b'\r' } else { b'\n' };
+        for t in &opts.typed {
+            let mut bytes = t.bytes.clone();
+            if t.enter {
+                bytes.push(enter);
+            }
+            let at = base.saturating_add(t.ms.saturating_mul(1_000_000));
+            kernel.borrow_mut().type_at(at, bytes);
+        }
+    }
     // Files handed to the machine on its disk's partitions, booted or restored.
     #[cfg(feature = "checkpoint")]
     for (name, path) in &opts.disk_load {

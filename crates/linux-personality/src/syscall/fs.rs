@@ -528,7 +528,13 @@ impl Kernel {
                 if at_offset.is_some() {
                     return Err(Errno::ESPIPE);
                 }
-                Ok(host.stdin(buf))
+                if self.typing() {
+                    let nonblock = f.flags & open::O_NONBLOCK != 0;
+                    drop(f);
+                    self.typed_read(buf, nonblock)
+                } else {
+                    Ok(host.stdin(buf))
+                }
             }
             FileKind::Stdio(_) => Err(Errno::EBADF),
             FileKind::Tty { tty, master, .. } => {
@@ -602,6 +608,15 @@ impl Kernel {
                     f.offset = pos + got as u64;
                 }
                 Ok(got)
+            }
+            // `/dev/console` without an attached console while input is typed at virtual times.
+            FileKind::Inode {
+                device: Some(Device::Tty | Device::Console),
+                ..
+            } if self.typing() => {
+                let nonblock = f.flags & open::O_NONBLOCK != 0;
+                drop(f);
+                self.typed_read(buf, nonblock)
             }
             FileKind::Inode {
                 device: Some(d), ..

@@ -452,6 +452,8 @@ pub struct Kernel {
     /// The frames scheduled for them.
     #[cfg(feature = "evdev")]
     pub(crate) input_schedule: crate::input::Schedule,
+    /// Input typed at virtual times ([`Kernel::type_at`]).
+    pub(crate) typed: crate::typed::Typed,
     pub(crate) hid: Vec<crate::devices::HidDevice>,
     /// Framebuffers (`/dev/fb<n>`) the embedder attached.
     pub(crate) fbs: Vec<crate::devices::Framebuffer>,
@@ -597,6 +599,7 @@ impl Kernel {
             input: Vec::new(),
             #[cfg(feature = "evdev")]
             input_schedule: crate::input::Schedule::default(),
+            typed: crate::typed::Typed::default(),
             hid: Vec::new(),
             fbs: Vec::new(),
             loops: crate::block::Loops::default(),
@@ -1128,6 +1131,7 @@ impl wasmshim_kernel::Personality for Machine<'_> {
         self.0.expire_vblanks(now);
         #[cfg(feature = "evdev")]
         self.0.expire_input(now);
+        self.0.expire_typed(now);
         #[cfg(feature = "drm")]
         self.0.expire_drm(now);
     }
@@ -1140,6 +1144,7 @@ impl wasmshim_kernel::Personality for Machine<'_> {
             .chain(self.0.next_vblank())
             .chain(self.0.next_display())
             .chain(self.0.next_input_deadline())
+            .chain(self.0.next_typed())
             .min()
     }
 

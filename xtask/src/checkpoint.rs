@@ -25,6 +25,9 @@
 //!   the saved one's;
 //! * a machine saved with a disk's partition `inbox` it has not read yet reads zeros there;
 //!   restored with the runner's `--disk-load inbox=FILE`, it reads `FILE`'s bytes.
+//! * a shell given its lines at virtual times (`--type`) reads each at its instant, and prints
+//!   and retires the same on the interpreter and the translated node (several times faster on
+//!   the host); restored between two lines, it types the rest and goes on as the saving run.
 //!
 //! Without `--no-build` it builds what it runs: the toybox image, the node with the
 //! `checkpoint` feature (`target/checkpoint/`), the translated node with it
@@ -74,6 +77,19 @@ const INBOX_BYTES: &str = "handed-over-1234";
 
 /// The holding run's file.
 const HELD: &str = "/checkpoint/held";
+
+/// Lines typed at a shell at virtual times (`--type`): the time each is read, and randomness.
+const TYPED: [&str; 3] = [
+    "200=echo one $(toybox cat /proc/uptime)",
+    "500=echo two $(toybox cat /proc/uptime) $(toybox head -c 4 /dev/urandom | toybox od -An -tx1)",
+    "800=echo three $(toybox cat /proc/uptime)",
+];
+
+/// When the typed run saves: after the first line, before the second.
+const TYPED_SAVE_AT_MS: &str = "350";
+
+/// The typed run's file.
+const TYPED_SAVED: &str = "/checkpoint/typed";
 
 /// The bounds on the node's own memory (its linear memory, which only grows): a save adds at
 /// most the file's size and this; a restore reaches at most the saving run's memory before the
@@ -472,6 +488,74 @@ pub fn check(args: &[String]) -> Result<()> {
              saved",
             guest(&linked_back, "[linux] restore:"),
             guest(&held, "[linux] checkpoint:")
+        ),
+    );
+
+    // A shell reading what is typed at virtual times (`--type`): the interpreter and the
+    // translated node (several times faster on the host) print the same and retire the same,
+    // the first line typed at its instant; restored between two lines, the machine types the
+    // rest as the saving run did.
+    let mut typed_args: Vec<&str> = Vec::new();
+    for t in TYPED {
+        typed_args.extend(["--type", t]);
+    }
+    let mut typed_save = typed_args.clone();
+    typed_save.extend([
+        "--checkpoint-at",
+        TYPED_SAVE_AT_MS,
+        "--checkpoint-out",
+        TYPED_SAVED,
+    ]);
+    typed_save.extend(["/bin/toybox", "sh"]);
+    let typed = s.run(&s.interpreted, &s.image, &typed_save)?;
+    let fast_save: Vec<&str> = typed_save
+        .iter()
+        .map(|a| {
+            if *a == TYPED_SAVED {
+                "/checkpoint/typed-fast"
+            } else {
+                a
+            }
+        })
+        .collect();
+    let typed_fast = s.run(&s.translated, &s.image, &fast_save)?;
+    let typed_back = s.run(&s.interpreted, &s.image, &["--restore", TYPED_SAVED])?;
+    let text = String::from_utf8_lossy(&typed.stdout).into_owned();
+    println!(
+        "xtask checkpoint: typed at virtual times: {:?} ({} instructions)",
+        text,
+        typed.retired()?
+    );
+    expect(
+        typed.status == Some(0)
+            && text.starts_with("one 0.2")
+            && text.lines().count() == TYPED.len(),
+        format!(
+            "typed: not each line at its instant: {text:?}\n{}",
+            typed.lines
+        ),
+    );
+    expect(
+        typed_fast.stdout == typed.stdout
+            && typed_fast.retired()? == typed.retired()?
+            && typed_fast.translated() > 0,
+        format!(
+            "typed, translated: {:?} and {} instructions, the interpreter {}",
+            String::from_utf8_lossy(&typed_fast.stdout),
+            typed_fast.retired()?,
+            typed.retired()?
+        ),
+    );
+    expect(
+        typed_back.status == Some(0)
+            && !typed_back.stdout.is_empty()
+            && typed_back.stdout.len() < typed.stdout.len()
+            && typed.stdout.ends_with(&typed_back.stdout)
+            && typed_back.retired()? == typed.retired()?,
+        format!(
+            "typed, restored: {:?}, the saving run {text:?}\n{}",
+            String::from_utf8_lossy(&typed_back.stdout),
+            typed_back.lines
         ),
     );
 

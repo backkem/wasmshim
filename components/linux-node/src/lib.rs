@@ -97,6 +97,9 @@ pub struct Options {
     /// `--input SCRIPT`: taps, swipes and keys for those devices at virtual times
     /// (`wasmshim_linux_evdev::script`), commands between `;` or on lines of their own.
     pub input: Option<String>,
+    /// `--type MS=TEXT` (repeated): `TEXT` and Enter typed at the machine's standard input at `MS`
+    /// milliseconds of virtual time ([`parse_typed`]); after `--restore`, since the restore.
+    pub typed: Vec<Typed>,
     /// `--display-out PATH`: with `--drm`, the display's latest picture is written there (a WASI
     /// path, in a directory the host preopened) as a binary PPM whenever it changes.
     pub display_out: Option<String>,
@@ -274,6 +277,60 @@ pub fn parse_size(s: &str) -> Result<(u16, u16), String> {
     Ok((num(c)?, num(r)?))
 }
 
+/// One `--type`: bytes typed at a virtual time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Typed {
+    /// Milliseconds of virtual time since boot (since the restore after `--restore`).
+    pub ms: u64,
+    /// The bytes, escapes undone.
+    pub bytes: Vec<u8>,
+    /// Enter follows them (`\c` at the end leaves it out): a newline on the plain standard
+    /// input, a carriage return on a `--console` terminal.
+    pub enter: bool,
+}
+
+/// Parses `--type`'s `MS=TEXT`. `TEXT` takes the escapes `\\`, `\n`, `\r`, `\t`, `\e` (escape)
+/// and `\xHH`; a `\c` at its end leaves out the Enter that otherwise follows it.
+pub fn parse_typed(s: &str) -> Result<Typed, String> {
+    let (ms, text) = s
+        .split_once('=')
+        .ok_or_else(|| format!("--type: expected MS=TEXT, got {s}"))?;
+    let ms = ms
+        .parse::<u64>()
+        .map_err(|_| format!("--type: not a time in milliseconds: {ms}"))?;
+    let (text, enter) = match text.strip_suffix("\\c") {
+        Some(t) => (t, false),
+        None => (text, true),
+    };
+    let mut bytes = Vec::new();
+    let mut chars = text.bytes();
+    while let Some(b) = chars.next() {
+        if b != b'\\' {
+            bytes.push(b);
+            continue;
+        }
+        let e = chars.next().ok_or("--type: a `\\` at the end")?;
+        bytes.push(match e {
+            b'\\' => b'\\',
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'e' => 0x1b,
+            b'x' => {
+                let hex = [chars.next().unwrap_or(b'-'), chars.next().unwrap_or(b'-')];
+                hex.iter()
+                    .all(u8::is_ascii_hexdigit)
+                    .then(|| std::str::from_utf8(&hex).ok())
+                    .flatten()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    .ok_or("--type: `\\x` takes two hexadecimal digits")?
+            }
+            _ => return Err(format!("--type: no escape `\\{}`", e as char)),
+        });
+    }
+    Ok(Typed { ms, bytes, enter })
+}
+
 /// Parses `--drm`'s `WxH[@HZ]`: width and height from 1 to 8192, a refresh rate from 1 to 240
 /// Hz (60 by default).
 pub fn parse_mode(s: &str) -> Result<(u32, u32, u32), String> {
@@ -352,6 +409,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         touch: None,
         keys: false,
         input: None,
+        typed: Vec::new(),
         display_out: None,
         checkpoint_at: None,
         checkpoint_when: None,
@@ -465,6 +523,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--keys" => o.keys = true,
             "--input" => o.input = Some(value("--input")?),
+            "--type" => o.typed.push(parse_typed(&value("--type")?)?),
             "--display-out" => o.display_out = Some(value("--display-out")?),
             "--checkpoint-at" => {
                 o.checkpoint_at = Some(
@@ -1492,6 +1551,31 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn typed_input() {
+        let t = |s: &str| parse_typed(s);
+        assert_eq!(
+            t("1500=echo hi"),
+            Ok(Typed {
+                ms: 1500,
+                bytes: b"echo hi".to_vec(),
+                enter: true
+            })
+        );
+        assert_eq!(
+            t(r"0=a\\b\tc\x41\e\c").map(|t| (t.bytes, t.enter)),
+            Ok((b"a\\b\tcA\x1b".to_vec(), false))
+        );
+        assert_eq!(t("5=x=y").map(|t| t.bytes), Ok(b"x=y".to_vec()));
+        for bad in [
+            "echo", "x=echo", "-1=a", r"1=a\", r"1=\x4", r"1=\x+1", r"1=\q",
+        ] {
+            assert!(t(bad).is_err(), "{bad}");
+        }
+        let o = parse_args(&s(&["--type", "10=a", "--type", "20=b", "/bin/sh"])).unwrap();
+        assert_eq!(o.typed.iter().map(|t| t.ms).collect::<Vec<_>>(), [10, 20]);
     }
 
     #[test]

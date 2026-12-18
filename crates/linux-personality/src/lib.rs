@@ -73,6 +73,7 @@ mod sysdev;
 mod sysfs;
 mod sysnet;
 mod task;
+mod typed;
 mod uaccess;
 pub mod vfs;
 mod walk;

@@ -91,9 +91,9 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// trigger last reported. 27: a private mapping of a file that has a page cache replays as the
 /// file's bytes, not zeros (its pages that equal them are not stored). 28: a page cache made
 /// from a file of a mounted disk keeps only its pages that differ from the file, as one made
-/// from the image does; its origin names the disk by its loop device. One version for every
-/// build.
-pub const SNAPSHOT_VERSION: u64 = 28;
+/// from the image does; its origin names the disk by its loop device. 29: input typed at virtual
+/// times (what is to come, and what is typed and not read). One version for every build.
+pub const SNAPSHOT_VERSION: u64 = 29;
 
 /// The features this build of the personality has, in a fixed order: what a checkpoint's
 /// embedder binds it to, beside [`SNAPSHOT_VERSION`] (a body names only the features it holds).
@@ -2367,6 +2367,15 @@ impl Kernel {
             (f.y, f.height).save(&mut w);
             w.bytes(&f.pixels);
         }
+        // Input typed at virtual times: what is to come, in order, and what is typed and not read.
+        let t = &self.typed;
+        (t.due.len() as u64).save(&mut w);
+        for (&key, bytes) in &t.due {
+            key.save(&mut w);
+            w.bytes(bytes);
+        }
+        (t.next, t.id, t.generation).save(&mut w);
+        w.bytes(&t.unread.iter().copied().collect::<Vec<u8>>());
         // The binder driver (with the feature, as the word after the header says): its state,
         // the descriptions it holds in flight and the processes' areas (by identity: the
         // mappings of them share them), then the binderfs instances.
@@ -3081,6 +3090,15 @@ impl Kernel {
                 height,
                 pixels: r.bytes()?.to_vec(),
             });
+        }
+        for _ in 0..u64::load(r)? {
+            let key: (u64, u64) = Ckpt::load(r)?;
+            k.typed.due.insert(key, r.bytes()?.to_vec());
+        }
+        (k.typed.next, k.typed.id, k.typed.generation) = Ckpt::load(r)?;
+        k.typed.unread = r.bytes()?.iter().copied().collect();
+        if k.typed.id.is_none() && (!k.typed.due.is_empty() || !k.typed.unread.is_empty()) {
+            return Err(CkptError::new("typed input with no readers"));
         }
         // The binder driver, when the body holds it; a body without it leaves the driver empty.
         #[cfg(not(feature = "binder"))]
@@ -5209,6 +5227,62 @@ pub(crate) mod tests {
             outcomes[0], outcomes[1],
             "the same frame, event and machine after"
         );
+    }
+
+    /// Input typed at virtual times is kept by a checkpoint: what is to come, in order, and what
+    /// is typed and not read; saved again, the same bytes, and the restored machine reads what
+    /// the first would.
+    #[test]
+    fn typed_input_round_trips() {
+        let mut k = machine();
+        k.type_at(500, b"later\n".to_vec());
+        k.type_at(10, b"first ".to_vec());
+        k.type_at(10, b"line\n".to_vec());
+        k.expire_typed(20);
+        let mut b = [0u8; 4];
+        assert_eq!(k.typed_read(&mut b, true), Ok(4));
+        let bytes = saved(&mut k);
+        let mut r = restored(&bytes).expect("restore");
+        assert_eq!(saved(&mut r), bytes, "save(restore(s)) == s");
+        assert_eq!(r.typed, k.typed);
+        assert_eq!(r.next_typed(), Some(500));
+        for m in [&mut k, &mut r] {
+            let mut b = [0u8; 16];
+            assert_eq!(m.typed_read(&mut b, true), Ok(7));
+            assert_eq!(&b[..7], b" line\n");
+            assert_eq!(
+                m.typed_read(&mut b, true),
+                Err(wasmshim_linux_abi::Errno::EAGAIN),
+                "more to come"
+            );
+            m.expire_typed(500);
+            assert_eq!(m.typed_read(&mut b, true), Ok(6));
+            assert_eq!(
+                m.typed_read(&mut b, true),
+                Ok(0),
+                "end of file after the last"
+            );
+        }
+    }
+
+    /// Lines due at one instant are typed in the order given; a line due while the one before is
+    /// still unread follows it; a read takes what fits and leaves the rest.
+    #[test]
+    fn typed_lines_keep_their_order() {
+        let mut k = machine();
+        k.type_at(30, b"c\n".to_vec());
+        k.type_at(10, b"a\n".to_vec());
+        k.type_at(10, b"b\n".to_vec());
+        k.expire_typed(10);
+        let mut b = [0u8; 3];
+        assert_eq!(k.typed_read(&mut b, true), Ok(3));
+        assert_eq!(&b, b"a\nb");
+        k.expire_typed(30);
+        let mut b = [0u8; 8];
+        assert_eq!(k.typed_read(&mut b, true), Ok(3));
+        assert_eq!(&b[..3], b"\nc\n");
+        assert_eq!(k.typed_read(&mut b, true), Ok(0));
+        assert_eq!(k.next_typed(), None);
     }
 
     /// Input devices are kept by a checkpoint: what each says of itself, its readers with what

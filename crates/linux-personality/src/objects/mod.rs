@@ -183,6 +183,12 @@ impl Kernel {
             // A map: an error but for a ring buffer, by the positions its memory holds.
             #[cfg(feature = "bpf")]
             FileKind::Bpf { obj } => (self.bpf.poll(*obj, self.bpf_ring_positions(*obj)), 0),
+            // Standard input and `/dev/console` while input is typed at virtual times.
+            FileKind::Stdio(crate::fd::Stdio::In) if self.typing() => self.typed_events(0),
+            FileKind::Inode {
+                device: Some(crate::vfs::Device::Tty | crate::vfs::Device::Console),
+                ..
+            } if self.typing() => self.typed_events(EPOLLOUT | EPOLLWRNORM),
             // Regular files, devices, /proc and the host's streams never block.
             _ => (EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM, 0),
         }
