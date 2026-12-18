@@ -2378,6 +2378,19 @@ impl Kernel {
     /// the name: a mount on a file with another name left goes too.
     fn detach_mounts_on(&mut self, ino: Option<Ino>) {
         let Some(ino) = ino else { return };
+        // Linux attaches a mount to a name (gk), this tree to an inode: an inode that keeps a name
+        // (a directory renamed onto itself; a file's other hard link) keeps its mounts.
+        if self.vfs.exists(ino) {
+            let i = self.vfs.inode(ino);
+            let named = if i.is_dir() {
+                !self.vfs.is_dead_dir(ino)
+            } else {
+                i.nlink > 0
+            };
+            if named {
+                return;
+            }
+        }
         let on: Vec<crate::vfs::mounts::MntId> = self.vfs.mounts.mounts_on_inode(ino).collect();
         if on.is_empty() {
             return;

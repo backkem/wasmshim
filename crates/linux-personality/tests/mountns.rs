@@ -960,3 +960,30 @@ fn a_mount_in_another_namespace_does_not_hold_a_name() {
         g.exit(0);
     });
 }
+
+/// A directory renamed onto itself keeps its name, and another namespace's mount on it stays
+/// (bind mounts are of directories only: a file's hard links hold no mount here).
+#[test]
+fn a_directory_renamed_onto_itself_keeps_its_mounts() {
+    run(|g| {
+        assert_eq!(g.mkdir("/data/u", 0o755), 0);
+        let (r, to_parent_r, to_parent_w) = g.pipe2(0);
+        assert_eq!(r, 0);
+        let (r, to_child_r, to_child_w) = g.pipe2(0);
+        assert_eq!(r, 0);
+        let child = g.clone_with(CLONE_NEWNS, move |g| {
+            assert_eq!(mount(g, "none", "/data/u", "tmpfs", 0), 0);
+            assert_eq!(g.write_all(to_parent_w, b"m"), 1);
+            assert_eq!(g.read_vec(to_child_r, 1), b"r");
+            let p = points(g);
+            assert!(p.contains(&"/data/u".to_owned()), "{p:?}");
+            g.exit(0);
+        });
+        assert!(child > 0, "{child}");
+        assert_eq!(g.read_vec(to_parent_r, 1), b"m");
+        assert_eq!(g.rename("/data/u", "/data/u"), 0);
+        assert_eq!(g.write_all(to_child_w, b"r"), 1);
+        assert_eq!(reap(g, child), 0);
+        g.exit(0);
+    });
+}
