@@ -209,8 +209,12 @@ pub enum PageView<'a> {
     /// Pages that read as zeros: anonymous and never written.
     Zero,
     /// A page with bytes of its own: written, or already read from its source (compare with
-    /// the source to tell which).
-    Data(&'a [u8; PAGE_SIZE as usize]),
+    /// the source to tell which), and its frame: equal for two pages exactly when they are one
+    /// page of memory, shared copy-on-write (after a `fork`, or a clean page of a file that
+    /// several mappings read), across every address space of one frontend for as long as
+    /// nothing runs. Only these pages have a frame: a memory object's page is named by its
+    /// index, a page not read yet by its source's.
+    Data(&'a [u8; PAGE_SIZE as usize], u64),
     /// A page not read from its source yet: page `index` of `source`.
     Source(&'a Rc<dyn PageSource>, u64),
     /// Page `index` of a shared memory object (the bytes are the object's).
@@ -424,6 +428,24 @@ pub trait GuestMemory {
     /// kind of address space). The default is `None`.
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         None
+    }
+
+    /// Makes the mapped private page at `addr` (anonymous or from a source; not a memory
+    /// object's) hold `frame`, one made by [`crate::new_frame`] or by the frontend that made this
+    /// address space, for a restore. Its permissions stay. Every page given the same frame, in
+    /// any address space of the frontend, is one page shared copy-on-write, as a `fork` leaves
+    /// it: a write through one copies it, and the others keep the original. The default writes
+    /// a [`crate::new_frame`]'s bytes as [`GuestMemory::poke`] does (a private copy, no sharing), and
+    /// refuses other frames.
+    fn set_frame(&mut self, addr: u64, frame: &dyn Any) -> Result<(), MapError> {
+        let frame = frame
+            .downcast_ref::<crate::paged::PagedFrame>()
+            .ok_or(MapError::Unsupported)?;
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Unaligned);
+        }
+        self.poke(addr, &frame.page[..])
+            .map_err(|_| MapError::NotMapped)
     }
 
     /// Calls `f(addr, pages, perms, view)` for every mapped page in address order, for

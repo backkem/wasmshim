@@ -147,6 +147,24 @@ pub fn private_pages() -> u64 {
     LIVE_PAGES.load(Ordering::Relaxed)
 }
 
+/// A frame for a restore ([`GuestMemory::set_frame`]): a page and whether an address space
+/// holds it yet.
+pub(crate) struct PagedFrame {
+    pub(crate) page: PageRef,
+    held: Cell<bool>,
+}
+
+/// A frame of `page` for [`GuestMemory::set_frame`]: every address space given it holds that
+/// page, shared copy-on-write. The default [`GuestMemory::set_frame`] takes it too, as a
+/// copy. The page counts in [`private_pages`] from the first address space that holds it, unless
+/// something else already holds it (a source's clean page).
+pub fn new_frame(page: PageRef) -> Rc<dyn core::any::Any> {
+    Rc::new(PagedFrame {
+        page,
+        held: Cell::new(false),
+    })
+}
+
 /// A slot gives up `page`: the last holder's page is gone from the count.
 fn page_gone(page: PageData) {
     if Rc::strong_count(&page) == 1 {
@@ -1103,6 +1121,50 @@ impl GuestMemory for PagedMemory {
         self.replace(addr, len, perms, Backing::Anon)
     }
 
+    fn set_frame(&mut self, addr: u64, frame: &dyn core::any::Any) -> Result<(), MapError> {
+        let frame = frame
+            .downcast_ref::<PagedFrame>()
+            .ok_or(MapError::Unsupported)?;
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Unaligned);
+        }
+        if addr >= ADDRESS_LIMIT {
+            return Err(MapError::OutOfRange);
+        }
+        let vpn = addr >> PAGE_SHIFT;
+        self.materialize(vpn);
+        let page = frame.page.clone();
+        let first = !frame.held.replace(true);
+        let slot = self.slot_mut(vpn).ok_or(MapError::NotMapped)?;
+        let perms = slot.perms.ok_or(MapError::NotMapped)?;
+        if slot.backing == Backing::Shared {
+            return Err(MapError::Unsupported);
+        }
+        if perms.exec() {
+            slot.code_gen = slot.code_gen.wrapping_add(1);
+        }
+        let fresh = match slot.data.take() {
+            Some(old) => {
+                page_gone(old);
+                false
+            }
+            None => true,
+        };
+        // The frame and this slot hold it: no one else does, so it is a page more.
+        if first && Rc::strong_count(&page) == 2 {
+            LIVE_PAGES.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = slot.data.set(page);
+        if fresh {
+            self.resident.set(self.resident.get() + 1);
+        }
+        if perms.exec() {
+            self.epoch += 1;
+            self.log_code(vpn..vpn + 1);
+        }
+        Ok(())
+    }
+
     fn map_source(
         &mut self,
         addr: u64,
@@ -1352,7 +1414,9 @@ impl GuestMemory for PagedMemory {
                         Some((_, index)) => PageView::Shared(index),
                         None => return Err(MapError::Unsupported),
                     },
-                    (Some(page), _) => PageView::Data(page),
+                    (Some(page), _) => {
+                        PageView::Data(page, Rc::as_ptr(page).cast::<u8>() as usize as u64)
+                    }
                     (None, Backing::Anon) => PageView::Zero,
                     (None, Backing::Source) => match range_at(&self.sources, vpn) {
                         Some((source, index)) => PageView::Source(source, index),
@@ -1596,6 +1660,82 @@ mod tests {
         assert_eq!(b.read_u64(BASE).unwrap(), 2);
         a.unmap(BASE, PAGE_SIZE).unwrap();
         assert_eq!(b.read_u64(BASE).unwrap(), 2);
+    }
+
+    /// The frame of the page at `addr`, if it has bytes.
+    fn frame_at(m: &dyn GuestMemory, addr: u64) -> Option<u64> {
+        let mut out = None;
+        m.for_each_mapped_in(addr, addr + PAGE_SIZE, &mut |_, _, _, v| {
+            if let PageView::Data(_, f) = v {
+                out = Some(f);
+            }
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_fork_shares_frames_and_a_write_gives_a_new_one() {
+        let mut a = PagedMemory::new();
+        a.map(BASE, 2 * PAGE_SIZE, Perms::RW).unwrap();
+        a.write_u64(BASE, 1).unwrap();
+        a.write_u64(BASE + PAGE_SIZE, 1).unwrap();
+        assert_ne!(frame_at(&a, BASE), frame_at(&a, BASE + PAGE_SIZE));
+        let mut b = a.duplicate();
+        assert_eq!(frame_at(&a, BASE), frame_at(&*b, BASE));
+        b.write_u64(BASE, 2).unwrap();
+        assert_ne!(frame_at(&a, BASE), frame_at(&*b, BASE));
+        assert_eq!(
+            frame_at(&a, BASE + PAGE_SIZE),
+            frame_at(&*b, BASE + PAGE_SIZE)
+        );
+    }
+
+    #[test]
+    fn a_frame_is_one_page_copy_on_write_in_every_space_given_it() {
+        let frame = new_frame(Rc::new([3; PAGE_SIZE as usize]));
+        let mut a = PagedMemory::new();
+        let mut b = PagedMemory::new();
+        a.map(BASE, PAGE_SIZE, Perms::RW).unwrap();
+        b.map(BASE, PAGE_SIZE, Perms::R).unwrap();
+        a.set_frame(BASE, &*frame).unwrap();
+        b.set_frame(BASE, &*frame).unwrap();
+        assert_eq!(frame_at(&a, BASE), frame_at(&b, BASE));
+        // Permissions stay.
+        assert_eq!(b.perms(BASE), Some(Perms::R));
+        assert!(b.write_u8(BASE, 1).is_err());
+        a.write_u8(BASE, 4).unwrap();
+        assert_eq!((a.read_u8(BASE).unwrap(), b.read_u8(BASE).unwrap()), (4, 3));
+        assert_ne!(frame_at(&a, BASE), frame_at(&b, BASE));
+    }
+
+    #[test]
+    fn a_frame_replaces_a_page_and_goes_only_where_a_private_page_is() {
+        let frame = new_frame(Rc::new([3; PAGE_SIZE as usize]));
+        let mut m = PagedMemory::new();
+        m.map(BASE, PAGE_SIZE, Perms::RW).unwrap();
+        m.write_u8(BASE, 1).unwrap();
+        m.set_frame(BASE, &*frame).unwrap();
+        assert_eq!(m.read_u8(BASE).unwrap(), 3);
+        assert_eq!(
+            m.set_frame(BASE + PAGE_SIZE, &*frame),
+            Err(MapError::NotMapped)
+        );
+        assert_eq!(m.set_frame(BASE + 1, &*frame), Err(MapError::Unaligned));
+        assert_eq!(m.set_frame(BASE, &7u32), Err(MapError::Unsupported));
+        let obj: Rc<dyn crate::SharedMemory> = Rc::new(SharedPages::new(None));
+        m.map_shared(BASE + 4 * PAGE_SIZE, PAGE_SIZE, Perms::RW, obj, 0)
+            .unwrap();
+        assert_eq!(
+            m.set_frame(BASE + 4 * PAGE_SIZE, &*frame),
+            Err(MapError::Unsupported)
+        );
+        // A lazy page takes one too.
+        m.map(BASE + 64 * PAGE_SIZE, 64 * PAGE_SIZE, Perms::RW)
+            .unwrap();
+        m.set_frame(BASE + 70 * PAGE_SIZE, &*frame).unwrap();
+        assert_eq!(m.read_u8(BASE + 70 * PAGE_SIZE).unwrap(), 3);
+        assert_eq!(m.read_u8(BASE + 71 * PAGE_SIZE).unwrap(), 0);
     }
 
     #[test]
@@ -1917,8 +2057,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_map_source_copies_eagerly() {
-        /// A memory that only implements the required methods (the default `map_source`).
+    fn the_default_map_source_and_set_frame_copy() {
+        /// A memory that only implements the required methods (the default `map_source` and
+        /// `set_frame`).
         struct Plain(PagedMemory);
         impl GuestMemory for Plain {
             fn read(&self, a: u64, b: &mut [u8]) -> Result<(), MemFault> {
@@ -1973,6 +2114,21 @@ mod tests {
             Err(MapError::OutOfRange)
         );
         assert_eq!(m.perms(BASE), None);
+        // A frame is written as a copy, read-only page or not; another kind is refused.
+        let frame = new_frame(Rc::new([3; PAGE_SIZE as usize]));
+        let mut n = Plain(PagedMemory::new());
+        n.map(BASE, PAGE_SIZE, Perms::R).unwrap();
+        n.set_frame(BASE, &*frame).unwrap();
+        assert_eq!(n.read_u8(BASE).unwrap(), 3);
+        let mut o = PagedMemory::new();
+        o.map(BASE, PAGE_SIZE, Perms::R).unwrap();
+        o.set_frame(BASE, &*frame).unwrap();
+        assert_ne!(frame_at(&n.0, BASE), frame_at(&o, BASE));
+        assert_eq!(n.set_frame(BASE, &7u32), Err(MapError::Unsupported));
+        assert_eq!(
+            n.set_frame(BASE + PAGE_SIZE, &*frame),
+            Err(MapError::NotMapped)
+        );
     }
 
     fn object() -> Rc<SharedPages> {
@@ -2124,7 +2280,7 @@ mod tests {
         m.for_each_mapped(&mut |addr, n, p, view| {
             let v = match view {
                 PageView::Zero => alloc::string::String::from("zero"),
-                PageView::Data(d) => alloc::format!("data {}", d[0]),
+                PageView::Data(d, _) => alloc::format!("data {}", d[0]),
                 PageView::Source(_, i) => alloc::format!("source {i}"),
                 PageView::Shared(i) => alloc::format!("shared {i}"),
             };

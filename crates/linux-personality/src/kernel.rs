@@ -688,9 +688,9 @@ impl Kernel {
             }
             let mm = p.mm.borrow();
             let _ = mm.mem.for_each_mapped(&mut |_, n, _, view| match view {
-                PageView::Data(d) => {
+                PageView::Data(_, frame) => {
                     mapped += 1;
-                    distinct.insert(d.as_ptr() as usize);
+                    distinct.insert(frame);
                 }
                 PageView::Shared(_) => shared_maps += n,
                 PageView::Zero | PageView::Source(..) => {}

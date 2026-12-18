@@ -768,7 +768,7 @@ impl<K: MapKind + Ckpt> AddressSpace<K> {
             }
             let r = match view {
                 PageView::Zero => diff.pages(addr, n, perms, None, false),
-                PageView::Data(d) => diff.pages(addr, 1, perms, Some(&Rc::new(*d)), false),
+                PageView::Data(d, _) => diff.pages(addr, 1, perms, Some(&Rc::new(*d)), false),
                 PageView::Source(s, i) => match source_page(s, i) {
                     Ok(c) => diff.pages(addr, 1, perms, Some(&c), false),
                     Err(e) => Err(e),

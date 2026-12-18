@@ -1031,7 +1031,7 @@ mod checkpoints {
                     for k in 0..n {
                         let bytes = match view {
                             PageView::Zero => None,
-                            PageView::Data(d) => Some(d.to_vec()),
+                            PageView::Data(d, _) => Some(d.to_vec()),
                             PageView::Source(src, i) => Some(src.page(i).unwrap().to_vec()),
                             PageView::Shared(_) => unreachable!(),
                         };
