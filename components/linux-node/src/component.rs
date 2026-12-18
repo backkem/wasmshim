@@ -1604,7 +1604,8 @@ fn interpreted_by_mapping(
     let (mut file, mut anon, mut unmapped) = (0u64, 0u64, 0u64);
     let mut by: std::collections::BTreeMap<String, u64> = Default::default();
     for (page, n) in pages {
-        let ran = n - seen.insert(page, n).unwrap_or(0);
+        // A count started afresh can read below what was seen: nothing ran since, by this count.
+        let ran = n.saturating_sub(seen.insert(page, n).unwrap_or(0));
         if ran == 0 {
             continue;
         }

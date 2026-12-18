@@ -284,10 +284,11 @@ pub mod service {
     /// `(mem) -> status`, input: addresses (`u64`s): the leaves that map each are made
     /// ([`wasmshim_cpu::GuestMemory::make_table_leaves`]); status a [`super::map_error_code`].
     pub const MAKE_TABLE_LEAVES: u32 = 48;
-    /// `(start) -> [mem, page, instructions]*`: the instructions interpreted so far by address space
-    /// and page number (`wasmshim_aarch64_engine::dispatch::interpreted_pages`), each space by its
-    /// handle (`u64::MAX`: one freed since). `start` 1 starts the count afresh; until then it is off
-    /// and the list empty.
+    /// `(start) -> []`, output: records of `mem, page, instructions` (`u64`s, every page counted):
+    /// the instructions interpreted so far by address space and page number
+    /// (`wasmshim_aarch64_engine::dispatch::interpreted_pages`), each space by its handle
+    /// (`u64::MAX`: one freed since). `start` 1 starts the count afresh; until then it is off and
+    /// the list empty.
     pub const INTERPRETED_PAGES: u32 = 49;
     /// `() -> [pages, bytes per page]`: the decoded code pages every CPU of the engine holds
     /// ([`wasmshim_cpu::GuestCpu::code_cache_pages`]).
@@ -1046,11 +1047,18 @@ impl<L: Link + 'static> Remote<L> {
     /// `u64::MAX` for a space freed since).
     pub fn interpreted_pages(&self) -> Vec<((u64, u64), u64)> {
         self.call(service::INTERPRETED_PAGES, &[0], &[], |r| {
-            r.values
-                .as_chunks::<3>()
+            r.output
+                .as_chunks::<24>()
                 .0
                 .iter()
-                .map(|&[space, page, n]| ((space, page), n))
+                .map(|rec| {
+                    let w = |i: usize| {
+                        let mut b = [0u8; 8];
+                        b.copy_from_slice(&rec[i * 8..i * 8 + 8]);
+                        u64::from_le_bytes(b)
+                    };
+                    ((w(0), w(1)), w(2))
+                })
                 .collect()
         })
     }

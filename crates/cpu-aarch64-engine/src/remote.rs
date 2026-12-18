@@ -605,7 +605,9 @@ impl Engine {
                     .collect();
                 for ((space, page), n) in crate::dispatch::interpreted_pages() {
                     let id = ids.get(&space).copied().unwrap_or(u64::MAX);
-                    self.values.extend_from_slice(&[id, page, n]);
+                    for w in [id, page, n] {
+                        self.output.extend_from_slice(&w.to_le_bytes());
+                    }
                 }
             }
             service::CAUSES => {
