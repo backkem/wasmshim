@@ -121,6 +121,10 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   `ECONNREFUSED` at once, where Linux connects and reports the refusal on a later send or
   receive.
 - **tmpfs's default size** is half of 4 GiB whatever the machine's memory (`--memory`).
+- **Robust futex lists are taken and not kept:** `set_robust_list` succeeds and the list is never
+  walked, so a thread that ends holding a robust mutex leaves its word naming the dead thread,
+  without `FUTEX_OWNER_DIED` and with no waiter woken. A priority-inheriting lock is handed to
+  its first waiter all the same (that is not the robust list's doing).
 
 ## Limits that can be got around
 
