@@ -88,8 +88,10 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// file of one names its loop device; after the uevents' sequence number the syscalls so far;
 /// each address space's pages with bytes of their own with their frames' numbers (one page held
 /// by several spaces is stored once) and its page-table leaves; a pressure file's window its
-/// trigger last reported. One version for every build.
-pub const SNAPSHOT_VERSION: u64 = 26;
+/// trigger last reported. 27: a private mapping of a file that has a page cache replays as the
+/// file's bytes, not zeros (its pages that equal them are not stored). One version for every
+/// build.
+pub const SNAPSHOT_VERSION: u64 = 27;
 
 /// The features this build of the personality has, in a fixed order: what a checkpoint's
 /// embedder binds it to, beside [`SNAPSHOT_VERSION`] (a body names only the features it holds).
@@ -425,9 +427,6 @@ fn load_sigaction(r: &mut Reader<'_>) -> Result<KernelSigaction, CkptError> {
 /// is no regular file, replays as zeros (the checkpoint then stores every page that is not).
 fn file_pages(vfs: &mut Vfs, path: &[u8], offset: u64) -> Option<Rc<dyn wasmshim_cpu::PageSource>> {
     let ino = vfs.resolve(crate::vfs::ROOT_LOC, path, true).ok()?.ino;
-    if vfs.file_pages(ino).is_some() {
-        return None;
-    }
     let contents = vfs.file_contents(ino).ok()?;
     Some(contents.pages(offset, contents.len()))
 }
@@ -5828,6 +5827,66 @@ pub(crate) mod tests {
         out
     }
 
+    /// A forking server's shape: a file mapped privately (its pages read from the file, never written)
+    /// by a process whose file also has a page cache (something mapped it shared), and copies a
+    /// `fork` made of that process. The checkpoint stores none of the file's pages, as none
+    /// differs from the file: a restore maps them from the file again in every copy, and reads
+    /// the same bytes.
+    #[test]
+    fn a_file_mapped_privately_by_many_copies_is_not_stored_with_each() {
+        const PAGES: u64 = 64;
+        let file: Vec<u8> = (0..PAGES * 4096).map(|i| (i % 251) as u8 + 1).collect();
+        let image = build_tar(&[
+            ("lib/", b'5', 0o755, b""),
+            ("lib/app.oat", b'0', 0o644, &file),
+        ]);
+        let (mut k, parent) = machine_on(&image, Config::default());
+        let ino = k.vfs.ino_at(b"/lib/app.oat", true).unwrap();
+        let start = 0x4000_0000;
+        let len = PAGES * 4096;
+        {
+            let contents = k.vfs.file_contents(ino).unwrap();
+            let mut mm = k.procs[&parent].mm.borrow_mut();
+            mm.map(
+                start,
+                start + len,
+                Perms::R,
+                VmaKind::File {
+                    path: b"/lib/app.oat".to_vec(),
+                    offset: 0,
+                },
+            )
+            .unwrap();
+            mm.mem
+                .map_source(start, len, Perms::R, contents.pages(0, len), 0)
+                .unwrap();
+        }
+        k.file_object(ino).unwrap();
+        assert!(k.vfs.file_pages(ino).is_some());
+        let mut children = Vec::new();
+        for _ in 0..8 {
+            let pid = k.alloc_pid();
+            let mut p = process(&mut k, parent, Rc::new(RefCell::new(FdTable::new())));
+            let id = k.alloc_mm_id();
+            p.mm = Rc::new(RefCell::new(k.procs[&parent].mm.borrow().duplicate(id)));
+            k.procs.insert(pid, p);
+            children.push(pid);
+        }
+        let snap = k.checkpoint().unwrap();
+        assert!(
+            snap.page_count() < PAGES as usize,
+            "{} pages stored for a file of {PAGES} that no copy wrote",
+            snap.page_count()
+        );
+        let mut r = restored_on(&snap.encode(), &image, Config::default()).expect("restore");
+        assert_eq!(saved(&mut r), snap.encode(), "save(restore(s)) == s");
+        for pid in std::iter::once(parent).chain(children) {
+            let mm = r.procs[&pid].mm.borrow();
+            let mut got = vec![0; 4096];
+            mm.mem.read(start + 5 * 4096, &mut got).unwrap();
+            assert_eq!(got[..], file[5 * 4096..6 * 4096], "{pid:?}");
+        }
+    }
     /// A process and the copy a `fork` made of its memory, each having written a page since:
     /// the pages they still share come back as one page held by both, each one's own as its
     /// own, and the page-table leaves as they were; the syscall clock goes on from where it
