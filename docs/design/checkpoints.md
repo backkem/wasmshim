@@ -7,7 +7,9 @@ saved one stopped.
 
 **Guarantees.** A checkpoint is deterministic: the same state always gives the same bytes,
 whatever engine ran the guest up to it (only register state is saved, never interpreter caches
-or translations, so a checkpoint taken under one engine restores under another). A checkpoint
+or translations, so a checkpoint taken under one engine restores under another; `cargo xtask
+checkpoint` compares the files of a shell given typed lines, saved by the interpreter and by the
+translated node, about 8 KiB each: a larger machine's two files are not compared yet). A checkpoint
 either succeeds or fails without changing the machine. Decoding never panics on truncated or
 malformed bytes; see the trust model below for what it does not check.
 
