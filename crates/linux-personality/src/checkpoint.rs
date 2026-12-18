@@ -465,10 +465,23 @@ fn baseline(vfs: &mut Vfs, v: &Vma) -> Baseline {
 fn replay(vfs: &mut Vfs, mem: &mut dyn GuestMemory, v: &Vma) -> Result<(), CkptError> {
     let len = v.end - v.start;
     let r: Result<(), MapError> = match &v.kind {
-        VmaKind::File { path, offset } => match file_pages(vfs, path, *offset) {
-            Some(pages) => mem.map_source(v.start, len, v.perms, pages, 0),
-            None => mem.map(v.start, len, v.perms),
-        },
+        // As `mmap` made it: anonymous memory, its pages that hold the file's bytes from the
+        // file (the rest past the file's end, zeros either way, kept as a range when large).
+        VmaKind::File { path, offset } => {
+            let contents = vfs
+                .resolve(crate::vfs::ROOT_LOC, path, true)
+                .and_then(|at| vfs.file_contents(at.ino))
+                .ok();
+            mem.map(v.start, len, v.perms)
+                .and_then(|()| match contents {
+                    Some(c) if *offset < c.len() => {
+                        let size = c.len();
+                        let pages = crate::mm::page_up(size - offset).min(len);
+                        mem.map_source(v.start, pages, v.perms, c.pages(*offset, size), 0)
+                    }
+                    _ => Ok(()),
+                })
+        }
         VmaKind::Shared { obj, offset, .. } => mem.map_shared(
             v.start,
             len,
@@ -6474,6 +6487,51 @@ pub(crate) mod tests {
             .read(start + 3 * 4096, &mut got)
             .unwrap();
         assert_eq!(got[..], file[3 * 4096..4 * 4096], "the bytes the file had");
+    }
+
+    /// A private file mapping that reaches far past its file's end, as `mmap` makes it (the
+    /// file's pages from the file, the rest anonymous): a restore gives it the page-table leaves
+    /// it had, none for the part past the end, and the file's bytes and zeros after them.
+    #[test]
+    fn a_file_mapping_past_its_files_end_comes_back_with_its_leaves() {
+        let mut k = machine();
+        let pid = *k.procs.keys().next().unwrap();
+        let start = 0xffe000u64;
+        let end = 0x110_0000u64;
+        let size = {
+            let lib = k.vfs.ino_at(b"/lib/libx.so", true).unwrap();
+            let contents = k.vfs.file_contents(lib).unwrap();
+            let size = contents.len();
+            let mut mm = k.procs[&pid].mm.borrow_mut();
+            mm.map(
+                start,
+                end,
+                Perms::R,
+                VmaKind::File {
+                    path: b"/lib/libx.so".to_vec(),
+                    offset: 0,
+                },
+            )
+            .unwrap();
+            let pages = crate::mm::page_up(size).min(end - start);
+            mm.mem
+                .map_source(start, pages, Perms::R, contents.pages(0, size), 0)
+                .unwrap();
+            mm.mem.read_u8(start).unwrap();
+            size
+        };
+        assert!(size < 0x2000, "the file ends before the 16 MiB boundary");
+        let leaves = |k: &Kernel| k.procs[&pid].mm.borrow().mem.table_leaves();
+        assert!(!leaves(&k).contains(&0x100_0000), "no leaf past the end");
+        let bytes = saved(&mut k);
+        let r = restored(&bytes).expect("restore");
+        assert_eq!(leaves(&r), leaves(&k), "the leaves it had");
+        let mm = r.procs[&pid].mm.borrow();
+        assert_eq!(
+            mm.mem.read_u8(start).unwrap(),
+            k.procs[&pid].mm.borrow().mem.read_u8(start).unwrap()
+        );
+        assert_eq!(mm.mem.read_u8(0x100_8000).unwrap(), 0, "zeros past the end");
     }
 
     /// A process and the copy a `fork` made of its memory, each having written a page since:
