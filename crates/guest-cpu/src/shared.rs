@@ -290,6 +290,58 @@ impl SharedMemory for SharedPages {
         Ok(())
     }
 
+    fn zero_range(&self, offset: u64, len: u64) -> Result<(), PageSourceError> {
+        let end = offset.checked_add(len).ok_or(PageSourceError)?;
+        if offset >= end {
+            return Ok(());
+        }
+        // A page in part: zeroed where it has bytes there (made if a source gives it some).
+        let part = |index: u64, from: usize, to: usize| -> Result<(), PageSourceError> {
+            if self.with_page(index, |p| p[from..to].iter().any(|&b| b != 0))? {
+                self.with_page_mut(index, |p| p[from..to].fill(0))?;
+            }
+            Ok(())
+        };
+        let (first, last) = (offset / PAGE_SIZE, (end - 1) / PAGE_SIZE);
+        let (head, tail) = (
+            (offset % PAGE_SIZE) as usize,
+            ((end - 1) % PAGE_SIZE) as usize + 1,
+        );
+        if first == last {
+            return part(first, head, tail);
+        }
+        let mut whole = first..last + 1;
+        if head != 0 {
+            part(first, head, PAGE)?;
+            whole.start += 1;
+        }
+        if tail != PAGE {
+            part(last, 0, tail)?;
+            whole.end -= 1;
+        }
+        // Whole pages: those held, and those a source still gives bytes to.
+        let mut stored = false;
+        for (&index, frame) in self.frames.borrow().range(whole.clone()) {
+            let mut page = frame.borrow_mut();
+            if page.iter().any(|&b| b != 0) {
+                page.fill(0);
+                stored = true;
+                self.mark(index);
+            }
+        }
+        if stored {
+            self.stored();
+        }
+        if self.source.is_some() {
+            for index in whole.start..whole.end.min(self.source_limit.get()) {
+                if !self.frames.borrow().contains_key(&index) {
+                    part(index, 0, PAGE)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
         self
     }

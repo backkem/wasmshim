@@ -269,6 +269,12 @@ impl Region {
         Ok(first)
     }
 
+    /// The first [`Region::map`] did not happen after all (the memory behind it could not be
+    /// made): the region is unmapped again, its size and mask still its own to set.
+    pub fn map_failed(&mut self) {
+        self.mapped = false;
+    }
+
     /// Purges every unpinned range not purged yet: their byte ranges (offset, length), which
     /// the kernel zeros in the region's memory (Linux punches them out of its file). The pages
     /// purged are the sum of the lengths over [`PAGE_SIZE`].

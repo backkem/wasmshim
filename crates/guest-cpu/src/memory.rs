@@ -238,6 +238,21 @@ pub trait SharedMemory {
     /// Every byte at or after `offset` reads as zero from now on (a file truncated there).
     /// Pages stay allocated while the object lives: mappings may still point at them.
     fn zero_from(&self, offset: u64) -> Result<(), PageSourceError>;
+    /// Bytes `[offset, offset + len)` read as zero from now on (a range punched out of a file, an
+    /// unpinned range purged). The default writes zeros; an object that holds its pages sparsely
+    /// zeros the pages it holds there and makes none.
+    fn zero_range(&self, offset: u64, len: u64) -> Result<(), PageSourceError> {
+        const CHUNK: u64 = 64 * 1024;
+        let zeros = [0u8; CHUNK as usize];
+        let end = offset.checked_add(len).ok_or(PageSourceError)?;
+        let mut at = offset;
+        while at < end {
+            let n = (end - at).min(CHUNK);
+            self.write(at, &zeros[..n as usize])?;
+            at += n;
+        }
+        Ok(())
+    }
     /// This object as [`Any`], for the address space implementation that recognises it.
     fn into_any(self: Rc<Self>) -> Rc<dyn Any>;
 

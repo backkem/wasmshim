@@ -195,3 +195,25 @@ fn pins_are_kept_and_a_purge_zeroes_what_is_unpinned() {
         assert_eq!(ioctl(g, fd, 0x5401, 0), e(Errno::ENOTTY));
     });
 }
+
+/// A purge of a large region zeros the pages its memory holds and makes none for the rest:
+/// what the machine's memory holds after it grows by nothing (it would by a page per page of
+/// the region, 1 GiB here).
+#[test]
+fn a_purge_makes_no_pages() {
+    run(|g| {
+        const SIZE: u64 = 1 << 30;
+        let fd = region(g, "big", SIZE);
+        let m = g.mmap(0, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) as u64;
+        g.write_mem(m, b"kept");
+        g.write_mem(m + SIZE / 2, b"gone");
+        let all = pin(g, 0, 0);
+        assert_eq!(ioctl(g, fd, UNPIN, all), 0);
+        let before = wasmshim_cpu::shared_pages();
+        assert_eq!(ioctl(g, fd, PURGE_ALL_CACHES, 0), (SIZE / 4096) as i64);
+        let grew = wasmshim_cpu::shared_pages().saturating_sub(before);
+        assert!(grew < 4096, "a purge made {grew} pages");
+        assert_eq!(g.bytes(m, 4usize), [0; 4]);
+        assert_eq!(g.bytes(m + SIZE / 2, 4usize), [0; 4]);
+    });
+}

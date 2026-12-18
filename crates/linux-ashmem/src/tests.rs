@@ -307,3 +307,15 @@ fn other_bytes_are_refused() {
         }
     }
 }
+
+#[test]
+fn a_first_map_that_failed_leaves_the_region_unmapped() {
+    let mut m = Mem::new();
+    // `made` maps it first; the memory behind that map is taken to have failed.
+    let mut r = made(b"cache", 8192, &mut m);
+    r.map_failed();
+    // Still its size to set, and the next map is the first.
+    assert_eq!(done(r.ioctl(SET_SIZE, 4096, &mut m)), Ok(0));
+    assert_eq!(r.map(4096, 1), Ok(true));
+    assert_eq!(r.map(4096, 1), Ok(false));
+}

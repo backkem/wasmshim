@@ -147,7 +147,7 @@ impl Kernel {
     }
 
     /// `ASHMEM_PURGE_ALL_CACHES`: every region's unpinned ranges not purged yet are purged
-    /// (zeroed in its memory); the answer is how many pages that was (gk: Linux's shrinker
+    /// (zeroed in its memory, the pages it holds there: none is made); the answer is how many pages that was (gk: Linux's shrinker
     /// counts them before it purges).
     pub(crate) fn ashmem_purge_all(&mut self) -> SysResult {
         self.ashmem.retain(|w| w.strong_count() > 0);
@@ -159,7 +159,10 @@ impl Kernel {
             for (off, len) in ranges {
                 pages = pages.saturating_add(len / wasmshim_linux_ashmem::PAGE_SIZE);
                 if let Some(mem) = &a.mem {
-                    zero(mem, off, off.saturating_add(len).min(size))?;
+                    let end = off.saturating_add(len).min(size);
+                    mem.pages
+                        .zero_range(off, end.saturating_sub(off))
+                        .map_err(|_| Errno::EIO)?;
                 }
             }
         }
@@ -185,8 +188,14 @@ impl Kernel {
         let first = a.borrow_mut().region.map(len, prot)?;
         if first {
             let size = a.borrow().region.size();
-            let mem = self.new_mem_object(None, Some(size))?;
-            a.borrow_mut().mem = Some(mem);
+            match self.new_mem_object(None, Some(size)) {
+                Ok(mem) => a.borrow_mut().mem = Some(mem),
+                // No memory, no mapping: the region is as it was.
+                Err(e) => {
+                    a.borrow_mut().region.map_failed();
+                    return Err(e);
+                }
+            }
         }
         Ok(if shared { a.borrow().mem.clone() } else { None })
     }
@@ -220,19 +229,4 @@ impl Kernel {
             (size, Some(_)) => Ok(size),
         }
     }
-}
-
-/// Zeros bytes `[from, to)` of `mem`.
-fn zero(mem: &MemRef, from: u64, to: u64) -> Result<(), Errno> {
-    const CHUNK: u64 = 64 * 1024;
-    let zeros = [0u8; CHUNK as usize];
-    let mut at = from;
-    while at < to {
-        let n = (to - at).min(CHUNK);
-        mem.pages
-            .write(at, &zeros[..n as usize])
-            .map_err(|_| Errno::EIO)?;
-        at += n;
-    }
-    Ok(())
 }
