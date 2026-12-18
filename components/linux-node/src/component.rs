@@ -1197,6 +1197,9 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         &str,
         &std::collections::BTreeMap<String, wasmshim_cbor::Value>,
     )> = None;
+    // Whether `--checkpoint-out` (or a look without it) saved the machine.
+    #[cfg_attr(not(feature = "checkpoint"), allow(unused_mut, unused_variables))]
+    let mut checkpoint_saved = false;
     let status = loop {
         if let Some(c) = &console {
             // The embedder's console: what it typed since the last pass.
@@ -1223,6 +1226,8 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
         clock.observe(before, device_now());
         ext.after_run(&mut kernel.borrow_mut());
         let now = device_now();
+        // A machine that exited or rebooted is not saved: the run ends below.
+        let ended = matches!(ran, RunStatus::Exited(_) | RunStatus::Rebooted(_));
         #[cfg_attr(not(feature = "checkpoint"), allow(unused_mut))]
         let mut due = checkpoint_due.is_some_and(|due| now >= due);
         if output_seen() {
@@ -1237,13 +1242,14 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
                 due = true;
             }
         }
-        if due {
+        if due && !ended {
             checkpoint_due = None;
             #[cfg(feature = "checkpoint")]
             {
                 checkpoint_look = None;
             }
             let saved = check_checkpoint(&mut kernel.borrow_mut(), &mut host, checkpoint_out)?;
+            checkpoint_saved |= saved;
             if saved && opts.checkpoint_stop {
                 host.diag("checkpoint: saved; the run stops (--checkpoint-stop)");
                 break wasmshim_linux::ExitStatus::Code(0);
@@ -1341,7 +1347,20 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             }
             line_due = line.due(k.console_output_pending());
         }
-        let ran = match (ran, line_due) {
+        // The checkpoint's own instants wake an idle guest too: `--checkpoint-at`'s, and the
+        // next look for `--checkpoint-when`'s file.
+        #[cfg(feature = "checkpoint")]
+        let checkpoint_next = match (checkpoint_due, checkpoint_look) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        #[cfg(not(feature = "checkpoint"))]
+        let checkpoint_next = checkpoint_due;
+        let wake = match (line_due, checkpoint_next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let ran = match (ran, wake) {
             (RunStatus::Wait { until }, Some(due)) => RunStatus::Wait {
                 until: Some(until.map_or(due, |t| t.min(due))),
             },
@@ -1406,6 +1425,19 @@ pub async fn run_program(ext: Rc<dyn NodeExt>, args: &[String]) -> Result<u8, St
             }
         }
     };
+    // A run told to save that ended without saving says so; told to stop at the save, it fails.
+    if let Some((path, _)) = checkpoint_out
+        && !checkpoint_saved
+    {
+        host.diag(&format!(
+            "checkpoint: the run ended with nothing saved to {path} (the time, text or file never came)"
+        ));
+        if opts.checkpoint_stop {
+            return Err(format!(
+                "--checkpoint-out {path}: the run ended with nothing saved"
+            ));
+        }
+    }
     if opts.stats {
         // The monotonic clock is real under stock wasmtime (MIPS is meaningful there) and
         // virtual under a deterministic host (where it equals retired x ns-per-insn plus idle

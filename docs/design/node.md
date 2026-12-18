@@ -66,7 +66,7 @@ The first argument that is not an option starts the guest's `argv`.
 | `--checkpoint-when PATH` | off | the same at the first look (every 100 ms of the node's clock) after the embedder made file `PATH` (a WASI path in a directory the host preopened); needs `--checkpoint-out` |
 | `--checkpoint-on TEXT` | off | the same at the end of the run slice in which the guest first wrote `TEXT` to its standard output: an instant of the guest's own, so a run whose input comes at virtual times (`--type`) saves the same machine at any host speed; needs `--checkpoint-out` |
 | `--checkpoint-out PATH` | off | the checkpoint saved to `PATH`, deflated, with what it was made for; a checkpoint it cannot save is a node failure (`checkpoint` builds only) |
-| `--checkpoint-stop` | off | the run ends, status 0, once the checkpoint is saved |
+| `--checkpoint-stop` | off | the run ends, status 0, once the checkpoint is saved; a run that ends first (the guest exits or reboots) fails with the node's status 125 |
 | `--restore PATH` | off | the machine saved in `PATH` in place of a boot: no program is started (one given is ignored), and the run goes on from the instant of the save; refused, naming each difference, if it was made for another machine (not with `--console`; `checkpoint` builds only) |
 | `--image-id TEXT` | none | what the embedder names the image by (`wasmshim-run` gives `sha256:<hex>`); a checkpoint is bound to it |
 | `--disk-load NAME=PATH` (repeatable) | none | partition `NAME` of the disk (`--disk`) holds the bytes of file `PATH` (a WASI path in a directory the host preopened), zeros after them, booted or restored: a file handed to a machine without changing its image, read by the guest as a block device (a tar: `tar -xf /dev/block/by-name/NAME`); refused, in words, for a partition the disk lacks, bytes that do not fit it, or a loop device bound to the disk (`checkpoint` builds only) |
@@ -144,7 +144,11 @@ With `checkpoint`, a run saves its machine and a later run starts from it
 embedder's: a time on the node's clock (`--checkpoint-at`), or a file the embedder makes when it
 judges the machine ready (`--checkpoint-when`; the instant is then the embedder's, so a run is
 replayed up to it and not past it), or a text the guest writes (`--checkpoint-on`: the guest's
-instant, so with input at virtual times the save is the same at any host speed). After each
+instant, so with input at virtual times the save is the same at any host speed). A guest that
+waits with no timer of its own (a shell reading its next line, a server in `accept`) is woken for
+the save's time and for each look for the file, so either trigger comes at its instant however
+long the guest would sleep. A machine that exited or rebooted is not saved: a run told to save
+that ends with nothing saved says so on a `checkpoint:` line, and with `--checkpoint-stop` fails. After each
 kernel run the node checks the trigger, takes the checkpoint (`Kernel::checkpoint`), puts in its `meta` the machine it was made for and the
 run's own state, and writes it deflated to `PATH.partial` as it is encoded, 16 MiB at a time,
 then renames it over `PATH`, so an embedder that waits for `PATH` never reads half of it; a
