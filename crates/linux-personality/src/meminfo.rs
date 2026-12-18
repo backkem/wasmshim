@@ -5,8 +5,10 @@
 //! estimated: the pages its address spaces hold, each once however many share it
 //! ([`wasmshim_cpu::private_pages`]); the pages of memory objects (page caches of files mapped
 //! shared, shared memory, memory files; [`wasmshim_cpu::shared_pages`]); the page tables; and
-//! the bytes of files written since boot. Everything else is free. The counts come from the
-//! guest's own state, so a run and its replay see the same numbers.
+//! the bytes of files written since boot. Everything else is free. The counts are kept by
+//! `wasmshim-cpu` for the whole host process, which runs one machine (a node instance), so a
+//! run and its replay see the same numbers; two machines in one process (an embedder's, or
+//! tests run side by side) count each other's pages.
 //!
 //! Nothing here is reclaimed or swapped, so no stall ever happens by itself. The memory
 //! pressure the guest reads is what a machine of this size would show as its free memory

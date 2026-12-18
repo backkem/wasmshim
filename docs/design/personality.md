@@ -432,7 +432,8 @@ knowledge of Linux, unchecked against it" were not compared with a kernel.
 ## Memory
 
 The machine has `Config::memory` bytes (the node's `--memory`, 3 GiB by default), and the guest is
-told what holds them, counted from its own state ([`meminfo.rs`](../../crates/linux-personality/src/meminfo.rs)):
+told what holds them, counted by `wasmshim-cpu` for the host process, which runs one machine (two
+machines in one process count each other's pages; [`meminfo.rs`](../../crates/linux-personality/src/meminfo.rs)):
 the pages its address spaces hold with bytes of their own, each once however many share it (a
 fork's copy-on-write pages, a file's clean pages that several private mappings read); the pages
 of memory objects (page caches of files mapped shared, shared memory, memfds, SysV segments,

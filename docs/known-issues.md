@@ -120,6 +120,10 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   debugger's view of a process (`wasmshim_linux::debug`) lists the process's table only. Two
   processes that share one table (`CLONE_FILES` without `CLONE_THREAD`) hold their record locks
   each as its own.
+- **The machine's memory counts are the host process's:** `/proc/meminfo`, `sysinfo` and the
+  pressure files count pages kept by `wasmshim-cpu` for the whole process, which runs one
+  machine; two machines in one process (an embedder's, or tests side by side) count each
+  other's.
 - **A UDP `connect` on the loopback address to a port nothing is bound to** fails with
   `ECONNREFUSED` at once, where Linux connects and reports the refusal on a later send or
   receive.
