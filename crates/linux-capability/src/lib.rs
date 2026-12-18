@@ -167,9 +167,10 @@ impl Caps {
 
     /// The sets `access(2)` checks with when it checks as the real user id `ruid` (without
     /// `AT_EACCESS`): a real id of 0 has its permitted set effective, any other an empty set
-    /// (access(2), NOTES). With `SECBIT_NO_SETUID_FIXUP` the sets stay as they are (general
-    /// knowledge, gk: the fixup a change of user id makes, which access's change of ids skips
-    /// likewise).
+    /// (access(2), NOTES: "for the root user, the check uses the set of permitted capabilities
+    /// rather than the set of effective capabilities; and for non-root users, the check uses an
+    /// empty set of capabilities"). With `SECBIT_NO_SETUID_FIXUP` the sets stay as they are (gk:
+    /// the fixup a change of user id makes, which access's change of ids skips likewise).
     pub fn for_access(&self, ruid: u32) -> Self {
         let mut c = *self;
         if !self.secure(SECBIT_NO_SETUID_FIXUP) {

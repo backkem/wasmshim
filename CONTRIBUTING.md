@@ -32,7 +32,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace   # the docs build, l
 - **A guest never panics the host side.** System-call arguments, guest pointers and lengths,
   ELF files and images are untrusted. Bad input is an errno or a fault, never an `unwrap`.
 - **Follow Linux, and say where you do not.** Cite the man page or the kernel source for a
-  behaviour, and write down what is not modelled.
+  behaviour, and write down what is not modelled. What rests on neither is marked "gk"
+  (general knowledge, not checked against a source or a reference machine) until it is.
 - **Respect the layers** (`cargo xtask check-deps`). Execution (`wasmshim-cpu*`,
   `wasmshim-aarch64*`) never depends on the Linux side or on `wasmshim-kernel`; `wasmshim-kernel`
   depends only on `wasmshim-cpu`; a personality never names a CPU.

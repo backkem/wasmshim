@@ -6,9 +6,10 @@ the calls that ask for one. The guest's first process starts as root with every 
 as Linux's first process does; a program that drops some, changes user or runs a set-user-ID
 program or one with file capabilities gets what Linux would give it.
 
-Capabilities decide who may make a call. They do not make files private: permission bits are
-still not enforced ([personality.md](personality.md#files-and-the-vfs)). A process without
-`CAP_DAC_OVERRIDE` reads any file a process with it reads.
+Capabilities decide who may make a call. Permission bits are checked by `access(2)` alone, which
+asks `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH` as Linux does; the other calls do not check them
+([the Permissions table](personality.md#permissions)), so a process without `CAP_DAC_OVERRIDE`
+opens any file a process with it opens.
 
 ## The two halves
 
@@ -116,9 +117,10 @@ shared mapping takes nothing away, as on Linux.
 
 ## Where it is not Linux's
 
-- **Permission bits and owners are not enforced**, so the capabilities that override them
-  (`CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`, `CAP_FOWNER`, `CAP_CHOWN`) are never asked for:
-  a process without them is not refused anything a process with them may do.
+- **Permission bits and owners are enforced by `access(2)` alone** ([the Permissions
+  table](personality.md#permissions)): `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH` are asked
+  there and nowhere else, and `CAP_FOWNER` and `CAP_CHOWN` are not asked: a process without them
+  is not refused an `open`, a `chmod` or a `chown` a process with them may make.
 - **`chown` and `fallocate` keep set-user-ID bits and `security.capability`.** Linux clears
   them when a file's owner changes, and when `fallocate` changes a file on most file systems;
   here only writes and truncates do ([below](#writes-and-truncates)).

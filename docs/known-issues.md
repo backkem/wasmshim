@@ -27,7 +27,9 @@ compares the two can tell ([cpu.md](design/cpu.md)).
 - **A new file's owner is its maker's file system ids**, the directory's group in a
   set-group-ID directory, but a `/dev/pts` entry is root's rather than its opener's, and a
   file made set-group-ID in such a directory by a process outside the group keeps the bit,
-  which Linux clears.
+  which Linux clears. A pipe and a socket are root's under `fstat` (Linux: their maker's).
+- **An ext4 image's access lists are not read**: its files are judged by their mode bits
+  alone.
 - **Standard input without `--console`** is a synchronous host call: a read blocks every guest
   thread, `O_NONBLOCK` is ignored, and `poll` always reports it readable. A program that
   multiplexes stdin with sockets or timers stalls. Use `--console`.
@@ -129,10 +131,10 @@ compares the two can tell ([cpu.md](design/cpu.md)).
   debugger's view of a process (`wasmshim_linux::debug`) lists the process's table only. Two
   processes that share one table (`CLONE_FILES` without `CLONE_THREAD`) hold their record locks
   each as its own.
-- **The machine's memory counts are the host process's:** `/proc/meminfo`, `sysinfo` and the
-  pressure files count pages kept by `wasmshim-cpu` for the whole process, which runs one
-  machine; two machines in one process (an embedder's, or tests side by side) count each
-  other's.
+- **The machine's memory counts are the process's that holds its memory:** `/proc/meminfo`,
+  `sysinfo` and the pressure files count pages kept by `wasmshim-cpu` for the whole process (or,
+  with the two-tier engine, by the engine in the host), which runs one machine; two machines in
+  one process (an embedder's, or tests side by side) count each other's.
 - **A UDP `connect` on the loopback address to a port nothing is bound to** fails with
   `ECONNREFUSED` at once, where Linux connects and reports the refusal on a later send or
   receive.
