@@ -316,3 +316,53 @@ fn stat_says_the_state_and_the_resident_pages() {
         assert!(rss.abs_diff(res3) <= 4, "{rss} {res3}");
     });
 }
+
+/// A program that rewrites its argument area in place: `cmdline` reads the area as the program
+/// left it (a short name over the first argument, the area cleared and a new name copied over
+/// it), and once the area's last NUL is written over, the string from its start to the first
+/// NUL, running on into the environment; `prctl(PR_SET_NAME)` names `comm`, `stat` and
+/// `status`, cut to 15 bytes. Each as the reference machine read it.
+#[test]
+fn cmdline_reads_the_argument_area_as_the_program_left_it() {
+    run(|g| {
+        g.execve_env(
+            "/bin/prog",
+            &["prog", "one", "two"],
+            &["USER=root", "HOME=/"],
+            |g| {
+                let cmd = |g: &mut Guest| -> Vec<u8> {
+                    let fd = g.open("/proc/self/cmdline", O_RDONLY);
+                    let b = g.read_vec(fd, 8192);
+                    g.close(fd);
+                    b
+                };
+                assert_eq!(cmd(g), b"prog\0one\0two\0");
+                // `execve`'s layout: the program's name ends 9 bytes below the stack's top, the
+                // environment below it and the arguments below that.
+                let env_end = 0xe000_0000u64 - 9 - "/bin/prog".len() as u64;
+                let start = env_end - "USER=root\0HOME=/\0".len() as u64 - 13;
+                assert_eq!(g.bytes(start, 13), b"prog\0one\0two\0");
+                g.write_mem(start, b"ab\0");
+                assert_eq!(cmd(g), b"ab\0g\0one\0two\0");
+                let mut area = [0u8; 13];
+                area[..7].copy_from_slice(b"renamed");
+                g.write_mem(start, &area);
+                assert_eq!(cmd(g), area);
+                let name = g.cstr("set-by-prctl-long-name");
+                assert_eq!(g.syscall(Sysno::prctl, &[15, name]), 0);
+                assert_eq!(text(g, "/proc/self/comm").unwrap(), "set-by-prctl-lo\n");
+                let stat = text(g, "/proc/self/stat").unwrap();
+                assert!(stat.contains(" (set-by-prctl-lo) "), "{stat}");
+                let status = text(g, "/proc/self/status").unwrap();
+                assert_eq!(field(&status, "Name:"), "set-by-prctl-lo");
+                assert_eq!(cmd(g), area, "prctl leaves the arguments");
+                g.write_mem(start, &[b'X'; 13]);
+                assert_eq!(cmd(g), b"XXXXXXXXXXXXXUSER=root\0");
+                let mut y = [b'Y'; 13];
+                y[2] = 0;
+                g.write_mem(start, &y);
+                assert_eq!(cmd(g), b"YY\0");
+            },
+        );
+    });
+}

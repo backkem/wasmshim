@@ -1088,9 +1088,20 @@ impl Guest {
         argv: &[&str],
         next: impl FnOnce(&mut Guest) + Send + 'static,
     ) -> i64 {
+        self.execve_env(path, argv, &[], next)
+    }
+
+    /// `execve(path, argv, envp)` with an environment.
+    pub fn execve_env(
+        &mut self,
+        path: &str,
+        argv: &[&str],
+        envp: &[&str],
+        next: impl FnOnce(&mut Guest) + Send + 'static,
+    ) -> i64 {
         let path = self.cstr(path);
         let argv = self.ptr_array(argv);
-        let envp = self.ptr_array(&[]);
+        let envp = self.ptr_array(envp);
         self.call(
             Sysno::execve.generic(),
             &[path, argv, envp],

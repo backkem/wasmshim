@@ -844,6 +844,62 @@ fn vm_lines(mm: &crate::mm::AddressSpace, exe: &[u8]) -> String {
     out
 }
 
+/// Where `execve` left a process's argument strings and environment strings in its memory:
+/// the start of the arguments, their end (where the environment starts) and the environment's
+/// end. `execve` puts the program's name at the top of the stack, ending at `STACK_TOP - 9`,
+/// the environment below it and the arguments below that (`build_stack`), and the process keeps
+/// how long the two were: so the environment ends after the last NUL below the name. `None`
+/// when the memory there reads otherwise (a process that rewrote its program's name).
+fn arg_area(mm: &crate::mm::AddressSpace, args: u64, env: u64) -> Option<(u64, u64, u64)> {
+    const NAME_MAX: u64 = 4096;
+    let name_end = crate::mm::STACK_TOP - 9;
+    let mut below = vec![0u8; (NAME_MAX + 1) as usize];
+    let from = name_end - NAME_MAX;
+    mm.mem.read(from, &mut below).ok()?;
+    if below.last() != Some(&0) {
+        return None;
+    }
+    let nul = below[..below.len() - 1].iter().rposition(|&b| b == 0)? as u64;
+    let env_end = from + nul + 1;
+    let arg_end = env_end.checked_sub(env)?;
+    let arg_start = arg_end.checked_sub(args)?;
+    (arg_start >= crate::mm::STACK_TOP - crate::mm::STACK_SIZE)
+        .then_some((arg_start, arg_end, env_end))
+}
+
+/// `/proc/<pid>/cmdline`: the process's argument area as its memory holds it now, as Linux reads
+/// it: the whole area while its last byte is a NUL; once a program has written over that NUL
+/// (a program that rewrites its argument area with a longer name), the string from the area's
+/// start to its first NUL, which may run on into the environment. The arguments `execve` gave
+/// where the area cannot be found or read.
+fn cmdline_now(p: &crate::kernel::Process) -> Vec<u8> {
+    let mm = p.mm.borrow();
+    let Some((start, arg_end, env_end)) =
+        arg_area(&mm, p.cmdline.len() as u64, p.environ.len() as u64)
+    else {
+        return p.cmdline.clone();
+    };
+    let mut area = vec![0u8; (arg_end - start) as usize];
+    if mm.mem.read(start, &mut area).is_err() {
+        return p.cmdline.clone();
+    }
+    if area.last().is_none_or(|&b| b == 0) {
+        return area;
+    }
+    if let Some(i) = area.iter().position(|&b| b == 0) {
+        area.truncate(i + 1);
+        return area;
+    }
+    let mut env = vec![0u8; (env_end - arg_end) as usize];
+    if mm.mem.read(arg_end, &mut env).is_ok() {
+        match env.iter().position(|&b| b == 0) {
+            Some(i) => area.extend_from_slice(&env[..=i]),
+            None => area.extend_from_slice(&env),
+        }
+    }
+    area
+}
+
 /// The pages of address space `mm` that hold bytes: those written or filled from their file, and
 /// every page of a shared mapping (gk: Linux counts only the pages of one a process touched). A
 /// page never touched, read as zeros or not yet read from its file is not counted. `statm`'s
@@ -1454,7 +1510,7 @@ impl Kernel {
             ["ns", "mnt"] => Ok(ProcNode::Link(
                 format!("mnt:[{}]", crate::vfs::mounts::Mounts::ns_inum(p.mnt_ns)).into_bytes(),
             )),
-            ["cmdline"] => Ok(ProcNode::File(p.cmdline.clone())),
+            ["cmdline"] => Ok(ProcNode::File(cmdline_now(p))),
             ["environ"] => Ok(ProcNode::File(p.environ.clone())),
             ["oom_score_adj"] => file(format!("{}\n", p.oom_score_adj)),
             ["auxv"] => Ok(ProcNode::File(p.auxv.clone())),
