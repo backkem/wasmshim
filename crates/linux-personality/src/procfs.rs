@@ -1418,8 +1418,11 @@ impl Kernel {
             ["sys", "vm"] => Ok(dir(&[
                 "overcommit_memory",
                 "max_map_count",
+                "memfd_noexec",
                 "mmap_rnd_bits",
             ])),
+            // `memfd_create`'s default: a memfd is executable unless it asks otherwise.
+            ["sys", "vm", "memfd_noexec"] => file("0\n".to_owned()),
             ["sys", "vm", "overcommit_memory"] => file("0\n".to_owned()),
             ["sys", "vm", "max_map_count"] => file("65530\n".to_owned()),
             ["sys", "vm", "mmap_rnd_bits"] => file(format!("{}\n", self.sysctl.mmap_rnd_bits)),

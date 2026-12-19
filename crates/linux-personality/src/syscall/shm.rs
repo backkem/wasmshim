@@ -14,7 +14,8 @@ use crate::kernel::{Kernel, Tid};
 use crate::mm::{VmaKind, page_up};
 use crate::shm::{IPC_PRIVATE, IpcPerm, SHM_DEST, SHMMAX, SHMMNI, ShmSegment};
 use crate::uaccess::{read_bytes, read_cstr_max, write_bytes};
-use crate::vfs::FileData;
+use crate::vfs::mounts::FsKind;
+use crate::vfs::{FileData, Ino};
 
 /// `SHM_LOCKED` in `shm_perm.mode`.
 const SHM_LOCKED: u32 = 0o2000;
@@ -105,21 +106,66 @@ impl Kernel {
         }
     }
 
-    /// `fcntl(F_ADD_SEALS)`.
-    pub(super) fn add_seals(&mut self, file: &FileRef, add: u64) -> SysResult {
-        let (ino, writable) = {
-            let f = file.borrow();
-            let FileKind::Inode {
-                ino, device: None, ..
-            } = f.kind
-            else {
-                return Err(Errno::EINVAL);
-            };
-            (ino, f.flags & open::O_ACCMODE != open::O_RDONLY)
-        };
-        let Some(seals) = self.vfs.inode(ino).seals else {
+    /// The seals of the file `file` holds: a memfd's own, and `F_SEAL_SEAL` for a tmpfs file,
+    /// which takes no more (as Linux answers for a file of shared memory not made by
+    /// `memfd_create`); `EINVAL` for any other file.
+    fn seals_of(&self, file: &FileRef) -> Result<(Ino, u32), Errno> {
+        let FileKind::Inode {
+            mnt,
+            ino,
+            device: None,
+        } = file.borrow().kind
+        else {
             return Err(Errno::EINVAL);
         };
+        if let Some(seals) = self.vfs.inode(ino).seals {
+            return Ok((ino, seals));
+        }
+        let tmpfs = self
+            .vfs
+            .mounts
+            .sb_of(mnt)
+            .is_some_and(|sb| sb.kind == FsKind::Tmpfs);
+        if tmpfs && !self.vfs.inode(ino).is_dir() {
+            Ok((ino, seal::F_SEAL_SEAL))
+        } else {
+            Err(Errno::EINVAL)
+        }
+    }
+
+    /// `fchmod` and `fchmodat` of inode `ino` to `perm`: `EPERM` if the inode is sealed with
+    /// `F_SEAL_EXEC` and its execute bits would change.
+    pub(super) fn chmod_allowed(&self, ino: Ino, perm: u64) -> Result<(), Errno> {
+        let i = self.vfs.inode(ino);
+        let sealed = i.seals.is_some_and(|s| s & seal::F_SEAL_EXEC != 0);
+        if sealed && (u64::from(i.mode) ^ perm) & 0o111 != 0 {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
+
+    /// `ASHMEM_GET_SIZE` on a memfd: its size, as a kernel that offers ashmem answers it on a
+    /// memfd (gk); a program asks it to learn whether that kernel's memfds stand in for ashmem
+    /// regions. `None` for any other file or request.
+    #[cfg(feature = "ashmem")]
+    pub(super) fn memfd_ashmem_ioctl(&self, file: &FileRef, req: u64) -> Option<SysResult> {
+        if req != u64::from(wasmshim_linux_ashmem::uapi::GET_SIZE) {
+            return None;
+        }
+        let FileKind::Inode {
+            ino, device: None, ..
+        } = file.borrow().kind
+        else {
+            return None;
+        };
+        self.vfs.inode(ino).seals?;
+        Some(Ok(self.vfs.size(ino)))
+    }
+
+    /// `fcntl(F_ADD_SEALS)`.
+    pub(super) fn add_seals(&mut self, file: &FileRef, add: u64) -> SysResult {
+        let (ino, seals) = self.seals_of(file)?;
+        let writable = file.borrow().flags & open::O_ACCMODE != open::O_RDONLY;
         let add = u32::try_from(add).map_err(|_| Errno::EINVAL)?;
         if add & !seal::ALL != 0 {
             return Err(Errno::EINVAL);
@@ -140,17 +186,7 @@ impl Kernel {
 
     /// `fcntl(F_GET_SEALS)`.
     pub(super) fn get_seals(&self, file: &FileRef) -> SysResult {
-        match file.borrow().kind {
-            FileKind::Inode {
-                ino, device: None, ..
-            } => self
-                .vfs
-                .inode(ino)
-                .seals
-                .map(u64::from)
-                .ok_or(Errno::EINVAL),
-            _ => Err(Errno::EINVAL),
-        }
+        self.seals_of(file).map(|(_, s)| u64::from(s))
     }
 
     // ---- SysV shared memory ----

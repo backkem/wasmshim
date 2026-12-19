@@ -1661,6 +1661,12 @@ impl Kernel {
                 FileKind::Binder { id, .. } => return self.binder_ioctl(tid, &file, id, req, arg),
                 #[cfg(feature = "ashmem")]
                 FileKind::Ashmem(a) => return self.ashmem_ioctl(tid, &a, req, arg),
+                #[cfg(feature = "ashmem")]
+                FileKind::Inode { device: None, .. }
+                    if let Some(r) = self.memfd_ashmem_ioctl(&file, req) =>
+                {
+                    return r;
+                }
                 #[cfg(feature = "binder")]
                 FileKind::Inode {
                     device: Some(Device::BinderControl(n)),
@@ -2526,6 +2532,7 @@ impl Kernel {
         host: &mut dyn Host,
     ) -> SysResult {
         if let Some(ino) = self.fd_ino(tid, fd)? {
+            self.chmod_allowed(ino, perm)?;
             let now = Timespec::from_nanos(host.realtime_ns());
             self.vfs.chmod(ino, perm as u32, now);
         } else if let Some(node) = self.cgroup_fd_node(tid, fd)? {
@@ -2548,6 +2555,7 @@ impl Kernel {
         }
         let at = self.loc_found(found)?.ok_or(Errno::EBADF)?;
         let ino = self.changeable(at)?;
+        self.chmod_allowed(ino, perm)?;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.chmod(ino, perm as u32, now);
         Ok(0)
@@ -2579,6 +2587,7 @@ impl Kernel {
             return Err(Errno::EOPNOTSUPP);
         }
         self.changeable(at)?;
+        self.chmod_allowed(ino, perm)?;
         let now = Timespec::from_nanos(host.realtime_ns());
         self.vfs.chmod(ino, perm as u32, now);
         Ok(0)

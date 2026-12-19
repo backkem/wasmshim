@@ -217,3 +217,21 @@ fn a_purge_makes_no_pages() {
         assert_eq!(g.bytes(m + SIZE / 2, 4usize), [0; 4]);
     });
 }
+
+/// A memfd answers `ASHMEM_GET_SIZE` with its size, as a program that asks whether memfds stand
+/// in for ashmem regions expects (one made with sealing, sealed against future writes, sized
+/// to a page); any other file still says `ENOTTY`.
+#[test]
+fn a_memfd_answers_its_size() {
+    run(|g| {
+        let name = g.cstr("test_memfd");
+        let fd = g.syscall(Sysno::memfd_create, &[name, 0x1 | 0x2]);
+        assert!(fd >= 0);
+        assert_eq!(g.syscall(Sysno::fcntl, &[fd as u64, 1033, 0x10]), 0);
+        assert_eq!(g.syscall(Sysno::ftruncate, &[fd as u64, 4096]), 0);
+        assert_eq!(ioctl(g, fd, GET_SIZE, 0), 4096);
+        assert_eq!(ioctl(g, fd, 0x7706, 0), -25, "only the size");
+        let f = g.open("/etc/hostname", O_RDONLY);
+        assert_eq!(ioctl(g, f, GET_SIZE, 0), -25);
+    });
+}

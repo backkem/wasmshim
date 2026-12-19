@@ -199,6 +199,9 @@ back under memory pressure: an unpinned page is lost only to a purge, and `ASHME
 SELinux it carries the label the node has. A checkpoint keeps each region, its memory shared with
 its mappings. Not modelled: `ASHMEM_GET_FILE_ID` and the 32-bit ioctls (`ENOTTY`), and keeping
 `mprotect` from adding read or execute access the mask took away (write access is kept from it).
+A memfd answers `ASHMEM_GET_SIZE` with its size (gk: as kernels that offer ashmem do), which a
+program asks to learn whether memfds stand in for ashmem regions; its other ashmem ioctls are
+`ENOTTY`.
 
 ### EROFS
 
