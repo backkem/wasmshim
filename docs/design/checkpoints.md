@@ -166,6 +166,13 @@ socket that holds it and the settings it was given (copy mode and range, buffer 
 queue threshold, flags; each absent until given). On restore each must be held by a netfilter
 socket the body has, and its copy mode one a message could set. The section is new to bodies
 that hold a group, so the version stays.
+Bit 6 says the body holds the network state's section, after nfnetlink_log's and before the
+cgroups: the links by index (name, kind, address, MTU, queue length, up or down, addresses, how
+its address and name were given), the next index to give, and each family's policy rules, the
+routes programs added and the tables made. It is written only while the state is not a fresh machine's, so a body without it is unchanged
+and the version stays; a build before it refuses a body that holds it, in words. On restore the
+configured interfaces must be the machine's, names one each, rules in order, every route in a
+table that was made and through a link that is up, and each table within its bound.
 Version 20 keeps `kernel.dmesg_restrict` after the other settings and, after the kernel's log,
 the reading position `/proc/kmsg` and `syslog(2)` share (refused past the log's end) and the
 oldest record whole-log reads give; `dmesg_restrict` and `/proc/kmsg` are settings an open file

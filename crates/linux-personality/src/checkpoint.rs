@@ -96,7 +96,9 @@ pub const SNAPSHOT_KIND: &str = "linux";
 /// (what `/proc/<pid>` shows of it). 31: each memory object's stored pages it did not count; the
 /// console's level after the kernel log's reading positions; a zombie's capability sets,
 /// no_new_privs, seccomp mode and filter count, exit signal and start time, and a process's start
-/// time. One version for every build.
+/// time; later within 31, the network state's section (body bit 64), written only once the
+/// network is not a fresh machine's, so what an earlier build of 31 wrote reads the same, and
+/// what it cannot read it refuses in words. One version for every build.
 pub const SNAPSHOT_VERSION: u64 = 31;
 
 /// The features this build of the personality has, in a fixed order: what a checkpoint's
@@ -134,6 +136,9 @@ const BODY_NETFILTER: u64 = 16;
 /// The body holds the input devices' section (a build with the feature `evdev` writes it once a
 /// device is attached).
 const BODY_INPUT: u64 = 32;
+/// The body holds the network state's section ([`crate::netstate`]: links, rules and routes),
+/// written once it is not a fresh machine's. Every build has it.
+const BODY_NETSTATE: u64 = 64;
 
 fn unsupported(what: &str) -> CkptError {
     CkptError(format!("cannot checkpoint {what} yet"))
@@ -2235,6 +2240,14 @@ impl Kernel {
         // The input devices once one is attached.
         #[cfg(feature = "evdev")]
         let held = held | if self.input.is_empty() { 0 } else { BODY_INPUT };
+        // The network state once it is not a fresh machine's.
+        let net = self.netstate.encode();
+        let held = held
+            | if net == crate::netstate::NetState::new(&self.cfg.interfaces).encode() {
+                0
+            } else {
+                BODY_NETSTATE
+            };
         held.save(&mut w);
         self.boot_id.save(&mut w);
         self.sysctl.save(&mut w);
@@ -2606,6 +2619,10 @@ impl Kernel {
         if held & BODY_NETFILTER != 0 {
             self.nflog.groups.save(&mut w);
         }
+        // The network state, when it is not a fresh machine's.
+        if held & BODY_NETSTATE != 0 {
+            w.bytes(&net);
+        }
         w.bytes(&seccomp);
         w.bytes(&cgroups);
         w.bytes(&roots);
@@ -2811,7 +2828,14 @@ impl Kernel {
         let r = &mut Reader::new(&snap.body);
         read_header(r)?;
         let held = u64::load(r)?;
-        if held & !(BODY_BINDER | BODY_SELINUX | BODY_DRM | BODY_BPF | BODY_NETFILTER | BODY_INPUT)
+        if held
+            & !(BODY_BINDER
+                | BODY_SELINUX
+                | BODY_DRM
+                | BODY_BPF
+                | BODY_NETFILTER
+                | BODY_INPUT
+                | BODY_NETSTATE)
             != 0
         {
             return Err(CkptError(format!(
@@ -3465,6 +3489,10 @@ impl Kernel {
                 return Err(CkptError::new("a log group held by no netfilter socket"));
             }
         }
+        // The network state: the configuration's links must be there as the machine has them.
+        if held & BODY_NETSTATE != 0 {
+            k.netstate = crate::netstate::NetState::decode(r.bytes()?, &k.cfg.interfaces)?;
+        }
         if !l.pages.is_empty() {
             return Err(CkptError::new(
                 "pages of an address space or object the snapshot does not have",
@@ -3834,6 +3862,41 @@ pub(crate) mod tests {
         snap.encode()
     }
 
+    /// The network state is written once it is not a fresh machine's, and read back.
+    #[test]
+    fn the_network_state_is_held_once_it_changed() {
+        let mut k = machine();
+        let fresh = saved(&mut k);
+        let held = held_and_rest(&Snapshot::decode(&fresh).unwrap().body).0;
+        assert_eq!(
+            held & BODY_NETSTATE,
+            0,
+            "a fresh machine's network is not written"
+        );
+        // A dummy link made and `lo` brought down.
+        let mut b = vec![0u8; 16];
+        crate::objects::netlink::attr(&mut b, 3, b"d0\0");
+        let mut info = Vec::new();
+        crate::objects::netlink::attr(&mut info, 1, b"dummy");
+        crate::objects::netlink::attr(&mut b, 18, &info);
+        let root = crate::netstate::Asker {
+            admin: true,
+            uid: 0,
+            port: 0,
+        };
+        let mut fx = crate::netstate::Effects::default();
+        assert!(k.netstate.request(16, 0x600, 1, &b, &root, &mut fx).is_ok());
+        let mut lo = vec![0u8; 16];
+        lo[4] = 1;
+        lo[12] = 1;
+        assert!(k.netstate.request(16, 0, 2, &lo, &root, &mut fx).is_ok());
+        let changed = saved(&mut k);
+        let held = held_and_rest(&Snapshot::decode(&changed).unwrap().body).0;
+        assert_eq!(held & BODY_NETSTATE, BODY_NETSTATE);
+        assert!(restored(&changed).unwrap().netstate == k.netstate);
+        assert!(restored(&fresh).unwrap().netstate != k.netstate);
+    }
+
     /// One version for every build; the body says what of the build's features it holds, and a
     /// build refuses, in words, what it does not have. The boot's id is kept.
     #[test]
@@ -3850,7 +3913,7 @@ pub(crate) mod tests {
         assert_eq!(restored(&plain).unwrap().boot_id, None);
         k.boot_id = Some([7; 16]);
         assert_eq!(restored(&saved(&mut k)).unwrap().boot_id, Some([7; 16]));
-        let e = restored(&with_held(&plain, 64)).err().unwrap();
+        let e = restored(&with_held(&plain, 128)).err().unwrap();
         assert!(
             e.to_string().contains("features this build does not know"),
             "{e}"
