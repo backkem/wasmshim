@@ -607,10 +607,37 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
   bound there takes precedence, as a daemon would. Unclaimed ports behave as before (a lost
   datagram, `ECONNREFUSED`). The node's DNS stub (`--dns-stub`, [node.md](node.md#the-dns-stub))
   is one; the personality knows nothing of what is served.
-- **Netlink:** `NETLINK_ROUTE` `RTM_GETLINK`/`RTM_GETADDR`/`RTM_GETROUTE` dumps, enough for
-  `getifaddrs`, `ip addr` and `ip route`/`route`. The routes are the main table's subnet routes of
-  the configured addresses (no gateway is known, so no default route). The interfaces are
-  `Config::interfaces`: the node's `--iface`, or its socket provider's (`SocketExt::interfaces`).
+- **Netlink:** `NETLINK_ROUTE` answers from and changes the machine's network state
+  ([`netstate.rs`](../../crates/linux-personality/src/netstate.rs)), as `getifaddrs`, `ip link`,
+  `ip addr`, `ip rule`, `ip route` and `route` use it. Links (`RTM_GETLINK`, `RTM_NEWLINK`,
+  `RTM_DELLINK`): `lo`, the interfaces of `Config::interfaces` (the node's `--iface`, or its
+  socket provider's, `SocketExt::interfaces`) and dummy links a program makes; each listed, got
+  by index or name, brought down and up, renamed, given an MTU, an address or a queue length, a
+  dummy link deleted (indexes are not reused; `lo` and the configured interfaces are not
+  deleted, `EOPNOTSUPP`). Addresses (`RTM_GETADDR` dumps) are the configuration's and do not
+  change. Policy rules (`RTM_GETRULE`, `RTM_NEWRULE`, `RTM_DELRULE`), Linux's three IPv4 and two
+  IPv6 rules at the start, and routing tables (`RTM_GETROUTE`, `RTM_NEWROUTE`, `RTM_DELROUTE`):
+  the routes Linux makes for the addresses (`local` and `main`) and those a program adds, each
+  table bounded, with Linux's error at the bound. **Rules and routes are state only:** they are
+  stored, dumped and announced, and `RTM_GETROUTE` of a destination looks one up through the
+  rules into the tables as Linux would, but nothing else consults them; the socket provider
+  routes every connection whatever they say, and a link brought down still carries its
+  traffic. Every change needs `CAP_NET_ADMIN` (`EPERM`), and is announced to the sockets that
+  joined its group (`NETLINK_ADD_MEMBERSHIP`, `nl_groups` at `bind`; groups 30 and 31 need
+  `CAP_NET_ADMIN`), a link's made, renamed or deleted also by its uevent. A change is
+  acknowledged with the request's header alone (`NLM_F_CAPPED`), a refusal echoes the whole
+  request. The interface ioctls (netdevice(7), on a socket of any family) read the same links,
+  and `SIOCSIFFLAGS`, `SIOCSIFMTU`, `SIOCSIFNAME`, `SIOCSIFHWADDR` and `SIOCSIFTXQLEN` change one
+  as the `RTM_NEWLINK` that says the same would, announced alike; those that set an address, a
+  route, a metric or a map are `EPERM`. The requests, answers, notifications and uevents were compared with Linux 6.12's, all
+  of them in a test that plays a probe's recorded exchange again
+  ([`tests/rtnetlink.rs`](../../crates/linux-personality/tests/rtnetlink.rs)). Not made: the
+  IPv6 link-local address a link gets when it comes up and its routes, the per-family link
+  messages, address, neighbour and `netconf` notifications, link watch's later messages,
+  multipath routes and nexthop objects, the rule action `goto` and the attributes `l3mdev`,
+  `tun_id`, `flow`, `suppress_ifgroup` and `dscp` (`EOPNOTSUPP`), `NLM_F_ECHO`,
+  `NETLINK_EXT_ACK`'s messages and `NETLINK_CAP_ACK` (taken, and nothing changes); a
+  notification's sender address names no group (Linux names the group it came by).
   `NETLINK_KOBJECT_UEVENT` sockets bound to their one group hear the uevents ([`/sys` and
   uevents](#devices-in-sys-and-their-uevents)). What is written to one is dropped.
   `NETLINK_XFRM` sockets see a database of security associations and policies that is empty
@@ -664,7 +691,7 @@ them; empty unless set), `mounts`, `cgroups` ([cgroup.md](cgroup.md#in-the-perso
 `cgroup`, `cmdline`, `comm`, `environ`, `auxv`, `maps`, `smaps`, `smaps_rollup`, `mounts`,
 `mountinfo`, `stat`, `statm`,
 `status`, `limits`, `oom_score_adj`, `exe`, `cwd`, `root`, `fd/`, `task/`; and `net/dev`,
-`net/route`, `net/if_inet6` from the interfaces netlink reports (`ifconfig`, `route`; the counters
+`net/route`, `net/if_inet6` from the links and routes netlink reports (`ifconfig`, `route`; the counters
 are zero, and `/proc/net` is a directory, where Linux has a link to `self/net`). A process's
 `cmdline` is read from its memory, where `execve` put the arguments, as Linux reads it: the
 whole area while its last byte is a NUL, and once a program has written over that NUL (a program
@@ -812,22 +839,25 @@ and their own `add` and `remove`, which Linux sends beside a loop device's; a lo
 devices the embedder attaches, which have nodes in `/dev` and nothing in `/sys`.
 
 The network interfaces ([`sysnet.rs`](../../crates/linux-personality/src/sysnet.rs)) are in
-`/sys` from the same table rtnetlink's `RTM_GETLINK` answers from: `lo` and each configured
-interface, each a virtual device, as a tunnel or a bridge is on Linux.
+`/sys` from the same state rtnetlink's `RTM_GETLINK` answers from: `lo`, each configured
+interface and each dummy link made, each a virtual device, as a tunnel or a bridge is on Linux,
+following the link as it is brought down, renamed, made and deleted.
 `/sys/class/net/<name>` links to `/sys/devices/virtual/net/<name>`, which holds the attributes
 Linux 6.12 gives `lo` whose value is known (names and meanings from
 `ABI/testing/sysfs-class-net`): `ifindex`, `iflink`, `type`, `address`, `broadcast`,
 `addr_len`, `mtu`, `flags` (the flags set on the interface, without the state rtnetlink adds:
-`0x9` for `lo`), `operstate`, `carrier`, `tx_queue_len`, `ifalias`, the settings at 0,
-`name_assign_type` (`lo`'s only, 2: how a configured interface was named is the provider's,
-and Linux answers `EINVAL` for a name of unknown origin), `uevent` (`INTERFACE`, `IFINDEX`)
-and the link `subsystem`, each made when it is read; `lo`'s were compared with Linux 6.12.
+`0x9` for `lo`), `operstate`, `carrier` and `dormant` (`EINVAL` while the link is down, when
+opened, where Linux fails the read), `tx_queue_len`, `ifalias`, `addr_assign_type`, the settings
+at 0, `name_assign_type` (when its origin is known: `lo`'s 2, a dummy link's, a renamed link's;
+how a configured interface was named is the provider's, and Linux answers `EINVAL` for a name of
+unknown origin), `uevent` (`INTERFACE`, `IFINDEX`) and the link `subsystem`, each made when it
+is read; `lo`'s and a dummy link's were compared with Linux 6.12.
 Left out: `statistics/` (the bytes go through the network provider, which does not count them;
 a directory of zeros would say nothing passed), `queues/`, `power/`, `carrier_up_count`,
 `carrier_down_count`, and the attributes Linux answers with an error for `lo` (`speed`,
-`duplex`, `phys_port_id`, `phys_port_name`, `phys_switch_id`). Nothing there changes an
-interface: they are the provider's. Every attribute is read-only (mode 0444, `EACCES`), where
-Linux lets root write `mtu` and the other settings (mode 0644).
+`duplex`, `phys_port_id`, `phys_port_name`, `phys_switch_id`). Every attribute is read-only
+(mode 0444, `EACCES`), where Linux lets root write `mtu` and the other settings (mode 0644):
+links are changed through rtnetlink and the interface ioctls.
 
 ### The walk
 

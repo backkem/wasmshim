@@ -80,6 +80,10 @@ code a run makes hot, and nothing gives it back during a run
   it is read: a dump asked of a socket whose queue is already past its buffer is dropped and
   `ENOBUFS` said, where Linux would wait for the reader. `NETLINK_NO_ENOBUFS` is taken and
   changes nothing.
+- **Policy rules and routes are state only:** rtnetlink keeps, lists, looks up and announces
+  them as Linux would, and nothing else consults them; the socket provider routes every
+  connection, and a link brought down still carries its traffic
+  ([personality.md](design/personality.md#sockets)).
 - **nfnetlink_log's groups log nothing** (the `netfilter` feature): a group is bound to its
   socket and keeps its copy mode and settings, as Linux answers, and no packet is ever logged to
   it, because no packet is built in this kernel and no rule is applied. Other netfilter
