@@ -2210,8 +2210,8 @@ impl Kernel {
             return Err(self.bpf_attach_socket(tid, u32::from_le_bytes(prog), opt == 52));
         }
         if let Some((n, _)) = netlink {
-            // The receive buffer and `SO_PASSCRED` are kept; the rest is accepted and tunes
-            // nothing. A level the socket has no options at is ENOPROTOOPT
+            // The receive buffer, `SO_PASSCRED` and the groups joined are kept; the rest is
+            // accepted and tunes nothing. A level the socket has no options at is ENOPROTOOPT
             // (net/netlink/af_netlink.c, `netlink_setsockopt`).
             return match level {
                 SOL_SOCKET => {
@@ -2222,7 +2222,15 @@ impl Kernel {
                     }
                     Ok(0)
                 }
-                SOL_NETLINK => Ok(0),
+                SOL_NETLINK => {
+                    let v = if len >= 4 {
+                        self.opt_u32(tid, src, 0)?
+                    } else {
+                        0
+                    };
+                    self.netlink_membership(tid, &n, opt, v)?;
+                    Ok(0)
+                }
                 _ => Err(Errno::ENOPROTOOPT),
             };
         }

@@ -535,6 +535,9 @@ pub struct Kernel {
     /// for; let go at its last close.
     #[cfg(feature = "bpf")]
     pub(crate) bpf_socks: BTreeMap<u64, wasmshim_linux_cgroup::GroupId>,
+    /// The network's links, policy rules and routes, as rtnetlink and the interface ioctls see
+    /// and change them ([`crate::netstate`]): state only, the socket provider routes.
+    pub(crate) netstate: crate::netstate::NetState,
     /// nfnetlink_log's groups bound by `NETLINK_NETFILTER` sockets, with their settings.
     #[cfg(feature = "netfilter")]
     pub(crate) nflog: crate::nflog::Nflog,
@@ -588,6 +591,7 @@ impl Kernel {
         #[cfg(feature = "bpf")]
         let bpf_bytes = cfg.limits.bpf_bytes;
         let disk = cfg.disk.clone();
+        let netstate = crate::netstate::NetState::new(&cfg.interfaces);
         let mut k = Self {
             cfg,
             arch,
@@ -651,6 +655,7 @@ impl Kernel {
             bpf_rings: Default::default(),
             #[cfg(feature = "bpf")]
             bpf_socks: BTreeMap::new(),
+            netstate,
             #[cfg(feature = "netfilter")]
             nflog: Default::default(),
             #[cfg(feature = "bpf")]

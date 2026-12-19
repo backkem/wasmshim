@@ -19,7 +19,7 @@ use crate::Host;
 use crate::fd::FileKind;
 use crate::kernel::{Kernel, Pid, ThreadState, Tid};
 use crate::mm::VmaKind;
-use crate::objects::netlink::{self, NetInterface};
+use crate::netstate::NetState;
 use crate::vfs::Loc;
 use crate::walk::{GenLoc, MagicLink};
 
@@ -981,12 +981,12 @@ fn dir(names: &[&str]) -> ProcNode {
 
 /// `/proc/net/dev`: every interface, `lo` first, with its counters (not modelled: all zero).
 /// The layout is `dev_seq_show`'s (net/core/net-procfs.c).
-fn net_dev(ifaces: &[NetInterface]) -> String {
+fn net_dev(net: &NetState) -> String {
     let mut s = String::from(
         "Inter-|   Receive                                                |  Transmit\n \
          face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
     );
-    for (_, f, _) in netlink::all(ifaces) {
+    for f in net.links.values() {
         let _ = writeln!(
             s,
             "{:>6}:{:>8} {:>7} {:>4} {:>4} {:>4} {:>5} {:>10} {:>9} {:>8} {:>7} {:>4} {:>4} {:>4} {:>5} {:>7} {:>10}",
@@ -1002,29 +1002,28 @@ fn route_hex(a: std::net::Ipv4Addr) -> String {
     format!("{:08X}", u32::from_le_bytes(a.octets()))
 }
 
-/// `/proc/net/route`: the IPv4 routes of the main table ([`netlink::routes`]), each line padded
-/// to 127 columns (`fib_route_seq_show`, net/ipv4/fib_trie.c).
-fn net_route(ifaces: &[NetInterface]) -> String {
-    /// `RTF_UP`.
-    const RTF_UP: u32 = 0x1;
+/// `/proc/net/route`: the IPv4 routes of table `main` but its broadcast ones
+/// ([`NetState::main_v4`]), each line padded to 127 columns (`fib_route_seq_show`,
+/// net/ipv4/fib_trie.c): its flags `RTF_UP`, `RTF_GATEWAY` with a gateway, `RTF_HOST` for a
+/// prefix of 32 and `RTF_REJECT` for an unreachable or prohibited one (`fib_flag_trans`; gk).
+fn net_route(net: &NetState) -> String {
     let mut s = format!(
         "{:<127}\n",
         "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT"
     );
-    for r in netlink::routes(ifaces) {
-        let IpAddr::V4(dst) = r.dst else { continue };
+    for r in net.main_v4() {
         let mask = u32::MAX
             .checked_shl(32 - u32::from(r.dst_len.min(32)))
             .unwrap_or(0);
         let line = format!(
             "{}\t{}\t{}\t{:04X}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.name,
-            route_hex(dst),
-            route_hex(std::net::Ipv4Addr::UNSPECIFIED),
-            RTF_UP,
+            route_hex(r.dst.into()),
+            route_hex(r.gateway.into()),
+            r.flags,
             0,
             0,
-            r.metric.unwrap_or(0),
+            r.metric,
             route_hex(mask.into()),
             0,
             0,
@@ -1039,9 +1038,9 @@ fn net_route(ifaces: &[NetInterface]) -> String {
 /// the address in 32 hex digits, the interface index, the prefix length, the scope
 /// (`IPV6_ADDR_LOOPBACK` 0x10, `IPV6_ADDR_LINKLOCAL` 0x20, global 0x00), the flags
 /// (`IFA_F_PERMANENT`) and the name.
-fn net_if_inet6(ifaces: &[NetInterface]) -> String {
+fn net_if_inet6(net: &NetState) -> String {
     let mut s = String::new();
-    for (index, f, _) in netlink::all(ifaces) {
+    for (index, f) in &net.links {
         for &(addr, len) in &f.addrs {
             let IpAddr::V6(a) = addr else { continue };
             let scope = if a.is_loopback() {
@@ -1273,9 +1272,9 @@ impl Kernel {
             ["self"] | ["thread-self"] => Err(Errno::ENOENT), // expanded by proc_target
             ["mounts"] => Ok(ProcNode::Link(b"self/mounts".to_vec())),
             ["net"] => Ok(dir(&["dev", "route", "if_inet6"])),
-            ["net", "dev"] => file(net_dev(&self.cfg.interfaces)),
-            ["net", "route"] => file(net_route(&self.cfg.interfaces)),
-            ["net", "if_inet6"] => file(net_if_inet6(&self.cfg.interfaces)),
+            ["net", "dev"] => file(net_dev(&self.netstate)),
+            ["net", "route"] => file(net_route(&self.netstate)),
+            ["net", "if_inet6"] => file(net_if_inet6(&self.netstate)),
             ["cpuinfo"] => file(format!(
                 "processor\t: 0\nBogoMIPS\t: 2000.00\nFeatures\t: {}\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd08\nCPU revision\t: 3\n\n",
                 self.arch.cpuinfo_features()

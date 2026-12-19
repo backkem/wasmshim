@@ -1,25 +1,30 @@
 //! The network interfaces in `/sys`: `/sys/class/net/<name>`, a link to
-//! `/sys/devices/virtual/net/<name>`, for `lo` and each interface of the node's configuration,
-//! from the same table rtnetlink's `RTM_GETLINK` answers from ([`netlink::all`]).
+//! `/sys/devices/virtual/net/<name>`, for each link of the machine (`lo`, the configuration's
+//! interfaces and the dummy links made), from the same state rtnetlink answers from
+//! ([`crate::netstate`]): a link brought down, renamed, made or deleted shows here at once.
 //!
 //! Each interface is a virtual device, as a tunnel or a bridge is on Linux: it has no bus. Its
 //! directory holds the attributes Linux 6.12 gives `lo` whose value this kernel knows (the names
-//! and meanings are `ABI/testing/sysfs-class-net`'s; `lo`'s values were compared with Linux
-//! 6.12), each made afresh when it is read, its `uevent` and its `subsystem` link. Left out:
-//! `statistics/` (the bytes go through the network provider, which does not count them, and a
-//! directory of zeros would say nothing passed), `queues/`, `power/`, `carrier_up_count` and
-//! `carrier_down_count`, and the attributes Linux answers with an error for `lo` (`speed`,
-//! `duplex`, `phys_port_id`, `phys_port_name`, `phys_switch_id`).
+//! and meanings are `ABI/testing/sysfs-class-net`'s; `lo`'s and a dummy link's values were
+//! compared with Linux 6.12), each made afresh when it is read, its `uevent` and its `subsystem`
+//! link. Left out: `statistics/` (the bytes go through the network provider, which does not count
+//! them, and a directory of zeros would say nothing passed), `queues/`, `power/`,
+//! `carrier_up_count` and `carrier_down_count`, and the attributes Linux answers with an error
+//! for `lo` (`speed`, `duplex`, `phys_port_id`, `phys_port_name`, `phys_switch_id`).
+//! `name_assign_type` is there when the name's origin is known (`lo`'s, a dummy link's, a link
+//! renamed), where Linux lists it always and answers `EINVAL` for an unknown one; `carrier` and
+//! `dormant` of a link that is down are `EINVAL` when opened, where Linux opens them and fails the
+//! read.
 //!
-//! Nothing here changes an interface: they are the provider's. Every attribute is read-only
-//! (mode 0444, a write `EACCES`), where Linux lets root write `mtu`, `flags`, `tx_queue_len`,
-//! `ifalias` and the other settings (mode 0644), as it was seen to for `mtu`.
+//! Every attribute is read-only (mode 0444, a write `EACCES`), where Linux lets root write
+//! `mtu`, `flags`, `tx_queue_len`, `ifalias` and the other settings (mode 0644), as it was seen to
+//! for `mtu`: links are changed through rtnetlink or the interface ioctls.
 
 use wasmshim_linux_abi::Errno;
 use wasmshim_linux_abi::consts::dtype;
 
 use crate::kernel::Kernel;
-use crate::objects::netlink::{self, NetInterface};
+use crate::netstate::{IFF_KERNEL_STATE, Link};
 use crate::procfs::ProcNode;
 
 /// The attributes of an interface's directory but `subsystem`, in the order `ls` gives them:
@@ -66,15 +71,12 @@ fn mac(b: &[u8; 6]) -> String {
     parts.join(":") + "\n"
 }
 
-/// The value of attribute `name` of interface `index` (`f`; `lo` if `lo`), as Linux 6.12 was seen
-/// to print it for `lo`. `name_assign_type` is `lo`'s alone (2, a predictable name): how a
-/// configured interface was named is the provider's, and Linux answers `EINVAL` for a name of
-/// unknown origin.
-fn attribute(index: u32, f: &NetInterface, lo: bool, name: &str) -> Option<String> {
-    let link = netlink::link_facts(lo);
-    Some(match name {
-        "addr_assign_type"
-        | "carrier_changes"
+/// The value of attribute `name` of link `index` (`l`), as Linux 6.12 was seen to print it for
+/// `lo` and a dummy link; `Ok(None)` for no such attribute.
+fn attribute(index: u32, l: &Link, name: &str) -> Result<Option<String>, Errno> {
+    Ok(Some(match name {
+        "carrier" | "dormant" if !l.up => return Err(Errno::EINVAL),
+        "carrier_changes"
         | "dev_port"
         | "dormant"
         | "gro_flush_timeout"
@@ -85,48 +87,45 @@ fn attribute(index: u32, f: &NetInterface, lo: bool, name: &str) -> Option<Strin
         | "testing"
         | "threaded" => "0\n".into(),
         "ifalias" => String::new(),
+        "addr_assign_type" => format!("{}\n", l.addr_assign),
         "addr_len" => "6\n".into(),
-        "address" => mac(&f.mac),
-        "broadcast" => mac(&link.broadcast),
+        "address" => mac(&l.mac),
+        "broadcast" => mac(&l.broadcast()),
         "carrier" => "1\n".into(),
         "dev_id" => "0x0\n".into(),
-        "flags" => format!("{:#x}\n", link.flags & !netlink::IFF_KERNEL_STATE),
+        "flags" => format!("{:#x}\n", l.flags() & !IFF_KERNEL_STATE),
         "ifindex" | "iflink" => format!("{index}\n"),
-        "mtu" => format!("{}\n", f.mtu),
-        "name_assign_type" if lo => "2\n".into(),
-        "operstate" => format!("{}\n", link.operstate_name),
-        "tx_queue_len" => format!("{}\n", link.txqlen),
-        "type" => format!("{}\n", link.ty),
-        "uevent" => format!("INTERFACE={}\nIFINDEX={index}\n", f.name),
-        _ => return None,
-    })
+        "mtu" => format!("{}\n", l.mtu),
+        "name_assign_type" if l.name_assign != 0 => format!("{}\n", l.name_assign),
+        "operstate" => format!("{}\n", l.operstate().1),
+        "tx_queue_len" => format!("{}\n", l.txqlen),
+        "type" => format!("{}\n", l.ty()),
+        "uevent" => format!("INTERFACE={}\nIFINDEX={index}\n", l.name),
+        _ => return Ok(None),
+    }))
 }
 
 impl Kernel {
     /// The node at `/sys/<parts...>` that the interfaces make, if they make it: under
     /// `class/net` and `devices/virtual/net`.
     pub(crate) fn sysnet_lookup(&self, parts: &[&str]) -> Option<Result<ProcNode, Errno>> {
-        let all = netlink::all(&self.cfg.interfaces);
-        let names = |t: u8| dir(all.iter().map(|(_, f, _)| (f.name.clone(), t)));
-        let found = |name: &str| {
-            all.iter()
-                .find(|(_, f, _)| f.name == name)
-                .ok_or(Errno::ENOENT)
-        };
+        let links = &self.netstate.links;
+        let names = |t: u8| dir(links.values().map(|l| (l.name.clone(), t)));
+        let found = |name: &str| self.netstate.by_name(name).ok_or(Errno::ENOENT);
         Some(match parts {
             ["class", "net"] => Ok(names(dtype::DT_LNK)),
-            ["class", "net", name] => found(name).map(|(_, f, _)| {
-                ProcNode::Link(format!("../../devices/virtual/net/{}", f.name).into())
+            ["class", "net", name] => found(name).map(|(_, l)| {
+                ProcNode::Link(format!("../../devices/virtual/net/{}", l.name).into())
             }),
             ["class", "net", ..] => Err(Errno::ENOENT),
             ["devices", "virtual", "net"] => Ok(names(dtype::DT_DIR)),
             ["devices", "virtual", "net", name, rest @ ..] => {
-                found(name).and_then(|(index, f, lo)| match rest {
+                found(name).and_then(|(index, l)| match rest {
                     [] => {
                         let mut e: Vec<(String, u8)> = ATTRIBUTES
                             .iter()
                             .chain(&["uevent"])
-                            .filter(|a| *lo || **a != "name_assign_type")
+                            .filter(|a| l.name_assign != 0 || **a != "name_assign_type")
                             .map(|a| (a.to_string(), dtype::DT_REG))
                             .collect();
                         e.push(("subsystem".into(), dtype::DT_LNK));
@@ -134,7 +133,7 @@ impl Kernel {
                         Ok(dir(e))
                     }
                     ["subsystem"] => Ok(ProcNode::Link(b"../../../../class/net".to_vec())),
-                    [a] => attribute(*index, f, *lo, a)
+                    [a] => attribute(index, l, a)?
                         .map(|s| ProcNode::File(s.into_bytes()))
                         .ok_or(Errno::ENOENT),
                     _ => Err(Errno::ENOENT),

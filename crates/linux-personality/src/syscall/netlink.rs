@@ -147,25 +147,39 @@ impl Kernel {
         data: &[u8],
     ) -> Result<usize, Errno> {
         self.netlink_autobind(tid, n);
+        let mut fx = crate::netstate::Effects::default();
         let id = {
+            // A route socket asks for `CAP_NET_ADMIN` only when the write holds a change, so a
+            // dump by a program without it is not audited as refused (Linux checks each change).
+            let protocol = n.borrow().protocol;
+            let asks = match protocol {
+                NETLINK_KOBJECT_UEVENT => false,
+                NETLINK_ROUTE => crate::netstate::holds_a_change(data),
+                _ => true,
+            };
+            let admin =
+                asks && self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_NET_ADMIN);
             let mut s = n.borrow_mut();
             match s.protocol {
                 NETLINK_KOBJECT_UEVENT => return Ok(data.len()),
-                NETLINK_XFRM => s.xfrm_request(
-                    data,
-                    self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_NET_ADMIN),
-                )?,
+                NETLINK_XFRM => s.xfrm_request(data, admin)?,
                 #[cfg(feature = "netfilter")]
-                crate::nflog::NETLINK_NETFILTER => s.netfilter_request(
-                    data,
-                    self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_NET_ADMIN),
-                    &mut self.nflog,
-                )?,
-                _ => s.request(data, &self.cfg.interfaces)?,
+                crate::nflog::NETLINK_NETFILTER => {
+                    s.netfilter_request(data, admin, &mut self.nflog)?
+                }
+                _ => {
+                    let who = crate::netstate::Asker {
+                        admin,
+                        uid: self.creds(tid).ruid,
+                        port: s.port,
+                    };
+                    s.request(data, &mut self.netstate, &who, &mut fx)?
+                }
             }
             s.id
         };
         self.object_changed(id);
+        self.net_effects(fx);
         Ok(data.len())
     }
 
@@ -261,6 +275,96 @@ impl Kernel {
             _ => {}
         }
         Ok(())
+    }
+
+    /// `setsockopt` at `SOL_NETLINK`: `NETLINK_ADD_MEMBERSHIP` and `NETLINK_DROP_MEMBERSHIP` of
+    /// a route socket join and leave group `group` (1 to 32 kept; up to `RTNLGRP_MAX`, 36,
+    /// taken and not kept, gk; 0 or past it `EINVAL`), the multicast routing groups 30 and 31
+    /// only with `CAP_NET_ADMIN` (`EPERM`; seen); a uevent socket's group 1 likewise, its others
+    /// to 32 taken. Every other option, and every other protocol's, is taken and changes nothing.
+    pub(super) fn netlink_membership(
+        &mut self,
+        tid: Tid,
+        n: &NetlinkRef,
+        opt: u64,
+        group: u32,
+    ) -> Result<(), Errno> {
+        const NETLINK_ADD_MEMBERSHIP: u64 = 1;
+        const NETLINK_DROP_MEMBERSHIP: u64 = 2;
+        if opt != NETLINK_ADD_MEMBERSHIP && opt != NETLINK_DROP_MEMBERSHIP {
+            return Ok(());
+        }
+        let protocol = n.borrow().protocol;
+        let most = match protocol {
+            NETLINK_ROUTE => 36,
+            NETLINK_KOBJECT_UEVENT => 32,
+            _ => return Ok(()),
+        };
+        if group == 0 || group > most {
+            return Err(Errno::EINVAL);
+        }
+        if protocol == NETLINK_ROUTE
+            && opt == NETLINK_ADD_MEMBERSHIP
+            && (group == 30 || group == 31)
+            && !self.capable(tid, wasmshim_linux_abi::consts::capability::CAP_NET_ADMIN)
+        {
+            return Err(Errno::EPERM);
+        }
+        let kept = if protocol == NETLINK_KOBJECT_UEVENT {
+            1
+        } else {
+            32
+        };
+        if group <= kept {
+            let bit = 1u32 << (group - 1);
+            let mut s = n.borrow_mut();
+            if opt == NETLINK_ADD_MEMBERSHIP {
+                s.groups |= bit;
+            } else {
+                s.groups &= !bit;
+            }
+        }
+        Ok(())
+    }
+
+    /// Delivers what a change of the network state sends: each notification to every route
+    /// socket that joined its group, and each uevent of a link.
+    pub(crate) fn net_effects(&mut self, fx: crate::netstate::Effects) {
+        if fx.notices.is_empty() && fx.uevents.is_empty() {
+            return;
+        }
+        let mut ids = Vec::new();
+        if !fx.notices.is_empty() {
+            let mut seen = std::collections::BTreeSet::new();
+            for table in self.all_tables() {
+                for (_, slot) in table.borrow().iter() {
+                    let file = slot.file.borrow();
+                    let FileKind::Netlink(n) = &file.kind else {
+                        continue;
+                    };
+                    let mut s = n.borrow_mut();
+                    if s.protocol != NETLINK_ROUTE || s.groups == 0 || !seen.insert(s.id) {
+                        continue;
+                    }
+                    let mut got = false;
+                    for (group, m) in &fx.notices {
+                        if s.groups & (1 << (group - 1)) != 0 {
+                            s.multicast(m);
+                            got = true;
+                        }
+                    }
+                    if got {
+                        ids.push(s.id);
+                    }
+                }
+            }
+        }
+        for id in ids {
+            self.object_changed(id);
+        }
+        for (path, env, action) in fx.uevents {
+            self.uevent_send_of(&path, "net", &env, action, None);
+        }
     }
 
     /// Where what a netlink socket receives comes from: the kernel (port 0), to the uevent

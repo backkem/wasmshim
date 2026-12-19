@@ -57,6 +57,7 @@ mod meminfo;
 mod mm;
 mod mntns;
 pub mod net;
+mod netstate;
 #[cfg(feature = "netfilter")]
 mod nflog;
 mod objects;
