@@ -116,6 +116,8 @@ code a run makes hot, and nothing gives it back during a run
   directory at `/`, or `..` back up out of a directory reached through `/proc/self/fd/<n>/`) is
   `ENOENT`. A symlink in the VFS whose target is under `/proc` (`log -> /dev/stdout`,
   `d -> /proc/self/fd/3`) is followed by `open` only; `stat` and the other calls get `ENOENT`.
+  Likewise `fchmodat` through `/proc/self/fd/<n>` of a file that has no name (a memfd) is
+  `ENOENT`, where `open` of the same path opens it.
 - **A PC a debugger writes keeps its tag.** A register write through `Kernel::thread_cpu_mut`
   that puts a tag in the PC leaves it there, and the next fetch faults at the tagged address,
   where Linux's exception return drops it (bits 63:56 become copies of bit 55). A signal
@@ -168,8 +170,14 @@ code a run makes hot, and nothing gives it back during a run
   fewer, at the instant of the restore, before any guest instruction ran; `/proc/meminfo` read
   later in the restored run showed `AnonPages` 4 kB higher than in the saving run, at the same
   retired count. A guest that acts on those numbers could go another way. Their cause has not
-  been read yet. (A page-table leaf more, from a private file mapping reaching past its file's
-  end, which a restore mapped from the file to its end, is gone.)
+  been found. What is known: the clean shared count is the clean pages of frozen files some
+  holder keeps alive in the pages they share by (`vfs/pages.rs`); a page cache keeps none (it
+  copies the pages it reads); and on a small machine, a page of a private file mapping that was
+  read and never written, counted at the save, is not counted after the restore, nor after the
+  restored machine reads it again, while the bytes read are the same. Whether the restored
+  mapping holds it as a page of its own (the one private page more) is not known. (A page-table
+  leaf more, from a private file mapping reaching past its file's end, which a restore mapped
+  from the file to its end, is gone.)
 
 ## Limits that can be got around
 
