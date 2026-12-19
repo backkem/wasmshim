@@ -186,6 +186,38 @@ fn code_rewritten_between_write_and_execute_runs_translated_in_each_version() {
     assert!(call(&mut p, 1) > 0);
 }
 
+/// A JIT that frees its code memory and maps it again for new code: the page is unmapped, mapped
+/// afresh at the same address, written and made executable. The new code runs translated anew,
+/// and a caller chained into the old code reaches the new.
+#[test]
+fn code_unmapped_and_mapped_again_at_its_address_runs_the_new_version() {
+    let mut p = machine(Perms::RW);
+    emit(&mut p, 1);
+    p.protect(GEN, Perms::RX);
+    for _ in 0..3 {
+        assert!(
+            call_at(&mut p, CALLER, 1 + 50) > 0,
+            "version 1 chained into"
+        );
+    }
+    let before = p.tier()[COMPILED];
+    for k in [2, 3] {
+        p.unmap(GEN);
+        p.map(GEN, Perms::RW, &[0; PAGE]);
+        emit(&mut p, k);
+        p.protect(GEN, Perms::RX);
+        call(&mut p, k);
+        assert!(call(&mut p, k) > 0, "version {k} runs translated");
+        for _ in 0..3 {
+            assert!(call_at(&mut p, CALLER, 1 + u64::from(k) * 50) > 0, "{k}");
+        }
+    }
+    assert!(
+        p.tier()[COMPILED] > before,
+        "the new versions were translated anew"
+    );
+}
+
 #[test]
 fn code_rewritten_in_a_writable_executable_page_never_runs_stale() {
     let mut p = machine(Perms::RWX);

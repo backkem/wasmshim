@@ -394,8 +394,9 @@ change) moves the page's code version; the engine drops the old version's transl
 forgets the execution counts of their blocks, so the new code counts from zero and the tier
 translates it when it is hot again. The stale translation is never entered.
 [`generated_code.rs`](../../crates/linux-host-wasmtime/tests/generated_code.rs) checks this
-against the interpreter, through `EngineInstance`, for a write-xor-execute page and a writable
-executable one.
+against the interpreter, through `EngineInstance`, for a write-xor-execute page, a writable
+executable one, and a page unmapped and mapped again at its address for new code (a JIT that
+frees and reuses its code memory).
 
 **Reclaiming.** A guest that rewrites code for hours keeps running translated:
 - *When a translation is dead.* Each cached translation counts its users: the installed regions
