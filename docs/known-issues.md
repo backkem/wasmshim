@@ -159,6 +159,14 @@ code a run makes hot, and nothing gives it back during a run
 - **A UDP `connect` on the loopback address to a port nothing is bound to** fails with
   `ECONNREFUSED` at once, where Linux connects and reports the refusal on a later send or
   receive.
+- **A datagram socket that was never bound** is bound by its first datagram to this host to the
+  source of that datagram, where Linux binds it to the unspecified address: later ones to another
+  address of this host still carry the first source, and after one from the loopback, one to
+  another host fails with `EINVAL`. `connect` with `AF_UNSPEC`, which takes a default
+  destination and its source away again, is refused (`EAFNOSUPPORT`).
+- **`getpeername` of a datagram socket connected to a port of this host** gives the name that
+  port's socket is bound to, the unspecified address too, where Linux gives the address connected
+  to.
 - **tmpfs's default size** is half of 4 GiB whatever the machine's memory (`--memory`).
 - **Robust futex lists are taken and not kept:** `set_robust_list` succeeds and the list is never
   walked, so a thread that ends holding a robust mutex leaves its word naming the dead thread,

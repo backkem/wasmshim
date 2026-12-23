@@ -374,7 +374,8 @@ impl Kernel {
 
     /// Thread `tid` sends on a socket: stream bytes or one message, passing descriptions
     /// (`SCM_RIGHTS`): they arrive with the first byte (stream) or with the message. On failure
-    /// they are released. `to` is an explicit destination for unconnected datagram sockets.
+    /// they are released. `to` is an explicit destination of a datagram, and the name it is
+    /// heard from there (the peer, and the sender's own name, for none).
     ///
     /// What is sent carries the credentials `scm` claims (checked by the caller), or else the
     /// sender's own when the sender or its receiver asked for them (`SO_PASSCRED`, an AF_UNIX
@@ -385,7 +386,7 @@ impl Kernel {
         tid: Tid,
         s: &UnixRef,
         data: &[u8],
-        to: Option<UnixRef>,
+        to: Option<(UnixRef, Option<SockName>)>,
         nonblock: bool,
         scm: Scm,
     ) -> Result<usize, Errno> {
@@ -402,14 +403,14 @@ impl Kernel {
         tid: Tid,
         s: &UnixRef,
         data: &[u8],
-        to: Option<UnixRef>,
+        to: Option<(UnixRef, Option<SockName>)>,
         nonblock: bool,
         fds: &mut Option<Vec<FileRef>>,
         claimed: Option<Ucred>,
     ) -> Result<usize, Errno> {
-        let (ty, write_shut, name, asked) = {
+        let (ty, write_shut, asked) = {
             let b = s.borrow();
-            (b.ty, b.write_shut, b.name.clone(), b.passcred)
+            (b.ty, b.write_shut, b.passcred)
         };
         if write_shut {
             return Err(Errno::EPIPE);
@@ -421,10 +422,10 @@ impl Kernel {
         } else {
             None
         };
-        let target = match to {
+        let (target, name) = match to {
             Some(t) => t,
             None => match peer {
-                Some(p) => p,
+                Some(p) => (p, s.borrow().name.clone()),
                 None => {
                     let mut b = s.borrow_mut();
                     if b.is_tcp()

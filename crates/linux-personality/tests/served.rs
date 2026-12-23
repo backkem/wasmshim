@@ -157,6 +157,22 @@ fn a_served_port_answers_like_another_host() {
     assert_eq!(seen, [(b"query".to_vec(), SocketAddr::V4(SERVED))]);
 }
 
+/// A socket bound to the unspecified address has, once connected through the provider, the
+/// address the provider sends from.
+#[test]
+fn a_connected_socket_takes_the_providers_source_as_its_name() {
+    with_provider(|g| {
+        let fd = udp(g);
+        let any = sin(g, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 40_000));
+        assert_eq!(g.syscall(Sysno::bind, &[fd as u64, any, 16]), 0);
+        let to = sin(g, SERVED);
+        assert_eq!(g.syscall(Sysno::connect, &[fd as u64, to, 16]), 0);
+        let (name, len) = (g.alloc(16), g.put(&16u32.to_le_bytes()));
+        assert_eq!(g.syscall(Sysno::getsockname, &[fd as u64, name, len]), 0);
+        assert_eq!(g.bytes(name + 2, 6), [0x9c, 0x40, 127, 0, 0, 1]);
+    });
+}
+
 /// `connect` to a served port, then `send` and `recv`: the same, through the default peer.
 #[test]
 fn a_connected_socket_reaches_it_too() {

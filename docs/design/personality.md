@@ -573,7 +573,10 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
 
 - **Local:** `AF_UNIX` (stream, datagram, seqpacket, path and abstract names, `SCM_RIGHTS`) and
   `AF_INET`/`AF_INET6` to "this host" (127.0.0.0/8, `::1`, the unspecified addresses) live
-  entirely in the kernel, with deterministic ephemeral ports from 49152.
+  entirely in the kernel, with deterministic ephemeral ports from 49152. What a socket bound to
+  the unspecified address sends there is heard from the source Linux's `local` routes prefer
+  (Linux 6.18 seen, [`tests/sources.rs`](../../crates/linux-personality/tests/sources.rs)), which
+  `connect` gives the socket as its name.
 - **Credentials:** an `AF_UNIX` socket that asks (`SO_PASSCRED`) receives each message with its
   sender's credentials (`SCM_CREDENTIALS`): its process and its real user and group, or what the
   sender claimed. Linux 6.18 is the judge of each rule here. What a message carries is decided

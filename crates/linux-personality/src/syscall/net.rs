@@ -56,8 +56,9 @@ const CMSG_HDR: usize = 16;
 
 /// Where a send on an in-kernel socket goes.
 enum Route {
-    /// Into this socket's receive queue (`None`: the connected peer).
-    Socket(Option<UnixRef>),
+    /// Into this socket's receive queue, heard from this name (`None`: the connected peer, from
+    /// the sender's own name).
+    Socket(Option<(UnixRef, Option<SockName>)>),
     /// Already handled elsewhere (a network datagram, or lost): this many bytes.
     Done(usize),
 }
@@ -345,6 +346,64 @@ impl Kernel {
         is_local(ip) || self.own_addr(ip)
     }
 
+    /// The source Linux chooses for what is sent to `dst`, an address of this host, by a socket
+    /// that names none (Linux 6.18 seen for each case): the source its `local` route prefers,
+    /// which is 127.0.0.1 for all of 127.0.0.0/8, and an interface's own address for itself, or
+    /// for a secondary address (a later one of the same subnet) the subnet's first; for IPv6 the
+    /// destination itself (RFC 6724, section 5, rule 1). The unspecified address is the loopback.
+    fn source_for(&self, dst: IpAddr) -> IpAddr {
+        let v4 = match dst {
+            IpAddr::V4(a) => a,
+            IpAddr::V6(a) => match a.to_ipv4_mapped() {
+                Some(a) => a,
+                None if a.is_unspecified() => return IpAddr::V6(Ipv6Addr::LOCALHOST),
+                None => return dst,
+            },
+        };
+        let src = if is_local(IpAddr::V4(v4)) {
+            Ipv4Addr::LOCALHOST
+        } else {
+            self.first_of_subnet(v4)
+        };
+        match dst {
+            IpAddr::V4(_) => IpAddr::V4(src),
+            IpAddr::V6(_) => IpAddr::V6(src.to_ipv6_mapped()),
+        }
+    }
+
+    /// The first address of `ip`'s subnet on the interface that has `ip`: `ip` itself, or the
+    /// primary address `ip` is secondary to.
+    fn first_of_subnet(&self, ip: Ipv4Addr) -> Ipv4Addr {
+        let subnet = |a: &(IpAddr, u8)| match a {
+            (IpAddr::V4(a), len) => {
+                let host = u32::MAX.checked_shr(u32::from(*len)).unwrap_or(0);
+                Some((u32::from(*a) & !host, *len))
+            }
+            _ => None,
+        };
+        for i in &self.cfg.interfaces {
+            let Some(own) = i.addrs.iter().find(|(a, _)| *a == ip) else {
+                continue;
+            };
+            let first = i.addrs.iter().find(|a| subnet(a) == subnet(own));
+            if let Some((IpAddr::V4(a), _)) = first {
+                return *a;
+            }
+        }
+        ip
+    }
+
+    /// The name `s` is heard from at `dst`, a socket of this host: its own, with the source for
+    /// `dst` where it is bound to the unspecified address.
+    fn heard_from(&self, s: &UnixRef, dst: &SockName) -> Option<SockName> {
+        match (s.borrow().name.clone(), dst) {
+            (Some(SockName::Inet(a)), SockName::Inet(d)) if a.ip().is_unspecified() => Some(
+                SockName::Inet(SocketAddr::new(self.source_for(d.ip()), a.port())),
+            ),
+            (name, _) => name,
+        }
+    }
+
     fn sock_of(&self, tid: Tid, fd: u64) -> Result<(UnixRef, bool), Errno> {
         match self.any_sock(tid, fd)? {
             (Sock::Local(s), nb) => Ok((s, nb)),
@@ -607,7 +666,7 @@ impl Kernel {
             IpAddr::V6(a) => a.to_ipv4_mapped(),
         };
         let matches = |s: &UnixRef, ip: IpAddr| match &s.borrow().name {
-            Some(SockName::Inet(bound)) => bound.ip().is_unspecified() || bound.ip() == ip,
+            Some(SockName::Inet(bound)) => bound.ip().is_unspecified() || unmap(*bound).ip() == ip,
             _ => false,
         };
         if let Some(v4) = v4 {
@@ -618,11 +677,7 @@ impl Kernel {
             }
             return self
                 .registered(&UnixName::Port(stream, true, dst.port()))
-                .filter(|s| {
-                    let b = s.borrow();
-                    !b.v6only
-                        && matches!(&b.name, Some(SockName::Inet(a)) if a.ip().is_unspecified())
-                });
+                .filter(|s| !s.borrow().v6only && matches(s, IpAddr::V4(v4)));
         }
         self.registered(&UnixName::Port(stream, true, dst.port()))
             .filter(|s| matches(s, dst.ip()))
@@ -1085,16 +1140,16 @@ impl Kernel {
             self.detach_net(&s);
         }
         if let SockName::Inet(a) = &name {
-            let local = if a.ip().is_unspecified() {
-                Self::loopback(family)
-            } else {
-                a.ip()
-            };
-            self.autobind(&s, local)?;
+            self.autobind(&s, self.source_for(a.ip()))?;
         }
+        // Connected, a socket bound to the unspecified address has the address it is heard from
+        // (Linux 6.18 seen).
+        let own = self.heard_from(&s, &name);
         if ty == SockType::Dgram {
             // A default destination.
-            s.borrow_mut().peer = Rc::downgrade(&target);
+            let mut b = s.borrow_mut();
+            b.peer = Rc::downgrade(&target);
+            b.name = own;
             return Ok(0);
         }
         if matches!(s.borrow().state, UnixState::Connected) {
@@ -1117,6 +1172,7 @@ impl Kernel {
                 return Err(self.wait_for(WaitKey::Object(id), None, None));
             }
         }
+        s.borrow_mut().name = own;
         // The server side of the connection, waiting in the listener's queue. Its local name
         // is the address the client actually reached.
         let id = self.new_object_id();
@@ -1197,7 +1253,8 @@ impl Kernel {
             let local = ns.borrow().local;
             let mut b = s.borrow_mut();
             b.peer = std::rc::Weak::new();
-            if b.name.is_none() {
+            let named = matches!(&b.name, Some(SockName::Inet(a)) if !a.ip().is_unspecified());
+            if !named && local.is_some() {
                 b.name = local.map(SockName::Inet);
             }
             return Ok(0);
@@ -1413,15 +1470,10 @@ impl Kernel {
             }
             Some(name) if ty == SockType::Dgram => {
                 if let SockName::Inet(a) = &name {
-                    let local = if a.ip().is_unspecified() {
-                        Self::loopback(family)
-                    } else {
-                        a.ip()
-                    };
-                    self.autobind(s, local)?;
+                    self.autobind(s, self.source_for(a.ip()))?;
                 }
                 match self.lookup_sock(tid, &name, false) {
-                    Ok(t) => Some(t),
+                    Ok(t) => Some((t, self.heard_from(s, &name))),
                     Err(Errno::ECONNREFUSED)
                         if family != AF_UNIX && self.to_provider(&name, false) =>
                     {
