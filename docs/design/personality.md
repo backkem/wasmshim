@@ -607,9 +607,10 @@ the line's speed: draining is the embedder's, on its clock (the node's `--consol
 - **Served addresses:** a provider may stand in for a service at an address of this host
   (`Network::serves(addr, proto)`): a datagram to such a port that no guest socket is bound
   to goes to the provider, and a `connect` there too, as if to another host; a guest socket
-  bound there takes precedence, as a daemon would. Unclaimed ports behave as before (a lost
-  datagram, `ECONNREFUSED`). The node's DNS stub (`--dns-stub`, [node.md](node.md#the-dns-stub))
-  is one; the personality knows nothing of what is served.
+  bound there takes precedence, as a daemon would. Unclaimed ports behave as Linux's: a
+  datagram there is lost, a TCP `connect` is `ECONNREFUSED`, and a UDP one succeeds, the socket's
+  next call after a datagram telling `ECONNREFUSED` once. The node's DNS stub (`--dns-stub`,
+  [node.md](node.md#the-dns-stub)) is one; the personality knows nothing of what is served.
 - **Netlink:** `NETLINK_ROUTE` answers from and changes the machine's network state
   ([`netstate.rs`](../../crates/linux-personality/src/netstate.rs)), as `getifaddrs`, `ip link`,
   `ip addr`, `ip rule`, `ip route` and `route` use it. Links (`RTM_GETLINK`, `RTM_NEWLINK`,

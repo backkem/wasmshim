@@ -1126,13 +1126,15 @@ impl Kernel {
             return self.connect_remote(tid, fd, &s, *a, nonblock);
         }
         let target = match self.lookup_sock(tid, &name, ty != SockType::Dgram) {
-            Ok(t) => t,
+            Ok(t) => Some(t),
             Err(Errno::ECONNREFUSED) if self.to_provider(&name, ty != SockType::Dgram) => {
                 if let SockName::Inet(a) = name {
                     return self.connect_remote(tid, fd, &s, Self::concrete(a, family), nonblock);
                 }
                 return Err(Errno::ECONNREFUSED);
             }
+            // A UDP socket connects to a port nothing is bound to; what it sends is refused.
+            Err(Errno::ECONNREFUSED) if family != AF_UNIX && ty == SockType::Dgram => None,
             Err(e) => return Err(e),
         };
         if family != AF_UNIX {
@@ -1148,10 +1150,17 @@ impl Kernel {
         if ty == SockType::Dgram {
             // A default destination.
             let mut b = s.borrow_mut();
-            b.peer = Rc::downgrade(&target);
+            b.peer = target
+                .as_ref()
+                .map_or_else(std::rc::Weak::new, Rc::downgrade);
+            if let SockName::Inet(a) = name {
+                b.peer_name = Some(SockName::Inet(Self::concrete(a, family)));
+                b.peer_gone = false;
+            }
             b.name = own;
             return Ok(0);
         }
+        let target = target.ok_or(Errno::ECONNREFUSED)?;
         if matches!(s.borrow().state, UnixState::Connected) {
             return Err(Errno::EISCONN);
         }
@@ -1253,6 +1262,7 @@ impl Kernel {
             let local = ns.borrow().local;
             let mut b = s.borrow_mut();
             b.peer = std::rc::Weak::new();
+            b.peer_name = None;
             let named = matches!(&b.name, Some(SockName::Inet(a)) if !a.ip().is_unspecified());
             if !named && local.is_some() {
                 b.name = local.map(SockName::Inet);
@@ -1361,7 +1371,7 @@ impl Kernel {
                     .then_some(n.remote)
                     .flatten()
             });
-            if let Some(r) = remote_peer {
+            if let Some(r) = remote_peer.or(b.udp_peer()) {
                 Some(SockName::Inet(r))
             } else if !matches!(b.state, UnixState::Connected) && b.peer.upgrade().is_none() {
                 return Err(Errno::ENOTCONN);
@@ -1461,6 +1471,30 @@ impl Kernel {
         // name gets one, so that its receiver can answer (Linux 6.18 seen).
         if family == AF_UNIX && ty != SockType::Stream {
             self.unix_autobind_for_creds(s)?;
+        }
+        if ty == SockType::Dgram && std::mem::take(&mut s.borrow_mut().reset_pending) {
+            return Err(Errno::ECONNREFUSED);
+        }
+        // A connected UDP socket sends to an address: whoever is bound there now.
+        let connected = match (&dest, Self::remote_peer(s)) {
+            (None, None) => s.borrow().udp_peer(),
+            _ => None,
+        };
+        if let Some(a) = connected
+            && !s.borrow().write_shut
+        {
+            return Ok(match self.lookup_inet(a, false) {
+                Some(t) => {
+                    let own = s.borrow().name.clone();
+                    Route::Socket(Some((t, own)))
+                }
+                None => {
+                    // The datagram is lost, and the socket's next call is told.
+                    s.borrow_mut().reset_pending = true;
+                    touch(self, s);
+                    Route::Done(data.len())
+                }
+            });
         }
         let to = match dest {
             Some(SockName::Inet(a)) if ty == SockType::Dgram && !self.this_host(a.ip()) => {
@@ -2127,9 +2161,14 @@ impl Kernel {
                 }
             }
             Sock::Local(s) => {
-                let b = s.borrow();
+                let mut b = s.borrow_mut();
                 match (level, opt) {
                     (SOL_SOCKET, SO_TYPE) => int(b.ty.raw()),
+                    (SOL_SOCKET, SO_ERROR)
+                        if b.ty == SockType::Dgram && std::mem::take(&mut b.reset_pending) =>
+                    {
+                        int(u32::from(Errno::ECONNREFUSED.0))
+                    }
                     (SOL_SOCKET, SO_ERROR) => int(0),
                     (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {
                         int(crate::objects::unix::UNIX_BUF as u32)

@@ -272,7 +272,7 @@ pub trait Network {
     /// loopback address, the unspecified address or one of the node's own), for `proto`.
     ///
     /// Traffic to this host normally stays in the kernel: a datagram to a port nobody bound is
-    /// lost and a `connect` to one is `ECONNREFUSED`, as on Linux. A port the provider serves
+    /// lost and a TCP `connect` to one is `ECONNREFUSED`, as on Linux. A port the provider serves
     /// is instead reached like another host's: datagrams and connections go to the provider.
     /// A socket a guest binds to the same address and port takes precedence, as a daemon
     /// listening there would on Linux. The default serves nothing (the node's DNS stub,

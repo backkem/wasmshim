@@ -4706,7 +4706,7 @@ pub(crate) mod tests {
     /// knows it had one, so its next send is refused `ECONNREFUSED` as before, not `ENOTCONN`.
     #[test]
     fn a_datagram_socket_keeps_its_destination() {
-        use crate::objects::unix::{SockType, UnixSocket};
+        use crate::objects::unix::{SockName, SockType, UnixSocket};
         let mut k = machine();
         let pid = *k.procs.keys().next().unwrap();
         let to = Rc::new(RefCell::new(UnixSocket::new(
@@ -4724,10 +4724,16 @@ pub(crate) mod tests {
         let mut e = UnixSocket::new(k.new_object_id(), 1, SockType::Dgram);
         e.peer = Rc::downgrade(&gone);
         drop(gone);
+        // A UDP one, connected to a port nothing is bound to and not yet told so.
+        let mut u = UnixSocket::new(k.new_object_id(), 2, SockType::Dgram);
+        let nobody = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        u.peer_name = Some(SockName::Inet(nobody));
+        u.reset_pending = true;
         for (fd, sock) in [
             (20, Rc::new(RefCell::new(d))),
             (21, Rc::new(RefCell::new(e))),
             (22, to),
+            (23, Rc::new(RefCell::new(u))),
         ] {
             let f = open_file(FileKind::Unix(sock), 2, b"socket:[unix]");
             k.procs[&pid]
@@ -4752,6 +4758,9 @@ pub(crate) mod tests {
             e.peer.upgrade().is_none() && e.peer_gone,
             "a destination that had gone"
         );
+        let u = unix(23);
+        assert_eq!(u.borrow().udp_peer(), Some(nobody));
+        assert!(u.borrow().reset_pending, "told by its next call");
     }
 
     /// Display and input devices round-trip: a HID device with an open

@@ -128,7 +128,9 @@ pub(crate) fn unix_facts(b: &UnixSocket) -> Sock {
         rx_queue_mapping: -1,
         state: match b.state {
             // A datagram socket given a peer is connected for Linux.
-            crate::objects::unix::UnixState::Unconnected if b.peer.strong_count() > 0 => {
+            crate::objects::unix::UnixState::Unconnected
+                if b.peer.strong_count() > 0 || b.udp_peer().is_some() =>
+            {
                 TCP_ESTABLISHED
             }
             crate::objects::unix::UnixState::Unconnected => TCP_CLOSE,

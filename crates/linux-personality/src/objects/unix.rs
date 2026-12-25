@@ -68,7 +68,8 @@ pub(crate) struct UnixSocket {
     /// Where the bound name is registered (removed on close).
     pub reg: Option<UnixName>,
     pub peer: Weak<RefCell<UnixSocket>>,
-    /// The peer's address as of connection time (still reported after it closed).
+    /// The peer's address as of connection time (still reported after it closed). A UDP socket
+    /// is connected to this address, whoever is bound there.
     pub peer_name: Option<SockName>,
     /// Stream data.
     pub rx: VecDeque<u8>,
@@ -123,7 +124,9 @@ pub(crate) struct UnixSocket {
     /// Loopback TCP only: we wrote to a peer that had closed, so (as on Linux, where the peer
     /// answers with RST) the connection is reset: further sends fail with `EPIPE`.
     pub reset: bool,
-    /// The reset's `ECONNRESET`, not yet reported by a receive.
+    /// The reset's `ECONNRESET`, not yet reported by a receive; a connected UDP socket's
+    /// `ECONNREFUSED`, for a datagram to a port nothing was bound to, not yet reported by any
+    /// call (udp(7)).
     pub reset_pending: bool,
 }
 
@@ -273,6 +276,18 @@ impl UnixSocket {
         }
     }
 
+    /// The address of this host a UDP socket is connected to.
+    pub(crate) fn udp_peer(&self) -> Option<std::net::SocketAddr> {
+        match &self.peer_name {
+            Some(SockName::Inet(a))
+                if self.ty == SockType::Dgram && !self.icmp && a.port() != 0 =>
+            {
+                Some(*a)
+            }
+            _ => None,
+        }
+    }
+
     /// A datagram from another host is waiting.
     fn net_has_datagram(&self) -> bool {
         self.net
@@ -331,6 +346,9 @@ impl UnixSocket {
                     ev |= EPOLLOUT | EPOLLWRNORM;
                     if self.has_data() {
                         ev |= EPOLLIN | EPOLLRDNORM;
+                    }
+                    if self.reset_pending {
+                        ev |= EPOLLERR;
                     }
                 } else {
                     ev |= EPOLLOUT | EPOLLHUP;
@@ -562,6 +580,10 @@ impl Kernel {
             let mut b = s.borrow_mut();
             if matches!(b.state, UnixState::Listening { .. }) {
                 return Err(Errno::EINVAL);
+            }
+            if b.ty == SockType::Dgram && std::mem::take(&mut b.reset_pending) {
+                // Told before what is queued (Linux 6.18 seen).
+                return Err(Errno::ECONNREFUSED);
             }
             if !b.has_data() {
                 if b.reset_pending {
