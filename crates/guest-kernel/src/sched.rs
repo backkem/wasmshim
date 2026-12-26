@@ -4,7 +4,8 @@
 //!   FIFO run queue for up to one quantum of retired instructions, then rotates.
 //! * Every quantum of guest work is charged as virtual time (`ps_per_insn`) and yields to the
 //!   host ([`Status::Wait`]), so compute advances the clock and other machines, timers and
-//!   sockets progress.
+//!   sockets progress. What the kernel copies and clears for a syscall counts as guest work
+//!   ([`Core::work`]).
 //! * A syscall is entered here (time taken at entry), dispatched to the
 //!   [`Personality`], traced, and its [`Flow`] applied.
 
@@ -316,9 +317,11 @@ fn run_slice<P: Personality>(p: &mut P, tid: Tid, now: u64, host: &mut dyn Host)
         match event {
             Event::Yield => break,
             Event::Syscall(frame) => {
+                let before = p.core().since_yield;
                 if !handle_syscall(p, tid, frame, host) {
                     return;
                 }
+                used += p.core().since_yield - before;
             }
             Event::Fault(fault) => p.fault(tid, fault, host),
         }

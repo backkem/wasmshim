@@ -9,8 +9,9 @@ use crate::fd::{FileKind, FileRef, OpenFile, Stdio, open_file};
 use crate::host::Host;
 use crate::kernel::{Kernel, Tid};
 use crate::objects::ObjectWait;
+use crate::pipe::PIPE_BUF;
 use crate::refusals::DirChange;
-use crate::uaccess::{MAX_IO, io_len, read_array, read_bytes, read_path, write_bytes, write_u64};
+use crate::uaccess::{io_len, read_array, read_bytes, read_path, write_bytes, write_u64};
 use crate::vfs::{Device, Ino, Loc, Node, ROOT_LOC};
 use crate::walk::{Change, Found, GenLoc, MagicLink, OpenWalk, Place, Rules};
 #[cfg(feature = "selinux")]
@@ -709,6 +710,7 @@ impl Kernel {
         rw_flags: u64,
         host: &mut dyn Host,
     ) -> Result<usize, Errno> {
+        self.core.work(data.len());
         let mut f = file.borrow_mut();
         if !writable(&f) {
             return Err(Errno::EBADF);
@@ -916,6 +918,47 @@ impl Kernel {
         }
     }
 
+    /// Cleared room for a read of `file` that asks for `len` bytes at `off`: what was asked
+    /// (what [`io_len`] allows), and of a regular file or a pipe no more than it has. A program asks
+    /// for megabytes of a file of a few bytes, and room for them is not free.
+    fn room(&mut self, file: &FileRef, len: u64, off: Option<u64>) -> Vec<u8> {
+        let has = {
+            let f = file.borrow();
+            match &f.kind {
+                FileKind::Inode {
+                    ino, device: None, ..
+                } => {
+                    let size = self.vfs.size(*ino);
+                    size.saturating_sub(off.unwrap_or(f.offset))
+                }
+                FileKind::Inode {
+                    device: Some(Device::Null),
+                    ..
+                } => 0,
+                FileKind::Pipe { pipe, .. } => pipe.borrow().buf.len() as u64,
+                _ => u64::MAX,
+            }
+        };
+        // One byte of room where there is nothing: a read of no bytes is another call (it
+        // never waits).
+        let room = io_len(len.min(has.max(1)));
+        self.core.work(room);
+        vec![0u8; room]
+    }
+
+    /// How many bytes a write to `file` can take now, for a pipe: more would be copied for
+    /// nothing, at every call, until the pipe has room for them. More than [`PIPE_BUF`] always,
+    /// so that a write larger than that is still one (it need not be whole).
+    fn takes(&self, file: &FileRef) -> u64 {
+        match &file.borrow().kind {
+            FileKind::Pipe { pipe, .. } => {
+                let p = pipe.borrow();
+                p.capacity.saturating_sub(p.buf.len()).max(PIPE_BUF + 1) as u64
+            }
+            _ => u64::MAX,
+        }
+    }
+
     pub(super) fn sys_read(
         &mut self,
         tid: Tid,
@@ -927,8 +970,7 @@ impl Kernel {
     ) -> SysResult {
         check_offset(off)?;
         let file = self.file(tid, fd)?;
-        let len = io_len(len);
-        let mut data = vec![0u8; len];
+        let mut data = self.room(&file, len, off);
         let n = self.read_file(&file, &mut data, off, host)?;
         write_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, &data[..n])?;
         Ok(n as u64)
@@ -945,7 +987,7 @@ impl Kernel {
     ) -> SysResult {
         check_offset(off)?;
         let file = self.file(tid, fd)?;
-        let len = io_len(len);
+        let len = io_len(len.min(self.takes(&file)));
         let data = read_bytes(self.mm(tid).borrow_mut().mem.as_mut(), buf, len)?;
         self.write_file(tid, &file, &data, off, 0, host)
             .map(|n| n as u64)
@@ -981,8 +1023,9 @@ impl Kernel {
         let mut total = 0u64;
         for v in self.iovecs(tid, iov, cnt)? {
             let len = io_len(v.len);
-            let mut data = vec![0u8; len];
-            let n = match self.read_file(&file, &mut data, off.map(|o| o + total), host) {
+            let at = off.map(|o| o + total);
+            let mut data = self.room(&file, v.len, at);
+            let n = match self.read_file(&file, &mut data, at, host) {
                 Ok(n) => n,
                 // Data already read is returned rather than lost to a blocking restart.
                 Err(e) if total > 0 && matches!(e, super::BLOCK | Errno::EAGAIN) => {
@@ -1014,9 +1057,10 @@ impl Kernel {
         check_offset(off)?;
         let file = self.file(tid, fd)?;
         // Gather first so one writev is one write (atomic for pipes and the host's streams).
+        let most = io_len(self.takes(&file));
         let mut data = Vec::new();
         for v in self.iovecs(tid, iov, cnt)? {
-            let len = io_len(v.len).min(MAX_IO.saturating_sub(data.len()));
+            let len = io_len(v.len).min(most.saturating_sub(data.len()));
             data.extend(read_bytes(
                 self.mm(tid).borrow_mut().mem.as_mut(),
                 v.base,
@@ -1093,7 +1137,7 @@ impl Kernel {
         if (count as i64) < 0 || end.is_none_or(|end| end > i64::MAX as u64) {
             return Err(Errno::EINVAL);
         }
-        let mut data = vec![0u8; io_len(count)];
+        let mut data = self.room(&input, count.min(self.takes(&output)), at);
         let n = self.read_file(&input, &mut data, at, host)?;
         let written = self.write_file(tid, &output, &data[..n], None, 0, host)?;
         if explicit.is_none()

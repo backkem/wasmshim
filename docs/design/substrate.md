@@ -65,6 +65,15 @@ everywhere the guest asks; it is a change to `run` and the charge, not to the CP
 throughput alone a faster rate does the same; what it does not give is a guest that sizes its
 thread pools by the CPUs it sees.
 
+**The kernel's work.** A syscall retires one instruction, and what the kernel does for it can be
+more than a quantum of the guest's own: a `sendfile` of 16 MiB. So the bytes a call copies or
+clears count as instructions (`Core::work`; 8 bytes each, what an AArch64 copy moves with one),
+against the task's quantum and in the charge. A loop around such a call then ends its slice, and
+time passes, as it does for a loop that copies by itself. Counted are reads, writes and the calls
+that move bytes between descriptions, each by the room it makes; the CPU-time clocks do not count
+it. Not chosen: *a clock read around each call* (a run would not repeat), and *a fixed price per
+call* (a call of one byte and one of 16 MiB are not alike).
+
 Compute is charged as virtual time. After each quantum of retired instructions `run` returns
 `Status::Wait { until }` with the instant at which that work is paid for; until then the CPU is
 busy (`busy_until`) and a call that arrives early returns at once. Under a virtual clock the

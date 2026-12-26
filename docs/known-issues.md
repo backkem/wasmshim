@@ -44,8 +44,8 @@ code a run makes hot, and nothing gives it back during a run
   thread, `O_NONBLOCK` is ignored, and `poll` always reports it readable. A program that
   multiplexes stdin with sockets or timers stalls. Use `--console`.
 - **The console is infinitely fast by default**: every write to it is taken whole at once, so
-  a program that writes megabytes in one call (`yes`, `cat /dev/zero`) moves them in no
-  virtual time. `--console-rate` gives it a line speed ([node.md](design/node.md)).
+  a program that writes megabytes in one call (`yes`, `cat /dev/zero`) moves them in the time it
+  takes to copy them. `--console-rate` gives it a line speed ([node.md](design/node.md)).
 - **Pid 1 gets every signal.** Linux delivers to pid 1 only the signals it has a handler for;
   here `kill 1` and Ctrl-C end a program that runs as pid 1, which is what most programs here
   do.
@@ -55,6 +55,9 @@ code a run makes hot, and nothing gives it back during a run
   as zeros.
 - **`io_submit` does the I/O before it checks the ring has room**, and **`epoll_wait` with a
   small buffer** returns low descriptors first every time, so high ones can starve.
+- **A directory is listed whole at every `getdents64`**, to be put in order and gone on from the last
+  name, so the time to list one grows with the square of its names: 10,000 take 0.3 s in all with
+  musl's buffer of 2 KB (157 calls, natively).
 - **`sendfile` from a pipe or socket with an offset pointer** reads the pipe; Linux returns
   `ESPIPE`.
 - **`setsockopt` with a length above four bytes** for an integer option is accepted and not

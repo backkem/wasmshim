@@ -887,3 +887,107 @@ fn xattr_sizes_are_compared_before_they_are_narrowed() {
         assert_eq!(g.bytes(buf, 7usize), b"user.k\0");
     });
 }
+
+// ---- What the kernel does for a call counts ----
+
+/// The virtual nanoseconds `body` takes on a machine whose instructions cost one each.
+fn time_of(body: impl FnOnce(&mut Guest) + Send + 'static) -> u64 {
+    let mut m = Machine::default();
+    m.config.ps_per_insn = 1000;
+    m.run(body).now - START_NS
+}
+
+/// `sendfile` of a file of `size` bytes from its start to `/dev/null`, `times` times, each as
+/// a program asks that does not look at the size first: for 16 MiB, until there is no more.
+fn send_all(g: &mut Guest, size: usize, times: u32) {
+    let f = g.open("/tmp/src", O_CREAT | O_RDWR);
+    assert_eq!(g.syscall(Sysno::ftruncate, &[f as u64, size as u64]), 0);
+    let null = g.open("/dev/null", O_WRONLY);
+    for _ in 0..times {
+        g.lseek(f, 0, 0);
+        let mut sent = 0;
+        loop {
+            match g.syscall(Sysno::sendfile, &[null as u64, f as u64, 0, 16 << 20]) {
+                0 => break,
+                n => sent += n,
+            }
+        }
+        assert_eq!(sent, size as i64);
+    }
+}
+
+#[test]
+fn a_loop_of_large_transfers_gives_the_host_its_turn() {
+    // 64 transfers of 16 MiB are a few hundred instructions of the guest. They are not one
+    // slice: each byte is copied twice (out of the file, into the output), 8 to the instruction.
+    let ns = time_of(|g| send_all(g, 16 << 20, 64));
+    assert!(ns >= 64 * (2 * (16 << 20)) / 8, "{ns} ns");
+}
+
+#[test]
+fn a_small_file_costs_what_it_has_however_much_is_asked() {
+    // busybox's `cat` and `cp` ask for 16 MiB of each file, twice.
+    let ns = time_of(|g| send_all(g, 1024, 3000));
+    assert!(ns < 3_000_000, "{ns} ns");
+    // `read`, `readv` and a pipe likewise.
+    let ns = time_of(|g| {
+        let f = g.open("/tmp/src", O_CREAT | O_RDWR);
+        assert_eq!(g.write_all(f, &[7; 1024]), 1024);
+        let (_, rd, wr) = g.pipe2(O_NONBLOCK);
+        let room = g.mmap(0, 16 << 20, 3, 0x22, -1, 0) as u64;
+        let iov = g.put(&[room.to_le_bytes(), (16u64 << 20).to_le_bytes()].concat());
+        for _ in 0..1000 {
+            g.lseek(f, 0, 0);
+            assert_eq!(g.read(f, room, 16 << 20), 1024);
+            assert_eq!(g.read(f, room, 16 << 20), 0);
+            g.lseek(f, 0, 0);
+            assert_eq!(g.syscall(Sysno::readv, &[f as u64, iov, 1]), 1024);
+            assert_eq!(g.write(wr, room, 1024), 1024);
+            assert_eq!(g.read(rd, room, 16 << 20), 1024);
+            assert_eq!(g.read(rd, room, 16 << 20), -EAGAIN);
+        }
+    });
+    assert!(ns < 3_000_000, "{ns} ns");
+}
+
+#[test]
+fn a_transfer_into_a_pipe_copies_what_the_pipe_takes() {
+    // 4 MiB through a pipe of 64 KiB, by `sendfile` and by `write`: each call moves what there is
+    // room for, and does not copy the rest again.
+    let ns = time_of(|g| {
+        let size = 4usize << 20;
+        let f = g.open("/tmp/src", O_CREAT | O_RDWR);
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        for part in data.chunks(1 << 20) {
+            assert_eq!(g.write_all(f, part), part.len() as i64);
+        }
+        let (_, rd, wr) = g.pipe2(0);
+        let room = g.mmap(0, size as u64, 3, 0x22, -1, 0) as u64;
+        g.lseek(f, 0, 0);
+        assert_eq!(g.read(f, room, size as u64), size as i64);
+        for by_sendfile in [true, false] {
+            g.lseek(f, 0, 0);
+            let child = g.fork(move |c| {
+                c.close(rd);
+                let mut done = 0;
+                while done < size as u64 {
+                    let n = if by_sendfile {
+                        c.syscall(Sysno::sendfile, &[wr as u64, f as u64, 0, 16 << 20])
+                    } else {
+                        c.write(wr, room + done, size as u64 - done)
+                    };
+                    assert!(n > 0, "{n}");
+                    done += n as u64;
+                }
+                c.exit(0);
+            });
+            let mut got = Vec::new();
+            while got.len() < size {
+                got.extend(g.read_vec(rd, 65_536));
+            }
+            assert!(got == data);
+            assert_eq!(g.wait4(child, 0).1, 0);
+        }
+    });
+    assert!(ns < 20_000_000, "{ns} ns");
+}

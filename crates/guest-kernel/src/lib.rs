@@ -64,6 +64,10 @@ pub(crate) struct PendingWait<K> {
     timeout_result: Option<u64>,
 }
 
+/// How many bytes of the kernel's work count as one retired instruction: what an AArch64 copy
+/// moves with each, in pairs of registers (`ldp` and `stp`, 16 bytes in two).
+const BYTES_PER_INSN: u64 = 8;
+
 /// The substrate's state: tasks, the run queue, time accounting, ids, diagnostics.
 pub struct Core<T: Types> {
     pub cfg: SchedConfig,
@@ -74,7 +78,8 @@ pub struct Core<T: Types> {
     /// Arrival sequence of futex waits.
     pub next_wait_seq: u64,
     next_object_id: u64,
-    /// Instructions retired since the last yield to the host.
+    /// Instructions retired since the last yield to the host, and those the kernel's work for
+    /// the tasks counts as ([`Core::work`]).
     pub(crate) since_yield: u64,
     /// Monotonic time when the instructions in `since_yield` started to accrue.
     pub(crate) accrual_start: u64,
@@ -123,6 +128,15 @@ impl<T: Types> Core<T> {
             current_pc: 0,
             stats: stats::Stats::default(),
         }
+    }
+
+    /// Counts `bytes` the kernel copied or cleared for the task it runs: against the task's
+    /// quantum, and as compute that is charged. Without it a loop of a few instructions around a
+    /// call that moves megabytes would never give the host its turn.
+    pub fn work(&mut self, bytes: usize) {
+        self.since_yield = self
+            .since_yield
+            .saturating_add(bytes as u64 / BYTES_PER_INSN);
     }
 
     /// Registers a runnable task and queues it.

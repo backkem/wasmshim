@@ -516,6 +516,7 @@ impl Kernel {
         if n == 0 {
             return Ok(0);
         }
+        self.core.work(n as usize);
         let mut buf = vec![0u8; n as usize];
         let got = self.vfs.read(ino_in, pos_in, &mut buf)?;
         let now = Timespec::from_nanos(host.realtime_ns());
